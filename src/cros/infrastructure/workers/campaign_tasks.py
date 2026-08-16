@@ -1,0 +1,940 @@
+"""The campaign pipeline (SPEC 5, 7, 16, 17, 18, 46).
+
+Seven steps carry a campaign from ingestion to a recommendation a human can
+act on::
+
+    DISCOVERED -> DEDUPED -> PARSED -> ETHICAL_REVIEW -> LEGAL_REVIEW
+               -> RISK_REVIEW -> ELIGIBILITY_CHECK -> SCORING -> RECOMMENDED
+
+The first six are M1's gates, which answer "may we?". The seventh is M2's
+economic engine, which answers "is it worth it?". ``RECOMMENDED`` then waits for
+a human (``HUMAN_APPROVED``); nothing here approves anything.
+
+Three shapes are used throughout and each is deliberate.
+
+**A gate is two transitions, not one.** The task first moves the campaign *into*
+the gate state, commits, then does the work, then moves it out with a verdict. A
+crash in between leaves the campaign visibly parked in the gate - a state an
+operator can see and re-drive - instead of silently back where it started with
+money already spent.
+
+**Concurrency is arbitrated by the row lock, not by an idempotency key.**
+``transition`` takes ``SELECT ... FOR UPDATE`` and refuses when ``expected_from``
+no longer holds, so of two workers racing on the same campaign exactly one gets
+past the entry transition and the other stops before spending anything. An
+idempotency key would be wrong here for a second reason: a campaign that a human
+releases from ``REVIEW_REQUIRED`` re-enters at ``ETHICAL_REVIEW`` and *must* be
+allowed to run the gates again. A key derived from the campaign would forbid
+exactly that.
+
+**No network call happens inside a transaction.** The gate state is committed
+first; the provider is called with no database locks held.
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from cros.campaign.eligibility import AccountKPI, EligibilityResult
+from cros.campaign.eligibility import check as check_accounts
+from cros.campaign.parsing import LLMBriefParser
+from cros.core.clock import Clock, SystemClock
+from cros.core.domain.enums import (
+    AccountHealth,
+    CampaignState,
+    ContentType,
+    RiskLevel,
+    ScoreVerdict,
+    Verdict,
+)
+from cros.core.domain.events import Actor, EntityType, EventType
+from cros.core.domain.rules_spec import RulesSpec
+from cros.core.economics import AccountCapacity, CampaignScore, ScoreContext, best_of
+from cros.core.errors import CrosError, ProviderError
+from cros.core.ethical import EthicalGate, EthicalVerdict
+from cros.core.legal import LegalVerdict, legal_gate
+from cros.core.logging import get_logger
+from cros.core.policies import EconomicPolicy, load_economic_policy
+from cros.core.ports.brief_parser import BriefParser, ParseResult
+from cros.core.ports.campaign_source import RawCampaign
+from cros.core.ports.llm import LLMClient
+from cros.core.ports.usage import Money
+from cros.core.risk import RiskAssessment, RiskContext
+from cros.core.risk import assess as assess_risk
+from cros.core.services.idempotency import content_hash as hash_brief
+from cros.infrastructure.postgres.audit import audit_log
+from cros.infrastructure.postgres.campaign_rules import campaign_rules_store
+from cros.infrastructure.postgres.costs import cost_store
+from cros.infrastructure.postgres.ethical_reviews import ethical_review_store
+from cros.infrastructure.postgres.models import Account, Campaign, CampaignRules
+from cros.infrastructure.postgres.scores import score_store
+from cros.infrastructure.postgres.session import session_scope
+from cros.infrastructure.postgres.transitions import transition_service
+from cros.infrastructure.workers.celery_app import celery_app
+from cros.infrastructure.workers.guards import critical_task
+
+logger = get_logger(__name__)
+
+_SYSTEM = Actor.system("campaign_pipeline")
+
+
+# =============================================================================
+# Provider wiring
+#
+# M1 ships no vendor adapter. The pipeline is constructed with whatever
+# implements the port; production wires a real client at start-up, tests wire a
+# fake. Leaving these unset means the pipeline refuses to run rather than
+# quietly falling back to something permissive.
+# =============================================================================
+
+_llm: LLMClient | None = None
+_parser: BriefParser | None = None
+_gate: EthicalGate | None = None
+
+
+def configure_providers(
+    *,
+    llm: LLMClient | None = None,
+    parser: BriefParser | None = None,
+    gate: EthicalGate | None = None,
+) -> None:
+    """Inject the providers the pipeline runs against.
+
+    Passing an ``llm`` builds a default parser and gate over it. Passing either
+    of those explicitly overrides that default, which is how a test substitutes
+    one layer while keeping the rest real.
+    """
+    global _llm, _parser, _gate
+    if llm is not None:
+        _llm = llm
+        _parser = LLMBriefParser(llm)
+        _gate = EthicalGate(llm)
+    if parser is not None:
+        _parser = parser
+    if gate is not None:
+        _gate = gate
+
+
+def reset_providers() -> None:
+    """Unwire everything, so the pipeline refuses to run. Tests and shutdown."""
+    global _llm, _parser, _gate
+    _llm = _parser = _gate = None
+
+
+def _require_parser() -> BriefParser:
+    if _parser is None:
+        raise CrosError(
+            "No brief parser is configured",
+            remediation="call configure_providers(llm=...) during start-up",
+        )
+    return _parser
+
+
+def _require_gate() -> EthicalGate:
+    if _gate is None:
+        raise CrosError(
+            "No ethical gate is configured",
+            remediation="call configure_providers(llm=...) during start-up",
+        )
+    return _gate
+
+
+# =============================================================================
+# 1. Dedup
+# =============================================================================
+
+
+def dedupe_campaign(campaign_id: uuid.UUID) -> dict[str, Any]:
+    """DISCOVERED -> DEDUPED, or ABANDONED when the brief is already known.
+
+    ``campaigns.content_hash`` carries a unique constraint, so the duplicate
+    branch is close to unreachable - the second insert would have failed at
+    ingestion. It is checked anyway because the constraint is the guarantee and
+    this is the explanation: if it ever does fire, the campaign is abandoned
+    against a named winner rather than quietly processed twice.
+    """
+    with session_scope() as session:
+        campaign = _load(session, campaign_id)
+        recomputed = hash_brief(campaign.raw_brief)
+
+        duplicate = session.execute(
+            select(Campaign).where(
+                Campaign.content_hash == recomputed,
+                Campaign.id != campaign_id,
+            )
+        ).scalar_one_or_none()
+
+        if duplicate is not None:
+            transition_service.transition(
+                session,
+                entity_type="campaign",
+                entity_id=campaign_id,
+                to_state=CampaignState.ABANDONED,
+                expected_from=CampaignState.DISCOVERED,
+                actor=_SYSTEM,
+                reason=f"Duplicate of campaign {duplicate.id} (identical brief).",
+                event_type=EventType.CAMPAIGN_DEDUPED,
+                output={"duplicate_of": str(duplicate.id)},
+            )
+            return {"campaign_id": str(campaign_id), "state": CampaignState.ABANDONED.value}
+
+        if recomputed != campaign.content_hash:
+            # The stored hash and the stored brief disagree. Something wrote one
+            # without the other; every downstream cache keys on this value, so
+            # correct it here and say so rather than let stale verdicts match.
+            logger.warning(
+                "dedupe.hash_mismatch",
+                campaign_id=str(campaign_id),
+                stored=campaign.content_hash,
+                recomputed=recomputed,
+            )
+            campaign.content_hash = recomputed
+
+        transition_service.transition(
+            session,
+            entity_type="campaign",
+            entity_id=campaign_id,
+            to_state=CampaignState.DEDUPED,
+            expected_from=CampaignState.DISCOVERED,
+            actor=_SYSTEM,
+            reason="Brief is unique; no earlier campaign carries this content hash.",
+            event_type=EventType.CAMPAIGN_DEDUPED,
+            output={"content_hash": recomputed},
+        )
+        return {"campaign_id": str(campaign_id), "state": CampaignState.DEDUPED.value}
+
+
+# =============================================================================
+# 2. Parse
+# =============================================================================
+
+
+def parse_campaign(campaign_id: uuid.UUID) -> dict[str, Any]:
+    """DEDUPED -> PARSED, then -> REVIEW_REQUIRED if the spec is incomplete.
+
+    Both outcomes go through PARSED, because both of them produced a spec. A
+    campaign nobody could parse is not stuck before parsing; it is parsed into a
+    spec that says so.
+    """
+    parser = _require_parser()
+
+    with session_scope() as session:
+        campaign = _load(session, campaign_id)
+        _require_state(campaign, CampaignState.DEDUPED)
+        digest = campaign.content_hash
+        raw = _raw_campaign(campaign)
+
+        cached = campaign_rules_store.find(
+            session,
+            campaign_id=campaign_id,
+            parser_version=parser.parser_version,
+            content_hash=digest,
+        )
+        if cached is not None:
+            rules = campaign_rules_store.spec_of(cached)
+            logger.info("parse_campaign.cache_hit", campaign_id=str(campaign_id))
+            return _finish_parse(session, campaign_id, rules, cached_hit=True)
+
+    # Outside the transaction: this is the paid call.
+    try:
+        call = parser.parse(raw)
+        result = call.result
+        usage = call.usage
+        failure: ProviderError | None = None
+    except ProviderError as exc:
+        # Not retried and not swallowed. The model answered, the answer was
+        # unusable, and asking again produces another unusable answer. Recorded
+        # as a spec that understood nothing, which is the truth and which
+        # routes to human review on its own.
+        result = ParseResult(
+            rules=_unparsed_spec(raw, exc),
+            parser_version=parser.parser_version,
+            model_id=None,
+            content_hash=digest,
+        )
+        usage = None
+        failure = exc
+
+    with session_scope() as session:
+        campaign_rules_store.save(session, campaign_id=campaign_id, result=result)
+        if usage is not None:
+            cost_store.record(
+                session,
+                usage,
+                campaign_id=campaign_id,
+                fallback_identity={"campaign": campaign_id, "purpose": "brief_parsing"},
+            )
+
+        audit_log.record(
+            session,
+            event_type=EventType.CAMPAIGN_PARSED,
+            entity_type=EntityType.CAMPAIGN,
+            entity_id=campaign_id,
+            actor=Actor.llm(result.model_id) if result.model_id else _SYSTEM,
+            reason=(
+                f"Brief parser failed: {failure.message}"
+                if failure
+                else "Brief parsed into a RulesSpec."
+            ),
+            input_={"content_hash": digest, "parser_version": result.parser_version},
+            decision={"parsed": failure is None},
+            output={
+                "unparsed_clauses": len(result.rules.unparsed_clauses),
+                "payout_quantified": result.rules.payout.is_quantified,
+            },
+        )
+        return _finish_parse(session, campaign_id, result.rules, cached_hit=False)
+
+
+def _finish_parse(
+    session: Session,
+    campaign_id: uuid.UUID,
+    rules: RulesSpec,
+    *,
+    cached_hit: bool,
+) -> dict[str, Any]:
+    transition_service.transition(
+        session,
+        entity_type="campaign",
+        entity_id=campaign_id,
+        to_state=CampaignState.PARSED,
+        expected_from=CampaignState.DEDUPED,
+        actor=_SYSTEM,
+        reason=(
+            "Rules spec restored from cache; no model call was made."
+            if cached_hit
+            else "Brief parsed into a rules spec."
+        ),
+        event_type=EventType.CAMPAIGN_PARSED,
+    )
+
+    if not rules.requires_human_review():
+        return {"campaign_id": str(campaign_id), "state": CampaignState.PARSED.value}
+
+    reasons: list[str] = []
+    if rules.unparsed_clauses:
+        reasons.append(f"{len(rules.unparsed_clauses)} clause(s) could not be parsed")
+    if not rules.payout.is_quantified:
+        reasons.append("payout terms are not quantified")
+
+    transition_service.transition(
+        session,
+        entity_type="campaign",
+        entity_id=campaign_id,
+        to_state=CampaignState.REVIEW_REQUIRED,
+        expected_from=CampaignState.PARSED,
+        actor=_SYSTEM,
+        reason=f"The parsed spec is incomplete: {'; '.join(reasons)}.",
+    )
+    return {"campaign_id": str(campaign_id), "state": CampaignState.REVIEW_REQUIRED.value}
+
+
+# =============================================================================
+# 3. Ethical review
+# =============================================================================
+
+
+def ethical_review_campaign(campaign_id: uuid.UUID) -> dict[str, Any]:
+    """PARSED -> ETHICAL_REVIEW -> LEGAL_REVIEW | REJECTED_ETHICAL | REVIEW_REQUIRED."""
+    gate = _require_gate()
+    policy_version = gate.policy.version_tag
+
+    with session_scope() as session:
+        campaign = _load(session, campaign_id)
+        _require_state(campaign, CampaignState.PARSED)
+        digest = campaign.content_hash
+        title, brief, advertiser = campaign.title, campaign.raw_brief, campaign.advertiser
+
+        cached = ethical_review_store.find(
+            session,
+            campaign_id=campaign_id,
+            content_hash=digest,
+            policy_version=policy_version,
+        )
+        cached_verdict = Verdict(cached.verdict) if cached is not None else None
+
+        transition_service.transition(
+            session,
+            entity_type="campaign",
+            entity_id=campaign_id,
+            to_state=CampaignState.ETHICAL_REVIEW,
+            expected_from=CampaignState.PARSED,
+            actor=_SYSTEM,
+            reason="Entering the ethical gate.",
+            policy_version=policy_version,
+        )
+
+    if cached_verdict is not None:
+        logger.info("ethical_review.cache_hit", campaign_id=str(campaign_id))
+        return _exit_ethical_gate(
+            campaign_id,
+            verdict=cached_verdict,
+            reason=f"Cached verdict under policy {policy_version}.",
+            policy_version=policy_version,
+            actor=_SYSTEM,
+        )
+
+    # The paid call, with no locks held.
+    call = gate.review(title=title, brief=brief, advertiser=advertiser)
+    verdict: EthicalVerdict = call.result
+
+    with session_scope() as session:
+        ethical_review_store.record(
+            session, campaign_id=campaign_id, content_hash=digest, verdict=verdict
+        )
+        if not call.usage.cost.is_zero:
+            cost_store.record(
+                session,
+                call.usage,
+                campaign_id=campaign_id,
+                fallback_identity={"campaign": campaign_id, "purpose": "ethical_review"},
+            )
+
+    return _exit_ethical_gate(
+        campaign_id,
+        verdict=verdict.verdict,
+        reason=verdict.reasoning,
+        policy_version=policy_version,
+        actor=Actor.llm(verdict.llm_model) if verdict.llm_model else _SYSTEM,
+        detail={"categories": list(verdict.categories), "rule": verdict.deterministic_rule},
+    )
+
+
+def _exit_ethical_gate(
+    campaign_id: uuid.UUID,
+    *,
+    verdict: Verdict,
+    reason: str,
+    policy_version: str,
+    actor: Actor,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    target = {
+        Verdict.APPROVE: CampaignState.LEGAL_REVIEW,
+        Verdict.REJECT: CampaignState.REJECTED_ETHICAL,
+        Verdict.REVIEW_REQUIRED: CampaignState.REVIEW_REQUIRED,
+    }[verdict]
+
+    with session_scope() as session:
+        transition_service.transition(
+            session,
+            entity_type="campaign",
+            entity_id=campaign_id,
+            to_state=target,
+            expected_from=CampaignState.ETHICAL_REVIEW,
+            actor=actor,
+            reason=reason,
+            event_type=EventType.ETHICAL_REVIEWED,
+            policy_version=policy_version,
+            output=detail or {},
+        )
+    return {"campaign_id": str(campaign_id), "state": target.value, "verdict": verdict.value}
+
+
+# =============================================================================
+# 4. Legal review
+# =============================================================================
+
+
+def legal_review_campaign(
+    campaign_id: uuid.UUID,
+    content_types: tuple[ContentType, ...] | None = None,
+) -> dict[str, Any]:
+    """LEGAL_REVIEW -> RISK_REVIEW | REJECTED_LEGAL | REVIEW_REQUIRED."""
+    with session_scope() as session:
+        campaign = _load(session, campaign_id)
+        _require_state(campaign, CampaignState.LEGAL_REVIEW)
+        rules = _current_rules(session, campaign_id)
+
+        if rules is None:
+            return _park(
+                session,
+                campaign_id,
+                from_state=CampaignState.LEGAL_REVIEW,
+                reason="No current rules spec is on file; the legal gate has nothing to read.",
+            )
+
+        result: LegalVerdict = legal_gate.review(rules, content_types)
+        target = {
+            Verdict.APPROVE: CampaignState.RISK_REVIEW,
+            Verdict.REJECT: CampaignState.REJECTED_LEGAL,
+            Verdict.REVIEW_REQUIRED: CampaignState.REVIEW_REQUIRED,
+        }[result.verdict]
+
+        transition_service.transition(
+            session,
+            entity_type="campaign",
+            entity_id=campaign_id,
+            to_state=target,
+            expected_from=CampaignState.LEGAL_REVIEW,
+            actor=_SYSTEM,
+            reason=result.reason,
+            event_type=EventType.LEGAL_REVIEWED,
+            output={**result.payload(), "clause_excerpt": result.clause_excerpt},
+        )
+        return {
+            "campaign_id": str(campaign_id),
+            "state": target.value,
+            "verdict": result.verdict.value,
+        }
+
+
+# =============================================================================
+# 5. Risk review
+# =============================================================================
+
+#: How an ordinal risk level becomes a routing decision.
+#:
+#: BLOCKED means no lawful execution path exists, which is terminal. HIGH is
+#: routed to a human rather than auto-rejected: "a person should look at this"
+#: and "this can never proceed" are different claims, and conflating them would
+#: quietly kill campaigns that a human would have cleared.
+_RISK_ROUTING = {
+    RiskLevel.LOW: CampaignState.ELIGIBILITY_CHECK,
+    RiskLevel.MEDIUM: CampaignState.ELIGIBILITY_CHECK,
+    RiskLevel.HIGH: CampaignState.REVIEW_REQUIRED,
+    RiskLevel.BLOCKED: CampaignState.REJECTED_RISK,
+}
+
+
+def risk_review_campaign(
+    campaign_id: uuid.UUID,
+    content_types: tuple[ContentType, ...] = (),
+    context: RiskContext | None = None,
+) -> dict[str, Any]:
+    """RISK_REVIEW -> ELIGIBILITY_CHECK | REVIEW_REQUIRED | REJECTED_RISK."""
+    with session_scope() as session:
+        campaign = _load(session, campaign_id)
+        _require_state(campaign, CampaignState.RISK_REVIEW)
+        rules = _current_rules(session, campaign_id)
+
+        if rules is None:
+            return _park(
+                session,
+                campaign_id,
+                from_state=CampaignState.RISK_REVIEW,
+                reason="No current rules spec is on file; risk cannot be assessed.",
+            )
+
+        assessment: RiskAssessment = assess_risk(rules, content_types, context)
+        target = _RISK_ROUTING[assessment.level]
+
+        transition_service.transition(
+            session,
+            entity_type="campaign",
+            entity_id=campaign_id,
+            to_state=target,
+            expected_from=CampaignState.RISK_REVIEW,
+            actor=_SYSTEM,
+            reason=assessment.explain(),
+            event_type=EventType.RISK_REVIEWED,
+            output=assessment.payload(),
+        )
+        return {
+            "campaign_id": str(campaign_id),
+            "state": target.value,
+            "risk_level": assessment.level.value,
+        }
+
+
+# =============================================================================
+# 6. Eligibility
+# =============================================================================
+
+
+def check_eligibility_campaign(
+    campaign_id: uuid.UUID, clock: Clock | None = None
+) -> dict[str, Any]:
+    """ELIGIBILITY_CHECK -> SCORING | NOT_ELIGIBLE | REVIEW_REQUIRED.
+
+    ``SCORING`` is where the gates stop asking "may we?". ``score_campaign``
+    picks it up from there and asks whether it is worth doing.
+    """
+    now = (clock or SystemClock()).now()
+
+    with session_scope() as session:
+        campaign = _load(session, campaign_id)
+        _require_state(campaign, CampaignState.ELIGIBILITY_CHECK)
+        rules = _current_rules(session, campaign_id)
+
+        if rules is None:
+            return _park(
+                session,
+                campaign_id,
+                from_state=CampaignState.ELIGIBILITY_CHECK,
+                reason="No current rules spec is on file; eligibility cannot be established.",
+            )
+
+        accounts = [
+            _account_kpi(row, now) for row in session.execute(select(Account)).scalars().all()
+        ]
+        result: EligibilityResult = check_accounts(rules, accounts)
+        target = {
+            Verdict.APPROVE: CampaignState.SCORING,
+            Verdict.REJECT: CampaignState.NOT_ELIGIBLE,
+            Verdict.REVIEW_REQUIRED: CampaignState.REVIEW_REQUIRED,
+        }[result.verdict]
+
+        transition_service.transition(
+            session,
+            entity_type="campaign",
+            entity_id=campaign_id,
+            to_state=target,
+            expected_from=CampaignState.ELIGIBILITY_CHECK,
+            actor=_SYSTEM,
+            reason=result.reason,
+            event_type=EventType.ELIGIBILITY_CHECKED,
+            output=result.payload(),
+        )
+        return {
+            "campaign_id": str(campaign_id),
+            "state": target.value,
+            "eligible_accounts": len(result.eligible),
+        }
+
+
+# =============================================================================
+# 7. Scoring
+# =============================================================================
+
+#: How an economic verdict becomes a routing decision.
+#:
+#: The asymmetry is the point. ``NOT_WORTHWHILE`` is terminal and is therefore
+#: only ever reached from arithmetic on the brief itself - a rate below cost, a
+#: deadline already past. ``UNSCOREABLE`` covers both "the numbers were not
+#: there" and "they were, and they fell outside a ceiling of ours", because a
+#: ceiling is ours to move and abandoning a campaign over one would be a
+#: configuration choice wearing a decision's clothes.
+_SCORE_ROUTING = {
+    ScoreVerdict.VIABLE: CampaignState.RECOMMENDED,
+    ScoreVerdict.NOT_WORTHWHILE: CampaignState.ABANDONED,
+    ScoreVerdict.UNSCOREABLE: CampaignState.REVIEW_REQUIRED,
+}
+
+
+def score_campaign(
+    campaign_id: uuid.UUID,
+    content_types: tuple[ContentType, ...] = (),
+    clock: Clock | None = None,
+) -> dict[str, Any]:
+    """SCORING -> RECOMMENDED | ABANDONED | REVIEW_REQUIRED.
+
+    One transaction, unlike the gates that call a provider. The split into two
+    transitions is owed by tasks that spend money mid-flight, so that a crash
+    leaves the campaign parked where the spend happened. Scoring is
+    deterministic arithmetic over a local price table - there is nothing to lose
+    between two commits, and nothing to pay for twice. If it ever grows a paid
+    call, it owes the split.
+
+    ``content_types`` empty means "every type the brief permits", which is what
+    the operator actually wants to know: worth doing as TYPE B, not as TYPE E.
+
+    One honest limitation. The types considered are the ones the *brief*
+    permits, not the ones the LegalGate cleared - ``cleared_types`` is computed
+    at the legal gate and survives only in that event's payload, so it cannot be
+    queried here. Pricing is therefore over a superset, and a type the brief
+    allows but rights do not cover could win. Persisting ``cleared_types`` on
+    ``campaign_rules`` is the fix, and it belongs to whoever revisits M1.
+    """
+    now = (clock or SystemClock()).now()
+    policy = load_economic_policy()
+
+    with session_scope() as session:
+        campaign = _load(session, campaign_id)
+        _require_state(campaign, CampaignState.SCORING)
+
+        scored = _score_rules(session, campaign_id, content_types, now, policy)
+        if scored is None:
+            return _park(
+                session,
+                campaign_id,
+                from_state=CampaignState.SCORING,
+                reason="No current rules spec is on file; the campaign cannot be priced.",
+            )
+        rules_row, result = scored
+
+        score_store.record(
+            session,
+            campaign_id=campaign_id,
+            rules_content_hash=rules_row.content_hash,
+            score=result,
+        )
+
+        target = _SCORE_ROUTING[result.verdict]
+        transition_service.transition(
+            session,
+            entity_type="campaign",
+            entity_id=campaign_id,
+            to_state=target,
+            expected_from=CampaignState.SCORING,
+            actor=_SYSTEM,
+            reason=result.explain(),
+            event_type=EventType.CAMPAIGN_SCORED,
+            policy_version=policy.version_tag,
+            output=result.payload(),
+        )
+        return {
+            "campaign_id": str(campaign_id),
+            "state": target.value,
+            "content_type": result.content_type.value,
+            # The exact amount, not ``Money.display()``: this dict is read by
+            # code, and a figure rounded to two decimals would be a different
+            # number from the one written to the score.
+            "cost_per_clip": (
+                None if result.cost_per_clip is None else str(result.cost_per_clip.amount)
+            ),
+            "currency": result.currency,
+            "break_even_views": result.break_even_views,
+        }
+
+
+def preview_score(
+    campaign_id: uuid.UUID,
+    content_types: tuple[ContentType, ...] = (),
+    clock: Clock | None = None,
+) -> CampaignScore | None:
+    """Score a campaign without writing anything or moving it.
+
+    ``None`` when no rules spec is on file, which is the one case scoring cannot
+    proceed from at all. Exists because the pure engine makes a read-only
+    preview trivial, and because sanity-checking the price table against real
+    campaigns should not require transitioning any of them.
+    """
+    now = (clock or SystemClock()).now()
+    policy = load_economic_policy()
+
+    with session_scope() as session:
+        scored = _score_rules(session, campaign_id, content_types, now, policy)
+        return None if scored is None else scored[1]
+
+
+def _score_rules(
+    session: Session,
+    campaign_id: uuid.UUID,
+    content_types: tuple[ContentType, ...],
+    now: datetime,
+    policy: EconomicPolicy,
+) -> tuple[CampaignRules, CampaignScore] | None:
+    """The whole of scoring, shared by the task and the read-only preview.
+
+    Returns the rules row alongside the score because the row's content hash is
+    what pins the score to the spec it judged.
+    """
+    rules_row = campaign_rules_store.current(session, campaign_id)
+    if rules_row is None:
+        return None
+
+    rules = campaign_rules_store.spec_of(rules_row)
+    result = best_of(
+        rules,
+        content_types or tuple(ContentType),
+        policy=policy,
+        context=_score_context(session, rules, now, policy),
+    )
+    return rules_row, result
+
+
+def _score_context(
+    session: Session, rules: RulesSpec, now: datetime, policy: EconomicPolicy
+) -> ScoreContext:
+    """The execution facts the brief cannot supply.
+
+    Eligibility is re-run rather than read back from the ``ELIGIBILITY_CHECKED``
+    event. The audit log is evidence, not a query surface, and re-running a pure
+    function over rows we already hold is cheaper than coupling the engine to a
+    payload shape that only exists for humans to read.
+    """
+    accounts = [_account_kpi(row, now) for row in session.execute(select(Account)).scalars().all()]
+    eligible = check_accounts(rules, accounts).eligible
+
+    return ScoreContext(
+        now=now,
+        eligible_accounts=tuple(
+            AccountCapacity(
+                account_id=str(kpi.account_id),
+                platform=kpi.platform,
+                max_posts_per_day=kpi.max_posts_per_day,
+            )
+            for kpi in eligible
+        ),
+        remaining_daily_budget=_remaining_budget(session, now, policy),
+        # Both stay at their defaults until M6/M7 record real posts, which is
+        # why every score CROS produces today reports EV as UNKNOWN.
+    )
+
+
+def _remaining_budget(session: Session, now: datetime, policy: EconomicPolicy) -> Money:
+    """Today's infrastructure ceiling minus what today has already spent.
+
+    The day is UTC, matching every other timestamp in the system. A negative
+    result is left negative rather than clamped: "we are already over" is a
+    different fact from "there is nothing left", and the engine bounds capacity
+    at zero either way.
+    """
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    spent = cost_store.spend_since(session, midnight, currency=policy.currency)
+    return Money(policy.budgets.max_daily_infrastructure_cost, policy.currency) - spent
+
+
+# =============================================================================
+# Shared helpers
+# =============================================================================
+
+
+def _load(session: Session, campaign_id: uuid.UUID) -> Campaign:
+    campaign = session.get(Campaign, campaign_id)
+    if campaign is None:
+        raise CrosError("campaign not found", entity_type="campaign", entity_id=str(campaign_id))
+    return campaign
+
+
+def _require_state(campaign: Campaign, expected: CampaignState) -> None:
+    """Fail before doing work when the campaign is not where we expect.
+
+    ``transition`` would catch this too, but only after the work was done and
+    paid for. This is the cheap check.
+    """
+    if campaign.state != expected.value:
+        raise CrosError(
+            "campaign is not in the expected state",
+            entity_id=str(campaign.id),
+            expected=expected.value,
+            actual=campaign.state,
+        )
+
+
+def _current_rules(session: Session, campaign_id: uuid.UUID) -> RulesSpec | None:
+    row = campaign_rules_store.current(session, campaign_id)
+    return campaign_rules_store.spec_of(row) if row is not None else None
+
+
+def _park(
+    session: Session,
+    campaign_id: uuid.UUID,
+    *,
+    from_state: CampaignState,
+    reason: str,
+) -> dict[str, Any]:
+    """Send a campaign to REVIEW_REQUIRED because a precondition is missing."""
+    transition_service.transition(
+        session,
+        entity_type="campaign",
+        entity_id=campaign_id,
+        to_state=CampaignState.REVIEW_REQUIRED,
+        expected_from=from_state,
+        actor=_SYSTEM,
+        reason=reason,
+    )
+    return {"campaign_id": str(campaign_id), "state": CampaignState.REVIEW_REQUIRED.value}
+
+
+def _raw_campaign(campaign: Campaign) -> RawCampaign:
+    return RawCampaign(
+        source=campaign.source,
+        external_id=campaign.external_id,
+        url=campaign.url,
+        title=campaign.title,
+        raw_brief=campaign.raw_brief,
+        discovered_at=campaign.discovered_at,
+        advertiser=campaign.advertiser,
+    )
+
+
+def _unparsed_spec(raw: RawCampaign, error: ProviderError) -> RulesSpec:
+    """The spec for a brief the model could not turn into one.
+
+    Everything lands in ``unparsed_clauses``. That is not a placeholder - it is
+    the accurate statement that none of the brief was understood, and it is the
+    least permissive spec expressible: no payout, no permitted content types, no
+    rights grant. ``requires_human_review()`` is true by construction.
+    """
+    return RulesSpec(
+        advertiser=raw.advertiser,
+        summary=None,
+        unparsed_clauses=(raw.raw_brief,),
+        parser_warnings=(f"The parser could not produce a valid spec: {error.message}",),
+    )
+
+
+def _account_kpi(row: Account, now: datetime) -> AccountKPI:
+    age_days: int | None = None
+    if row.platform_created_at is not None:
+        age_days = max((now - row.platform_created_at).days, 0)
+    return AccountKPI(
+        account_id=row.id,
+        platform=row.platform,
+        health=AccountHealth(row.health),
+        followers=row.followers,
+        niche=row.niche,
+        country=row.primary_country,
+        language=row.primary_language,
+        account_age_days=age_days,
+        max_posts_per_day=row.max_posts_per_day,
+        handle=row.handle,
+    )
+
+
+# =============================================================================
+# Guarded callables and Celery tasks
+#
+# The guard wraps the plain function, and the Celery task calls the guarded one.
+# Tests import the guarded callables directly and still exercise the kill
+# switch; nothing has to run a broker to prove the switch works.
+# =============================================================================
+
+dedupe_campaign_guarded = critical_task("advance_campaign_gate")(dedupe_campaign)
+parse_campaign_guarded = critical_task("call_llm")(parse_campaign)
+ethical_review_campaign_guarded = critical_task("call_llm")(ethical_review_campaign)
+legal_review_campaign_guarded = critical_task("advance_campaign_gate")(legal_review_campaign)
+risk_review_campaign_guarded = critical_task("advance_campaign_gate")(risk_review_campaign)
+check_eligibility_campaign_guarded = critical_task("advance_campaign_gate")(
+    check_eligibility_campaign
+)
+score_campaign_guarded = critical_task("advance_campaign_gate")(score_campaign)
+
+
+@celery_app.task(name="cros.critical.dedupe_campaign")
+def dedupe_campaign_task(campaign_id: str) -> dict[str, Any]:
+    return dedupe_campaign_guarded(uuid.UUID(campaign_id))
+
+
+@celery_app.task(name="cros.critical.parse_campaign")
+def parse_campaign_task(campaign_id: str) -> dict[str, Any]:
+    return parse_campaign_guarded(uuid.UUID(campaign_id))
+
+
+@celery_app.task(name="cros.critical.ethical_review_campaign")
+def ethical_review_campaign_task(campaign_id: str) -> dict[str, Any]:
+    return ethical_review_campaign_guarded(uuid.UUID(campaign_id))
+
+
+@celery_app.task(name="cros.critical.legal_review_campaign")
+def legal_review_campaign_task(
+    campaign_id: str, content_types: list[str] | None = None
+) -> dict[str, Any]:
+    types = tuple(ContentType(value) for value in content_types) if content_types else None
+    return legal_review_campaign_guarded(uuid.UUID(campaign_id), types)
+
+
+@celery_app.task(name="cros.critical.risk_review_campaign")
+def risk_review_campaign_task(
+    campaign_id: str, content_types: list[str] | None = None
+) -> dict[str, Any]:
+    types = tuple(ContentType(value) for value in content_types or ())
+    return risk_review_campaign_guarded(uuid.UUID(campaign_id), types)
+
+
+@celery_app.task(name="cros.critical.check_eligibility_campaign")
+def check_eligibility_campaign_task(campaign_id: str) -> dict[str, Any]:
+    return check_eligibility_campaign_guarded(uuid.UUID(campaign_id))
+
+
+@celery_app.task(name="cros.critical.score_campaign")
+def score_campaign_task(campaign_id: str, content_types: list[str] | None = None) -> dict[str, Any]:
+    types = tuple(ContentType(value) for value in content_types or ())
+    return score_campaign_guarded(uuid.UUID(campaign_id), types)

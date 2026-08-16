@@ -1,0 +1,146 @@
+"""LLM-backed brief parser (SPEC 16.2).
+
+Implements the ``BriefParser`` port against any ``LLMClient``. It contains no
+vendor knowledge: swapping providers changes which client is injected, not this
+file.
+
+The failure contract is the interesting part and it is set by the port: a model
+answer that does not validate raises ``ProviderError``. It does not fall back to
+an empty ``RulesSpec``. An empty spec is not a neutral default - downstream it
+reads as "the brief imposed no constraints", which is the most permissive
+possible reading of a brief nobody managed to read.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from pydantic import ValidationError
+
+from cros.campaign.parsing.prompt import (
+    PARSER_VERSION,
+    SYSTEM_PROMPT,
+    render_user_prompt,
+    rules_schema,
+)
+from cros.core.domain.rules_spec import RulesSpec
+from cros.core.errors import ProviderError
+from cros.core.logging import get_logger
+from cros.core.ports.brief_parser import ParseResult
+from cros.core.ports.campaign_source import RawCampaign
+from cros.core.ports.llm import LLMClient, LLMMessage, LLMRequest, LLMResponse
+from cros.core.ports.usage import ProviderCall
+from cros.core.services.idempotency import content_hash
+
+logger = get_logger(__name__)
+
+PURPOSE = "brief_parsing"
+
+
+class LLMBriefParser:
+    """Parses briefs with a language model under a fixed schema."""
+
+    def __init__(
+        self,
+        llm: LLMClient,
+        *,
+        parser_version: str = PARSER_VERSION,
+        max_output_tokens: int = 4096,
+    ) -> None:
+        self._llm = llm
+        self._parser_version = parser_version
+        self._max_output_tokens = max_output_tokens
+
+    @property
+    def parser_version(self) -> str:
+        return self._parser_version
+
+    def parse(self, campaign: RawCampaign) -> ProviderCall[ParseResult]:
+        """Parse one brief.
+
+        Raises:
+            ProviderError: the model answered but the answer is unusable. The
+                caller routes the campaign to REVIEW_REQUIRED.
+            ProviderUnavailableError: the provider could not be reached. Raised
+                by the client and deliberately not caught here - a transport
+                failure is retryable, an invalid answer is not, and collapsing
+                the two would retry something that will never succeed.
+        """
+        request = LLMRequest(
+            messages=(
+                LLMMessage("system", SYSTEM_PROMPT),
+                LLMMessage(
+                    "user",
+                    render_user_prompt(
+                        title=campaign.title,
+                        raw_brief=campaign.raw_brief,
+                        advertiser=campaign.advertiser,
+                        url=campaign.url,
+                    ),
+                ),
+            ),
+            max_output_tokens=self._max_output_tokens,
+            temperature=0.0,
+            json_schema=rules_schema(),
+            purpose=PURPOSE,
+            metadata={"source": campaign.source, "external_id": campaign.external_id},
+        )
+
+        call = self._llm.complete(request)
+        rules = self._rules_from(call.result, campaign)
+
+        logger.info(
+            "brief_parser.parsed",
+            source=campaign.source,
+            external_id=campaign.external_id,
+            unparsed_clauses=len(rules.unparsed_clauses),
+            needs_review=rules.requires_human_review(),
+        )
+
+        return ProviderCall(
+            result=ParseResult(
+                rules=rules,
+                parser_version=self._parser_version,
+                model_id=call.result.model,
+                content_hash=content_hash(campaign.raw_brief),
+            ),
+            usage=call.usage,
+            raw=call.raw,
+        )
+
+    def _rules_from(self, response: LLMResponse, campaign: RawCampaign) -> RulesSpec:
+        if response.was_truncated:
+            raise ProviderError(
+                "The model's brief parse was cut off before it finished",
+                external_id=campaign.external_id,
+                finish_reason=response.finish_reason,
+                hint="raise max_output_tokens or shorten the brief",
+            )
+
+        payload = _payload_of(response)
+        if payload is None:
+            raise ProviderError(
+                "The model did not answer with a JSON object",
+                external_id=campaign.external_id,
+                excerpt=response.text[:200],
+            )
+
+        try:
+            return RulesSpec.model_validate(payload)
+        except ValidationError as exc:
+            raise ProviderError(
+                "The model's answer does not validate against RulesSpec",
+                external_id=campaign.external_id,
+                errors=exc.errors(include_url=False)[:5],
+            ) from exc
+
+
+def _payload_of(response: LLMResponse) -> dict[str, Any] | None:
+    if isinstance(response.parsed, dict):
+        return response.parsed
+    try:
+        decoded = json.loads(response.text)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    return decoded if isinstance(decoded, dict) else None

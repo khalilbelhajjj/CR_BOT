@@ -1,0 +1,281 @@
+"""The RiskGate (SPEC 7).
+
+Deterministic and pure. Given a parsed brief and the execution context, it
+enumerates every factor that applies and takes the worst one as the level.
+
+Two consequences of "take the maximum" worth stating, because both are relied
+on by tests:
+
+* adding a factor can never lower the level, so a more thorough assessment is
+  never a more optimistic one;
+* ``BLOCKED`` is not a severity, it is a claim that no lawful execution path
+  exists. It is emitted only when that is literally true - no authorised
+  publishing mode, or republication with no rights at all.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from cros.core.domain.enums import (
+    ConfidenceLevel,
+    ContentType,
+    PublishMode,
+    RiskLevel,
+)
+from cros.core.domain.rules_spec import ModificationPolicy, RulesSpec
+from cros.core.risk.models import RiskAssessment, RiskFactor
+
+
+@dataclass(frozen=True, slots=True)
+class RiskContext:
+    """Execution facts the brief itself cannot supply."""
+
+    #: The best publishing path actually available for the target platforms.
+    publish_mode: PublishMode = PublishMode.UNSUPPORTED
+    target_platforms: tuple[str, ...] = ()
+    #: Past posts under comparable conditions. Drives confidence, nothing else -
+    #: it must never be used to talk a level down.
+    observation_count: int = 0
+    #: Accounts currently in QUARANTINE on the target platforms.
+    quarantined_accounts: int = 0
+
+
+def assess(
+    rules: RulesSpec,
+    content_types: tuple[ContentType, ...] = (),
+    context: RiskContext | None = None,
+) -> RiskAssessment:
+    """Score one campaign. Pure: same inputs, same assessment, always."""
+    ctx = context or RiskContext()
+    factors: list[RiskFactor] = []
+
+    factors.extend(_rights_factors(rules, content_types))
+    factors.extend(_comprehension_factors(rules))
+    factors.extend(_compliance_factors(rules))
+    factors.extend(_execution_factors(rules, ctx))
+
+    level = max((f.level for f in factors), key=lambda lvl: lvl.rank, default=RiskLevel.LOW)
+
+    return RiskAssessment(
+        level=level,
+        factors=tuple(factors),
+        confidence=ConfidenceLevel.from_sample_size(ctx.observation_count),
+        observation_count=ctx.observation_count,
+    )
+
+
+# --- factor groups ----------------------------------------------------------
+
+
+def _rights_factors(rules: RulesSpec, content_types: tuple[ContentType, ...]) -> list[RiskFactor]:
+    republishing = tuple(t for t in content_types if t.requires_rights_grant)
+    if not republishing:
+        return []
+
+    grant = rules.rights_grant
+    names = ", ".join(t.value for t in republishing)
+
+    if grant is None:
+        return [
+            RiskFactor(
+                code="rights_absent",
+                label="Republication with no rights grant",
+                level=RiskLevel.BLOCKED,
+                detail=(
+                    f"{names} republish third-party material and no grant is on file. "
+                    "A copyright strike is permanent; no expected value offsets it."
+                ),
+            )
+        ]
+
+    uncovered = tuple(t for t in republishing if t not in grant.covers_content_types)
+    if uncovered and not grant.covers_content_types:
+        return [
+            RiskFactor(
+                code="rights_unscoped",
+                label="Rights grant does not name the production types",
+                level=RiskLevel.HIGH,
+                detail=(
+                    "A clause is on file but does not enumerate what it covers, "
+                    f"including {', '.join(t.value for t in uncovered)}."
+                ),
+            )
+        ]
+    if uncovered:
+        return [
+            RiskFactor(
+                code="rights_partial",
+                label="Rights grant does not extend to every type requested",
+                level=RiskLevel.HIGH,
+                detail=f"Not covered: {', '.join(t.value for t in uncovered)}.",
+            )
+        ]
+
+    if grant.source_url is None and grant.evidence_key is None:
+        return [
+            RiskFactor(
+                code="rights_unevidenced",
+                label="Rights grant has no source or screenshot",
+                level=RiskLevel.MEDIUM,
+                detail=(
+                    "The clause was recorded without a link or capture. It cannot be "
+                    "re-verified if the advertiser later edits the brief."
+                ),
+            )
+        ]
+    return []
+
+
+def _comprehension_factors(rules: RulesSpec) -> list[RiskFactor]:
+    """How much of the brief CROS actually understood."""
+    factors: list[RiskFactor] = []
+
+    if rules.unparsed_clauses:
+        factors.append(
+            RiskFactor(
+                code="unparsed_clauses",
+                label="Part of the brief was not understood",
+                level=RiskLevel.HIGH,
+                detail=(
+                    f"{len(rules.unparsed_clauses)} clause(s) could not be mapped onto "
+                    "the rules schema. An unread clause is an unmet obligation."
+                ),
+            )
+        )
+    elif rules.parser_warnings:
+        factors.append(
+            RiskFactor(
+                code="parser_warnings",
+                label="The parser was unsure about part of the brief",
+                level=RiskLevel.MEDIUM,
+                detail="; ".join(rules.parser_warnings[:3]),
+            )
+        )
+
+    if not rules.payout.is_quantified:
+        factors.append(
+            RiskFactor(
+                code="payout_unquantified",
+                label="Payout terms are not quantified",
+                level=RiskLevel.MEDIUM,
+                detail=(
+                    "No rate or no payout model, so effort cannot be priced. "
+                    "The economic engine will refuse to score this rather than guess."
+                ),
+            )
+        )
+
+    if rules.content.modification_policy is ModificationPolicy.UNKNOWN:
+        factors.append(
+            RiskFactor(
+                code="modification_policy_unknown",
+                label="The brief does not say what may be edited",
+                level=RiskLevel.MEDIUM,
+                detail="Absence of a stated policy is not permission to edit.",
+            )
+        )
+
+    return factors
+
+
+def _compliance_factors(rules: RulesSpec) -> list[RiskFactor]:
+    """Obligations that fall on the publisher regardless of the brief."""
+    factors: list[RiskFactor] = []
+
+    if rules.content.required_disclosure is None:
+        factors.append(
+            RiskFactor(
+                code="disclosure_unspecified",
+                label="The brief mandates no paid-partnership disclosure",
+                level=RiskLevel.MEDIUM,
+                detail=(
+                    "Paid promotion generally requires disclosure whether or not the "
+                    "advertiser asks for it. The obligation is the publisher's."
+                ),
+            )
+        )
+
+    if rules.content.forbidden_content:
+        factors.append(
+            RiskFactor(
+                code="forbidden_content_clauses",
+                label="The brief forbids specific content",
+                level=RiskLevel.LOW,
+                detail=(
+                    f"{len(rules.content.forbidden_content)} restriction(s) that "
+                    "generated clips must be checked against before publication."
+                ),
+            )
+        )
+
+    if rules.publication.requires_original_account:
+        factors.append(
+            RiskFactor(
+                code="original_account_required",
+                label="Only an original account may post",
+                level=RiskLevel.MEDIUM,
+                detail="Multi-account distribution is not available for this campaign.",
+            )
+        )
+
+    return factors
+
+
+def _execution_factors(rules: RulesSpec, ctx: RiskContext) -> list[RiskFactor]:
+    """Whether an authorised path to publish exists at all (SPEC 6.1)."""
+    factors: list[RiskFactor] = []
+
+    if ctx.publish_mode is PublishMode.UNSUPPORTED:
+        factors.append(
+            RiskFactor(
+                code="publish_mode_unsupported",
+                label="No authorised publishing path",
+                level=RiskLevel.BLOCKED,
+                detail=(
+                    "No official API or authorised integration is available for the "
+                    "target platforms, and CROS does not improvise one."
+                ),
+            )
+        )
+    elif ctx.publish_mode is PublishMode.ASSISTED:
+        factors.append(
+            RiskFactor(
+                code="publish_mode_assisted",
+                label="Publication requires a human step",
+                level=RiskLevel.LOW,
+                detail="Every post has to be completed manually by the operator.",
+            )
+        )
+
+    allowed = rules.publication.allowed_platforms
+    if allowed and ctx.target_platforms:
+        outside = tuple(p for p in ctx.target_platforms if p not in allowed)
+        if outside:
+            factors.append(
+                RiskFactor(
+                    code="platform_not_permitted",
+                    label="Target platform is outside the brief",
+                    level=RiskLevel.HIGH,
+                    detail=(
+                        f"{', '.join(outside)} not in the permitted set "
+                        f"({', '.join(allowed)}). Posts there would not be payable "
+                        "and may breach the brief."
+                    ),
+                )
+            )
+
+    if ctx.quarantined_accounts:
+        factors.append(
+            RiskFactor(
+                code="accounts_quarantined",
+                label="Accounts on the target platforms are quarantined",
+                level=RiskLevel.MEDIUM,
+                detail=(
+                    f"{ctx.quarantined_accounts} account(s) already under restriction, "
+                    "which is evidence the platform is currently acting on this niche."
+                ),
+            )
+        )
+
+    return factors

@@ -1,0 +1,69 @@
+"""Prompt and schema for turning a brief into a ``RulesSpec`` (SPEC 16.2).
+
+The JSON schema handed to the model is generated from ``RulesSpec`` itself, not
+written out by hand. A hand-copied schema drifts the first time a field is
+added, and the drift is silent: the model keeps answering in the old shape and
+the new field is quietly never populated.
+
+The instructions are dominated by one rule, repeated because it is the rule
+models break: **do not fill in what the brief does not say.** A guessed rate, a
+guessed deadline or an assumed permission is worse than an absent one, because
+absence is visible downstream and a plausible invention is not.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Final
+
+from cros.core.domain.rules_spec import RulesSpec
+
+PARSER_VERSION: Final[str] = "1.0"
+
+
+def rules_schema() -> dict[str, Any]:
+    """The JSON schema the model must answer in."""
+    return RulesSpec.model_json_schema()
+
+
+SYSTEM_PROMPT: Final[str] = """\
+You convert an advertising campaign brief into a structured RulesSpec.
+
+The single rule that matters: record only what the brief actually states.
+
+- If the brief does not state a field, leave it out. Do not infer it, do not
+  carry over an industry norm, do not use a round number that "looks right".
+- If a sentence carries an obligation you cannot express in the schema, copy it
+  verbatim into `unparsed_clauses`. That list is how a human learns there was
+  something you could not represent, so an empty list is a claim that the whole
+  brief fit.
+- If you understood a clause but are unsure you read it correctly, say so in
+  `parser_warnings` and still fill the field.
+- Money is a number without a currency symbol; put the currency in
+  `payout.currency` as a three-letter code.
+- Dates stay as the ISO-8601 strings the brief implies. Do not convert time
+  zones and do not resolve relative dates such as "next Friday" - put those in
+  `unparsed_clauses`.
+- `rights_grant` is only for an explicit statement that you may use, clip or
+  republish the advertiser's material. An instruction to make clips is not a
+  rights grant. If in doubt, leave it null.
+- `content.allowed_content_types` is only for types the brief explicitly
+  permits. An empty list means the brief was silent, which downstream is read
+  as "not permitted", so never populate it to be helpful.
+
+Answer with a single JSON object matching the supplied schema. No prose, no
+markdown fence, no commentary.
+"""
+
+
+def render_user_prompt(
+    *, title: str, raw_brief: str, advertiser: str | None, url: str | None
+) -> str:
+    """Build the user message for one campaign."""
+    return "\n\n".join(
+        [
+            f"TITLE:\n{title}",
+            f"ADVERTISER:\n{advertiser or '(not stated)'}",
+            f"SOURCE URL:\n{url or '(not stated)'}",
+            f"BRIEF (verbatim):\n{raw_brief}",
+        ]
+    )

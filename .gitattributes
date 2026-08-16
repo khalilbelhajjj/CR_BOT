@@ -1,0 +1,20 @@
+# Line endings are normalised to LF in the repository and on checkout.
+#
+# Not cosmetic: scripts/*.sh and docker/entrypoint.sh are executed inside Linux
+# containers. A CRLF checkout on Windows turns the shebang into `/bin/sh\r`,
+# which fails at runtime with "no such file or directory" naming a file that
+# plainly exists - one of the more expensive ways to lose an afternoon.
+* text=auto eol=lf
+
+# Media and archives must never be line-ending mangled.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.mp4 binary
+*.mp3 binary
+*.wav binary
+*.zip binary
+*.gz binary
+*.dump binary

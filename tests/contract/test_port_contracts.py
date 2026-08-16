@@ -1,0 +1,429 @@
+"""Port contract tests (SPEC 35: contract tests, SPEC 36: mock-first).
+
+One suite, parameterised over implementations. Today every parameter is a fake;
+when a real adapter arrives it is added to the same parameter list and must
+pass the same assertions unchanged. That is what makes "replaceable provider"
+(SPEC 37) a verified property rather than an aspiration.
+
+These are behavioural tests, not call assertions. A test that only checks
+"``publish`` was called once" proves the test matches itself and nothing more.
+"""
+
+from __future__ import annotations
+
+import io
+import itertools
+import uuid
+from datetime import UTC, datetime
+from typing import Any
+
+import pytest
+
+from cros.campaign.parsing import LLMBriefParser
+from cros.core.domain.enums import PublishMode
+from cros.core.domain.rules_spec import RulesSpec
+from cros.core.errors import ProviderError, UnsupportedCapabilityError
+from cros.core.ports.campaign_source import RawCampaign
+from cros.core.ports.llm import LLMMessage, LLMRequest
+from cros.core.ports.media_generation import AvatarRequest, VoiceRequest
+from cros.core.ports.publisher import PublishRequest
+from cros.core.ports.transcription import TranscriptionRequest
+from cros.core.services.idempotency import content_hash, publish_key
+from cros.infrastructure.fakes import (
+    FakeAssistedPublisher,
+    FakeAvatarClient,
+    FakeBriefParser,
+    FakeLLMClient,
+    FakeMetricsProvider,
+    FakeOfficialPublisher,
+    FakeTranscriptionClient,
+    FakeUnsupportedPublisher,
+    FakeVoiceClient,
+    InMemoryStorage,
+)
+
+pytestmark = pytest.mark.contract
+
+
+# =============================================================================
+# StorageProvider
+# =============================================================================
+
+STORAGE_IMPLEMENTATIONS = [pytest.param(InMemoryStorage, id="in-memory")]
+
+
+@pytest.fixture(params=STORAGE_IMPLEMENTATIONS)
+def storage_impl(request: pytest.FixtureRequest) -> Any:
+    return request.param()
+
+
+class TestStorageContract:
+    def test_put_then_get_round_trips(self, storage_impl: Any) -> None:
+        payload = b"video-bytes"
+        storage_impl.put("clips/a.mp4", io.BytesIO(payload), content_type="video/mp4")
+        assert storage_impl.get("clips/a.mp4").read() == payload
+
+    def test_put_returns_sha256_of_the_stored_bytes(self, storage_impl: Any) -> None:
+        """QC and dedup both depend on this digest being of the real content."""
+        import hashlib
+
+        payload = b"video-bytes"
+        stored = storage_impl.put("clips/a.mp4", io.BytesIO(payload), content_type="video/mp4")
+        assert stored.checksum_sha256 == hashlib.sha256(payload).hexdigest()
+        assert stored.size_bytes == len(payload)
+
+    def test_identical_content_yields_identical_checksum(self, storage_impl: Any) -> None:
+        a = storage_impl.put("x/1.mp4", io.BytesIO(b"same"), content_type="video/mp4")
+        b = storage_impl.put("x/2.mp4", io.BytesIO(b"same"), content_type="video/mp4")
+        assert a.checksum_sha256 == b.checksum_sha256
+
+    def test_exists_and_delete(self, storage_impl: Any) -> None:
+        storage_impl.put("k", io.BytesIO(b"v"), content_type="text/plain")
+        assert storage_impl.exists("k")
+        storage_impl.delete("k")
+        assert not storage_impl.exists("k")
+
+    def test_delete_is_idempotent(self, storage_impl: Any) -> None:
+        storage_impl.delete("never-existed")  # must not raise
+
+    def test_missing_object_raises(self, storage_impl: Any) -> None:
+        with pytest.raises(ProviderError):
+            storage_impl.get("nope")
+
+    def test_presigned_url_is_time_limited(self, storage_impl: Any) -> None:
+        """Never a permanent public link (SPEC 39)."""
+        storage_impl.put("k", io.BytesIO(b"v"), content_type="text/plain")
+        url = storage_impl.presigned_url("k", ttl_seconds=60)
+        assert "60" in url
+
+    def test_list_keys_filters_by_prefix(self, storage_impl: Any) -> None:
+        for key in ("a/1", "a/2", "b/1"):
+            storage_impl.put(key, io.BytesIO(b"v"), content_type="text/plain")
+        assert storage_impl.list_keys("a/") == ["a/1", "a/2"]
+
+
+# =============================================================================
+# LLMClient
+# =============================================================================
+
+
+class TestLLMContract:
+    def test_returns_result_and_usage(self) -> None:
+        """Cost accounting is part of the contract, not an afterthought (SPEC 34)."""
+        client = FakeLLMClient().queue_response("verdict: APPROVE")
+        call = client.complete(
+            LLMRequest(messages=(LLMMessage("user", "classify this"),), purpose="ethical_gate")
+        )
+        assert call.result.text == "verdict: APPROVE"
+        assert call.usage.cost.amount > 0
+        assert call.usage.provider_request_id is not None
+
+    def test_model_id_is_exposed_for_audit(self) -> None:
+        """Persisted with every decision so a policy change can target a re-review."""
+        assert FakeLLMClient(model_id="m-1").model_id == "m-1"
+
+    def test_temperature_defaults_to_zero(self) -> None:
+        """A gate that classifies the same brief differently twice is not a gate."""
+        assert LLMRequest(messages=(LLMMessage("user", "x"),)).temperature == 0.0
+
+    def test_empty_message_list_is_rejected(self) -> None:
+        with pytest.raises(ValueError):
+            LLMRequest(messages=())
+
+    def test_truncated_response_is_detectable(self) -> None:
+        """An incomplete decision must be refusable by the caller."""
+        client = FakeLLMClient().queue_response("part", finish_reason="length")
+        call = client.complete(LLMRequest(messages=(LLMMessage("user", "x"),)))
+        assert call.result.was_truncated
+
+    def test_provider_failure_raises_rather_than_defaulting(self) -> None:
+        """SPEC 49: a failure must never become a permissive default."""
+        client = FakeLLMClient()  # nothing queued
+        with pytest.raises(ProviderError):
+            client.complete(LLMRequest(messages=(LLMMessage("user", "x"),)))
+
+
+# =============================================================================
+# BriefParser
+#
+# The first port with two implementations. The fake and the real LLM-backed
+# parser are held to identical assertions, which is the point of the exercise:
+# a test suite that only ever ran against a fake proves the fake works.
+# =============================================================================
+
+
+def _fake_parser(spec: RulesSpec) -> Any:
+    return FakeBriefParser(spec_factory=lambda _campaign: spec)
+
+
+def _llm_parser(spec: RulesSpec) -> Any:
+    llm = FakeLLMClient()
+    llm.queue_json(spec.model_dump(mode="json"))
+    return LLMBriefParser(llm)
+
+
+PARSER_BUILDERS = [
+    pytest.param(_fake_parser, id="fake"),
+    pytest.param(_llm_parser, id="llm-backed"),
+]
+
+
+def _campaign(brief: str = "Clip our podcast. We pay $2 per 1000 views.") -> RawCampaign:
+    return RawCampaign(
+        source="test-source",
+        external_id="ext-1",
+        url="https://example.invalid/c/1",
+        title="A campaign",
+        raw_brief=brief,
+        discovered_at=datetime(2026, 1, 15, tzinfo=UTC),
+        advertiser="Acme",
+    )
+
+
+@pytest.mark.parametrize("build", PARSER_BUILDERS)
+class TestBriefParserContract:
+    def test_returns_a_spec_with_its_usage(self, build: Any) -> None:
+        spec = RulesSpec(advertiser="Acme")
+        call = build(spec).parse(_campaign())
+
+        assert call.result.rules == spec
+        assert call.usage is not None
+
+    def test_content_hash_identifies_the_brief(self, build: Any) -> None:
+        """The hash is what stops a rediscovered campaign being billed twice."""
+        campaign = _campaign()
+        result = build(RulesSpec()).parse(campaign).result
+        assert result.content_hash == content_hash(campaign.raw_brief)
+
+    def test_reformatted_whitespace_is_the_same_brief(self, build: Any) -> None:
+        original = build(RulesSpec()).parse(_campaign("Pay $2 per 1000 views.")).result
+        rewrapped = build(RulesSpec()).parse(_campaign("Pay $2\n  per 1000   views.")).result
+        assert original.content_hash == rewrapped.content_hash
+
+    def test_parser_version_is_reported_and_stable(self, build: Any) -> None:
+        """Recorded on every spec so an old decision stays explainable."""
+        parser = build(RulesSpec())
+        assert parser.parser_version
+        assert parser.parse(_campaign()).result.parser_version == parser.parser_version
+
+
+class TestBriefParserFailureContract:
+    """An answer that does not validate must raise, never degrade to a default.
+
+    An empty ``RulesSpec`` is not a neutral fallback: downstream it reads as
+    "the brief imposed no constraints", which is the most permissive reading
+    available of a brief nobody could read.
+    """
+
+    def test_fake_parser_raises_on_invalid_output(self) -> None:
+        with pytest.raises(ProviderError):
+            FakeBriefParser(fail_validation=True).parse(_campaign())
+
+    def test_llm_parser_raises_on_non_json(self) -> None:
+        llm = FakeLLMClient()
+        llm.queue_response("Sure! Here is the campaign: it pays well.")
+        with pytest.raises(ProviderError, match="JSON object"):
+            LLMBriefParser(llm).parse(_campaign())
+
+    def test_llm_parser_raises_on_schema_violation(self) -> None:
+        llm = FakeLLMClient()
+        llm.queue_json({"payout": {"model_type": "PAY_IN_EXPOSURE"}})
+        with pytest.raises(ProviderError, match="does not validate"):
+            LLMBriefParser(llm).parse(_campaign())
+
+    def test_llm_parser_raises_on_a_truncated_answer(self) -> None:
+        """Half a spec is a spec with constraints silently missing."""
+        llm = FakeLLMClient()
+        llm.queue_response('{"payout": {', finish_reason="length")
+        with pytest.raises(ProviderError, match="cut off"):
+            LLMBriefParser(llm).parse(_campaign())
+
+    def test_llm_parser_asks_for_the_rules_spec_schema(self) -> None:
+        llm = FakeLLMClient()
+        llm.queue_json(RulesSpec().model_dump(mode="json"))
+        LLMBriefParser(llm).parse(_campaign())
+
+        request = llm.calls[0]
+        assert request.temperature == 0.0
+        assert request.json_schema == RulesSpec.model_json_schema()
+
+
+# =============================================================================
+# TranscriptionClient
+# =============================================================================
+
+
+class TestTranscriptionContract:
+    def test_segments_are_ordered_and_timed(self) -> None:
+        call = FakeTranscriptionClient().transcribe(TranscriptionRequest(storage_key="a.mp4"))
+        segments = call.result.segments
+        assert segments
+        for segment in segments:
+            assert segment.end_s > segment.start_s
+        for previous, following in itertools.pairwise(segments):
+            assert following.start_s >= previous.start_s
+
+    def test_full_text_is_derived_from_segments(self) -> None:
+        call = FakeTranscriptionClient().transcribe(TranscriptionRequest(storage_key="a.mp4"))
+        for segment in call.result.segments:
+            assert segment.text.strip() in call.result.text
+
+    def test_negative_timings_are_rejected(self) -> None:
+        from cros.core.ports.transcription import TranscriptSegment
+
+        with pytest.raises(ValueError):
+            TranscriptSegment(-1.0, 2.0, "x")
+        with pytest.raises(ValueError):
+            TranscriptSegment(3.0, 2.0, "x")
+
+
+# =============================================================================
+# Voice / Avatar - the expensive ports
+# =============================================================================
+
+
+class TestMediaGenerationContract:
+    def test_voice_cost_scales_with_characters(self) -> None:
+        """Budget enforcement at M4 depends on real units, not a flat price."""
+        client = FakeVoiceClient(cost_per_1k_chars="1.00")
+        short = client.synthesize(VoiceRequest(text="a" * 100, voice_id="v"))
+        long = client.synthesize(VoiceRequest(text="a" * 1000, voice_id="v"))
+        assert long.usage.cost.amount > short.usage.cost.amount
+        assert long.usage.units["characters"] == 1000
+
+    def test_empty_voice_text_is_rejected(self) -> None:
+        with pytest.raises(ValueError):
+            VoiceRequest(text="   ", voice_id="v")
+
+    def test_avatar_returns_requested_dimensions(self) -> None:
+        call = FakeAvatarClient().render(
+            AvatarRequest(audio_storage_key="a.mp3", avatar_id="x", width=1080, height=1920)
+        )
+        assert (call.result.width, call.result.height) == (1080, 1920)
+
+    def test_zero_dimensions_are_rejected(self) -> None:
+        with pytest.raises(ValueError):
+            AvatarRequest(audio_storage_key="a.mp3", avatar_id="x", width=0, height=1920)
+
+
+# =============================================================================
+# Publisher - the capability ladder (SPEC 26, SPEC 6.1)
+# =============================================================================
+
+
+def _request(**overrides: Any) -> PublishRequest:
+    clip, account = uuid.uuid4(), uuid.uuid4()
+    defaults: dict[str, Any] = {
+        "clip_id": clip,
+        "account_id": account,
+        "platform": "fake-platform",
+        "media_key": "clips/a.mp4",
+        "caption": "hello",
+        "idempotency_key": publish_key(clip, account, "fake-platform"),
+    }
+    return PublishRequest(**{**defaults, **overrides})
+
+
+class TestPublisherContract:
+    def test_idempotency_key_is_mandatory(self) -> None:
+        """A publish request without one cannot be made safe afterwards."""
+        with pytest.raises(ValueError, match="idempotency_key"):
+            PublishRequest(
+                clip_id=uuid.uuid4(),
+                account_id=uuid.uuid4(),
+                platform="p",
+                media_key="k",
+                caption="c",
+            )
+
+    def test_official_publisher_publishes(self) -> None:
+        publisher = FakeOfficialPublisher()
+        assert publisher.capability() is PublishMode.OFFICIAL_API
+        call = publisher.publish(_request())
+        assert call.result.published
+        assert call.result.external_post_id
+
+    def test_replayed_request_does_not_publish_twice(self) -> None:
+        """SPEC 15: the same key returns the first outcome, creating nothing new."""
+        publisher = FakeOfficialPublisher()
+        request = _request()
+        first = publisher.publish(request)
+        second = publisher.publish(request)
+        assert first.result.external_post_id == second.result.external_post_id
+        assert len(publisher.published) == 1
+
+    def test_assisted_publisher_refuses_to_automate(self) -> None:
+        publisher = FakeAssistedPublisher()
+        assert publisher.capability() is PublishMode.ASSISTED
+        with pytest.raises(UnsupportedCapabilityError):
+            publisher.publish(_request())
+
+    def test_assisted_package_is_actionable(self) -> None:
+        """ASSISTED is a success case; a vague package pushes risk onto the operator."""
+        package = FakeAssistedPublisher().prepare_assisted(
+            _request(caption="watch this", hashtags=("#a", "#b"))
+        )
+        assert package.media_url
+        assert package.caption == "watch this"
+        assert package.hashtags == ("#a", "#b")
+        assert len(package.instructions) >= 3
+
+    def test_unsupported_publisher_refuses_everything(self) -> None:
+        """SPEC 6.1: there is no rung below UNSUPPORTED. The system stops."""
+        publisher = FakeUnsupportedPublisher()
+        assert publisher.capability() is PublishMode.UNSUPPORTED
+        with pytest.raises(UnsupportedCapabilityError):
+            publisher.publish(_request())
+        with pytest.raises(UnsupportedCapabilityError):
+            publisher.prepare_assisted(_request())
+
+    @pytest.mark.parametrize(
+        ("mode", "expected"),
+        [
+            (PublishMode.OFFICIAL_API, True),
+            (PublishMode.AUTHORIZED_INTEGRATION, True),
+            (PublishMode.ASSISTED, False),
+            (PublishMode.UNSUPPORTED, False),
+        ],
+    )
+    def test_capability_ladder_ordering(self, mode: PublishMode, expected: bool) -> None:
+        assert mode.is_automatic is expected
+
+
+# =============================================================================
+# MetricsProvider
+# =============================================================================
+
+
+class TestMetricsContract:
+    def test_snapshot_carries_evidence_source(self) -> None:
+        """V7 #6: a number typed by a human must be labelled as such."""
+        provider = FakeMetricsProvider()
+        call = provider.fetch(uuid.uuid4(), "ext-1")
+        assert call.result.evidence_source is not None
+
+    def test_unreported_counter_is_none_not_zero(self) -> None:
+        """Zero is a measurement; None is the absence of one."""
+        call = FakeMetricsProvider().fetch(uuid.uuid4(), "ext-1")
+        assert call.result.saves is None
+        assert call.result.views is not None
+
+    def test_manual_platform_refuses_automatic_collection(self) -> None:
+        provider = FakeMetricsProvider(automatic=False)
+        assert not provider.supports_automatic_collection()
+        with pytest.raises(UnsupportedCapabilityError):
+            provider.fetch(uuid.uuid4(), "ext-1")
+
+    def test_negative_counters_are_rejected(self) -> None:
+        from datetime import UTC, datetime
+
+        from cros.core.domain.enums import EvidenceSource
+        from cros.core.ports.measurement import MetricSnapshot
+
+        with pytest.raises(ValueError):
+            MetricSnapshot(
+                post_id=uuid.uuid4(),
+                observed_at=datetime.now(UTC),
+                evidence_source=EvidenceSource.OFFICIAL_API,
+                views=-1,
+            )

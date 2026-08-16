@@ -1,0 +1,876 @@
+"""ORM models - the complete CROS schema (SPEC 12, extended by V7).
+
+Twenty-one tables: the fifteen mandated by SPEC 12, plus five added by the V7
+corrections because the original list could not support the behaviour the rest
+of the spec demands, plus one added by M2:
+
+===========================  ==========================================
+``account_credentials``      OAuth tokens had nowhere to live (V7 #4)
+``rate_limit_state``         "max posts per account per day" was
+                             unenforceable without it (V7 #5)
+``telegram_actions``         one-shot, replay-proof callback tokens
+                             (SPEC 4 + SPEC 15)
+``system_flags``             durable kill switch (SPEC 31 + SPEC 32)
+``idempotency_records``      generic operation dedup (SPEC 15)
+``campaign_scores``          the ranked list has to be queryable, and
+                             ``events`` is evidence, not a query
+                             surface (SPEC 18 + SPEC 46)
+===========================  ==========================================
+
+Alembic is the only source of truth for the physical schema (SPEC 12). These
+classes describe it; ``migrations/versions/`` applies it. A test asserts the
+two never diverge.
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime
+from decimal import Decimal
+from typing import Any
+
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    CheckConstraint,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    Numeric,
+    String,
+    Text,
+    UniqueConstraint,
+    text,
+)
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import UUID as PgUUID
+from sqlalchemy.orm import Mapped, mapped_column
+
+from cros.core.domain.enums import (
+    AccountHealth,
+    AssetState,
+    CampaignState,
+    ClipState,
+    ConfidenceLevel,
+    ContentType,
+    CostCategory,
+    CredentialState,
+    EvidenceSource,
+    PayoutState,
+    PostState,
+    PublishMode,
+    SaturationLevel,
+    ScoreVerdict,
+    SubmissionState,
+    Verdict,
+)
+from cros.infrastructure.postgres.base import (
+    Base,
+    created_at_column,
+    enum_check,
+    pk_column,
+    timestamp_column,
+    updated_at_column,
+)
+
+#: Monetary columns. 18 digits with 6 decimals: sub-cent provider costs stay
+#: exact and no realistic payout overflows.
+MONEY = Numeric(18, 6)
+
+
+# =============================================================================
+# Campaign intelligence
+# =============================================================================
+
+
+class Campaign(Base):
+    __tablename__ = "campaigns"
+
+    id: Mapped[uuid.UUID] = pk_column()
+    source: Mapped[str] = mapped_column(String(64), nullable=False)
+    external_id: Mapped[str] = mapped_column(String(256), nullable=False)
+    url: Mapped[str | None] = mapped_column(Text)
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    advertiser: Mapped[str | None] = mapped_column(String(256))
+
+    #: The brief exactly as received. Never rewritten - every downstream
+    #: decision is only reproducible while the original input survives.
+    raw_brief: Mapped[str] = mapped_column(Text, nullable=False)
+    #: SHA-256 of the whitespace-normalised brief. Drives dedup (V7 #8).
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+
+    state: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    state_reason: Mapped[str | None] = mapped_column(Text)
+    state_changed_at: Mapped[datetime | None] = timestamp_column()
+
+    discovered_at: Mapped[datetime] = mapped_column(nullable=False)
+    starts_at: Mapped[datetime | None] = timestamp_column()
+    ends_at: Mapped[datetime | None] = timestamp_column()
+
+    extra: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    created_at: Mapped[datetime] = created_at_column()
+    updated_at: Mapped[datetime] = updated_at_column()
+
+    __table_args__ = (
+        UniqueConstraint("source", "external_id", name="uq_campaigns_source_external_id"),
+        # Dedup is a hard database guarantee, not a best-effort check in code:
+        # two workers discovering the same brief concurrently cannot both win.
+        UniqueConstraint("content_hash", name="uq_campaigns_content_hash"),
+        enum_check("state", CampaignState),
+        Index("ix_campaigns_state_created_at", "state", "created_at"),
+    )
+
+
+class CampaignRules(Base):
+    """A parsed ``RulesSpec`` snapshot.
+
+    Versioned rather than updated in place: when the parser or the model
+    changes, the new interpretation is a new row. A decision taken last month
+    must remain explainable against the spec it was actually taken on.
+    """
+
+    __tablename__ = "campaign_rules"
+
+    id: Mapped[uuid.UUID] = pk_column()
+    campaign_id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True), ForeignKey("campaigns.id", ondelete="CASCADE"), nullable=False
+    )
+    rules_spec: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    parser_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    model_id: Mapped[str | None] = mapped_column(String(128))
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+
+    #: V7 #3: evidence that the advertiser grants usage rights. NULL means no
+    #: evidence, which blocks TYPE A / TYPE D at the LegalGate.
+    rights_grant: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+
+    is_current: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("true"))
+    created_at: Mapped[datetime] = created_at_column()
+
+    __table_args__ = (
+        UniqueConstraint(
+            "campaign_id",
+            "parser_version",
+            "content_hash",
+            name="uq_campaign_rules_campaign_parser_hash",
+        ),
+        Index("ix_campaign_rules_campaign_id", "campaign_id"),
+    )
+
+
+class EthicalReview(Base):
+    """One recorded verdict of the EthicalGate (SPEC 5).
+
+    The prompt, the raw response, the model id and the policy version are all
+    kept. When the policy changes, this table is what makes a targeted
+    re-review possible instead of a blind re-run of everything.
+    """
+
+    __tablename__ = "ethical_reviews"
+
+    id: Mapped[uuid.UUID] = pk_column()
+    campaign_id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True), ForeignKey("campaigns.id", ondelete="CASCADE"), nullable=False
+    )
+    #: SHA-256 of the brief this verdict actually judged. Denormalised from
+    #: ``campaigns.content_hash`` on purpose: if the brief is later updated, a
+    #: past verdict must stay attached to the text it was reached on, and the
+    #: cache must miss rather than return a verdict about different words.
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+
+    verdict: Mapped[str] = mapped_column(String(32), nullable=False)
+    #: Name of the deterministic rule that fired, if any. A deterministic
+    #: REJECT is never overridden by the model layer.
+    deterministic_rule: Mapped[str | None] = mapped_column(String(128))
+    categories: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    reasoning: Mapped[str | None] = mapped_column(Text)
+
+    llm_model: Mapped[str | None] = mapped_column(String(128))
+    llm_prompt: Mapped[str | None] = mapped_column(Text)
+    llm_response: Mapped[str | None] = mapped_column(Text)
+
+    policy_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    reviewed_at: Mapped[datetime] = mapped_column(nullable=False)
+    created_at: Mapped[datetime] = created_at_column()
+
+    __table_args__ = (
+        enum_check("verdict", Verdict),
+        Index("ix_ethical_reviews_campaign_id", "campaign_id"),
+        # The cache lookup. Not unique: a policy can legitimately be re-run
+        # against the same brief (a retry after a provider outage), and losing
+        # the earlier attempt would erase evidence. ``find`` takes the latest.
+        Index(
+            "ix_ethical_reviews_cache",
+            "campaign_id",
+            "content_hash",
+            "policy_version",
+        ),
+    )
+
+
+class CampaignScore(Base):
+    """One economic assessment of one campaign (SPEC 18, SPEC 46).
+
+    Append-only and versioned, following ``ethical_reviews`` rather than
+    ``campaign_rules``: re-scoring under a new price table must not erase the
+    score a past decision was taken under. ``policy_version`` and
+    ``rules_content_hash`` together say exactly which cost model judged which
+    brief.
+
+    A table rather than the audit event alone because the recommendation list
+    has to be *queried*, and ``events`` is append-only evidence protected by a
+    trigger - building queries on it would make the evidence log load-bearing.
+
+    **Almost every number here is nullable, and that is the design.** A NULL is
+    "could not be derived from what the brief said", never zero: a campaign with
+    no stated posting cap has ``capacity_posts`` NULL, while one whose budget is
+    spent has it at 0, and those are different facts. ``cost_per_clip`` is
+    nullable for the same reason - a production type with no recipe is
+    unpriceable, and recording it as 0.00 would make it look free.
+    """
+
+    __tablename__ = "campaign_scores"
+
+    id: Mapped[uuid.UUID] = pk_column()
+    campaign_id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True), ForeignKey("campaigns.id", ondelete="CASCADE"), nullable=False
+    )
+    #: SHA-256 of the brief that was scored, denormalised from
+    #: ``campaign_rules.content_hash`` for the same reason ``ethical_reviews``
+    #: denormalises it: a past score must stay attached to the spec it judged.
+    rules_content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+
+    content_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    verdict: Mapped[str] = mapped_column(String(32), nullable=False)
+    payout_model: Mapped[str] = mapped_column(String(32), nullable=False)
+
+    currency: Mapped[str] = mapped_column(String(3), nullable=False)
+    cost_per_clip: Mapped[Decimal | None] = mapped_column(MONEY)
+    revenue_per_unit: Mapped[Decimal | None] = mapped_column(MONEY)
+    margin_per_unit: Mapped[Decimal | None] = mapped_column(MONEY)
+    #: BigInteger because a break-even count is unbounded by construction: a
+    #: tiny rate against a real cost produces an arbitrarily large number, and
+    #: overflowing it would turn "implausible reach" into a crash.
+    break_even_views: Mapped[int | None] = mapped_column(BigInteger)
+    brief_minimum_views: Mapped[int | None] = mapped_column(BigInteger)
+    capacity_posts: Mapped[int | None] = mapped_column(Integer)
+
+    saturation: Mapped[str] = mapped_column(String(16), nullable=False)
+    confidence: Mapped[str] = mapped_column(String(16), nullable=False)
+    observation_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    #: NULL until M6/M7 produce observations. The payload spells it "UNKNOWN"
+    #: rather than omitting it, and this column is the same statement.
+    expected_value: Mapped[Decimal | None] = mapped_column(MONEY)
+
+    #: The factor list from the score's payload, verbatim. A JSON array rather
+    #: than an object because the order is meaningful - it is the order the
+    #: engine reached its conclusions in, which is how the explanation reads.
+    factors: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
+    policy_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    scored_at: Mapped[datetime] = mapped_column(nullable=False)
+    created_at: Mapped[datetime] = created_at_column()
+
+    __table_args__ = (
+        enum_check("content_type", ContentType),
+        enum_check("verdict", ScoreVerdict),
+        enum_check("saturation", SaturationLevel),
+        enum_check("confidence", ConfidenceLevel),
+        # "The current score for this campaign": ORDER BY scored_at DESC LIMIT 1.
+        Index("ix_campaign_scores_campaign_scored_at", "campaign_id", text("scored_at DESC")),
+        # The ranked list the CLI and M5's queue both read.
+        Index("ix_campaign_scores_verdict_scored_at", "verdict", "scored_at"),
+    )
+
+
+# =============================================================================
+# Content
+# =============================================================================
+
+
+class Asset(Base):
+    __tablename__ = "assets"
+
+    id: Mapped[uuid.UUID] = pk_column()
+    campaign_id: Mapped[uuid.UUID | None] = mapped_column(
+        PgUUID(as_uuid=True), ForeignKey("campaigns.id", ondelete="SET NULL")
+    )
+    source_url: Mapped[str | None] = mapped_column(Text)
+    storage_key: Mapped[str | None] = mapped_column(Text)
+    media_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    #: SHA-256 of the file. Unique, so the same source video ingested twice is
+    #: stored and transcribed once.
+    checksum_sha256: Mapped[str | None] = mapped_column(String(64))
+    size_bytes: Mapped[int | None] = mapped_column(BigInteger)
+    duration_s: Mapped[float | None] = mapped_column(Float)
+    width: Mapped[int | None] = mapped_column(Integer)
+    height: Mapped[int | None] = mapped_column(Integer)
+
+    state: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    state_reason: Mapped[str | None] = mapped_column(Text)
+    state_changed_at: Mapped[datetime | None] = timestamp_column()
+    extra: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    created_at: Mapped[datetime] = created_at_column()
+    updated_at: Mapped[datetime] = updated_at_column()
+
+    __table_args__ = (
+        UniqueConstraint("checksum_sha256", name="uq_assets_checksum_sha256"),
+        enum_check("state", AssetState),
+    )
+
+
+class Transcript(Base):
+    __tablename__ = "transcripts"
+
+    id: Mapped[uuid.UUID] = pk_column()
+    asset_id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True), ForeignKey("assets.id", ondelete="CASCADE"), nullable=False
+    )
+    language: Mapped[str] = mapped_column(String(16), nullable=False)
+    language_confidence: Mapped[float | None] = mapped_column(Float)
+    #: List of {start_s, end_s, text, confidence}. JSONB so a segment can be
+    #: queried without a join table nobody would ever write to individually.
+    segments: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    full_text: Mapped[str] = mapped_column(Text, nullable=False)
+    model_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    created_at: Mapped[datetime] = created_at_column()
+
+    __table_args__ = (UniqueConstraint("asset_id", "model_id", name="uq_transcripts_asset_model"),)
+
+
+class Moment(Base):
+    """A candidate span worth clipping."""
+
+    __tablename__ = "moments"
+
+    id: Mapped[uuid.UUID] = pk_column()
+    asset_id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True), ForeignKey("assets.id", ondelete="CASCADE"), nullable=False
+    )
+    transcript_id: Mapped[uuid.UUID | None] = mapped_column(
+        PgUUID(as_uuid=True), ForeignKey("transcripts.id", ondelete="SET NULL")
+    )
+    start_s: Mapped[float] = mapped_column(Float, nullable=False)
+    end_s: Mapped[float] = mapped_column(Float, nullable=False)
+    score: Mapped[float | None] = mapped_column(Float)
+    reason: Mapped[str | None] = mapped_column(Text)
+    transcript_excerpt: Mapped[str | None] = mapped_column(Text)
+    detector_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    created_at: Mapped[datetime] = created_at_column()
+
+    __table_args__ = (
+        CheckConstraint(text("end_s > start_s"), name="ck_moments_span_positive"),
+        CheckConstraint(text("start_s >= 0"), name="ck_moments_start_non_negative"),
+        Index("ix_moments_asset_id_score", "asset_id", "score"),
+    )
+
+
+class Template(Base):
+    __tablename__ = "templates"
+
+    id: Mapped[uuid.UUID] = pk_column()
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("1"))
+    content_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    spec: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("true"))
+    created_at: Mapped[datetime] = created_at_column()
+
+    __table_args__ = (
+        UniqueConstraint("name", "version", name="uq_templates_name_version"),
+        enum_check("content_type", ContentType),
+    )
+
+
+class Clip(Base):
+    __tablename__ = "clips"
+
+    id: Mapped[uuid.UUID] = pk_column()
+    campaign_id: Mapped[uuid.UUID | None] = mapped_column(
+        PgUUID(as_uuid=True), ForeignKey("campaigns.id", ondelete="SET NULL"), index=True
+    )
+    asset_id: Mapped[uuid.UUID | None] = mapped_column(
+        PgUUID(as_uuid=True), ForeignKey("assets.id", ondelete="SET NULL")
+    )
+    moment_id: Mapped[uuid.UUID | None] = mapped_column(
+        PgUUID(as_uuid=True), ForeignKey("moments.id", ondelete="SET NULL")
+    )
+    template_id: Mapped[uuid.UUID | None] = mapped_column(
+        PgUUID(as_uuid=True), ForeignKey("templates.id", ondelete="SET NULL")
+    )
+    #: Set when this clip was produced by "regenerate variant". The rejected
+    #: parent stays terminal; the variant is a new entity (SPEC 25).
+    parent_clip_id: Mapped[uuid.UUID | None] = mapped_column(
+        PgUUID(as_uuid=True), ForeignKey("clips.id", ondelete="SET NULL")
+    )
+
+    content_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    storage_key: Mapped[str | None] = mapped_column(Text)
+    checksum_sha256: Mapped[str | None] = mapped_column(String(64))
+    duration_s: Mapped[float | None] = mapped_column(Float)
+    width: Mapped[int | None] = mapped_column(Integer)
+    height: Mapped[int | None] = mapped_column(Integer)
+
+    state: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    state_reason: Mapped[str | None] = mapped_column(Text)
+    state_changed_at: Mapped[datetime | None] = timestamp_column()
+    qc_report: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+
+    created_at: Mapped[datetime] = created_at_column()
+    updated_at: Mapped[datetime] = updated_at_column()
+
+    __table_args__ = (
+        enum_check("state", ClipState),
+        enum_check("content_type", ContentType),
+        Index("ix_clips_state_created_at", "state", "created_at"),
+    )
+
+
+# =============================================================================
+# Distribution
+# =============================================================================
+
+
+class Account(Base):
+    __tablename__ = "accounts"
+
+    id: Mapped[uuid.UUID] = pk_column()
+    platform: Mapped[str] = mapped_column(String(64), nullable=False)
+    handle: Mapped[str] = mapped_column(String(256), nullable=False)
+    external_id: Mapped[str | None] = mapped_column(String(256))
+    display_name: Mapped[str | None] = mapped_column(String(256))
+
+    #: Defaults to UNKNOWN, which blocks allocation. An account CROS knows
+    #: nothing about is not a healthy account (SPEC 49).
+    health: Mapped[str] = mapped_column(
+        String(32), nullable=False, server_default=text(f"'{AccountHealth.UNKNOWN.value}'")
+    )
+    health_reason: Mapped[str | None] = mapped_column(Text)
+    health_changed_at: Mapped[datetime | None] = timestamp_column()
+
+    followers: Mapped[int | None] = mapped_column(BigInteger)
+    niche: Mapped[str | None] = mapped_column(String(128))
+    primary_country: Mapped[str | None] = mapped_column(String(2))
+    primary_language: Mapped[str | None] = mapped_column(String(16))
+    platform_created_at: Mapped[datetime | None] = timestamp_column()
+
+    #: Operator-set ceiling, enforced together with rate_limit_state.
+    max_posts_per_day: Mapped[int | None] = mapped_column(Integer)
+
+    extra: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    created_at: Mapped[datetime] = created_at_column()
+    updated_at: Mapped[datetime] = updated_at_column()
+
+    __table_args__ = (
+        UniqueConstraint("platform", "handle", name="uq_accounts_platform_handle"),
+        enum_check("health", AccountHealth),
+    )
+
+
+class AccountCredential(Base):
+    """Encrypted platform credentials (V7 correction #4).
+
+    The payload is Fernet-encrypted application-side with a key that lives only
+    in the environment, so a database dump - a backup file, a restored copy on
+    a laptop - does not hand over live account access.
+    """
+
+    __tablename__ = "account_credentials"
+
+    id: Mapped[uuid.UUID] = pk_column()
+    account_id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True), ForeignKey("accounts.id", ondelete="CASCADE"), nullable=False
+    )
+    provider: Mapped[str] = mapped_column(String(64), nullable=False)
+    encrypted_payload: Mapped[bytes] = mapped_column(nullable=False)
+    key_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    state: Mapped[str] = mapped_column(
+        String(32), nullable=False, server_default=text(f"'{CredentialState.UNKNOWN.value}'")
+    )
+    expires_at: Mapped[datetime | None] = timestamp_column(index=True)
+    refreshed_at: Mapped[datetime | None] = timestamp_column()
+    scopes: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    created_at: Mapped[datetime] = created_at_column()
+    updated_at: Mapped[datetime] = updated_at_column()
+
+    __table_args__ = (
+        UniqueConstraint("account_id", "provider", name="uq_account_credentials_account_provider"),
+        enum_check("state", CredentialState),
+    )
+
+
+class RateLimitState(Base):
+    """Publication counters per account per window (V7 correction #5).
+
+    Lives in Postgres, not Redis: a rate limit that resets because a cache was
+    evicted is exactly the failure that gets an account flagged.
+    """
+
+    __tablename__ = "rate_limit_state"
+
+    id: Mapped[uuid.UUID] = pk_column()
+    account_id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True), ForeignKey("accounts.id", ondelete="CASCADE"), nullable=False
+    )
+    window_start: Mapped[datetime] = mapped_column(nullable=False)
+    window_end: Mapped[datetime] = mapped_column(nullable=False)
+    published_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    limit_value: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = created_at_column()
+    updated_at: Mapped[datetime] = updated_at_column()
+
+    __table_args__ = (
+        UniqueConstraint("account_id", "window_start", name="uq_rate_limit_account_window"),
+        CheckConstraint(text("published_count >= 0"), name="ck_rate_limit_count_non_negative"),
+        CheckConstraint(text("window_end > window_start"), name="ck_rate_limit_window_positive"),
+    )
+
+
+class Post(Base):
+    """One publication of one clip on one account."""
+
+    __tablename__ = "posts"
+
+    id: Mapped[uuid.UUID] = pk_column()
+    clip_id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True), ForeignKey("clips.id", ondelete="RESTRICT"), nullable=False
+    )
+    account_id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True), ForeignKey("accounts.id", ondelete="RESTRICT"), nullable=False
+    )
+    campaign_id: Mapped[uuid.UUID | None] = mapped_column(
+        PgUUID(as_uuid=True), ForeignKey("campaigns.id", ondelete="SET NULL"), index=True
+    )
+    platform: Mapped[str] = mapped_column(String(64), nullable=False)
+    mode: Mapped[str] = mapped_column(String(32), nullable=False)
+
+    external_post_id: Mapped[str | None] = mapped_column(String(256))
+    url: Mapped[str | None] = mapped_column(Text)
+    caption: Mapped[str | None] = mapped_column(Text)
+
+    state: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    state_reason: Mapped[str | None] = mapped_column(Text)
+    state_changed_at: Mapped[datetime | None] = timestamp_column()
+    published_at: Mapped[datetime | None] = timestamp_column(index=True)
+
+    #: Derived from (clip, account, platform). The unique constraint is what
+    #: actually prevents a double publication under retry (SPEC 15).
+    idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
+
+    created_at: Mapped[datetime] = created_at_column()
+    updated_at: Mapped[datetime] = updated_at_column()
+
+    __table_args__ = (
+        UniqueConstraint("idempotency_key", name="uq_posts_idempotency_key"),
+        UniqueConstraint("platform", "external_post_id", name="uq_posts_platform_external_post_id"),
+        enum_check("state", PostState),
+        enum_check("mode", PublishMode),
+    )
+
+
+# =============================================================================
+# Measurement
+# =============================================================================
+
+
+class Metric(Base):
+    """An immutable, timestamped observation (V7 correction #6).
+
+    Append-only by design. Reconciliation compares observed / credited /
+    submitted / paid over time; overwriting a "current value" would destroy the
+    very history that comparison needs.
+    """
+
+    __tablename__ = "metrics"
+
+    id: Mapped[uuid.UUID] = pk_column()
+    post_id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True), ForeignKey("posts.id", ondelete="CASCADE"), nullable=False
+    )
+    observed_at: Mapped[datetime] = mapped_column(nullable=False)
+    evidence_source: Mapped[str] = mapped_column(String(32), nullable=False)
+
+    #: NULL means "not reported by this source", which is different from 0.
+    views: Mapped[int | None] = mapped_column(BigInteger)
+    likes: Mapped[int | None] = mapped_column(BigInteger)
+    comments: Mapped[int | None] = mapped_column(BigInteger)
+    shares: Mapped[int | None] = mapped_column(BigInteger)
+    saves: Mapped[int | None] = mapped_column(BigInteger)
+    credited_views: Mapped[int | None] = mapped_column(BigInteger)
+
+    raw: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    created_at: Mapped[datetime] = created_at_column()
+
+    __table_args__ = (
+        enum_check("evidence_source", EvidenceSource),
+        Index("ix_metrics_post_id_observed_at", "post_id", "observed_at"),
+    )
+
+
+class Submission(Base):
+    __tablename__ = "submissions"
+
+    id: Mapped[uuid.UUID] = pk_column()
+    campaign_id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True), ForeignKey("campaigns.id", ondelete="CASCADE"), nullable=False
+    )
+    post_id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True), ForeignKey("posts.id", ondelete="CASCADE"), nullable=False
+    )
+    external_id: Mapped[str | None] = mapped_column(String(256))
+    submitted_views: Mapped[int | None] = mapped_column(BigInteger)
+    state: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    state_reason: Mapped[str | None] = mapped_column(Text)
+    submitted_at: Mapped[datetime | None] = timestamp_column()
+    idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    created_at: Mapped[datetime] = created_at_column()
+    updated_at: Mapped[datetime] = updated_at_column()
+
+    __table_args__ = (
+        UniqueConstraint("idempotency_key", name="uq_submissions_idempotency_key"),
+        enum_check("state", SubmissionState),
+    )
+
+
+class Payout(Base):
+    __tablename__ = "payouts"
+
+    id: Mapped[uuid.UUID] = pk_column()
+    campaign_id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True), ForeignKey("campaigns.id", ondelete="CASCADE"), nullable=False
+    )
+    submission_id: Mapped[uuid.UUID | None] = mapped_column(
+        PgUUID(as_uuid=True), ForeignKey("submissions.id", ondelete="SET NULL")
+    )
+    amount: Mapped[Decimal] = mapped_column(MONEY, nullable=False)
+    currency: Mapped[str] = mapped_column(String(3), nullable=False, server_default=text("'USD'"))
+    expected_amount: Mapped[Decimal | None] = mapped_column(MONEY)
+    external_id: Mapped[str | None] = mapped_column(String(256))
+    evidence_source: Mapped[str] = mapped_column(String(32), nullable=False)
+    state: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    received_at: Mapped[datetime | None] = timestamp_column()
+    idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    created_at: Mapped[datetime] = created_at_column()
+    updated_at: Mapped[datetime] = updated_at_column()
+
+    __table_args__ = (
+        UniqueConstraint("idempotency_key", name="uq_payouts_idempotency_key"),
+        enum_check("state", PayoutState),
+        enum_check("evidence_source", EvidenceSource),
+    )
+
+
+class Cost(Base):
+    """One unit of spend, attributable to what caused it (SPEC 34).
+
+    ``amount_estimated`` vs ``amount_actual`` (V7 correction #7): the first is
+    what the price table predicted before the call, the second is what the
+    provider reported after. Their difference is the only honest input the
+    Learning Engine has for cost calibration.
+    """
+
+    __tablename__ = "costs"
+
+    id: Mapped[uuid.UUID] = pk_column()
+    provider: Mapped[str] = mapped_column(String(64), nullable=False)
+    category: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+
+    amount_estimated: Mapped[Decimal | None] = mapped_column(MONEY)
+    amount_actual: Mapped[Decimal | None] = mapped_column(MONEY)
+    currency: Mapped[str] = mapped_column(String(3), nullable=False, server_default=text("'USD'"))
+    units: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+
+    campaign_id: Mapped[uuid.UUID | None] = mapped_column(
+        PgUUID(as_uuid=True), ForeignKey("campaigns.id", ondelete="SET NULL"), index=True
+    )
+    asset_id: Mapped[uuid.UUID | None] = mapped_column(
+        PgUUID(as_uuid=True), ForeignKey("assets.id", ondelete="SET NULL")
+    )
+    clip_id: Mapped[uuid.UUID | None] = mapped_column(
+        PgUUID(as_uuid=True), ForeignKey("clips.id", ondelete="SET NULL")
+    )
+    account_id: Mapped[uuid.UUID | None] = mapped_column(
+        PgUUID(as_uuid=True), ForeignKey("accounts.id", ondelete="SET NULL")
+    )
+    post_id: Mapped[uuid.UUID | None] = mapped_column(
+        PgUUID(as_uuid=True), ForeignKey("posts.id", ondelete="SET NULL")
+    )
+
+    provider_request_id: Mapped[str | None] = mapped_column(String(256))
+    correlation_id: Mapped[str | None] = mapped_column(String(64), index=True)
+    idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    incurred_at: Mapped[datetime] = mapped_column(nullable=False)
+    created_at: Mapped[datetime] = created_at_column()
+
+    __table_args__ = (
+        UniqueConstraint("idempotency_key", name="uq_costs_idempotency_key"),
+        enum_check("category", CostCategory),
+        # A cost with no amount at all is a bookkeeping hole.
+        CheckConstraint(
+            text("amount_estimated IS NOT NULL OR amount_actual IS NOT NULL"),
+            name="ck_costs_has_amount",
+        ),
+        # An unattributable cost cannot be divided by anything, so profit per
+        # campaign, per clip and per hour all silently drift.
+        CheckConstraint(
+            text(
+                "campaign_id IS NOT NULL OR asset_id IS NOT NULL OR clip_id IS NOT NULL "
+                "OR account_id IS NOT NULL OR post_id IS NOT NULL"
+            ),
+            name="ck_costs_has_attribution",
+        ),
+    )
+
+
+# =============================================================================
+# Audit, control plane, system
+# =============================================================================
+
+
+class Event(Base):
+    """Append-only audit log (SPEC 13).
+
+    Immutability is enforced by a database trigger created in the migration,
+    not by application convention. Convention is what a future maintainer
+    overrides at 3am; a trigger is what refuses them.
+    """
+
+    __tablename__ = "events"
+
+    id: Mapped[uuid.UUID] = pk_column()
+    event_type: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    entity_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    entity_id: Mapped[uuid.UUID | None] = mapped_column(PgUUID(as_uuid=True), index=True)
+    #: "HUMAN:khalil", "SYSTEM:discovery", "LLM:<model-id>"
+    actor: Mapped[str] = mapped_column(String(128), nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    correlation_id: Mapped[str | None] = mapped_column(String(64), index=True)
+    policy_version: Mapped[str | None] = mapped_column(String(32))
+    #: {"input": ..., "decision": ..., "output": ...} (SPEC 13)
+    payload: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    occurred_at: Mapped[datetime] = mapped_column(nullable=False, index=True)
+    created_at: Mapped[datetime] = created_at_column()
+
+    __table_args__ = (
+        Index("ix_events_entity_type_entity_id", "entity_type", "entity_id"),
+        Index("ix_events_event_type_occurred_at", "event_type", "occurred_at"),
+    )
+
+
+class TelegramAction(Base):
+    """A one-shot control-plane token (SPEC 4, SPEC 15).
+
+    Telegram ``callback_data`` is unsigned, replayable and capped at 64 bytes,
+    so it carries only this row's id. Everything that matters - which entity,
+    which action, which state the entity must still be in - lives here, where
+    it can be checked and consumed atomically.
+
+    ``consumed_at`` is set with ``UPDATE ... WHERE consumed_at IS NULL``. Zero
+    rows updated means the button was already pressed, which answers
+    double-click, replay and stale-scrollback with one mechanism.
+    """
+
+    __tablename__ = "telegram_actions"
+
+    id: Mapped[uuid.UUID] = pk_column()
+    entity_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    entity_id: Mapped[uuid.UUID] = mapped_column(PgUUID(as_uuid=True), nullable=False, index=True)
+    action: Mapped[str] = mapped_column(String(64), nullable=False)
+    #: The state the entity must still be in for this action to be valid.
+    expected_state: Mapped[str] = mapped_column(String(32), nullable=False)
+
+    chat_id: Mapped[int | None] = mapped_column(BigInteger)
+    message_id: Mapped[int | None] = mapped_column(BigInteger)
+
+    issued_to_user_id: Mapped[int | None] = mapped_column(BigInteger)
+    expires_at: Mapped[datetime] = mapped_column(nullable=False, index=True)
+    consumed_at: Mapped[datetime | None] = timestamp_column()
+    consumed_by_user_id: Mapped[int | None] = mapped_column(BigInteger)
+
+    payload: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    created_at: Mapped[datetime] = created_at_column()
+
+    __table_args__ = (Index("ix_telegram_actions_entity", "entity_type", "entity_id", "action"),)
+
+
+class SystemFlag(Base):
+    """Durable system-wide switches - the kill switch above all (SPEC 31).
+
+    In Postgres rather than Redis so it survives an eviction, a restart and a
+    broker wipe (SPEC 32).
+    """
+
+    __tablename__ = "system_flags"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    reason: Mapped[str | None] = mapped_column(Text)
+    actor: Mapped[str | None] = mapped_column(String(128))
+    updated_at: Mapped[datetime] = updated_at_column()
+
+
+class IdempotencyRecord(Base):
+    """Generic operation-level dedup (SPEC 15).
+
+    Used for operations that have no natural table of their own to hang a
+    unique constraint on. The stored ``result`` lets a retry return the
+    original outcome rather than re-running the side effect.
+    """
+
+    __tablename__ = "idempotency_records"
+
+    key: Mapped[str] = mapped_column(String(128), primary_key=True)
+    operation: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    entity_type: Mapped[str | None] = mapped_column(String(32))
+    entity_id: Mapped[uuid.UUID | None] = mapped_column(PgUUID(as_uuid=True))
+    result: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    correlation_id: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[datetime] = created_at_column()
+
+
+#: Every model, in dependency order. Used by the schema-parity test.
+ALL_MODELS = (
+    Campaign,
+    CampaignRules,
+    EthicalReview,
+    CampaignScore,
+    Asset,
+    Transcript,
+    Moment,
+    Template,
+    Clip,
+    Account,
+    AccountCredential,
+    RateLimitState,
+    Post,
+    Metric,
+    Submission,
+    Payout,
+    Cost,
+    Event,
+    TelegramAction,
+    SystemFlag,
+    IdempotencyRecord,
+)

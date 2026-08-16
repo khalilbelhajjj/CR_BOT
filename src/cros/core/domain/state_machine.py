@@ -1,0 +1,311 @@
+"""Declarative state machines (SPEC 14).
+
+A state machine here is pure data plus pure functions: no database, no clock,
+no I/O. That is what allows the transition tables to be exhaustively tested -
+every (from, to) pair in the cartesian product is checked, not just the ones a
+developer thought to write a test for.
+
+The transactional applier that persists a transition and writes its audit event
+lives in ``cros.infrastructure.postgres.transitions``. The rule of what is
+legal lives here, and only here.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from typing import Final
+
+from cros.core.domain.enums import AssetState, CampaignState, ClipState, PostState
+from cros.core.errors import IllegalTransitionError, TerminalStateError, UnknownStateError
+
+
+@dataclass(frozen=True, slots=True)
+class StateMachine:
+    """An immutable transition table for one entity type."""
+
+    entity_type: str
+    initial: str
+    transitions: Mapping[str, frozenset[str]]
+    terminal: frozenset[str]
+
+    # --- Queries ------------------------------------------------------------
+
+    @property
+    def states(self) -> frozenset[str]:
+        """Every state named anywhere in the table."""
+        known = set(self.transitions) | set(self.terminal) | {self.initial}
+        for targets in self.transitions.values():
+            known |= targets
+        return frozenset(known)
+
+    def is_terminal(self, state: str) -> bool:
+        self._require_known(state)
+        return state in self.terminal
+
+    def allowed_from(self, state: str) -> frozenset[str]:
+        """States reachable in one step. Terminal states reach nothing."""
+        self._require_known(state)
+        return self.transitions.get(state, frozenset())
+
+    def can_transition(self, from_state: str, to_state: str) -> bool:
+        self._require_known(from_state)
+        self._require_known(to_state)
+        return to_state in self.transitions.get(from_state, frozenset())
+
+    # --- Enforcement --------------------------------------------------------
+
+    def validate(self, from_state: str, to_state: str) -> None:
+        """Raise unless the transition is declared legal.
+
+        ``TerminalStateError`` is raised in preference to
+        ``IllegalTransitionError`` when the source is terminal, because the two
+        mean different things to an operator: one is a bug in the caller, the
+        other is the system correctly refusing to resurrect a dead entity.
+        """
+        self._require_known(from_state)
+        self._require_known(to_state)
+
+        if from_state in self.terminal:
+            raise TerminalStateError(self.entity_type, from_state)
+
+        if to_state not in self.transitions.get(from_state, frozenset()):
+            raise IllegalTransitionError(self.entity_type, from_state, to_state)
+
+    def _require_known(self, state: str) -> None:
+        if state not in self.states:
+            raise UnknownStateError(
+                f"Unknown state for {self.entity_type}: {state!r}",
+                entity_type=self.entity_type,
+                state=state,
+            )
+
+    # --- Analysis (used by tests and by the docs generator) -----------------
+
+    def reachable_from(self, state: str) -> frozenset[str]:
+        """Transitive closure of states reachable from ``state``."""
+        self._require_known(state)
+        seen: set[str] = set()
+        frontier = [state]
+        while frontier:
+            current = frontier.pop()
+            for target in self.transitions.get(current, frozenset()):
+                if target not in seen:
+                    seen.add(target)
+                    frontier.append(target)
+        return frozenset(seen)
+
+    def unreachable_states(self) -> frozenset[str]:
+        """States that cannot be reached from ``initial``.
+
+        A non-empty result means the table has dead vocabulary - either a typo
+        or a state we forgot to wire up.
+        """
+        return frozenset(self.states - self.reachable_from(self.initial) - {self.initial})
+
+
+def _table(pairs: Iterable[tuple[str, Iterable[str]]]) -> Mapping[str, frozenset[str]]:
+    return {source: frozenset(str(t) for t in targets) for source, targets in pairs}
+
+
+# =============================================================================
+# Campaign
+# =============================================================================
+
+_C = CampaignState
+
+#: Every non-terminal campaign state can be forced to KILLED by the global kill
+#: switch or by an explicit human abort (SPEC 31).
+CAMPAIGN_MACHINE: Final[StateMachine] = StateMachine(
+    entity_type="campaign",
+    initial=_C.DISCOVERED,
+    transitions=_table(
+        [
+            (_C.DISCOVERED, [_C.DEDUPED, _C.ABANDONED, _C.KILLED]),
+            (_C.DEDUPED, [_C.PARSED, _C.ABANDONED, _C.EXPIRED, _C.KILLED]),
+            (_C.PARSED, [_C.ETHICAL_REVIEW, _C.REVIEW_REQUIRED, _C.KILLED]),
+            (
+                _C.ETHICAL_REVIEW,
+                [_C.LEGAL_REVIEW, _C.REJECTED_ETHICAL, _C.REVIEW_REQUIRED, _C.KILLED],
+            ),
+            (
+                _C.LEGAL_REVIEW,
+                [_C.RISK_REVIEW, _C.REJECTED_LEGAL, _C.REVIEW_REQUIRED, _C.KILLED],
+            ),
+            (
+                _C.RISK_REVIEW,
+                [_C.ELIGIBILITY_CHECK, _C.REJECTED_RISK, _C.REVIEW_REQUIRED, _C.KILLED],
+            ),
+            (
+                _C.ELIGIBILITY_CHECK,
+                [_C.SCORING, _C.NOT_ELIGIBLE, _C.REVIEW_REQUIRED, _C.KILLED],
+            ),
+            # Three exits, and the difference between them is the difference
+            # between three different claims:
+            #
+            #   RECOMMENDED      scored, and worth putting to a human.
+            #   ABANDONED        scored, and deliberately not worth doing. Only
+            #                    ever reached from arithmetic that is certain -
+            #                    a flat rate below the cost of a clip, or a
+            #                    deadline that has already passed.
+            #   REVIEW_REQUIRED  could not be scored. An unquantified payout, a
+            #                    payout model the schema cannot express, or a
+            #                    gap in our own price table.
+            #
+            # The last one exists because ABANDONED is terminal. A campaign that
+            # is fine but that CROS could not price must not be permanently lost
+            # to a missing row in economic_policy.yaml, and "not worth doing" and
+            # "could not be assessed" must not render as the same outcome.
+            (_C.SCORING, [_C.RECOMMENDED, _C.REVIEW_REQUIRED, _C.ABANDONED, _C.KILLED]),
+            (
+                _C.RECOMMENDED,
+                [_C.HUMAN_APPROVED, _C.HUMAN_REJECTED, _C.EXPIRED, _C.KILLED],
+            ),
+            (_C.HUMAN_APPROVED, [_C.MANUAL_JOIN_REQUIRED, _C.KILLED]),
+            (
+                _C.MANUAL_JOIN_REQUIRED,
+                [_C.ACTIVE, _C.ABANDONED, _C.EXPIRED, _C.KILLED],
+            ),
+            (_C.ACTIVE, [_C.COMPLETED, _C.EXPIRED, _C.ABANDONED, _C.KILLED]),
+            # Holding state: a human resolves it back into the pipeline or out
+            # of it. It is never auto-upgraded to APPROVE (SPEC 5.3).
+            #
+            # Re-entry is ONLY at ETHICAL_REVIEW - the first gate - even when
+            # the campaign was parked at a later one. Allowing re-entry further
+            # down would open the path
+            #     PARSED -> REVIEW_REQUIRED -> ELIGIBILITY_CHECK -> SCORING
+            # which reaches the economic engine without ever passing the
+            # ethical gate, breaking the mandatory ordering of SPEC 5.4. An
+            # exhaustive reachability test caught exactly that.
+            #
+            # The cost is re-running earlier gates. It is small: an ethical
+            # review is cached on (content_hash, policy_version), so a re-run
+            # on an unchanged brief is a database read, not another LLM call.
+            # Ordering is a safety property and safety outranks efficiency
+            # (SPEC 56).
+            (
+                _C.REVIEW_REQUIRED,
+                [
+                    _C.ETHICAL_REVIEW,
+                    _C.HUMAN_REJECTED,
+                    _C.ABANDONED,
+                    _C.KILLED,
+                ],
+            ),
+        ]
+    ),
+    terminal=frozenset(
+        {
+            _C.COMPLETED,
+            _C.REJECTED_ETHICAL,
+            _C.REJECTED_LEGAL,
+            _C.REJECTED_RISK,
+            _C.NOT_ELIGIBLE,
+            _C.HUMAN_REJECTED,
+            _C.EXPIRED,
+            _C.ABANDONED,
+            _C.KILLED,
+        }
+    ),
+)
+
+
+# =============================================================================
+# Clip / content
+# =============================================================================
+
+_K = ClipState
+
+#: SPEC 25 is enforced structurally: QC_FAILED and HUMAN_REJECTED are terminal,
+#: so no retry, replay or race can walk a rejected clip into PUBLISHED.
+#: "Regenerate variant" creates a *new* clip; it never revives the old one.
+CLIP_MACHINE: Final[StateMachine] = StateMachine(
+    entity_type="clip",
+    initial=_K.ASSET_INGESTED,
+    transitions=_table(
+        [
+            (_K.ASSET_INGESTED, [_K.TRANSCRIBED, _K.KILLED]),
+            (_K.TRANSCRIBED, [_K.MOMENT_DETECTED, _K.KILLED]),
+            (_K.MOMENT_DETECTED, [_K.CLIP_GENERATED, _K.KILLED]),
+            (_K.CLIP_GENERATED, [_K.QC_PENDING, _K.KILLED]),
+            (_K.QC_PENDING, [_K.VIDEO_REVIEW_REQUIRED, _K.QC_FAILED, _K.KILLED]),
+            (
+                _K.VIDEO_REVIEW_REQUIRED,
+                [_K.HUMAN_APPROVED, _K.HUMAN_REJECTED, _K.KILLED],
+            ),
+            (_K.HUMAN_APPROVED, [_K.PUBLISH_PENDING, _K.KILLED]),
+            (_K.PUBLISH_PENDING, [_K.PUBLISHED, _K.PUBLISH_FAILED, _K.KILLED]),
+        ]
+    ),
+    terminal=frozenset(
+        {
+            _K.PUBLISHED,
+            _K.QC_FAILED,
+            _K.HUMAN_REJECTED,
+            _K.PUBLISH_FAILED,
+            _K.KILLED,
+        }
+    ),
+)
+
+
+# =============================================================================
+# Post (one publication attempt on one account)
+# =============================================================================
+
+_P = PostState
+
+POST_MACHINE: Final[StateMachine] = StateMachine(
+    entity_type="post",
+    initial=_P.PENDING,
+    transitions=_table(
+        [
+            (_P.PENDING, [_P.SUBMITTED, _P.FAILED]),
+            (_P.SUBMITTED, [_P.LIVE, _P.FAILED]),
+            # LIVE is not terminal: a platform can take a post down later, and
+            # that fact must be recordable.
+            (_P.LIVE, [_P.REMOVED]),
+        ]
+    ),
+    terminal=frozenset({_P.FAILED, _P.REMOVED}),
+)
+
+
+# =============================================================================
+# Asset
+# =============================================================================
+
+_A = AssetState
+
+ASSET_MACHINE: Final[StateMachine] = StateMachine(
+    entity_type="asset",
+    initial=_A.REGISTERED,
+    transitions=_table(
+        [
+            (_A.REGISTERED, [_A.DOWNLOADING, _A.FAILED]),
+            (_A.DOWNLOADING, [_A.STORED, _A.FAILED]),
+            (_A.STORED, [_A.TRANSCRIBED, _A.FAILED, _A.PURGED]),
+            (_A.TRANSCRIBED, [_A.INDEXED, _A.PURGED]),
+            (_A.INDEXED, [_A.PURGED]),
+        ]
+    ),
+    terminal=frozenset({_A.FAILED, _A.PURGED}),
+)
+
+
+MACHINES: Final[Mapping[str, StateMachine]] = {
+    machine.entity_type: machine
+    for machine in (CAMPAIGN_MACHINE, CLIP_MACHINE, POST_MACHINE, ASSET_MACHINE)
+}
+
+
+def get_machine(entity_type: str) -> StateMachine:
+    """Look up a machine by entity type."""
+    try:
+        return MACHINES[entity_type]
+    except KeyError as exc:
+        raise UnknownStateError(
+            f"No state machine registered for entity type {entity_type!r}",
+            entity_type=entity_type,
+            known=sorted(MACHINES),
+        ) from exc

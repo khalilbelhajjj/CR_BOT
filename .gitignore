@@ -1,0 +1,40 @@
+# Secrets - NEVER commit (SPEC 38 / 39)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.coverage
+htmlcov/
+dist/
+build/
+
+# Data / media / backups (never in git)
+backups/
+media/
+tmp/
+*.mp4
+*.mp3
+*.wav
+*.sql
+*.dump
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Claude Code local overrides (machine-specific permissions, local DB URLs)
+.claude/settings.local.json

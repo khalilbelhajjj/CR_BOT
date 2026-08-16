@@ -1,0 +1,199 @@
+"""RulesSpec - the machine-readable form of a campaign brief (SPEC 16.2).
+
+A brief is prose written by an advertiser. A ``RulesSpec`` is what the rest of
+CROS is allowed to reason about: eligibility, content constraints, payout terms
+and publication rules, all typed.
+
+Design rule that runs through this whole model: **absence is not permission.**
+Every optional field means "the brief did not say", never "anything goes". A
+constraint the parser could not extract is recorded in ``unparsed_clauses`` and
+raises the campaign's uncertainty, which the gates read as a reason to ask a
+human rather than to proceed (SPEC 5.3, SPEC 49).
+"""
+
+from __future__ import annotations
+
+from decimal import Decimal
+from enum import StrEnum
+from typing import Annotated
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from cros.core.domain.enums import ContentType
+
+
+class PayoutModel(StrEnum):
+    PER_THOUSAND_VIEWS = "PER_THOUSAND_VIEWS"
+    FLAT_PER_POST = "FLAT_PER_POST"
+    PER_ACCEPTED_SUBMISSION = "PER_ACCEPTED_SUBMISSION"
+    TIERED = "TIERED"
+    UNKNOWN = "UNKNOWN"
+
+
+class ModificationPolicy(StrEnum):
+    """What the brief allows to be done to the source material."""
+
+    NO_MODIFICATION = "NO_MODIFICATION"
+    EDITING_ALLOWED = "EDITING_ALLOWED"
+    EDITING_REQUIRED = "EDITING_REQUIRED"
+    UNKNOWN = "UNKNOWN"
+
+
+class RightsGrant(BaseModel):
+    """Evidence that the advertiser grants the right to use the material.
+
+    V7 correction #3. A brief saying "clip our podcast" is an instruction, not
+    a licence. Before any TYPE A or TYPE D publication, CROS requires a
+    quotable clause and a link to where it was found. Absent that, the
+    LegalGate blocks - a copyright strike removes an account permanently, which
+    outranks any EV the campaign carries (SPEC 56).
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    clause_text: str = Field(min_length=1)
+    source_url: str | None = None
+    evidence_key: str | None = Field(
+        default=None, description="Storage key of a screenshot of the clause."
+    )
+    covers_content_types: tuple[ContentType, ...] = ()
+    notes: str | None = None
+
+
+class PayoutTerms(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    model_type: PayoutModel = PayoutModel.UNKNOWN
+    currency: str = "USD"
+    rate: Decimal | None = Field(default=None, description="Amount per payout unit.")
+    #: Total budget across all creators; drives saturation (SPEC 18).
+    pool_total: Decimal | None = None
+    #: Maximum any single creator can earn.
+    per_creator_cap: Decimal | None = None
+    minimum_payout: Decimal | None = None
+    #: Views below this threshold earn nothing.
+    minimum_views: int | None = None
+    payment_delay_days: int | None = None
+
+    @property
+    def is_quantified(self) -> bool:
+        """True when EV can be computed at all.
+
+        The EconomicEngine refuses to score an unquantified campaign rather
+        than substituting a guessed rate (SPEC 46).
+        """
+        return self.model_type is not PayoutModel.UNKNOWN and self.rate is not None
+
+
+class ContentConstraints(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    min_duration_s: Annotated[int, Field(ge=0)] | None = None
+    max_duration_s: Annotated[int, Field(ge=0)] | None = None
+    allowed_aspect_ratios: tuple[str, ...] = ()
+    required_hashtags: tuple[str, ...] = ()
+    forbidden_hashtags: tuple[str, ...] = ()
+    required_mentions: tuple[str, ...] = ()
+    required_cta: str | None = None
+    required_disclosure: str | None = Field(
+        default=None, description="e.g. a paid-partnership disclosure the brief mandates."
+    )
+    forbidden_content: tuple[str, ...] = ()
+    modification_policy: ModificationPolicy = ModificationPolicy.UNKNOWN
+    allowed_content_types: tuple[ContentType, ...] = ()
+    watermark_required: bool | None = None
+    music_usage: str | None = None
+
+    @model_validator(mode="after")
+    def _check_duration_bounds(self) -> ContentConstraints:
+        if (
+            self.min_duration_s is not None
+            and self.max_duration_s is not None
+            and self.min_duration_s > self.max_duration_s
+        ):
+            raise ValueError(
+                f"min_duration_s ({self.min_duration_s}) exceeds "
+                f"max_duration_s ({self.max_duration_s})"
+            )
+        return self
+
+
+class AudienceRequirements(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    countries: tuple[str, ...] = Field(default=(), description="ISO 3166-1 alpha-2 codes.")
+    languages: tuple[str, ...] = ()
+    min_followers: int | None = None
+    max_followers: int | None = None
+    min_account_age_days: int | None = None
+    min_engagement_rate: Decimal | None = None
+    niches: tuple[str, ...] = ()
+
+
+class PublicationRules(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    allowed_platforms: tuple[str, ...] = ()
+    max_posts_per_account: int | None = None
+    max_posts_per_day: int | None = None
+    #: ISO-8601 strings; parsed at the boundary, kept as text in the spec so a
+    #: half-understood date never becomes a silently wrong deadline.
+    starts_at: str | None = None
+    ends_at: str | None = None
+    submission_deadline: str | None = None
+    submission_url: str | None = None
+    requires_original_account: bool | None = None
+
+
+class RulesSpec(BaseModel):
+    """The full parsed brief.
+
+    Immutable. Re-parsing a changed brief produces a new ``RulesSpec`` at a new
+    ``parser_version``; it never mutates the one a past decision was based on,
+    because an audit trail that changes under you is not an audit trail.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    schema_version: str = "1.0"
+    advertiser: str | None = None
+    summary: str | None = None
+    category: str | None = None
+
+    payout: PayoutTerms = PayoutTerms()
+    content: ContentConstraints = ContentConstraints()
+    audience: AudienceRequirements = AudienceRequirements()
+    publication: PublicationRules = PublicationRules()
+    rights_grant: RightsGrant | None = None
+
+    #: Clauses the parser could not map onto this schema. Non-empty means the
+    #: brief is only partially understood.
+    unparsed_clauses: tuple[str, ...] = ()
+    #: Free-text notes from the parser about what it was unsure of.
+    parser_warnings: tuple[str, ...] = ()
+
+    @property
+    def is_fully_parsed(self) -> bool:
+        return not self.unparsed_clauses and not self.parser_warnings
+
+    def requires_human_review(self) -> bool:
+        """True when the spec is too incomplete to act on automatically.
+
+        Deliberately conservative: an unquantified payout or an unparsed clause
+        sends the campaign to REVIEW_REQUIRED instead of through the automatic
+        pipeline (SPEC 5.3).
+        """
+        return bool(self.unparsed_clauses) or not self.payout.is_quantified
+
+    def permits_content_type(self, content_type: ContentType) -> bool:
+        """Whether the brief allows a given production type.
+
+        An empty ``allowed_content_types`` means the brief did not say. That
+        yields ``False`` for republication types, which need explicit
+        permission, and ``True`` for types that only produce original edits.
+        """
+        if self.content.allowed_content_types:
+            return content_type in self.content.allowed_content_types
+        if self.content.modification_policy is ModificationPolicy.NO_MODIFICATION:
+            return content_type is ContentType.NO_MODIFICATION
+        return not content_type.requires_rights_grant

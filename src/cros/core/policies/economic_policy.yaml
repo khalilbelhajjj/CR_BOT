@@ -1,0 +1,189 @@
+# CROS economic policy (SPEC 18, SPEC 34, SPEC 46)
+#
+# This file is the cost model. It is the only place CROS learns what a clip
+# costs to produce, and it is data on disk rather than code so that a price
+# change is an edit, not a release.
+#
+# Bump `policy_version` on every change. Every score records the version it was
+# reached under, and a version that silently means two different things destroys
+# the ability to explain a past decision. The loader also records a SHA-256 of
+# the file, so a forgotten bump is still detectable.
+#
+# --- The one thing to understand before editing ------------------------------
+#
+# `prices` are FACTS. Each one is a number you can check against an invoice.
+#
+# `recipes` are STATED EXPECTATIONS. "One TYPE B clip consumes twelve minutes of
+# transcription" is a claim about a typical clip, not a measurement of the next
+# one. That is why every cost CROS derives from this file is written to
+# `costs.amount_estimated` and never to `amount_actual`: the gap between the two
+# columns is what will eventually tell you how wrong these quantities are
+# (V7 correction #7). Until M3/M4 produce real rows, they are the best available
+# statement and they are honest about being that.
+#
+# What this file must never contain is a views forecast. CROS has no post
+# history, so any expected-views figure here would be an invented number
+# propagating into every score. The engine computes BREAK-EVEN views instead -
+# arithmetic on a price and a rate - and reports expected value as UNKNOWN until
+# real observations exist.
+
+policy_version: "1.0"
+
+# Every amount in this file is in this currency. A campaign whose brief pays in
+# another one is refused rather than converted: an invented FX rate is an
+# invented number, and `Money` refuses to combine currencies for the same reason.
+currency: USD
+
+# =============================================================================
+# Unit prices
+# =============================================================================
+#
+# `category` must be a CostCategory. `unit` is documentation for the human
+# editing this file - the engine only multiplies unit_price by the recipe's
+# quantity - but a wrong unit here becomes a wrong recipe there, so keep it
+# accurate.
+
+prices:
+  - id: llm_brief_parse
+    category: LLM
+    unit: call
+    unit_price: "0.004000"
+    note: >-
+      One brief through the parser. A 900-token completion at current
+      small-model pricing; re-check when the LLM adapter lands (open question
+      Q5).
+
+  - id: llm_caption
+    category: LLM
+    unit: call
+    unit_price: "0.002000"
+    note: Title, description and hashtags for one clip.
+
+  - id: transcription_local
+    category: TRANSCRIPTION
+    unit: audio_minute
+    unit_price: "0.000000"
+    note: >-
+      faster-whisper on the local GTX 1660 Ti. No marginal provider cost - the
+      electricity is real but it is not billed per minute, and pretending
+      otherwise would put a fabricated number in the price table. Set this to a
+      real per-minute rate if transcription ever moves to a hosted API.
+
+  - id: compute_ffmpeg
+    category: COMPUTE
+    unit: clip
+    unit_price: "0.000000"
+    note: Local FFmpeg render. Same reasoning as transcription_local.
+
+  - id: storage_month
+    category: STORAGE
+    unit: gigabyte_month
+    unit_price: "0.023000"
+    note: >-
+      S3-standard list price. MinIO on local disk costs nothing per gigabyte,
+      but pricing storage at zero would make the cost of keeping every source
+      asset forever invisible.
+
+  - id: voice_synthesis
+    category: VOICE
+    unit: thousand_characters
+    unit_price: "0.180000"
+    note: Mid-tier hosted TTS. TYPE E only.
+
+  - id: avatar_render
+    category: AVATAR
+    unit: video_minute
+    unit_price: "0.400000"
+    note: Hosted avatar rendering. TYPE E only, and the dominant cost when used.
+
+# =============================================================================
+# Recipes: what one clip of each content type consumes
+# =============================================================================
+#
+# Keyed by ContentType value. Every content type CROS may be asked to score
+# needs an entry - a missing recipe is a refusal to score, not a zero cost.
+# A recipe may name each price_id at most once.
+
+recipes:
+  # TYPE A - a straight cut from source material.
+  A_DIRECT_CLIP:
+    - {price_id: transcription_local, quantity: "12"}
+    - {price_id: compute_ffmpeg, quantity: "1"}
+    - {price_id: storage_month, quantity: "0.5"}
+
+  # TYPE B - an edited clip with generated captions.
+  B_CREATIVE_CLIP:
+    - {price_id: transcription_local, quantity: "12"}
+    - {price_id: compute_ffmpeg, quantity: "1"}
+    - {price_id: llm_caption, quantity: "1"}
+    - {price_id: storage_month, quantity: "0.5"}
+
+  # TYPE C - built to a campaign-specific template.
+  C_CAMPAIGN_SPECIFIC:
+    - {price_id: transcription_local, quantity: "12"}
+    - {price_id: compute_ffmpeg, quantity: "1"}
+    - {price_id: llm_caption, quantity: "1"}
+    - {price_id: storage_month, quantity: "0.5"}
+
+  # TYPE D - republished unmodified. No edit, no caption generation.
+  D_NO_MODIFICATION:
+    - {price_id: storage_month, quantity: "0.5"}
+
+  # TYPE E - AI UGC. Voice and avatar dominate; there is no source asset to
+  # transcribe.
+  E_AI_UGC:
+    - {price_id: llm_caption, quantity: "1"}
+    - {price_id: voice_synthesis, quantity: "1.2"}
+    - {price_id: avatar_render, quantity: "0.75"}
+    - {price_id: compute_ffmpeg, quantity: "1"}
+    - {price_id: storage_month, quantity: "0.25"}
+
+# =============================================================================
+# Budgets
+# =============================================================================
+#
+# Both are hard ceilings and both must be present and positive. There is no
+# "unlimited" value: a spending ceiling that can be omitted is a ceiling that
+# will be omitted.
+
+budgets:
+  # A clip whose estimated cost exceeds this is not recommended. The refusal
+  # names the ceiling it broke.
+  max_cost_per_clip: "0.50"
+
+  # Bounds how much work CROS will propose in a day. It does not gate scoring -
+  # scoring is deterministic and free - it caps the capacity a score claims, so
+  # a recommendation can never describe more clips than the budget can pay for.
+  max_daily_infrastructure_cost: "5.00"
+
+# =============================================================================
+# Thresholds
+# =============================================================================
+
+thresholds:
+  # Above this many views to break even, a human confirms the reach is
+  # plausible before the campaign is recommended. This is not a prediction that
+  # a clip will or will not reach the figure - CROS has no basis for one. It is
+  # the point beyond which the operator should be the one to say so.
+  break_even_views_ceiling: 50000
+
+  # A pool that can pay fewer than this many creators at the per-creator cap is
+  # HIGH saturation: the arithmetic says most entrants cannot be paid.
+  saturation_min_paid_creators: 10
+
+  # Entering a shared pool with fewer than this many days left raises
+  # saturation - the pool has been draining for the whole campaign and we are
+  # arriving at the end of it.
+  saturation_deadline_days: 3
+
+  # The smallest net margin per unit worth producing a clip for. Every other
+  # number in this file is a price or a count; this one is a preference, and it
+  # is the only one here that is.
+  #
+  # It exists because "margin > 0" is not a decision procedure. A flat-rate
+  # campaign paying a hundredth of a cent above cost is arithmetically viable
+  # and obviously not worth an hour, and with zero view history CROS has nothing
+  # else to separate the two. A campaign whose margin is positive but below this
+  # floor is sent to a human rather than abandoned - the floor is an operator
+  # preference, and the operator is allowed to disagree with it case by case.
+  min_margin_per_unit: "0.25"

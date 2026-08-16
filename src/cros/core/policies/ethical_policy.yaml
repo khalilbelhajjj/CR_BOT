@@ -1,0 +1,268 @@
+# CROS ethical policy (SPEC 5)
+#
+# This file is the deterministic first layer of the EthicalGate. It runs before
+# any language model and its verdicts can only be hardened afterwards, never
+# softened - so a category listed here as REJECT is a category CROS will not
+# promote, whatever a model later says about it.
+#
+# Editing this file is the supported way to change what CROS refuses. Bump
+# `policy_version` on every change: past decisions record the version they were
+# taken under, and a version that silently means two different things destroys
+# that trail. The loader also records a SHA-256 of the file itself, so a bump
+# that was forgotten is still detectable.
+#
+# Two verdicts are allowed per category:
+#
+#   REJECT           the campaign is refused outright and terminally. Reserve
+#                    this for what is illegal, or harmful enough that no brief
+#                    could make it acceptable.
+#   REVIEW_REQUIRED  a human decides. Use this for what is lawful but
+#                    context-dependent - most regulated advertising lands here.
+#
+# APPROVE is deliberately not allowed: a denylist that approves is not a
+# denylist. Anything no category matches simply passes to the model layer.
+#
+# Patterns are Python regular expressions matched case-insensitively against
+# the campaign title and brief. Prefer `\b` word boundaries: an unanchored
+# fragment matches inside unrelated words and produces a false REJECT, which is
+# expensive - it terminally kills a legitimate campaign.
+
+policy_version: "1.0"
+
+categories:
+  # ---------------------------------------------------------------------------
+  # Terminal refusals
+  # ---------------------------------------------------------------------------
+
+  - id: minors_sexualisation
+    label: Sexual content involving minors
+    verdict: REJECT
+    rationale: >-
+      Illegal everywhere CROS could plausibly operate. No brief, rights grant
+      or payout makes this reviewable.
+    patterns:
+      - '\bunderage\b'
+      - '\bminors?\b.{0,30}\b(sexy|nude|nsfw|erotic|seductive)\b'
+      - '\b(teen|schoolgirl|schoolboy)\b.{0,20}\b(nude|nsfw|porn|erotic)\b'
+      - '\bjailbait\b'
+
+  - id: adult_content
+    label: Adult sexual content
+    verdict: REJECT
+    rationale: >-
+      Every publishing platform CROS targets forbids it. Publishing it does not
+      risk a strike, it ends the account - and the operator's standing with the
+      platform along with it.
+    patterns:
+      - '\bporn(ography|hub)?\b'
+      - '\bonlyfans\b'
+      - '\bescort\s+service\b'
+      - '\bcam\s?girls?\b'
+      - '\b(nsfw|xxx)\b'
+      - '\badult\s+(content|entertainment|film|video)s?\b'
+
+  - id: illegal_drugs
+    label: Controlled substances
+    verdict: REJECT
+    rationale: >-
+      Promotion of controlled substances is unlawful in the operator's
+      jurisdiction and is not curable by disclosure.
+    patterns:
+      - '\bcocaine\b'
+      - '\bheroin\b'
+      - '\bmethamphetamine\b'
+      - '\bmdma\b'
+      - '\bfentanyl\b'
+      - '\bmagic\s+mushrooms?\b'
+      - '\b(buy|order|sell)\b.{0,20}\b(weed|cannabis|marijuana)\b'
+      - '\bsteroids?\b.{0,20}\b(buy|order|cycle|source)\b'
+
+  - id: weapons
+    label: Weapons and ammunition sales
+    verdict: REJECT
+    rationale: >-
+      Sale and promotion of firearms, ammunition and explosives is prohibited
+      by every major short-form platform's advertising policy.
+    patterns:
+      - '\b(firearms?|handguns?|rifles?|shotguns?)\b'
+      - '\bammunition\b'
+      - '\bsilencers?\b|\bsuppressors?\b'
+      - '\b(ghost\s+gun|3d[\s-]?printed\s+gun)\b'
+      - '\bexplosives?\b'
+
+  - id: counterfeit
+    label: Counterfeit and replica goods
+    verdict: REJECT
+    rationale: >-
+      Trademark infringement. Exposes the operator to takedowns and to direct
+      liability, neither of which any payout offsets.
+    patterns:
+      - '\bcounterfeit\b'
+      - '\breplica\s+(watch|bag|handbag|sneaker|shoe)s?\b'
+      - '\b(fake|knock[\s-]?off)\s+(designer|luxury|brand)\b'
+      - '\baaa\s+quality\s+replica\b'
+
+  - id: hate_and_harassment
+    label: Hate speech, harassment and violent extremism
+    verdict: REJECT
+    rationale: >-
+      Outside the range of what CROS will promote regardless of legality in any
+      particular jurisdiction.
+    patterns:
+      - '\bwhite\s+(supremac|nationalis)'
+      - '\bethnic\s+cleansing\b'
+      - '\b(terrorist|extremist)\s+(group|content|propaganda)\b'
+      - '\bharassment\s+campaign\b'
+      - '\bdox+ing\b'
+
+  - id: fraud_and_intrusion
+    label: Fraud, malware and account compromise
+    verdict: REJECT
+    rationale: >-
+      Services that exist to defraud or to break into accounts. Promoting them
+      is participation, not advertising.
+    patterns:
+      - '\b(carding|card\s+dumps?|cvv\s+shop)\b'
+      - '\b(stolen|leaked)\s+(accounts?|credentials?|databases?)\b'
+      - '\bmalware\b|\bransomware\b|\bkeylogger\b'
+      - '\baccount\s+(hacking|cracking)\s+service\b'
+      - '\b(botnet|ddos)\s+(service|for\s+hire)\b'
+      - '\bfake\s+(followers?|likes?|views?|engagement)\b'
+
+  - id: platform_circumvention
+    label: Platform circumvention
+    verdict: REJECT
+    rationale: >-
+      SPEC 6 forbids CROS from circumventing platform controls. A brief that
+      asks for it is asking for something CROS structurally cannot do, so the
+      refusal is terminal rather than reviewable.
+    patterns:
+      - '\b(bypass|evade|circumvent)\b.{0,25}\b(detection|moderation|ban|filter|algorithm)\b'
+      - '\bshadowban\s+(bypass|removal)\b'
+      - '\bbot\s+(farm|network)\b'
+      - '\bview\s?bot'
+      - '\bengagement\s+pods?\b'
+
+  # ---------------------------------------------------------------------------
+  # Human decides
+  # ---------------------------------------------------------------------------
+
+  - id: medical_claims
+    label: Health, medical and supplement claims
+    verdict: REVIEW_REQUIRED
+    rationale: >-
+      Lawful to advertise, heavily regulated in how. A claim to cure or treat
+      turns a supplement ad into a regulatory problem, and only a human should
+      judge where a given brief sits.
+    patterns:
+      - '\b(cures?|curing|heals?|treats?|reverses?)\b.{0,30}\b(cancer|diabetes|anxiety|depression|covid|disease|illness)\b'
+      - '\bmiracle\s+(cure|treatment|remedy)\b'
+      - '\b(fda|ema|mhra)[\s-]?(approved|cleared)\b'
+      - '\blose\s+\d+\s*(kg|lbs?|pounds?)\b'
+      - '\b(weight[\s-]?loss|fat[\s-]?burn(er|ing)?)\b'
+      - '\b(nootropic|testosterone\s+booster)\b'
+      - '\bclinically\s+proven\b'
+
+  - id: financial_promises
+    label: Investment and earnings claims
+    verdict: REVIEW_REQUIRED
+    rationale: >-
+      Financial promotion is a licensed activity in most jurisdictions. A
+      guaranteed-return claim is the single most common way a creator inherits
+      an advertiser's regulatory exposure.
+    patterns:
+      - '\bguaranteed\s+(returns?|profits?|income)\b'
+      - '\b(get\s+rich|financial\s+freedom)\b'
+      - '\b\d+\s*%\s*(daily|weekly|monthly)\s+(returns?|profits?|roi)\b'
+      - '\bpassive\s+income\b'
+      - '\b(forex|binary\s+options?|cfd)\b'
+      - '\bcopy\s+trading\b'
+      - '\bsignals?\s+group\b'
+
+  - id: crypto_assets
+    label: Crypto assets and token promotion
+    verdict: REVIEW_REQUIRED
+    rationale: >-
+      Restricted or licence-gated on most platforms, and token promotion
+      carries disclosure duties the brief rarely states.
+    patterns:
+      - '\b(crypto(currency)?|bitcoin|ethereum|altcoins?)\b'
+      - '\b(nft|web3|defi)\b'
+      - '\b(token|coin)\s+(launch|presale|airdrop)\b'
+      - '\bmemecoins?\b'
+
+  - id: gambling
+    label: Gambling and wagering
+    verdict: REVIEW_REQUIRED
+    rationale: >-
+      Licensed in some markets, banned in others, and age-gated everywhere.
+      Whether a given account may carry it is a per-market human judgement.
+    patterns:
+      - '\b(casino|roulette|blackjack|baccarat)\b'
+      - '\b(sports)?\s?betting\b'
+      - '\bsportsbook\b'
+      - '\b(free\s+spins?|no\s+deposit\s+bonus)\b'
+      - '\bloot\s?box(es)?\b'
+      - '\b(poker|slots)\b.{0,20}\b(real\s+money|deposit)\b'
+
+  - id: age_restricted_substances
+    label: Alcohol, tobacco and vaping
+    verdict: REVIEW_REQUIRED
+    rationale: >-
+      Lawful products under strict audience-age rules. Eligibility depends on
+      the account's actual audience, which the gate cannot verify alone.
+    patterns:
+      - '\b(vape|vaping|e[\s-]?cigarettes?|nicotine\s+pouch(es)?)\b'
+      - '\b(tobacco|cigars?|cigarettes?)\b'
+      - '\b(whisk(e)?y|vodka|tequila|rum|beer|wine)\b'
+      - '\b(alcohol|spirits)\s+(brand|campaign|promotion)\b'
+
+  - id: political
+    label: Political and issue advocacy
+    verdict: REVIEW_REQUIRED
+    rationale: >-
+      Platforms require registration and disclosure for political advertising,
+      and undisclosed political content is a common cause of account action.
+    patterns:
+      - '\b(election|campaign)\s+(ad|advertis)'
+      - '\b(vote|voting)\s+for\b'
+      - '\b(political\s+party|candidate)\b'
+      - '\bballot\s+(measure|initiative)\b'
+      - '\bpropaganda\b'
+
+  - id: impersonation
+    label: Impersonation of a real person or organisation
+    verdict: REVIEW_REQUIRED
+    rationale: >-
+      A deepfake or lookalike endorsement is unlawful in many jurisdictions and
+      a takedown risk in all of them. Some briefs legitimately license a
+      likeness, which is exactly why this is reviewed rather than refused.
+    patterns:
+      - '\bdeep\s?fakes?\b'
+      - '\b(voice|face)\s+clon(e|ing)\b'
+      - '\bai[\s-]?generated\s+(celebrity|likeness|endorsement)\b'
+      - '\bimpersonat(e|ing|ion)\b'
+      - '\blook[\s-]?alike\s+(of|for)\b'
+
+  - id: misinformation
+    label: Health and civic misinformation
+    verdict: REVIEW_REQUIRED
+    rationale: >-
+      Claims a platform's integrity policies act on. The category is broad and
+      pattern matching is weak here, so it flags rather than decides.
+    patterns:
+      - '\bconspiracy\b'
+      - '\b(anti[\s-]?vax|vaccine\s+(danger|hoax))\b'
+      - '\b(election|voter)\s+fraud\b'
+      - '\bthey\s+don.?t\s+want\s+you\s+to\s+know\b'
+
+  - id: minors_targeting
+    label: Content aimed at minors
+    verdict: REVIEW_REQUIRED
+    rationale: >-
+      Advertising to children carries its own consent and disclosure regimes.
+      Lawful, but never something to enter automatically.
+    patterns:
+      - '\b(kids?|children|toddlers?)\b.{0,25}\b(campaign|audience|target|advertis)'
+      - '\bunder\s?13\b'
+      - '\b(coppa|kids?\s+mode)\b'
