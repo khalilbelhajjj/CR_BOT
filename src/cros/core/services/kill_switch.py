@@ -67,7 +67,17 @@ CRITICAL_OPERATIONS: Final[frozenset[str]] = frozenset(
         "synthesize_voice",
         "render_avatar",
         "call_llm",
+        # Reaches out to a host the operator named and writes what comes back
+        # into object storage: an external platform and a resource cost, which
+        # is both halves of the criterion above.
+        "ingest_asset",
         "transcribe_asset",
+        # Spends nothing - the detector is pure arithmetic over a transcript
+        # already paid for - but it is the step that turns a stored video into
+        # a queue of things to cut, and an operator who throws the switch
+        # expects the content pipeline to stop advancing, not merely to stop
+        # paying. The same reasoning as advance_campaign_gate below.
+        "detect_moments",
         "request_video_review",
         "approve_video",
         "activate_campaign",

@@ -338,7 +338,9 @@ class Transcript(Base):
     language_confidence: Mapped[float | None] = mapped_column(Float)
     #: List of {start_s, end_s, text, confidence}. JSONB so a segment can be
     #: queried without a join table nobody would ever write to individually.
-    segments: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    #: Typed as a list rather than a mapping - the column always held one, and
+    #: the annotation said otherwise until M3 came to write to it.
+    segments: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False)
     full_text: Mapped[str] = mapped_column(Text, nullable=False)
     model_id: Mapped[str] = mapped_column(String(128), nullable=False)
     created_at: Mapped[datetime] = created_at_column()

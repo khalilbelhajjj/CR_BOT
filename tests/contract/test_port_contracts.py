@@ -11,6 +11,7 @@ These are behavioural tests, not call assertions. A test that only checks
 
 from __future__ import annotations
 
+import hashlib
 import io
 import itertools
 import json
@@ -31,6 +32,7 @@ from cros.core.errors import (
 )
 from cros.core.ports.campaign_source import RawCampaign
 from cros.core.ports.llm import LLMMessage, LLMRequest
+from cros.core.ports.media_fetch import FetchRequest
 from cros.core.ports.media_generation import AvatarRequest, VoiceRequest
 from cros.core.ports.notification import ActionButton, OutboundMessage
 from cros.core.ports.publisher import PublishRequest
@@ -41,6 +43,7 @@ from cros.infrastructure.fakes import (
     FakeAvatarClient,
     FakeBriefParser,
     FakeLLMClient,
+    FakeMediaFetcher,
     FakeMetricsProvider,
     FakeNotificationProvider,
     FakeOfficialPublisher,
@@ -49,6 +52,7 @@ from cros.infrastructure.fakes import (
     FakeVoiceClient,
     InMemoryStorage,
 )
+from cros.infrastructure.media import HttpMediaFetcher
 from cros.infrastructure.telegram import BotApi, TelegramNotificationProvider
 
 pytestmark = pytest.mark.contract
@@ -284,6 +288,71 @@ class TestTranscriptionContract:
             TranscriptSegment(-1.0, 2.0, "x")
         with pytest.raises(ValueError):
             TranscriptSegment(3.0, 2.0, "x")
+
+
+# =============================================================================
+# MediaFetcher
+#
+# Two implementations, one suite. ``HttpMediaFetcher`` is driven through a mock
+# transport with a resolver that answers a public address, so the contract runs
+# against the real adapter without a network. Its safety behaviour - address
+# pinning, redirect revalidation, the byte ceiling - is where it differs from
+# the fake by design, and lives in ``tests/security/test_media_fetch.py``.
+# =============================================================================
+
+_FETCH_URL = "https://media.example.com/talk.mp4"
+_FETCH_BYTES = b"\x00\x00\x00 ftypmp42 and some payload"
+
+
+def _public_resolver(host: str, port: int, **_: object) -> list[tuple]:
+    return [(2, 1, 6, "", ("93.184.216.34", port))]
+
+
+def _http_fetcher() -> HttpMediaFetcher:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=_FETCH_BYTES, headers={"content-type": "video/mp4"})
+
+    return HttpMediaFetcher(
+        client=httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=False),
+        resolver=_public_resolver,
+    )
+
+
+def _fake_fetcher() -> FakeMediaFetcher:
+    return FakeMediaFetcher().register(_FETCH_URL, _FETCH_BYTES)
+
+
+@pytest.mark.parametrize("build", [_fake_fetcher, _http_fetcher], ids=["fake", "http"])
+class TestMediaFetchContract:
+    def test_the_content_is_returned_positioned_at_the_start(self, build: Any) -> None:
+        """It is handed straight to ``StorageProvider.put``, which reads it once."""
+        call = build().fetch(FetchRequest(url=_FETCH_URL))
+        assert call.result.content.read() == _FETCH_BYTES
+
+    def test_the_checksum_is_of_the_bytes_that_arrived(self, build: Any) -> None:
+        """Deduplication happens on this digest before anything is stored."""
+        call = build().fetch(FetchRequest(url=_FETCH_URL))
+        assert call.result.checksum_sha256 == hashlib.sha256(_FETCH_BYTES).hexdigest()
+        assert call.result.size_bytes == len(_FETCH_BYTES)
+
+    def test_the_media_type_is_reported(self, build: Any) -> None:
+        call = build().fetch(FetchRequest(url=_FETCH_URL))
+        assert call.result.content_type == "video/mp4"
+
+    def test_a_media_type_outside_the_allowlist_is_refused(self, build: Any) -> None:
+        with pytest.raises(ProviderError):
+            build().fetch(FetchRequest(url=_FETCH_URL, accepted_media_types=("audio/",)))
+
+    def test_the_byte_ceiling_is_enforced(self, build: Any) -> None:
+        with pytest.raises(ProviderError):
+            build().fetch(FetchRequest(url=_FETCH_URL, max_bytes=4))
+
+    def test_usage_counts_the_bytes_even_though_it_costs_nothing(self, build: Any) -> None:
+        """Zero today because egress here is not billed; the count is what M7
+        reconciles a hosted bucket's invoice against."""
+        call = build().fetch(FetchRequest(url=_FETCH_URL))
+        assert call.usage.cost.is_zero
+        assert call.usage.units["bytes"] == len(_FETCH_BYTES)
 
 
 # =============================================================================

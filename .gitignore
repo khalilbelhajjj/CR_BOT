@@ -21,9 +21,14 @@ dist/
 build/
 
 # Data / media / backups (never in git)
-backups/
-media/
-tmp/
+#
+# Anchored to the repository root, all three of them. Unanchored, `media/`
+# matches at every depth - which silently swallowed
+# `src/cros/infrastructure/media/`, the SSRF-pinned fetcher, so a clone would
+# have imported everything that reaches for it and failed.
+/backups/
+/media/
+/tmp/
 *.mp4
 *.mp3
 *.wav

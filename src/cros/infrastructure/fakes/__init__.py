@@ -20,6 +20,7 @@ from cros.infrastructure.fakes.distribution import (
     FakePayoutProvider,
     FakeUnsupportedPublisher,
 )
+from cros.infrastructure.fakes.media import FakeMediaFetcher
 from cros.infrastructure.fakes.providers import (
     FakeAvatarClient,
     FakeBriefParser,
@@ -34,6 +35,7 @@ __all__ = [
     "FakeAvatarClient",
     "FakeBriefParser",
     "FakeLLMClient",
+    "FakeMediaFetcher",
     "FakeMetricsProvider",
     "FakeNotificationProvider",
     "FakeOfficialPublisher",

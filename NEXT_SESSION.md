@@ -1,12 +1,12 @@
 # Resume here
 
-**M0, M1, M2 and M5 are complete and verified.** Nothing is half-finished. 779
-tests pass with no infrastructure, 876 with PostgreSQL, `ruff` and `mypy` are
-clean on 101 files, and branch coverage on `cros.core` is 97.4% against a 90%
-gate.
+**M0, M1, M2, M3 and M5 are complete and verified.** Nothing is half-finished.
+898 tests pass with no infrastructure, **1010 with PostgreSQL and zero skips**,
+`ruff` and `mypy` are clean on 114 source files, and branch coverage on
+`cros.core` is 97.7% against a 90% gate — with `cros.core.content` at 100%.
 
-**M3 (assets, transcription, moments, indexing) is next** — the milestone order
-returns to normal now that the operator has an interface.
+**M4 (templates, content types A–E, FFmpeg, AI UGC, QC) is next.** M3 leaves it a
+queue of spans to cut and a `clips` table nobody has written to yet.
 
 ## Restart in 4 commands
 
@@ -17,8 +17,7 @@ docker compose up -d
 curl http://127.0.0.1:8000/ready
 ```
 
-Verifying the suite needs two things a fresh clone does not have, and both bit
-this session:
+Verifying the suite needs two things a fresh clone does not have:
 
 1. **`docker-compose.override.yml`** — the committed stack publishes no database
    port, and the suite runs from the host venv. It is gitignored, so it does not
@@ -42,10 +41,10 @@ this session:
 Then:
 
 ```powershell
-.venv\Scripts\python.exe -m pytest                # 779 passing, 97 skipped
+.venv\Scripts\python.exe -m pytest                # 898 passing, 112 skipped
 
 $env:CROS_TEST_DATABASE_URL="postgresql+psycopg://cros:<pw>@localhost:5432/cros"
-.venv\Scripts\python.exe -m pytest                # 876 passing, 0 skipped
+.venv\Scripts\python.exe -m pytest                # 1010 passing, 0 skipped (~4.5 min)
 .venv\Scripts\python.exe -m ruff check src tests migrations
 .venv\Scripts\python.exe -m mypy src
 ```
@@ -56,97 +55,89 @@ The operator's way in:
 .venv\Scripts\python.exe -m cros.cli.control --check   # token + allowlist, then exit
 .venv\Scripts\python.exe -m cros.cli.control           # poll loop
 .venv\Scripts\python.exe -m cros.cli.score --all --dry-run
+.venv\Scripts\python.exe -m cros.cli.assets --list
 ```
-
-`--check` needs a real bot token from @BotFather and your numeric user id. With
-neither set it exits 2 with a usable message, which is the fail-closed path and
-is what `restart: on-failure:3` surfaces in `docker compose ps`.
 
 ---
 
-## What M5 built
+## What M3 built
 
 ```
-RECOMMENDED ──approve──→ HUMAN_APPROVED → MANUAL_JOIN_REQUIRED ──joined──→ ACTIVE
-REVIEW_REQUIRED ──rerun_gates──→ ETHICAL_REVIEW
-                ──reparse────→ DEDUPED
+REGISTERED ──ingest──→ DOWNLOADING ──→ STORED ──transcribe──→ TRANSCRIBED ──detect──→ INDEXED
 ```
 
 | Component | Where |
 |---|---|
-| The action vocabulary, as data | `core/control/actions.py` |
-| The press: authorise → kill switch → consume → transition → commit | `control/service.py` |
-| Cards, keyboards, the queue | `control/render.py`, `control/views.py` |
-| Queueing pipeline work after a press | `control/dispatch.py` |
-| One-shot, replay-proof tokens | `postgres/actions.py` (table shipped in M0) |
-| Bot API client, notification provider, poll loop | `infrastructure/telegram/` |
-| Walking a campaign as far as it can go | `workers/pipeline.py` |
-| The operator's way in | `cli/control.py` |
+| The moment detector, pure | `core/content/moments.py`, `core/content/models.py` |
+| Its numbers, versioned and digested | `core/policies/content_policy.yaml`, `content_loader.py` |
+| The download port, and the ceilings on it | `core/ports/media_fetch.py` |
+| HTTPS fetch pinned to the validated address | `infrastructure/media/http_fetcher.py` |
+| Assets, transcripts, moments | `infrastructure/postgres/{assets,transcripts,moments}.py` |
+| The three steps, guarded and audited | `infrastructure/workers/asset_tasks.py` |
+| Walking an asset as far as it can go | `pipeline.advance_asset` |
+| The operator's way in | `cli/assets.py` |
 
-**No migration was needed.** `telegram_actions` shipped in the initial schema
-`086228c1a042`, and `compare_metadata` still reports zero drift.
+**No migration was needed.** `assets`, `transcripts` and `moments` all shipped in
+the initial schema `086228c1a042`, and `compare_metadata` still reports zero
+drift. One ORM annotation changed — `Transcript.segments` is now
+`Mapped[list[dict]]`, which is what the column always held.
 
-### The invariants M5 added
+### The invariants M3 added
 
-1. **The button is not the decision.** `callback_data` carries a row id and
-   nothing else. Which entity, which action and which state it is valid from
-   live in `telegram_actions`. Nothing an operator's phone sends can name a
-   target state, so nothing it sends can invent a transition.
-2. **A press happens at most once.** `UPDATE … WHERE consumed_at IS NULL`.
-   Double-click, replay and a button in yesterday's scrollback are one
-   mechanism, not three.
-3. **A stale button refuses against the state it was rendered for**, passed as
-   `expected_from` — not against whatever the campaign is in when the press
-   lands. The token is spent either way: a stale button must not become
-   pressable again by failing.
-4. **A human can never upgrade uncertainty into approval.** No action leads from
-   `REVIEW_REQUIRED` past the gates (SPEC 5.3). The vocabulary offers no such
-   action and the machine would refuse it if it did. A unit test walks every
-   spec and asserts its transition is legal.
-5. **The kill switch is checked only for actions that move a campaign forward.**
-   Parking or discarding one still works with the system stopped — otherwise a
-   kill switch would trap campaigns rather than stop work.
-6. **Commit, then talk to the network.** Stripping the old keyboard and
-   dispatching the pipeline both happen after the transaction, so no HTTP call
-   is made with a row lock held.
+1. **A moment's score is a ranking key, never a prediction.** It orders one
+   asset's candidates against each other. Every line that prints one says so,
+   the same way every break-even figure says it is a threshold.
+2. **An absent signal is absent, not zero.** The divisor is the weights of the
+   signals actually available, so a transcriber that reports no confidence is
+   not penalised for a field it never claimed to fill. Availability is fixed for
+   a whole run, which is what keeps scores comparable inside one.
+3. **A score is recomputable from its own explanation.** Each signal carries its
+   value and its weight, both quantised, so `Σ(value × weight) / Σweight` equals
+   the score in the payload. A unit test asserts it on every moment.
+4. **A checksum is the identity of an asset.** Computed while the bytes stream
+   in, checked before anything is stored, so the same video from a second link
+   costs no put and no second transcription.
+5. **Moments are never overwritten.** A published clip names one. Re-detecting
+   means bumping `detector_version`; the store refuses a second run at the same
+   version even if the state machine somehow allowed it.
+6. **The socket goes to the address that was validated.** Name resolved once,
+   `Host` and TLS SNI still carrying the hostname. Redirects are revalidated
+   here rather than delegated to httpx — a client that follows redirects on its
+   own has undone every check its caller made.
+7. **Finding nothing is an answer.** An asset whose speech never fills the clip
+   window reaches `INDEXED` with an empty index and factors saying why. `FAILED`
+   would claim the media is broken when the detector simply found nothing.
 
-### Decisions taken during M5, worth not relitigating
+### Decisions taken during M3, worth not relitigating
 
-- **`httpx` over `python-telegram-bot`.** The Bot API is JSON over HTTPS and
-  CROS uses six of its methods, so the adapter is smaller than the framework's
-  configuration would be — and an async framework inside a synchronous worker is
-  a second event loop nobody asked for. `httpx` moved from `dev` to runtime
-  dependencies.
-- **`REVIEW_REQUIRED → DEDUPED` was added to the state machine**, closing known
-  gap #2. Re-entry stays at or *before* the first gate, never after it, so the
-  SPEC 5.4 bypass (`REVIEW_REQUIRED → ELIGIBILITY_CHECK → SCORING`, reaching the
-  economic engine without an ethical gate) stays closed. `DEDUPED` reaches
-  `SCORING` only by way of `PARSED` and all four gates.
-- **`resume_ethical_review` was split out of `ethical_review_campaign`.** A
-  campaign released from review lands *inside* the gate, so the entry transition
-  has already happened and re-running it would be refused. Same function serves
-  a crash between the two transitions.
-- **The risk gate refuses rather than guesses.** `pipeline.configure_publishing`
-  must be called explicitly. Unset, the walk stops at `RISK_REVIEW` and says
-  why. Passing `OFFICIAL_API` would fabricate a capability; passing
-  `UNSUPPORTED` would record a permanent rejection because a milestone has not
-  shipped. M6 owns that call.
-
-### Two bugs found and fixed this session
-
-- **`CROS_TELEGRAM_ALLOWED_USER_IDS=` killed the process at import.**
-  pydantic-settings JSON-decodes collection fields in the env and dotenv sources
-  *before* validators run, so the empty value `.env.example` ships raised
-  `SettingsError` instead of parsing to "nobody". Fail-closed had become
-  fail-to-start. Fixed with `NoDecode` on the field. Every existing test passed
-  the value as a kwarg, which goes through the init source and never decodes —
-  which is exactly why it slipped through; the regression tests use a real
-  dotenv file and a real env var.
-- **`test_spend_and_scores.py` hardcoded `NOW = 2026-08-16`** and began failing
-  the next midnight UTC: a spend recorded "now" had drifted past the "tomorrow"
-  window meant to exclude it. It now uses the real clock, because the rows it
-  totals are stamped by the database's real clock. `MIDNIGHT` zeroes seconds and
-  microseconds too.
+- **Six signals, and no seventh.** Everything the detector uses is derivable
+  from the transcript and the brief, and checkable by hand afterwards. There is
+  no signal for excitement, emotion or virality: those cannot be computed from a
+  transcript without inventing them, and an invented signal with a plausible
+  name is the most expensive kind of fabricated number, because it looks like
+  evidence.
+- **Candidates start only at an anchor** — the start of the media, a pause, or
+  the segment after a completed sentence. A quality rule first (a clip starting
+  mid-word is the most visible defect a clipper can ship) and a complexity bound
+  second. A transcript with neither punctuation nor pauses falls back to every
+  segment start and discloses that it did.
+- **Times are `Decimal` throughout the domain.** The transcriber's floats are
+  converted once, at the boundary, so the score, the audit payload and
+  eventually the FFmpeg seek all read the same exact value. `float` appears only
+  at the `moments` columns, which are `double precision`; the event keeps the
+  exact strings.
+- **A brief's clip window is intersected with the hard bounds, never clamped
+  into them.** A brief asking for 3-second clips is refused with a reason rather
+  than served 15-second ones it never asked for.
+- **`DOWNLOADING` carries no step in the walk.** An asset found there is one
+  whose ingestion crashed between its two transitions, and re-driving it would
+  fetch again on top of a partial upload. It stops for a human.
+- **Local files bypass the fetcher entirely.** There is no request to guard: the
+  operator named a path on the machine CROS runs on. The extension decides the
+  media type and an unknown one is refused, because a mislabelled asset fails in
+  FFmpeg in M4 where the cause is far less obvious.
+- **`Walk.campaign_id` became `Walk.entity_id`.** One walk now drives two
+  machines, and a field named after one of its two callers lies half the time.
 
 ---
 
@@ -159,21 +150,27 @@ REVIEW_REQUIRED ──rerun_gates──→ ETHICAL_REVIEW
    the risk gate the same superset. It errs safe — assessing more types can only
    raise a risk level — but a type the brief allows and rights do not cover can
    still win `best_of`. Fix: a `cleared_content_types` JSONB column on
-   `campaign_rules`, read in `_score_context` and in `_brief_types`.
-2. **Nothing sweeps on a schedule.** `pipeline.advance` walks one campaign
-   because a human asked; no timer calls it. A campaign whose step raised sits
-   in whatever state the failure left until someone looks. Deliberate for now —
-   a sweeper that retries a gate that just refused is a way to spend money on
-   the same refusal repeatedly — but it is the obvious next orchestration piece.
-3. **`observation_count` is always 0** until M6/M7 record real posts, so every
+   `campaign_rules`, read in `_score_context` and in `_brief_types`. **This is
+   the smallest well-specified job left and it is now the oldest.**
+2. **Nothing sweeps on a schedule.** `advance` and `advance_asset` walk one
+   entity because a human asked; no timer calls either. Deliberate for now — a
+   sweeper that retries a gate that just refused is a way to spend money on the
+   same refusal repeatedly — but it is the obvious next orchestration piece.
+3. **An asset's duration comes from its transcript**, which ends at the last
+   thing anyone said, so it is at or before the end of the file. `record_duration`
+   deliberately does not overwrite a value already there; M4 owns FFmpeg and
+   should probe the container and write the real one.
+4. **`observation_count` is always 0** until M6/M7 record real posts, so every
    score reports EV as `UNKNOWN`. The EV code path is built and tested anyway.
-4. **The recipe quantities are stated, not measured.** A wrong recipe shifts
-   every score in the same direction, invisibly. The `costs.amount_estimated` vs
-   `amount_actual` split is what will correct them (V7 #7) — re-check against
-   real `costs` rows as soon as M3/M4 produce any.
-5. **`PayoutModel.TIERED` is unmodellable.** `PayoutTerms` has one rate and no
+5. **The recipe quantities and the signal weights are stated, not measured.**
+   Both shift every result in the same direction, invisibly. `costs.amount_estimated`
+   vs `amount_actual` corrects the first (V7 #7); M7's measurement of published
+   clips corrects the second. M3 now produces real `costs` rows for
+   transcription — at zero, which is honest for a local model, and the
+   `audio_seconds` unit is what a hosted API's bill would be checked against.
+6. **`PayoutModel.TIERED` is unmodellable.** `PayoutTerms` has one rate and no
    tier table, so a ladder is refused rather than mispriced as flat.
-6. **AI UGC still does not fit the `$0.50` per-clip ceiling** (TYPE E costs
+7. **AI UGC still does not fit the `$0.50` per-clip ceiling** (TYPE E costs
    `0.523750`). `test_ai_ugc_does_not_fit_the_shipped_ceiling` fails the moment
    the ceiling is raised past it — the intended signal, not a nuisance.
 
@@ -191,24 +188,29 @@ REVIEW_REQUIRED ──rerun_gates──→ ETHICAL_REVIEW
 | 6 | Maximum AI/cloud budget per clip? | Answered — `0.50`/clip, `5.00`/day. Revisit for TYPE E. |
 | 7 | How many accounts per platform? | Allocation *data* |
 | 8 | Their age and approximate audience? | Eligibility *data* |
-| 9 | Local or rented GPU? *(GTX 1660 Ti, 6 GB — enough for faster-whisper `medium` in int8; `large-v3` will be tight)* | **M3, which is next** |
+| 9 | Local or rented GPU? *(GTX 1660 Ti, 6 GB — enough for faster-whisper `medium` in int8; `large-v3` will be tight)* | **The transcription adapter, which is the one thing M3 left unwired** |
 | 10 | Maximum daily infrastructure budget? | Answered — `5.00` |
 | 11 | Maximum posts per account per day? | M6 rate limits; bounds `capacity_posts` today |
 | 12 | Extra categories to ban? | Edit the YAML; bump `policy_version`. No code. |
 
-**Q9 now matters most** — it is the one M3 needs. Q2 and Q4 remain the largest
-open variables overall.
+**Q9 and Q5 are now the same shape of job and the two cheapest unblocks left.**
+Each is one adapter file behind a port that already exists, with a fake already
+passing the contract suite:
 
-**Q5 is still the cheapest unblock and still what limits the demo.** Scoring
-needs no provider, but *reaching* `SCORING` needs `parse_campaign` and
-`ethical_review_campaign`, which need an `LLMClient` adapter that does not exist
-(`configure_providers` is never called anywhere in `src/`). Until it lands, a
-campaign is walked to `SCORING` by the integration suite's fake-LLM path rather
-than by a real ingest — so the control plane has been exercised against seeded
-campaigns, not against one that arrived on its own. Write one adapter in
-`infrastructure/providers/`, wire it through `campaign_tasks.configure_providers`
-at start-up, and add it to the parameter list in
-`tests/contract/test_port_contracts.py`. No gate changes.
+- **Q9 → `TranscriptionClient`.** Write `infrastructure/providers/whisper.py`
+  (faster-whisper, `medium`, int8 on the 1660 Ti), wire it through
+  `asset_tasks.configure_content(transcriber=...)` at start-up and in
+  `cli/assets.py`, and add it to the parameter list in
+  `tests/contract/test_port_contracts.py`. Until it lands, an asset walks to
+  `STORED` and stops there saying so. **FFmpeg is not on the host** — it lives in
+  the container image only, and faster-whisper needs it to decode anything that
+  is not already WAV.
+- **Q5 → `LLMClient`.** Same shape, through `campaign_tasks.configure_providers`.
+  A campaign still reaches `SCORING` only through the integration suite's fake
+  LLM, so the control plane has been exercised against seeded campaigns rather
+  than one that arrived on its own.
+
+Q2 and Q4 remain the largest open variables overall.
 
 ---
 
@@ -216,12 +218,15 @@ at start-up, and add it to the parameter list in
 
 - Local venv at `.venv` (Python 3.11.4), project installed editable.
 - Docker 28.5.1 / Compose v2.40. Docker Desktop must be running before
-  `docker compose` does anything.
-- FFmpeg is **not** on the host — it lives in the container image only. This
-  becomes a live problem in M3.
-- Both policy YAMLs ship via `[tool.setuptools.package-data]`
-  (`cros = ["core/policies/*.yaml"]`). A wheel built without them starts and
-  then fails on the first review or the first score.
+  `docker compose` does anything; launch
+  `C:\Program Files\Docker\Docker\Docker Desktop.exe` and wait for
+  `docker info` to succeed.
+- FFmpeg is **not** on the host — container image only. This is a live problem
+  for the transcription adapter and for all of M4.
+- All three policy YAMLs ship via `[tool.setuptools.package-data]`
+  (`cros = ["core/policies/*.yaml"]`). A wheel built without them starts and then
+  fails on the first review, the first score or the first detection.
 - `.env` and `docker-compose.override.yml` are both gitignored and both are
   needed locally. Neither survives a clone.
-- Git repository initialised; M0–M2 is one commit, M5 is the second.
+- The full integration run takes about 4.5 minutes; the no-infrastructure run
+  takes under 3 seconds.

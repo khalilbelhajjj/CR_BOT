@@ -34,13 +34,18 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Final
 
-from cros.core.domain.enums import CampaignState, ContentType
+from cros.core.domain.enums import AssetState, CampaignState, ContentType
 from cros.core.errors import CrosError
 from cros.core.logging import get_logger
 from cros.core.risk import RiskContext
 from cros.infrastructure.postgres.campaign_rules import campaign_rules_store
-from cros.infrastructure.postgres.models import Campaign
+from cros.infrastructure.postgres.models import Asset, Campaign
 from cros.infrastructure.postgres.session import session_scope
+from cros.infrastructure.workers.asset_tasks import (
+    detect_moments_guarded,
+    ingest_asset_guarded,
+    transcribe_asset_guarded,
+)
 from cros.infrastructure.workers.campaign_tasks import (
     check_eligibility_campaign_guarded,
     dedupe_campaign_guarded,
@@ -137,9 +142,14 @@ MAX_STEPS: Final[int] = 12
 
 @dataclass(frozen=True, slots=True)
 class Walk:
-    """What one call to :func:`advance` did."""
+    """What one call to :func:`advance` or :func:`advance_asset` did.
 
-    campaign_id: uuid.UUID
+    ``entity_id`` rather than ``campaign_id``: the same walk drives the asset
+    machine, and a field named after one of its two callers is a field that
+    lies half the time.
+    """
+
+    entity_id: uuid.UUID
     started_in: str
     finished_in: str
     #: Every state the campaign passed through, starting with the one it was
@@ -166,51 +176,137 @@ def advance(campaign_id: uuid.UUID, *, max_steps: int = MAX_STEPS) -> Walk:
     the caller is usually a control-plane press that has already committed and
     needs something to tell the operator.
     """
-    started = current_state(campaign_id)
+    return _walk(
+        campaign_id,
+        steps=STEPS,
+        read_state=current_state,
+        entity_type="campaign",
+        max_steps=max_steps,
+    )
+
+
+def stops_at(state: str) -> bool:
+    """True when nothing in the pipeline advances a campaign in ``state``."""
+    return state not in STEPS
+
+
+def _walk(
+    entity_id: uuid.UUID,
+    *,
+    steps: Mapping[str, Callable[[uuid.UUID], dict[str, Any]]],
+    read_state: Callable[[uuid.UUID], str],
+    entity_type: str,
+    max_steps: int,
+) -> Walk:
+    """The walk itself, shared by the campaign and the asset pipelines.
+
+    One implementation because there is one rule: run whatever the current state
+    calls for, stop at a state nothing handles, stop on a refusal, and refuse to
+    revisit a state. Two copies of that rule would drift, and the interesting
+    behaviour - a refused step leaving the entity where the failure put it - is
+    exactly the behaviour nobody would remember to copy correctly.
+    """
+    started = read_state(entity_id)
     state = started
     visited: list[str] = [started]
 
     for _ in range(max_steps):
-        step = STEPS.get(state)
+        step = steps.get(state)
         if step is None:
             break
         try:
-            step(campaign_id)
+            step(entity_id)
         except CrosError as exc:
             logger.warning(
                 "pipeline.step_refused",
-                campaign_id=str(campaign_id),
+                entity_type=entity_type,
+                entity_id=str(entity_id),
                 state=state,
                 code=exc.code,
                 error=str(exc),
             )
-            stopped_in = current_state(campaign_id)
+            stopped_in = read_state(entity_id)
             if stopped_in != visited[-1]:
                 visited.append(stopped_in)
-            return Walk(campaign_id, started, stopped_in, tuple(visited), str(exc))
+            return Walk(entity_id, started, stopped_in, tuple(visited), str(exc))
 
-        state = current_state(campaign_id)
+        state = read_state(entity_id)
         if state in visited:
             # Not an error state, but not progress either: something moved the
-            # campaign back where it had already been, and running the same
-            # step again would do it for ever.
+            # entity back where it had already been, and running the same step
+            # again would do it for ever.
             logger.warning(
                 "pipeline.cycle_detected",
-                campaign_id=str(campaign_id),
+                entity_type=entity_type,
+                entity_id=str(entity_id),
                 state=state,
                 visited=visited,
             )
             break
         visited.append(state)
     else:
-        logger.warning("pipeline.step_limit_reached", campaign_id=str(campaign_id), state=state)
+        logger.warning(
+            "pipeline.step_limit_reached",
+            entity_type=entity_type,
+            entity_id=str(entity_id),
+            state=state,
+        )
 
-    return Walk(campaign_id, started, state, tuple(visited))
+    return Walk(entity_id, started, state, tuple(visited))
 
 
-def stops_at(state: str) -> bool:
-    """True when nothing in the pipeline advances a campaign in ``state``."""
-    return state not in STEPS
+# =============================================================================
+# The content pipeline
+#
+# The same walk over the asset machine. Shorter, and with no equivalent of the
+# risk gate's refusal: every step here can be answered from what CROS already
+# has, which is why M3 could ship while questions 2 and 4 are still open.
+#
+# States absent from the table are the stopping points:
+#
+#   INDEXED   M4's work. The asset is a queue of spans and nothing here cuts.
+#   FAILED    terminal. The media could not be fetched, stored or transcribed.
+#   PURGED    terminal. The bytes are gone.
+# =============================================================================
+
+ASSET_STEPS: Final[Mapping[str, Callable[[uuid.UUID], dict[str, Any]]]] = {
+    AssetState.REGISTERED: ingest_asset_guarded,
+    AssetState.STORED: transcribe_asset_guarded,
+    AssetState.TRANSCRIBED: detect_moments_guarded,
+}
+
+#: The asset pipeline is three steps. Anything past this is a cycle.
+MAX_ASSET_STEPS: Final[int] = 6
+
+
+def advance_asset(asset_id: uuid.UUID, *, max_steps: int = MAX_ASSET_STEPS) -> Walk:
+    """Run steps until the asset reaches one nothing handles.
+
+    ``DOWNLOADING`` is deliberately not a step. An asset found there is one
+    whose ingestion crashed between the two transitions, and re-driving it would
+    download again on top of a partial upload. It stops, visibly, for a human -
+    the same reason the campaign walk refuses to retry a gate that just refused.
+    """
+    return _walk(
+        asset_id,
+        steps=ASSET_STEPS,
+        read_state=asset_state,
+        entity_type="asset",
+        max_steps=max_steps,
+    )
+
+
+def asset_stops_at(state: str) -> bool:
+    """True when nothing in the pipeline advances an asset in ``state``."""
+    return state not in ASSET_STEPS
+
+
+def asset_state(asset_id: uuid.UUID) -> str:
+    with session_scope() as session:
+        asset = session.get(Asset, asset_id)
+        if asset is None:
+            raise CrosError("asset not found", entity_type="asset", entity_id=str(asset_id))
+        return str(asset.state)
 
 
 def _risk_step(campaign_id: uuid.UUID) -> dict[str, Any]:
@@ -269,7 +365,25 @@ def advance_campaign_task(campaign_id: str) -> dict[str, Any]:
     """
     walk = advance(uuid.UUID(campaign_id))
     return {
-        "campaign_id": str(walk.campaign_id),
+        "campaign_id": str(walk.entity_id),
+        "started_in": walk.started_in,
+        "finished_in": walk.finished_in,
+        "visited": list(walk.visited),
+        "error": walk.error,
+    }
+
+
+@celery_app.task(name="cros.critical.advance_asset")
+def advance_asset_task(asset_id: str) -> dict[str, Any]:
+    """Carry an asset from wherever it is as far as it can go.
+
+    Each step is guarded by the kill switch on its own, so this adds no guard:
+    a switch thrown mid-walk stops the next step and the walk reports where the
+    asset got to.
+    """
+    walk = advance_asset(uuid.UUID(asset_id))
+    return {
+        "asset_id": str(walk.entity_id),
         "started_in": walk.started_in,
         "finished_in": walk.finished_in,
         "visited": list(walk.visited),

@@ -1,0 +1,237 @@
+"""Get media into CROS and see what came out (SPEC 22, SPEC 23).
+
+    python -m cros.cli.assets --file clip.mp4 --campaign <uuid>   # ingest a local file
+    python -m cros.cli.assets --url https://example.com/talk.mp4  # ingest a link
+    python -m cros.cli.assets --list                              # what is where
+    python -m cros.cli.assets --show <asset-id>                   # one asset and its moments
+    python -m cros.cli.assets --advance <asset-id>                # carry it as far as it goes
+    python -m cros.cli.assets --preview <asset-id>                # re-detect, write nothing
+
+This is the operator's way into M3 for the same reason ``cli.score`` was the way
+into M2: the content pipeline is verifiable now rather than on M6's schedule.
+Telegram gets buttons for it when there is something to publish; until then a
+command is the interface.
+
+``--preview`` is a genuine preview, not an approximation of one. The detector is
+pure, so the same transcript through the same policy produces exactly the
+moments a real run would store. It is what a policy change should be checked
+against before anything is re-detected: edit ``content_policy.yaml``, bump
+``detector_version``, preview against a real asset, and only then re-run.
+
+Ingestion needs providers wired, and this command wires the real ones: MinIO for
+storage and the SSRF-checked HTTPS fetcher for links. It deliberately does *not*
+wire a transcriber - there is no adapter to wire yet (open question 9), so
+``--advance`` walks an asset to ``STORED`` and stops there saying so, rather
+than appearing to work.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+import uuid
+from collections.abc import Sequence
+from pathlib import Path
+
+from cros.core.content import DetectionResult
+from cros.core.domain.enums import AssetState
+from cros.core.errors import CrosError
+from cros.infrastructure.media import HttpMediaFetcher
+from cros.infrastructure.postgres.assets import asset_store
+from cros.infrastructure.postgres.models import Asset
+from cros.infrastructure.postgres.moments import moment_store
+from cros.infrastructure.postgres.session import session_scope
+from cros.infrastructure.postgres.transcripts import transcript_store
+from cros.infrastructure.storage.s3_storage import S3Storage
+from cros.infrastructure.workers.asset_tasks import (
+    configure_content,
+    ingest_asset_guarded,
+    media_type_for,
+    preview_moments,
+    register_asset,
+)
+from cros.infrastructure.workers.pipeline import advance_asset
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
+
+    try:
+        if args.list:
+            return _list()
+        if args.show:
+            return _show(args.show)
+        if args.preview:
+            return _preview(args.preview)
+
+        _wire()
+        if args.advance:
+            return _advance(args.advance)
+        return _ingest(args)
+    except CrosError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m cros.cli.assets",
+        description="Ingest source media, index it, and show what was found.",
+    )
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--file", type=Path, help="ingest a local media file")
+    action.add_argument("--url", help="ingest an https media URL")
+    action.add_argument("--list", action="store_true", help="recent assets and their states")
+    action.add_argument("--show", type=uuid.UUID, help="one asset, with its moments")
+    action.add_argument("--advance", type=uuid.UUID, help="walk one asset as far as it can go")
+    action.add_argument(
+        "--preview", type=uuid.UUID, help="re-run the detector on one asset, writing nothing"
+    )
+
+    parser.add_argument("--campaign", type=uuid.UUID, help="the campaign this asset is for")
+    parser.add_argument("--note", help="where this came from, for the audit trail")
+    parser.add_argument(
+        "--register-only",
+        action="store_true",
+        help="create the asset row without downloading anything",
+    )
+    return parser
+
+
+# =============================================================================
+# Actions
+# =============================================================================
+
+
+def _ingest(args: argparse.Namespace) -> int:
+    if args.file and not args.file.is_file():
+        print(f"error: {args.file} is not a file", file=sys.stderr)
+        return 1
+
+    # A URL's real media type is whatever the server sends, and the fetcher
+    # checks it. This is the placeholder until then, and the ingest step
+    # overwrites it with what actually arrived.
+    media_type = media_type_for(args.file) if args.file else "video/mp4"
+
+    asset_id = register_asset(
+        media_type=media_type,
+        source_url=args.url,
+        campaign_id=args.campaign,
+        note=args.note or (str(args.file) if args.file else None),
+    )
+    print(f"Registered asset {asset_id}")
+
+    if args.register_only:
+        print("Registered only; nothing was downloaded.")
+        return 0
+
+    ingest_asset_guarded(asset_id, local_path=args.file)
+    return _show(asset_id)
+
+
+def _advance(asset_id: uuid.UUID) -> int:
+    walk = advance_asset(asset_id)
+    print(f"{asset_id}: {walk.summary()}")
+    if walk.finished_in == AssetState.STORED.value and not walk.error:
+        print(
+            "\nStopped at STORED: no transcription client is configured. "
+            "Wire one through configure_content(transcriber=...) - open question 9."
+        )
+    return 0 if walk.error is None else 1
+
+
+def _preview(asset_id: uuid.UUID) -> int:
+    result = preview_moments(asset_id)
+    print("PREVIEW - nothing was written and the asset was not moved.\n")
+    _render_detection(result)
+    return 0
+
+
+def _list() -> int:
+    with session_scope() as session:
+        assets = asset_store.recent(session)
+        if not assets:
+            print("No assets have been ingested.")
+            return 0
+        print(f"{'ASSET':38}  {'STATE':12}  {'SIZE':>10}  SOURCE")
+        for asset in assets:
+            size = "-" if asset.size_bytes is None else f"{asset.size_bytes:,}"
+            source = asset.source_url or asset.extra.get("note") or "-"
+            print(f"{asset.id!s:38}  {asset.state:12}  {size:>10}  {source}")
+    return 0
+
+
+def _show(asset_id: uuid.UUID) -> int:
+    with session_scope() as session:
+        asset = asset_store.get(session, asset_id)
+        print(f"Asset      {asset.id}")
+        print(f"State      {asset.state}  ({asset.state_reason or 'no reason recorded'})")
+        print(f"Media      {asset.media_type}  {_size(asset)}")
+        print(f"Source     {asset.source_url or asset.extra.get('note') or '-'}")
+        print(f"Campaign   {asset.campaign_id or '-'}")
+        print(f"Storage    {asset.storage_key or '-'}")
+        print(f"Checksum   {asset.checksum_sha256 or '-'}")
+
+        transcript = transcript_store.current(session, asset_id)
+        if transcript is None:
+            print("\nNo transcript.")
+            return 0
+        print(
+            f"\nTranscript {transcript.model_id}  {transcript.language}  "
+            f"{len(transcript.segments)} segment(s)"
+        )
+
+        moments = moment_store.for_asset(session, asset_id)
+        if not moments:
+            print("\nNo moments. The detector's factors are on the MOMENT_DETECTED event.")
+            return 0
+        print(f"\nMoments ({len(moments)}), best first:")
+        for position, row in enumerate(moments, start=1):
+            print(f"  {position}. {moment_store.render(row)}")
+            excerpt = moment_store.excerpt_of(row)
+            if excerpt:
+                print(f"     {excerpt[:160]}")
+    return 0
+
+
+# =============================================================================
+# Helpers
+# =============================================================================
+
+
+def _wire() -> None:
+    """Wire the real adapters this command needs.
+
+    Storage and the fetcher only. There is no transcription adapter to wire, and
+    passing a fake here would make the command lie about what it did.
+    """
+    configure_content(storage=S3Storage(), fetcher=HttpMediaFetcher())
+
+
+def _render_detection(result: DetectionResult) -> None:
+    print(result.explain())
+    if result.factors:
+        print("\nFactors:")
+        for factor in result.factors:
+            print(f"  [{factor.impact.value}] {factor.label}")
+            print(f"      {factor.detail}")
+    if not result.moments:
+        return
+    print(f"\nMoments ({len(result.moments)}), best first:")
+    for position, moment in enumerate(result.moments, start=1):
+        print(f"  {position}. {moment.reason()}")
+        for signal in moment.signals:
+            print(
+                f"       {signal.code.value:22} {signal.value}  x{signal.weight}  {signal.detail}"
+            )
+
+
+def _size(asset: Asset) -> str:
+    if asset.size_bytes is None:
+        return "size unknown"
+    duration = "" if asset.duration_s is None else f", {asset.duration_s:.1f}s"
+    return f"{asset.size_bytes:,} bytes{duration}"
+
+
+if __name__ == "__main__":  # pragma: no cover - exercised as a subprocess
+    raise SystemExit(main())

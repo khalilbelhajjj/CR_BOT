@@ -1,0 +1,164 @@
+# CROS content policy (SPEC 22, SPEC 23)
+#
+# This file is the moment detector. It holds every number the detector uses to
+# decide which spans of a transcript are worth cutting into a clip, and it is
+# data on disk rather than code so that tuning the detector is an edit, not a
+# release.
+#
+# Bump `policy_version` on every change, and bump `detector_version` whenever a
+# change alters which moments come out. Every moment records the detector
+# version it was found under; the loader also records a SHA-256 of the file, so
+# a forgotten bump is still detectable.
+#
+# --- The one thing to understand before editing ------------------------------
+#
+# A moment's score is a RANKING KEY, not a prediction.
+#
+# It orders the candidate spans of one asset against each other. It does not
+# say a clip will perform, be watched, or earn - CROS has no post history, so
+# any such figure would be invented, exactly as an expected-views forecast would
+# be in `economic_policy.yaml`. What the score is made of is stated below and
+# every component is checkable against the transcript by hand.
+#
+# The `weights` are STATED EXPECTATIONS, in the same sense as the recipes in the
+# economic policy: a claim about what makes a clip watchable, not a measurement
+# of what did. A wrong weight shifts every ranking in the same direction and
+# does so invisibly. What will eventually correct them is M7's measurement of
+# clips that were actually published - until then they are the best available
+# statement and they are honest about being that.
+#
+# What this file must never contain is a signal CROS cannot compute from the
+# transcript in front of it. "Excitement", "emotional peak" and "virality" are
+# not in the list below because there is no way to derive them from a transcript
+# without inventing them, and a made-up signal with a plausible name is worse
+# than a missing one.
+
+policy_version: "1.0"
+
+# Recorded on every moment row (moments.detector_version, VARCHAR(32)). Change
+# it whenever the output changes, including when a weight below changes: two
+# runs that disagree must not claim to be the same detector.
+detector_version: "transcript-1.0"
+
+# =============================================================================
+# Clip window
+# =============================================================================
+#
+# The brief decides the clip length whenever it says anything: a brief asking
+# for 20-40s clips gets a 20-40s window. These are what applies when it does
+# not, plus the bounds that apply either way.
+
+clip:
+  # Used when the brief states no minimum / no maximum.
+  default_min_duration_s: 15
+  default_max_duration_s: 60
+  # Used when the brief states neither bound. When it states one, the target is
+  # the midpoint of the resulting window instead - a brief that asked for
+  # 45-90s clips is not asking for 30s ones.
+  default_target_duration_s: 30
+
+  # Absolute bounds, applied after the brief. Not preferences: below the floor
+  # there is no clip to cut, and above the ceiling this detector is being asked
+  # for something it was not built for. A brief demanding a window outside them
+  # is not silently clamped into range - the detector refuses and says so, so
+  # that the mismatch reaches a human rather than becoming a wrong clip.
+  hard_min_duration_s: 5
+  hard_max_duration_s: 180
+
+# =============================================================================
+# Boundaries
+# =============================================================================
+#
+# Where a clip may start, and what counts as a clean edge. A clip that begins
+# mid-sentence is the single most visible defect in a clipped video, and it is
+# one of the few defects detectable from a transcript alone.
+
+boundaries:
+  # A gap of at least this long between two segments is treated as a pause: a
+  # place a sentence plausibly ended. Whisper's segmenter already breaks on
+  # phrase boundaries, so this is deliberately short.
+  pause_s: "0.35"
+
+  # Characters that end a sentence. A segment ending in one of these is a place
+  # a clip can end without sounding cut off.
+  sentence_end_characters: ".!?…"
+
+  # Candidates start only at an anchor: the start of the media, a pause, or the
+  # segment after a completed sentence. This is a quality rule first - it is
+  # also what keeps enumeration bounded on a three-hour podcast.
+  #
+  # If a transcript yields fewer anchors than this, the detector falls back to
+  # considering every segment start and discloses that it did. A transcript with
+  # no punctuation and no pauses is a transcript, not an error.
+  min_anchors_before_fallback: 2
+
+# =============================================================================
+# Speech density
+# =============================================================================
+#
+# Words per second over the span, as a band rather than a maximum. A span that
+# is mostly silence has nothing in it; a span at double conversational speed is
+# usually a transcription artefact or an advert read. Both are worth ranking
+# below a span that sounds like someone talking.
+
+density:
+  min_words_per_second: "1.2"
+  max_words_per_second: "4.0"
+
+# =============================================================================
+# Selection
+# =============================================================================
+
+selection:
+  # How many moments one asset may yield. A cap, not a target: an asset with
+  # three good spans returns three.
+  max_moments: 10
+
+  # Two moments overlapping by more than this fraction of the shorter one are
+  # the same moment cut two ways. The lower-scoring one is dropped.
+  max_overlap_ratio: "0.50"
+
+  # Candidates scoring below this are not returned. Set low on purpose: this is
+  # a floor against noise, not a quality bar. The operator reviews what comes
+  # out, and a moment that should not have been offered costs a glance, while a
+  # moment wrongly suppressed here is never seen again.
+  min_score: "0.35"
+
+  # Ceiling on enumeration. Reaching it does not fail the detection; it stops
+  # the sweep and records how far it got, because a truncation nobody is told
+  # about is a silent change of answer.
+  max_candidates: 20000
+
+# =============================================================================
+# Signal weights
+# =============================================================================
+#
+# Every signal is computed in [0, 1] and multiplied by its weight below. The
+# total is divided by the weights of the signals that were actually available,
+# so an absent signal is absent rather than scored as zero - a transcript whose
+# provider reported no per-segment confidence must not rank below one that did
+# simply for lacking the field.
+#
+# Because the divisor is the weights present, scores are comparable within one
+# detection run - where availability is fixed by the asset and the brief - and
+# not across runs on different assets. Ranking is per-asset, so that is exactly
+# the comparison the detector makes.
+#
+# The weights need not sum to 1.
+#
+#   duration_fit          how close the span is to the target length.
+#   boundary_cleanliness  does it start and end at a pause or a full stop.
+#   sentence_completeness does the text itself begin and end whole.
+#   speech_density        words per second, inside the band above.
+#   asr_confidence        the transcriber's own mean confidence over the span.
+#                         Available only when EVERY segment reports one.
+#   keyword_coverage      how much of what the brief requires is actually said
+#                         in the span. Available only when the brief requires
+#                         something: hashtags, mentions or a CTA.
+weights:
+  duration_fit: "0.25"
+  boundary_cleanliness: "0.25"
+  sentence_completeness: "0.20"
+  speech_density: "0.10"
+  asr_confidence: "0.10"
+  keyword_coverage: "0.20"

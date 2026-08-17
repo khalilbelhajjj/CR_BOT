@@ -85,7 +85,7 @@ def test_stops_at_agrees_with_the_table() -> None:
 
 def test_the_walk_reads_as_a_path() -> None:
     walk = Walk(
-        campaign_id=uuid.uuid4(),
+        entity_id=uuid.uuid4(),
         started_in=CampaignState.DISCOVERED,
         finished_in=CampaignState.RECOMMENDED,
         visited=(CampaignState.DISCOVERED, CampaignState.DEDUPED, CampaignState.RECOMMENDED),
@@ -96,7 +96,7 @@ def test_the_walk_reads_as_a_path() -> None:
 
 def test_a_walk_that_went_nowhere_says_so_rather_than_drawing_an_arrow() -> None:
     walk = Walk(
-        campaign_id=uuid.uuid4(),
+        entity_id=uuid.uuid4(),
         started_in=CampaignState.RECOMMENDED,
         finished_in=CampaignState.RECOMMENDED,
         visited=(CampaignState.RECOMMENDED,),
@@ -107,7 +107,7 @@ def test_a_walk_that_went_nowhere_says_so_rather_than_drawing_an_arrow() -> None
 
 def test_a_failed_walk_carries_the_reason_it_stopped() -> None:
     walk = Walk(
-        campaign_id=uuid.uuid4(),
+        entity_id=uuid.uuid4(),
         started_in=CampaignState.DEDUPED,
         finished_in=CampaignState.DEDUPED,
         visited=(CampaignState.DEDUPED,),

@@ -38,7 +38,7 @@ Profit never justifies a forbidden or dangerous action.
 
 ---
 
-## Status: M5 (Telegram control plane) — complete
+## Status: M3 (assets, transcription, moments, indexing) — complete
 
 | Milestone | Scope | Status |
 |---|---|---|
@@ -46,8 +46,8 @@ Profit never justifies a forbidden or dangerous action.
 | **M1** | Parser, RulesSpec, ethical policy, EthicalGate, LegalGate, RiskGate, eligibility, pipeline tasks | ✅ **done** |
 | **M2** | EconomicEngine, cost model, break-even, saturation, capacity, ranking, scoring CLI | ✅ **done** |
 | **M5** | Telegram control plane, action vocabulary, one-shot tokens, pipeline orchestration *(moved ahead of M3/M4 — see below)* | ✅ **done** |
-| M3 | Assets, transcription, moments, indexing | ⬜ next |
-| M4 | Templates, content types A–E, FFmpeg, AI UGC, QC | ⬜ |
+| **M3** | Asset ingestion, SSRF-pinned fetcher, transcription, moment detection, indexing, asset CLI | ✅ **done** |
+| M4 | Templates, content types A–E, FFmpeg, AI UGC, QC | ⬜ next |
 | M6 | Publisher adapters, assisted mode, idempotent publication | ⬜ |
 | M7 | Metrics, submissions, payouts, reconciliation, disputes, quarantine | ⬜ |
 | M8 | Prediction tracking, calibration, exploration, allocation optimisation | ⬜ |
@@ -117,6 +117,14 @@ invoice, recipes are stated expectations, and every score records the
 `policy_version` (plus a digest of the file) it was reached under. A missing
 price is a refusal to score, never a free clip.
 
+The moment detector's numbers live in
+`src/cros/core/policies/content_policy.yaml`, under the same split: the clip
+window and the score floor are thresholds you can check, and the six signal
+weights are stated expectations — a claim about what makes a clip watchable, not
+a measurement of what did. A wrong weight shifts every ranking in the same
+direction and does so invisibly; what will eventually correct them is M7's
+measurement of clips that were actually published.
+
 The ethical policy lives in `src/cros/core/policies/ethical_policy.yaml`. It is
 the deterministic first layer of the gate and it ships with a default set of
 categories — edit the file and bump `policy_version` to change what CROS
@@ -166,6 +174,73 @@ walks a campaign through whatever steps its state calls for and stops at the
 interesting states — a terminal outcome, or a place where a human is owed a
 decision. It is not a scheduler; nothing calls it on a timer. It runs because a
 human pressed a button, which is still the only reason anything in CROS moves.
+
+### What M3 added
+
+A second pipeline, over content instead of campaigns:
+
+```
+REGISTERED → DOWNLOADING → STORED → TRANSCRIBED → INDEXED
+```
+
+The same walk drives it (`pipeline.advance_asset`), and the same rules apply:
+each step commits on its own, no network call happens inside a transaction, and
+a step that refuses stops the walk where it stands.
+
+```bash
+python -m cros.cli.assets --file talk.mp4 --campaign <uuid>   # ingest a local file
+python -m cros.cli.assets --url https://example.com/talk.mp4  # ingest a link
+python -m cros.cli.assets --show <asset-id>                   # the asset and its moments
+python -m cros.cli.assets --preview <asset-id>                # re-detect, write nothing
+```
+
+**A moment's score is a ranking key, not a prediction.** It orders the candidate
+spans of one asset against each other so the best few can be cut first. It does
+not say a clip will be watched, accepted or paid for — the same rule that makes
+the economic engine publish break-even instead of a views forecast, applied to a
+different question. Six signals, all derivable from the transcript and the brief
+in front of them, all checkable by hand afterwards:
+
+| Signal | What it measures |
+|---|---|
+| `duration_fit` | how close the span is to the target clip length |
+| `boundary_cleanliness` | does it start and end at a pause or a full stop |
+| `sentence_completeness` | do the words themselves begin and end whole |
+| `speech_density` | words per second, against a band rather than a maximum |
+| `asr_confidence` | the transcriber's own mean, weighted by segment duration |
+| `keyword_coverage` | how much of what the brief requires is actually said |
+
+There is deliberately no signal for excitement, emotion or virality: none can be
+computed from a transcript without inventing it, and an invented signal with a
+plausible name is the most expensive kind of fabricated number, because it looks
+like evidence.
+
+**An absent signal is absent, not zero.** The last two are unavailable often —
+a transcriber that reports no per-segment confidence, a brief that names no
+required words — so the divisor is the weights of the signals actually present.
+A provider is not penalised for a field it never claimed to fill. Availability
+is fixed for a whole run, which is what keeps the scores inside one comparable.
+
+The weights live in `src/cros/core/policies/content_policy.yaml` beside the other
+two policies and under the same rules. Every moment records the
+`detector_version` it was found under; moments are never updated or deleted,
+because a published clip names one. Re-detecting means bumping that version, and
+`--preview` runs the detector against a real asset without writing anything —
+the detector is pure, so it is a genuine preview rather than an approximation.
+
+**Ingestion is the one place CROS acts as an HTTP client on semi-trusted input**,
+so `infrastructure/media/http_fetcher.py` closes the gap the SSRF guard
+documents and leaves to its caller: the name is resolved once, the socket goes
+to the address that was validated, and the `Host` header and TLS SNI still carry
+the hostname so the certificate is verified against what the operator asked for.
+DNS rebinding has nothing left to rebind. Redirects are not delegated to the HTTP
+client — each hop is revalidated here, because an HTTP client that follows
+redirects on its own has quietly undone every check its caller made.
+
+**Finding nothing is an answer.** An asset whose speech never fills the clip
+window reaches `INDEXED` with an empty index and the factors that say why.
+Sending it to `FAILED` would claim the media is broken when what happened is that
+the detector looked and found nothing.
 
 ---
 
@@ -263,10 +338,23 @@ The dry run is a genuine preview: the engine is pure, so the same inputs produce
 the same score the real run would write. Use it to sanity-check the price table
 against real campaigns before letting anything transition.
 
+### 5. Index some media
+
+```bash
+python -m cros.cli.assets --file talk.mp4 --campaign <uuid>   # store and register it
+python -m cros.cli.assets --advance <asset-id>                # transcribe, then index
+python -m cros.cli.assets --show <asset-id>                   # the ranked moments
+```
+
+`--advance` stops at `STORED` and says so until a transcription client is wired
+through `configure_content(transcriber=...)`. There is no default transcriber:
+one that produced an empty transcript would produce an asset with no moments and
+no reason why. Which model runs there is open question 9.
+
 Nothing sweeps on a schedule. M5 added `workers/pipeline.py`, which walks one
-campaign as far as it can go, but it runs because a human asked it to — from a
-Telegram button or the CLI — never on a timer. A sweeper over stalled campaigns
-is still deliberately unbuilt.
+campaign as far as it can go and, since M3, one asset as well — but it runs
+because a human asked it to, from a Telegram button or the CLI, never on a
+timer. A sweeper over stalled campaigns is still deliberately unbuilt.
 
 ---
 
@@ -277,8 +365,9 @@ cros/
 ├── core/                    ← pure domain. No I/O, no SQLAlchemy, no vendors.
 │   ├── domain/              ← states, transitions, events, RulesSpec
 │   ├── economics/           ← cost, break-even, saturation, capacity, ranking
+│   ├── content/             ← moment detection: which span is worth cutting
 │   ├── control/             ← what a human may do, declared as data
-│   ├── policies/            ← ethical + economic policy YAML and their loaders
+│   ├── policies/            ← ethical, economic and content policy YAML + loaders
 │   ├── ports/               ← the interfaces to the outside world
 │   ├── services/            ← idempotency, kill-switch contract
 │   ├── config.py            ← environment-only configuration
@@ -290,13 +379,16 @@ cros/
 ├── campaign/discovery/      ← ManualIngestSource (the default path)
 ├── infrastructure/
 │   ├── postgres/            ← models, migrations glue, audit, transitions,
-│   │                          kill switch, idempotency store, action tokens
+│   │                          kill switch, idempotency store, action tokens,
+│   │                          assets, transcripts, moments
 │   ├── telegram/            ← Bot API client, notification provider, poll loop
+│   ├── media/               ← HTTPS fetcher, pinned to the validated address
 │   ├── storage/             ← S3/MinIO adapter
 │   ├── security/            ← SSRF guard, credential encryption
-│   ├── workers/             ← Celery app, execution guards, tasks, pipeline walk
+│   ├── workers/             ← Celery app, execution guards, campaign tasks,
+│   │                          asset tasks, and the walk that drives both
 │   └── fakes/               ← in-memory implementation of every port
-├── cli/                     ← `python -m cros.cli.control` and `.score`
+├── cli/                     ← `python -m cros.cli.control`, `.score`, `.assets`
 └── api/                     ← health, readiness, status
 ```
 
@@ -373,7 +465,8 @@ existing outcome. The database arbitrates, not the application.
 
 Risk is ordinal (`LOW / MEDIUM / HIGH / BLOCKED`) plus contributing factors,
 never a probability. Confidence is `NO_DATA / LOW / MEDIUM / HIGH` and always
-reported with its observation count.
+reported with its observation count. A moment's score is a ranking key over one
+asset's candidates, and every line that prints one says so.
 
 A single operator produces tens of clips per month. "Ban risk: 3%" or
 "Confidence: 84%" derived from that sample would be theatre, and the system
@@ -489,15 +582,15 @@ export CROS_TEST_DATABASE_URL="$CROS_DATABASE_URL"
 pytest -m integration
 ```
 
-Current state: **779 tests without infrastructure, 876 with PostgreSQL, all
-passing; 97.4% branch coverage on `cros.core` against a 90% gate.**
+Current state: **898 tests without infrastructure, 1010 with PostgreSQL, all
+passing; 97.7% branch coverage on `cros.core` against a 90% gate.**
 
 | Marker | What it proves |
 |---|---|
 | `unit` | Domain logic. Transition tables are checked over the **full cartesian product**, not a sample — as is the ethical gate's deterministic × model verdict matrix. |
-| `contract` | Every port, one suite. `LLMBriefParser` and `FakeBriefParser` are held to identical assertions. |
-| `integration` | Append-only trigger, transitions, idempotency, kill-switch persistence, and the campaign pipeline end to end. |
-| `security` | Redaction, SSRF, kill-switch guard, fail-closed behaviour. |
+| `contract` | Every port, one suite. `LLMBriefParser`/`FakeBriefParser` and `HttpMediaFetcher`/`FakeMediaFetcher` are each held to identical assertions. |
+| `integration` | Append-only trigger, transitions, idempotency, kill-switch persistence, and both pipelines — campaign and content — end to end. |
+| `security` | Redaction, SSRF, address pinning and redirect revalidation in the fetcher, kill-switch guard, fail-closed behaviour. |
 | `architecture` | The domain imports no infrastructure and nothing outside an explicit allowlist; no `create_all` anywhere. |
 
 ### Migrations
