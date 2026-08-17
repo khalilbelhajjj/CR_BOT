@@ -1,0 +1,264 @@
+"""What the operator actually reads (SPEC 4, SPEC 46).
+
+The renderer is where the engine's carefulness either survives or is undone.
+The engine computes a break-even threshold and refuses to call it a forecast;
+if the card says "1,167 views" with no further words, the operator reads a
+prediction and the whole discipline was for nothing. So these tests assert on
+the wording, not only on the numbers.
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+
+import pytest
+
+from cros.control.render import (
+    campaign_card,
+    expected_value_line,
+    queue_summary,
+    refusal_line,
+    status_card,
+)
+from cros.control.views import CampaignView, StatusView
+from cros.core.domain.enums import (
+    CampaignState,
+    ConfidenceLevel,
+    ContentType,
+    SaturationLevel,
+    ScoreVerdict,
+)
+from cros.core.domain.rules_spec import PayoutModel
+from cros.core.economics.models import CampaignScore, ScoreFactor, ScoreImpact
+from cros.core.errors import (
+    ActionAlreadyConsumedError,
+    ActionExpiredError,
+    ActionStateMismatchError,
+    CrosError,
+    KillSwitchActiveError,
+)
+from cros.core.ports.usage import Money
+from cros.core.services.kill_switch import KillSwitchState
+
+pytestmark = pytest.mark.unit
+
+NOW = datetime(2026, 8, 16, 12, 0, tzinfo=UTC)
+
+
+def _score(
+    *,
+    verdict: ScoreVerdict = ScoreVerdict.VIABLE,
+    cost: str | None = "0.42",
+    break_even: int | None = 1167,
+    brief_minimum: int | None = None,
+    capacity: int | None = 18,
+    expected_value: str | None = None,
+    factors: tuple[ScoreFactor, ...] = (),
+) -> CampaignScore:
+    return CampaignScore(
+        verdict=verdict,
+        content_type=ContentType.CREATIVE_CLIP,
+        payout_model=PayoutModel.PER_THOUSAND_VIEWS,
+        currency="USD",
+        cost_per_clip=None if cost is None else Money(Decimal(cost), "USD"),
+        revenue_per_unit=Money(Decimal("2.00"), "USD"),
+        margin_per_unit=None,
+        break_even_views=break_even,
+        brief_minimum_views=brief_minimum,
+        capacity_posts=capacity,
+        saturation=SaturationLevel.UNKNOWN,
+        confidence=ConfidenceLevel.NO_DATA,
+        observation_count=0,
+        expected_value=None if expected_value is None else Money(Decimal(expected_value), "USD"),
+        factors=factors,
+        policy_version="test+000000000000",
+        scored_at=NOW,
+    )
+
+
+def _view(**overrides: object) -> CampaignView:
+    defaults: dict[str, object] = {
+        "campaign_id": uuid.UUID("0192f2a0-0000-7000-8000-000000000001"),
+        "title": "Summer skincare UGC",
+        "state": CampaignState.RECOMMENDED,
+        "advertiser": "GlowLabs",
+        "score": _score(),
+        "ends_at": NOW + timedelta(days=12),
+    }
+    defaults.update(overrides)
+    return CampaignView(**defaults)  # type: ignore[arg-type]
+
+
+# =============================================================================
+# The one sentence that must never become a prediction
+# =============================================================================
+
+
+def test_break_even_is_always_named_as_a_threshold() -> None:
+    card = campaign_card(_view(), NOW)
+    assert "break even" in card
+    assert "threshold, not a forecast" in card
+
+
+def test_expected_value_says_unknown_rather_than_nothing() -> None:
+    """With no post history there is no EV, and a blank is not an answer.
+
+    The absent figure has to be *said*, because a card with no EV line reads as
+    a card whose EV was too boring to print.
+    """
+    line = expected_value_line(_score())
+    assert "UNKNOWN" in line
+    assert "no posts have been measured" in line
+
+
+def test_a_measured_expected_value_is_printed_with_its_confidence() -> None:
+    line = expected_value_line(_score(expected_value="12.50"))
+    assert "12.50 USD" in line
+    assert "confidence" in line or "no data" in line
+
+
+def test_an_unpriceable_clip_is_not_a_free_one() -> None:
+    card = campaign_card(_view(score=_score(cost=None)), NOW)
+    assert "unpriceable" in card
+    assert "0.00" not in card
+
+
+def test_unstated_capacity_is_not_unlimited() -> None:
+    card = campaign_card(_view(score=_score(capacity=None)), NOW)
+    assert "not stated in the brief" in card
+
+
+def test_a_missing_deadline_is_stated_rather_than_implied() -> None:
+    card = campaign_card(_view(ends_at=None), NOW)
+    assert "no end date was parsed" in card
+
+
+def test_sub_cent_costs_keep_their_precision() -> None:
+    """Most recipes cost a fraction of a cent.
+
+    Rounding them all to two decimals would render every content type as
+    ``0.01`` and hide the difference the engine exists to compute.
+    """
+    card = campaign_card(_view(score=_score(cost="0.005238")), NOW)
+    assert "0.005238" in card
+
+
+# =============================================================================
+# Cards and queues
+# =============================================================================
+
+
+def test_the_card_carries_the_id_needed_to_ask_for_it_again() -> None:
+    view = _view()
+    assert str(view.campaign_id) in campaign_card(view, NOW)
+
+
+def test_the_card_never_emits_markup() -> None:
+    """Plain text only: titles come from scraped pages.
+
+    An advertiser called ``<b>Glow`` would either break a formatted message or
+    quietly restyle it. Nothing here opens that door.
+    """
+    card = campaign_card(_view(title="<b>Glow</b> & Co", advertiser="A & B <Ltd>"), NOW)
+    assert "<b>Glow</b> & Co" in card
+    assert "&amp;" not in card
+
+
+def test_a_parked_campaign_shows_why_it_is_parked() -> None:
+    card = campaign_card(
+        _view(
+            state=CampaignState.REVIEW_REQUIRED,
+            score=None,
+            state_reason="The parsed spec is incomplete: payout terms are not quantified.",
+        ),
+        NOW,
+    )
+    assert "payout terms are not quantified" in card
+
+
+def test_the_deciding_factors_are_shown_for_a_refusal() -> None:
+    parked = _score(
+        verdict=ScoreVerdict.UNSCOREABLE,
+        factors=(
+            ScoreFactor(
+                code="cost_ceiling_exceeded",
+                label="Cost per clip exceeds the policy ceiling",
+                impact=ScoreImpact.REFUSAL,
+                detail="0.523750 USD against a ceiling of 0.50 USD.",
+            ),
+        ),
+    )
+    card = campaign_card(_view(score=parked), NOW)
+    assert "Cost per clip exceeds the policy ceiling" in card
+    assert "0.523750" in card
+
+
+def test_the_queue_is_ordered_by_the_domain_key_not_by_arrival() -> None:
+    cheap = _view(title="Cheap", score=_score(break_even=200))
+    dear = _view(title="Dear", score=_score(break_even=9000))
+    summary = queue_summary([dear, cheap], NOW)
+    assert summary.index("Cheap") < summary.index("Dear")
+
+
+def test_unscored_campaigns_sort_after_scored_ones() -> None:
+    """Being unscoreable is not a way to reach the top of the list."""
+    scored = _view(title="Scored")
+    unscored = _view(title="Unscored", score=None, state=CampaignState.REVIEW_REQUIRED)
+    summary = queue_summary([unscored, scored], NOW)
+    assert summary.index("Scored") < summary.index("Unscored")
+
+
+def test_an_empty_queue_says_so() -> None:
+    assert "Nothing is waiting" in queue_summary([], NOW)
+
+
+# =============================================================================
+# Status and refusals
+# =============================================================================
+
+
+def test_an_active_kill_switch_leads_the_status_card() -> None:
+    card = status_card(
+        StatusView(
+            kill_switch=KillSwitchState(
+                active=True, reason="Suspicious account activity", actor="khalil"
+            ),
+            counts={"RECOMMENDED": 2},
+            awaiting_human={"RECOMMENDED": 2},
+            generated_at=NOW,
+        )
+    )
+    assert card.startswith("KILL SWITCH ACTIVE")
+    assert "Suspicious account activity" in card
+    assert "/resume" in card
+
+
+def test_an_inactive_switch_still_says_which_way_it_is() -> None:
+    card = status_card(
+        StatusView(
+            kill_switch=KillSwitchState.inactive(),
+            counts={"ACTIVE": 1},
+            awaiting_human={},
+            generated_at=NOW,
+        )
+    )
+    assert "Kill switch: off" in card
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (ActionAlreadyConsumedError("used"), "already been used"),
+        (ActionExpiredError("gone"), "expired"),
+        (
+            ActionStateMismatchError("moved", actual="HUMAN_APPROVED"),
+            "HUMAN_APPROVED",
+        ),
+        (KillSwitchActiveError(reason="halted"), "kill switch is active"),
+        (CrosError("something else"), "Refused"),
+    ],
+)
+def test_each_refusal_tells_the_operator_what_to_do_next(error: CrosError, expected: str) -> None:
+    assert expected in refusal_line(error)

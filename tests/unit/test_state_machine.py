@@ -216,19 +216,50 @@ def test_scoring_can_park_an_unscoreable_campaign() -> None:
 def test_parking_at_scoring_does_not_reopen_the_gates() -> None:
     """The park edge must not become a way back into SCORING that skips a gate.
 
-    SCORING -> REVIEW_REQUIRED is safe only because REVIEW_REQUIRED re-enters at
-    ETHICAL_REVIEW and nowhere else. Asserted here directly, so that widening
-    REVIEW_REQUIRED's targets later fails this test rather than silently opening
-    the bypass that the comment in state_machine.py warns about.
+    SCORING -> REVIEW_REQUIRED is safe only because every way out of
+    REVIEW_REQUIRED re-enters at or before the *first* gate. Asserted as an
+    exact set, so that widening REVIEW_REQUIRED's targets later fails this test
+    rather than silently opening the bypass that the comment in
+    state_machine.py warns about.
+
+    M5 added DEDUPED, which is earlier than ETHICAL_REVIEW rather than later: a
+    campaign re-entering there is re-parsed and then walks all four gates in
+    order. The test below proves that directly.
     """
     assert CAMPAIGN_MACHINE.allowed_from(CampaignState.REVIEW_REQUIRED) == frozenset(
         {
+            CampaignState.DEDUPED,
             CampaignState.ETHICAL_REVIEW,
             CampaignState.HUMAN_REJECTED,
             CampaignState.ABANDONED,
             CampaignState.KILLED,
         }
     )
+
+
+def test_re_entry_from_review_never_skips_the_ethical_gate() -> None:
+    """Every re-entry point out of REVIEW_REQUIRED still passes ethics first.
+
+    ``test_scoring_is_unreachable_without_passing_every_gate`` proves this over
+    the whole machine. This states it about the two edges M5 relies on, because
+    they are the ones a future action would be tempted to widen: the fix for
+    "the operator corrected the brief" must not become "the operator can put a
+    campaign wherever they like".
+    """
+    for entry in (CampaignState.DEDUPED, CampaignState.ETHICAL_REVIEW):
+        pruned = StateMachine(
+            entity_type=f"campaign-from-{entry}",
+            initial=entry,
+            transitions={
+                source: frozenset(t for t in targets if t != CampaignState.ETHICAL_REVIEW)
+                for source, targets in CAMPAIGN_MACHINE.transitions.items()
+                if source != CampaignState.ETHICAL_REVIEW
+            },
+            terminal=CAMPAIGN_MACHINE.terminal,
+        )
+        assert CampaignState.SCORING not in pruned.reachable_from(entry), (
+            f"re-entering at {entry} reaches SCORING without the ethical gate"
+        )
 
 
 def test_active_requires_manual_join(clock: object) -> None:

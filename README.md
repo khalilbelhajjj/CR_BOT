@@ -38,25 +38,27 @@ Profit never justifies a forbidden or dangerous action.
 
 ---
 
-## Status: M2 (EconomicEngine) — complete
+## Status: M5 (Telegram control plane) — complete
 
 | Milestone | Scope | Status |
 |---|---|---|
 | **M0** | Repo, Docker, DB + migrations, state machines, audit log, ports + fakes, kill switch, security, backup/restore, tests | ✅ **done** |
 | **M1** | Parser, RulesSpec, ethical policy, EthicalGate, LegalGate, RiskGate, eligibility, pipeline tasks | ✅ **done** |
 | **M2** | EconomicEngine, cost model, break-even, saturation, capacity, ranking, scoring CLI | ✅ **done** |
-| M5 | Telegram control plane *(moved ahead of M3/M4 — see below)* | ⬜ next |
-| M3 | Assets, transcription, moments, indexing | ⬜ |
+| **M5** | Telegram control plane, action vocabulary, one-shot tokens, pipeline orchestration *(moved ahead of M3/M4 — see below)* | ✅ **done** |
+| M3 | Assets, transcription, moments, indexing | ⬜ next |
 | M4 | Templates, content types A–E, FFmpeg, AI UGC, QC | ⬜ |
 | M6 | Publisher adapters, assisted mode, idempotent publication | ⬜ |
 | M7 | Metrics, submissions, payouts, reconciliation, disputes, quarantine | ⬜ |
 | M8 | Prediction tracking, calibration, exploration, allocation optimisation | ⬜ |
 
-**M5 runs before M3/M4** because Telegram is the only operator interface. M2's
-output is readable today through `python -m cros.cli.score`, which is enough to
-verify the engine and not enough to run the system on.
+**M5 ran before M3/M4** because a campaign reached `RECOMMENDED` and stopped
+there waiting for a human, and the only way to see it was a CLI. It is now the
+operator interface, and the CLI is the fallback rather than the way in.
 
-**M0–M2 contain zero real provider integrations.** Every external service sits
+**M0–M2 and M5 contain zero real provider integrations** other than Telegram
+itself, which is the operator's own transport rather than a content or
+publishing platform. Every external service sits
 behind a port with an in-memory fake. This is deliberate: which platforms, which
 LLM and which budgets apply are open questions, and inventing answers would
 violate the project's own rules.
@@ -121,6 +123,50 @@ categories — edit the file and bump `policy_version` to change what CROS
 refuses; no code changes. Verdicts record a digest of the file they were reached
 under, so a forgotten version bump is still detectable.
 
+### What M5 added
+
+A campaign that stops for a human is now something a human can actually answer:
+
+```
+/queue     campaigns waiting on a decision, best first
+/campaign <id>   one campaign in full, with its buttons
+/status    kill switch, and what is where
+/kill <reason> / /resume <reason>
+```
+
+**The button is not the decision.** Telegram `callback_data` is unsigned,
+replayable and capped at 64 bytes, so it carries nothing but a row id. Which
+entity, which action, and which state the entity must still be in all live in
+`telegram_actions`, where they are checked and consumed atomically. Nothing an
+operator's phone sends can name a target state, so nothing it sends can invent
+a transition.
+
+The vocabulary of what a human may do is data, in `cros/core/control/actions.py`,
+not code in the Telegram adapter — one row per button, each naming the state it
+is valid from, where it moves the campaign, and the audit event it writes. A
+unit test walks every row and asserts the transition is legal in the state
+machine, so an action wired to a state the machine forbids fails a test rather
+than an operator's approval at 2am.
+
+Three properties are enforced rather than intended:
+
+| Property | How |
+|---|---|
+| A press happens at most once | `UPDATE … WHERE consumed_at IS NULL`; double-click, replay and stale scrollback are one mechanism |
+| A stale button refuses | the state the button was *rendered* against is passed as `expected_from` |
+| A human cannot upgrade uncertainty into approval | no action leads from `REVIEW_REQUIRED` past the gates — only back to one, or out |
+
+An unlisted Telegram user gets no reply at all and the attempt is audited; an
+empty allowlist authorises nobody, so an unconfigured control plane is closed
+rather than open. The kill switch is checked for anything that moves a campaign
+*forward*, and never for the actions that park or discard one.
+
+M5 also closed the gap that made its own buttons hollow: `workers/pipeline.py`
+walks a campaign through whatever steps its state calls for and stops at the
+interesting states — a terminal outcome, or a place where a human is owed a
+decision. It is not a scheduler; nothing calls it on a timer. It runs because a
+human pressed a button, which is still the only reason anything in CROS moves.
+
 ---
 
 ## Quick start
@@ -153,8 +199,20 @@ Generate the credential-encryption key:
 python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
 ```
 
-Put the result in `CROS_CREDENTIAL_ENCRYPTION_KEY`. M0 never uses it, but the
+Put the result in `CROS_CREDENTIAL_ENCRYPTION_KEY`. Nothing uses it yet, but the
 value must exist before M6 stores any platform token.
+
+For the control plane, get a bot token from [@BotFather](https://t.me/botfather)
+and your own numeric user id from [@userinfobot](https://t.me/userinfobot):
+
+```bash
+CROS_TELEGRAM_BOT_TOKEN=<from BotFather>
+CROS_TELEGRAM_ALLOWED_USER_IDS=<your numeric id>
+```
+
+Leaving the allowlist empty is a valid choice and means nobody is authorised —
+the `control` service then refuses to start rather than accepting commands from
+whoever finds the bot.
 
 ### 2. Start
 
@@ -163,7 +221,12 @@ docker compose up -d
 ```
 
 Services: `postgres`, `redis`, `minio`, `minio-init`, `api`, `worker`, `beat`,
-`backup`.
+`control`, `backup`.
+
+`control` long-polls Telegram, so it publishes no port and needs no inbound
+path: nothing reaches in, it reaches out. It is the one service allowed to exit
+rather than restart forever — a control plane misconfigured badly enough to be
+unauthenticated should be visible in `docker compose ps`, not looping quietly.
 
 Migrations run automatically, in the `api` container only — if every role ran
 them, several containers would race `alembic upgrade head` on startup.
@@ -180,6 +243,14 @@ Only the API is published, and only on loopback. Postgres, Redis and MinIO stay
 on the internal network — an exposed database port on a laptop is an exposed
 database port on whatever network that laptop joins next.
 
+Check the control plane's credentials without starting the poll loop:
+
+```bash
+python -m cros.cli.control --check    # verifies the token and the allowlist, then exits
+```
+
+Then message the bot `/help`.
+
 ### 4. Score what is waiting
 
 ```bash
@@ -192,7 +263,10 @@ The dry run is a genuine preview: the engine is pure, so the same inputs produce
 the same score the real run would write. Use it to sanity-check the price table
 against real campaigns before letting anything transition.
 
-Nothing sweeps on a schedule yet — the CLI is what drives scoring until M5.
+Nothing sweeps on a schedule. M5 added `workers/pipeline.py`, which walks one
+campaign as far as it can go, but it runs because a human asked it to — from a
+Telegram button or the CLI — never on a timer. A sweeper over stalled campaigns
+is still deliberately unbuilt.
 
 ---
 
@@ -203,6 +277,7 @@ cros/
 ├── core/                    ← pure domain. No I/O, no SQLAlchemy, no vendors.
 │   ├── domain/              ← states, transitions, events, RulesSpec
 │   ├── economics/           ← cost, break-even, saturation, capacity, ranking
+│   ├── control/             ← what a human may do, declared as data
 │   ├── policies/            ← ethical + economic policy YAML and their loaders
 │   ├── ports/               ← the interfaces to the outside world
 │   ├── services/            ← idempotency, kill-switch contract
@@ -210,17 +285,26 @@ cros/
 │   ├── redaction.py         ← secret scrubbing
 │   └── logging.py           ← structured logs + correlation ids
 │
+├── control/                 ← what happens when an action is taken: the
+│                              transaction, the queue, the rendering. Transport-free.
 ├── campaign/discovery/      ← ManualIngestSource (the default path)
 ├── infrastructure/
 │   ├── postgres/            ← models, migrations glue, audit, transitions,
-│   │                          kill switch, idempotency store
+│   │                          kill switch, idempotency store, action tokens
+│   ├── telegram/            ← Bot API client, notification provider, poll loop
 │   ├── storage/             ← S3/MinIO adapter
 │   ├── security/            ← SSRF guard, credential encryption
-│   ├── workers/             ← Celery app, execution guards, tasks
+│   ├── workers/             ← Celery app, execution guards, tasks, pipeline walk
 │   └── fakes/               ← in-memory implementation of every port
-├── cli/                     ← `python -m cros.cli.score`, the operator's way in
+├── cli/                     ← `python -m cros.cli.control` and `.score`
 └── api/                     ← health, readiness, status
 ```
+
+The control plane is three layers on purpose. `core/control` holds what an
+action *means*; `control/` holds what happens when one is taken; and
+`infrastructure/telegram` is one transport in front of that. Neither the CLI nor
+Telegram decides anything — a transport that could decide would be a second
+place where the rules live.
 
 **The dependency arrow points inward only.** `cros.core` must never import
 `sqlalchemy`, `celery`, `boto3`, `fastapi`, `telegram`, `openai` or any other
@@ -327,7 +411,8 @@ Checked at **execution** time by every critical task — work queued before the
 switch was thrown still refuses to run. Release is always an explicit human act;
 nothing re-enables the system on a timer or on recovery.
 
-From M5 this is the `/kill` Telegram command.
+This is the `/kill` Telegram command, and `/resume` to release it. Both require
+a reason, which is recorded against the operator who gave it.
 
 ### Backups
 
@@ -380,15 +465,32 @@ pytest -m security
 pytest --cov=cros.core        # domain coverage gate: 90%
 ```
 
-Integration tests need a migrated PostgreSQL and are **skipped** without one:
+Integration tests need a migrated PostgreSQL and are **skipped** without one.
+The committed stack publishes no database port, so the suite — which runs from
+the host venv, not a container — needs a local override to reach it. Bind it to
+loopback and keep it out of git:
+
+```yaml
+# docker-compose.override.yml   (gitignored; compose loads it automatically)
+services:
+  postgres:
+    ports:
+      - "127.0.0.1:5432:5432"
+```
+
+The schema is applied by Alembic, never by `create_all`, and conftest expects it
+to already exist — so migrate once against a fresh volume:
 
 ```bash
-export CROS_TEST_DATABASE_URL="postgresql+psycopg://cros:<pw>@localhost:5432/cros"
+export CROS_DATABASE_URL="postgresql+psycopg://cros:<pw>@localhost:5432/cros"
+alembic upgrade head
+
+export CROS_TEST_DATABASE_URL="$CROS_DATABASE_URL"
 pytest -m integration
 ```
 
-Current state: **691 tests without infrastructure, 757 with PostgreSQL, all
-passing; 96.9% branch coverage on `cros.core`.**
+Current state: **779 tests without infrastructure, 876 with PostgreSQL, all
+passing; 97.4% branch coverage on `cros.core` against a 90% gate.**
 
 | Marker | What it proves |
 |---|---|
@@ -432,8 +534,9 @@ ever hardcoded. Secrets are typed `SecretStr`, so an accidental `repr()` renders
 | `CROS_REDIS_URL` | Celery broker. **Never a source of truth.** |
 | `CROS_S3_ENDPOINT` / `_ACCESS_KEY` / `_SECRET_KEY` / `_BUCKET` | Object storage |
 | `CROS_CREDENTIAL_ENCRYPTION_KEY` | Fernet key for stored OAuth tokens |
-| `CROS_TELEGRAM_BOT_TOKEN` | Control plane (M5) |
+| `CROS_TELEGRAM_BOT_TOKEN` | Control plane. The `control` service refuses to start without it. |
 | `CROS_TELEGRAM_ALLOWED_USER_IDS` | Comma-separated. **Empty = nobody authorised.** |
+| `CROS_TELEGRAM_ACTION_TTL_SECONDS` | How long a button stays pressable. Default 3600. |
 | `CROS_LOG_LEVEL` / `CROS_LOG_FORMAT` | `INFO`, `json` \| `console` |
 
 ---

@@ -36,8 +36,19 @@ from cros.infrastructure.postgres.scores import score_store
 
 pytestmark = pytest.mark.integration
 
-NOW = datetime(2026, 8, 16, 12, 0, tzinfo=UTC)
-MIDNIGHT = NOW.replace(hour=0, minute=0)
+#: The real clock, deliberately, where every other suite freezes time.
+#:
+#: ``spend_since`` totals ``costs`` rows whose ``occurred_at`` the database
+#: stamps with *its* clock, and the windows below are relative to today. A
+#: hardcoded instant therefore dates the whole class: pinned to 2026-08-16 it
+#: passed on the day it was written and began failing the next midnight UTC,
+#: because a spend recorded "now" had drifted past the "tomorrow" window that
+#: was supposed to exclude it. Anything here that needs a *fixed* instant
+#: should freeze its own, not re-pin this one.
+NOW = datetime.now(UTC)
+#: Seconds and microseconds zeroed too. Left in, a spend recorded in the first
+#: seconds of a new day lands before "midnight" and drops out of the window.
+MIDNIGHT = NOW.replace(hour=0, minute=0, second=0, microsecond=0)
 
 
 def _campaign(session: Session) -> uuid.UUID:

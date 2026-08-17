@@ -38,3 +38,8 @@ Thumbs.db
 
 # Claude Code local overrides (machine-specific permissions, local DB URLs)
 .claude/settings.local.json
+
+# Local compose override. Publishes the database to loopback so the host venv
+# can run the integration suite; the committed stack deliberately publishes
+# nothing but the API, and that must stay true for anyone who clones this.
+docker-compose.override.yml

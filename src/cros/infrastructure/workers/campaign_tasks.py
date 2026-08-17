@@ -347,16 +347,6 @@ def ethical_review_campaign(campaign_id: uuid.UUID) -> dict[str, Any]:
     with session_scope() as session:
         campaign = _load(session, campaign_id)
         _require_state(campaign, CampaignState.PARSED)
-        digest = campaign.content_hash
-        title, brief, advertiser = campaign.title, campaign.raw_brief, campaign.advertiser
-
-        cached = ethical_review_store.find(
-            session,
-            campaign_id=campaign_id,
-            content_hash=digest,
-            policy_version=policy_version,
-        )
-        cached_verdict = Verdict(cached.verdict) if cached is not None else None
 
         transition_service.transition(
             session,
@@ -368,6 +358,43 @@ def ethical_review_campaign(campaign_id: uuid.UUID) -> dict[str, Any]:
             reason="Entering the ethical gate.",
             policy_version=policy_version,
         )
+
+    return resume_ethical_review(campaign_id)
+
+
+def resume_ethical_review(campaign_id: uuid.UUID) -> dict[str, Any]:
+    """Do the ethical gate's work for a campaign already sitting in it.
+
+    Split out from :func:`ethical_review_campaign` for the two ways a campaign
+    arrives inside the gate without having just been moved there by the entry
+    transition above:
+
+    * a crash between the two transitions, which this module's docstring
+      promises leaves the campaign "visibly parked in the gate - a state an
+      operator can see and re-drive". Until M5 there was nothing to re-drive it
+      with, which made that promise half true;
+    * a human releasing a parked campaign. ``REVIEW_REQUIRED -> ETHICAL_REVIEW``
+      lands the campaign *in* the gate, so the entry transition has already
+      happened and re-running it would be refused.
+
+    Both are the same situation: the state is right, the work is not done.
+    """
+    gate = _require_gate()
+    policy_version = gate.policy.version_tag
+
+    with session_scope() as session:
+        campaign = _load(session, campaign_id)
+        _require_state(campaign, CampaignState.ETHICAL_REVIEW)
+        digest = campaign.content_hash
+        title, brief, advertiser = campaign.title, campaign.raw_brief, campaign.advertiser
+
+        cached = ethical_review_store.find(
+            session,
+            campaign_id=campaign_id,
+            content_hash=digest,
+            policy_version=policy_version,
+        )
+        cached_verdict = Verdict(cached.verdict) if cached is not None else None
 
     if cached_verdict is not None:
         logger.info("ethical_review.cache_hit", campaign_id=str(campaign_id))
@@ -890,6 +917,7 @@ def _account_kpi(row: Account, now: datetime) -> AccountKPI:
 dedupe_campaign_guarded = critical_task("advance_campaign_gate")(dedupe_campaign)
 parse_campaign_guarded = critical_task("call_llm")(parse_campaign)
 ethical_review_campaign_guarded = critical_task("call_llm")(ethical_review_campaign)
+resume_ethical_review_guarded = critical_task("call_llm")(resume_ethical_review)
 legal_review_campaign_guarded = critical_task("advance_campaign_gate")(legal_review_campaign)
 risk_review_campaign_guarded = critical_task("advance_campaign_gate")(risk_review_campaign)
 check_eligibility_campaign_guarded = critical_task("advance_campaign_gate")(
@@ -911,6 +939,11 @@ def parse_campaign_task(campaign_id: str) -> dict[str, Any]:
 @celery_app.task(name="cros.critical.ethical_review_campaign")
 def ethical_review_campaign_task(campaign_id: str) -> dict[str, Any]:
     return ethical_review_campaign_guarded(uuid.UUID(campaign_id))
+
+
+@celery_app.task(name="cros.critical.resume_ethical_review")
+def resume_ethical_review_task(campaign_id: str) -> dict[str, Any]:
+    return resume_ethical_review_guarded(uuid.UUID(campaign_id))
 
 
 @celery_app.task(name="cros.critical.legal_review_campaign")

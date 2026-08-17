@@ -1,0 +1,316 @@
+"""The poll loop's own decisions (SPEC 4, SPEC 49).
+
+The dispatcher decides almost nothing - that is the point of it - but the few
+things it does decide are the ones that go wrong at 2am: who gets an answer,
+what happens to an update that raises, and whether a restart replays a day of
+commands.
+
+No database and no network: the control plane is a stand-in that records what
+it was asked, and Telegram is a list of dicts.
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, datetime
+from typing import Any
+
+import pytest
+
+from cros.control.service import PressOutcome
+from cros.core.control import ControlAction
+from cros.core.errors import (
+    ActionAlreadyConsumedError,
+    CrosError,
+    UnauthorisedError,
+)
+from cros.core.services.kill_switch import KillSwitchState
+from cros.infrastructure.telegram.offsets import MemoryOffsetStore
+from cros.infrastructure.telegram.updates import TelegramUpdates
+
+pytestmark = pytest.mark.unit
+
+OPERATOR = 111
+STRANGER = 999
+NOW = datetime(2026, 8, 16, 12, 0, tzinfo=UTC)
+
+
+class StubControl:
+    """Records what the dispatcher asked for and answers plausibly."""
+
+    def __init__(self, *, press_error: CrosError | None = None) -> None:
+        self.sent: list[str] = []
+        self.presented: list[uuid.UUID] = []
+        self.killed: list[str] = []
+        self.resumed: list[str] = []
+        self.pressed: list[uuid.UUID] = []
+        self._press_error = press_error
+
+    # --- what the dispatcher calls ---
+    def authorise(self, user_id: int) -> None:
+        if user_id != OPERATOR:
+            raise UnauthorisedError("nope", user_id=str(user_id))
+
+    def now(self) -> datetime:
+        return NOW
+
+    def send(self, text: str, buttons: Any = ()) -> Any:
+        self.sent.append(text)
+        return None
+
+    def queue(self, *, limit: int = 5) -> list[Any]:
+        return []
+
+    def present(self, campaign_id: uuid.UUID, *, to_user_id: int | None = None) -> Any:
+        self.presented.append(campaign_id)
+        return None
+
+    def status(self) -> Any:
+        raise AssertionError("not used in these tests")
+
+    def kill(self, *, reason: str, by_user_id: int) -> KillSwitchState:
+        self.killed.append(reason)
+        return KillSwitchState(active=True, reason=reason, actor=str(by_user_id))
+
+    def resume(self, *, reason: str, by_user_id: int) -> KillSwitchState:
+        self.resumed.append(reason)
+        return KillSwitchState.inactive()
+
+    def press(self, action_id: uuid.UUID, *, by_user_id: int) -> PressOutcome:
+        self.authorise(by_user_id)
+        if self._press_error is not None:
+            raise self._press_error
+        self.pressed.append(action_id)
+        return PressOutcome(
+            action=ControlAction.APPROVE,
+            campaign_id=uuid.uuid4(),
+            applied=True,
+            from_state="RECOMMENDED",
+            to_state="MANUAL_JOIN_REQUIRED",
+            message="Approve: a campaign\nRECOMMENDED -> MANUAL_JOIN_REQUIRED",
+        )
+
+
+class StubApi:
+    """Answers getUpdates from a script and records everything else."""
+
+    def __init__(self, *batches: list[dict[str, Any]]) -> None:
+        self._batches = list(batches)
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    def call(self, method: str, payload: dict[str, Any] | None = None) -> Any:
+        self.calls.append((method, payload or {}))
+        if method == "getUpdates":
+            return self._batches.pop(0) if self._batches else []
+        return {"ok": True}
+
+    def answered(self) -> list[str]:
+        return [
+            str(payload.get("text", ""))
+            for method, payload in self.calls
+            if method == "answerCallbackQuery"
+        ]
+
+
+def _message(text: str, *, user_id: int = OPERATOR, update_id: int = 1) -> dict[str, Any]:
+    return {
+        "update_id": update_id,
+        "message": {"from": {"id": user_id}, "chat": {"id": 42}, "text": text},
+    }
+
+
+def _callback(data: str, *, user_id: int = OPERATOR, update_id: int = 1) -> dict[str, Any]:
+    return {
+        "update_id": update_id,
+        "callback_query": {
+            "id": "cb-1",
+            "from": {"id": user_id},
+            "message": {"chat": {"id": 42}, "message_id": 500},
+            "data": data,
+        },
+    }
+
+
+def _updates(
+    api: StubApi, control: StubControl, *, offsets: MemoryOffsetStore | None = None
+) -> TelegramUpdates:
+    return TelegramUpdates(
+        api,  # type: ignore[arg-type]
+        control_for=lambda _chat_id: control,  # type: ignore[arg-type,return-value]
+        allowed_user_ids=frozenset({OPERATOR}),
+        offsets=offsets or MemoryOffsetStore(),
+    )
+
+
+# =============================================================================
+# Who gets an answer
+# =============================================================================
+
+
+def test_a_stranger_gets_no_reply_at_all() -> None:
+    """Silence, not a refusal.
+
+    A bot that answers an unlisted user confirms it exists and confirms which
+    ids are wrong. One that says nothing is indistinguishable from one that is
+    not there. The attempt is still audited inside ``authorise``, so this is
+    silence to the stranger and not silence to the operator.
+    """
+    api, control = StubApi(), StubControl()
+    _updates(api, control).handle(_message("/status", user_id=STRANGER))
+
+    assert control.sent == []
+    assert api.calls == []
+
+
+def test_plain_conversation_is_ignored() -> None:
+    api, control = StubApi(), StubControl()
+    _updates(api, control).handle(_message("morning"))
+    assert control.sent == []
+
+
+def test_a_command_addressed_to_the_bot_in_a_group_still_works() -> None:
+    """``/help@crosbot`` is what Telegram sends in a group chat."""
+    api, control = StubApi(), StubControl()
+    _updates(api, control).handle(_message("/help@crosbot"))
+    assert control.sent and "control plane" in control.sent[0]
+
+
+def test_an_unknown_command_says_so_rather_than_failing_silently() -> None:
+    api, control = StubApi(), StubControl()
+    _updates(api, control).handle(_message("/deploy"))
+    assert "Unknown command" in control.sent[0]
+
+
+# =============================================================================
+# The switch
+# =============================================================================
+
+
+def test_kill_without_a_reason_does_not_throw_the_switch() -> None:
+    """The reason is read later by whoever decides it is safe to release.
+
+    "No reason recorded" is not something that person can act on, and the
+    switch is not the place to be lenient about a missing sentence.
+    """
+    api, control = StubApi(), StubControl()
+    _updates(api, control).handle(_message("/kill"))
+
+    assert control.killed == []
+    assert "Usage: /kill <reason>" in control.sent[0]
+
+
+def test_kill_with_a_reason_throws_it_and_says_how_to_release() -> None:
+    api, control = StubApi(), StubControl()
+    _updates(api, control).handle(_message("/kill account looks compromised"))
+
+    assert control.killed == ["account looks compromised"]
+    assert "/resume" in control.sent[0]
+
+
+def test_resume_also_demands_a_reason() -> None:
+    api, control = StubApi(), StubControl()
+    _updates(api, control).handle(_message("/resume"))
+    assert control.resumed == []
+
+
+# =============================================================================
+# Buttons
+# =============================================================================
+
+
+def test_a_pressed_button_reaches_the_control_plane() -> None:
+    api, control = StubApi(), StubControl()
+    action_id = uuid.uuid4()
+    _updates(api, control).handle(_callback(str(action_id)))
+
+    assert control.pressed == [action_id]
+    assert api.answered()  # the spinner is always cleared
+
+
+def test_callback_data_that_is_not_one_of_ours_is_refused() -> None:
+    """Either a button from an older build or somebody typing into the API.
+
+    Neither is actionable, and neither should reach the control plane.
+    """
+    api, control = StubApi(), StubControl()
+    _updates(api, control).handle(_callback("approve:campaign-7"))
+
+    assert control.pressed == []
+    assert "not one CROS issued" in api.answered()[0]
+
+
+def test_a_stale_button_gets_a_sentence_rather_than_a_hung_spinner() -> None:
+    """The one place a refusal is spoken aloud.
+
+    Telegram spins a pressed button until something answers it. Leaving the
+    operator's own UI hung is a worse trade than the little this discloses to
+    somebody already in the chat.
+    """
+    api = StubApi()
+    control = StubControl(press_error=ActionAlreadyConsumedError("used"))
+    _updates(api, control).handle(_callback(str(uuid.uuid4())))
+
+    assert "already been used" in api.answered()[0]
+
+
+def test_a_stranger_pressing_a_button_is_told_only_that() -> None:
+    api, control = StubApi(), StubControl()
+    _updates(api, control).handle(_callback(str(uuid.uuid4()), user_id=STRANGER))
+
+    assert control.pressed == []
+    assert api.answered() == ["Not authorised."]
+
+
+# =============================================================================
+# The loop
+# =============================================================================
+
+
+def test_the_offset_advances_past_an_update_that_failed() -> None:
+    """An update that raises once raises every time.
+
+    A loop that only advanced on success would stop at the first poisoned
+    message and take the control plane with it - and the failure is logged, so
+    nothing is lost but the ability to reprocess something unprocessable.
+    """
+
+    class Exploding(StubControl):
+        def send(self, text: str, buttons: Any = ()) -> Any:
+            raise RuntimeError("boom")
+
+    offsets = MemoryOffsetStore()
+    api = StubApi([_message("/help", update_id=77)])
+    _updates(api, Exploding(), offsets=offsets).poll_once()
+
+    assert offsets.read() == 77
+
+
+def test_the_next_poll_asks_for_everything_after_the_last_update() -> None:
+    """Acknowledgement is the offset, and it must be exactly one past.
+
+    Off by one in either direction is a bug with teeth: too low replays the
+    last command, too high drops one.
+    """
+    offsets = MemoryOffsetStore(offset=0)
+    api = StubApi([_message("/help", update_id=10)], [])
+    updates = _updates(api, StubControl(), offsets=offsets)
+
+    updates.poll_once()
+    updates.poll_once()
+
+    second_poll = [payload for method, payload in api.calls if method == "getUpdates"][1]
+    assert second_poll["offset"] == 11
+
+
+def test_only_messages_and_callbacks_are_requested() -> None:
+    """Every other update type is a field an attacker in a shared chat picks."""
+    api = StubApi([])
+    _updates(api, StubControl()).poll_once()
+    assert api.calls[0][1]["allowed_updates"] == ["message", "callback_query"]
+
+
+def test_the_memory_offset_never_rewinds() -> None:
+    offsets = MemoryOffsetStore()
+    offsets.write(50)
+    offsets.write(20)
+    assert offsets.read() == 50

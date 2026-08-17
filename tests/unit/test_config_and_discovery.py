@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 
@@ -29,6 +30,32 @@ class TestSettings:
     def test_empty_allowlist_means_nobody(self) -> None:
         """An unconfigured control plane is closed, not open (SPEC 49)."""
         assert Settings(telegram_allowed_user_ids="").telegram_allowed_user_ids == frozenset()
+
+    def test_empty_allowlist_means_nobody_from_a_dotenv_file(self, tmp_path: Path) -> None:
+        """The value ``.env.example`` ships must not kill the process.
+
+        Every other test here passes the field as a kwarg, which pydantic
+        takes through the init source and hands straight to the validator.
+        The env and dotenv sources do not: a collection is a "complex" type
+        and they JSON-decode it first, so an empty allowlist raised
+        SettingsError at import instead of parsing to "nobody". Fail-closed
+        turned into fail-to-start, and only a real file reproduces it.
+        """
+        env_file = tmp_path / ".env"
+        env_file.write_text(
+            "CROS_TELEGRAM_BOT_TOKEN=123:abc\nCROS_TELEGRAM_ALLOWED_USER_IDS=\n",
+            encoding="utf-8",
+        )
+        settings = Settings(_env_file=env_file)  # type: ignore[call-arg]
+        assert settings.telegram_allowed_user_ids == frozenset()
+
+    def test_allowlist_parses_from_csv_in_the_environment(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The environment source decodes too, so CSV must survive it."""
+        monkeypatch.setenv("CROS_TELEGRAM_ALLOWED_USER_IDS", "111, 222")
+        settings = Settings(_env_file=tmp_path / "absent.env")  # type: ignore[call-arg]
+        assert settings.telegram_allowed_user_ids == frozenset({111, 222})
 
     def test_non_numeric_user_id_is_rejected(self) -> None:
         with pytest.raises(ValueError):

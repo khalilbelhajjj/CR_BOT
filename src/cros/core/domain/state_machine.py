@@ -170,13 +170,30 @@ CAMPAIGN_MACHINE: Final[StateMachine] = StateMachine(
             # Holding state: a human resolves it back into the pipeline or out
             # of it. It is never auto-upgraded to APPROVE (SPEC 5.3).
             #
-            # Re-entry is ONLY at ETHICAL_REVIEW - the first gate - even when
-            # the campaign was parked at a later one. Allowing re-entry further
-            # down would open the path
+            # Re-entry is only ever at or BEFORE the first gate, never after it.
+            # Allowing re-entry further down would open the path
             #     PARSED -> REVIEW_REQUIRED -> ELIGIBILITY_CHECK -> SCORING
             # which reaches the economic engine without ever passing the
             # ethical gate, breaking the mandatory ordering of SPEC 5.4. An
             # exhaustive reachability test caught exactly that.
+            #
+            # Two re-entry points, and the difference between them is what the
+            # human fixed:
+            #
+            #   ETHICAL_REVIEW  the spec is right, run the gates again. The
+            #                   cheap case, and the common one.
+            #   DEDUPED         the spec itself is wrong, re-parse the brief
+            #                   first. Earlier than ETHICAL_REVIEW rather than
+            #                   later, so every gate still runs in order and
+            #                   the SPEC 5.4 bypass stays closed - DEDUPED
+            #                   reaches SCORING only by way of PARSED and all
+            #                   four gates.
+            #
+            # M5 added the second one. Without it a campaign parked for an
+            # unquantified payout re-runs every gate against the same spec and
+            # parks again, for ever: the parse is cached on
+            # (parser_version, content_hash), so nothing re-reads a corrected
+            # brief unless the campaign goes back through parsing.
             #
             # The cost is re-running earlier gates. It is small: an ethical
             # review is cached on (content_hash, policy_version), so a re-run
@@ -186,6 +203,7 @@ CAMPAIGN_MACHINE: Final[StateMachine] = StateMachine(
             (
                 _C.REVIEW_REQUIRED,
                 [
+                    _C.DEDUPED,
                     _C.ETHICAL_REVIEW,
                     _C.HUMAN_REJECTED,
                     _C.ABANDONED,

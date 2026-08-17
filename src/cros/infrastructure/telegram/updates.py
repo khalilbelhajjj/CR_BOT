@@ -1,0 +1,276 @@
+"""The long-poll loop and what it does with what it finds (SPEC 4, SPEC 49).
+
+Long polling rather than a webhook, for two reasons that both come down to this
+being one person's system: a webhook needs a public HTTPS endpoint and a
+certificate, and every one of those is another thing that can be pointed at
+CROS by somebody who is not the operator. ``getUpdates`` reaches out; nothing
+reaches in.
+
+**Authorisation is checked twice and refused in silence.** Once here, on the
+sender of every update, and again inside :class:`~cros.control.ControlPlane`,
+which is what actually enforces it. An unlisted user gets no reply at all - not
+an error, not a "not authorised", nothing. A bot that answers strangers tells
+them it exists and confirms which ids are wrong; one that says nothing is
+indistinguishable from one that is not there. The attempt is still audited, so
+silence to the stranger is not silence to the operator.
+
+The one exception is a pressed button, which gets a terse refusal. Telegram
+spins that button until something answers it, and leaving an operator's own UI
+hung is a worse trade than the little the answer discloses to anyone who was
+already in the chat.
+
+**A command is not a token.** Buttons are one-shot and replay-proof by
+construction; ``/kill`` is not. That is what the durable offset in
+:mod:`cros.infrastructure.telegram.offsets` is for, and why it is written
+*after* an update is handled rather than before.
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Callable
+from typing import Any, Final, Protocol
+
+from cros.control import ControlPlane
+from cros.control.render import queue_summary, refusal_line, status_card
+from cros.core.errors import CrosError, ProviderError, ProviderUnavailableError, UnauthorisedError
+from cros.core.logging import get_logger
+from cros.infrastructure.telegram.client import BotApi
+from cros.infrastructure.telegram.provider import TelegramNotificationProvider
+
+logger = get_logger(__name__)
+
+#: How long Telegram holds the connection open with nothing to say. Long, so
+#: an idle control plane is one open socket rather than a poll every second.
+DEFAULT_POLL_TIMEOUT: Final[int] = 25
+
+#: Only these two. Everything else Telegram can send - edits, joins, polls,
+#: reactions - is ignored rather than parsed, because every parsed field is a
+#: field an attacker in a shared chat gets to choose.
+_WANTED_UPDATES: Final[list[str]] = ["message", "callback_query"]
+
+HELP = """CROS control plane.
+
+/queue     - campaigns waiting on a decision, best first
+/campaign <id> - one campaign in full, with its buttons
+/status    - kill switch, and what is where
+/kill <reason>   - stop all critical work. Requires a reason.
+/resume <reason> - release the kill switch. Always a human act.
+/help      - this message
+
+Buttons are single-use. A card in old scrollback is not a live button: press it
+and CROS will tell you the campaign has moved on rather than act on it."""
+
+
+class OffsetStore(Protocol):
+    def read(self) -> int: ...
+    def write(self, offset: int) -> None: ...
+
+
+class TelegramUpdates:
+    """Polls for updates and turns them into control-plane calls."""
+
+    def __init__(
+        self,
+        api: BotApi,
+        *,
+        control_for: Callable[[int], ControlPlane],
+        allowed_user_ids: frozenset[int],
+        offsets: OffsetStore,
+        poll_timeout: int = DEFAULT_POLL_TIMEOUT,
+        queue_limit: int = 5,
+    ) -> None:
+        self._api = api
+        self._control_for = control_for
+        self._allowed = allowed_user_ids
+        self._offsets = offsets
+        self._poll_timeout = poll_timeout
+        self._queue_limit = queue_limit
+
+    # --- The loop -----------------------------------------------------------
+
+    def run_forever(self, *, should_stop: Callable[[], bool] = lambda: False) -> None:
+        """Poll until told to stop.
+
+        A transport failure is logged and the loop continues: Telegram being
+        briefly unreachable is weather, not an error worth taking the control
+        plane down for. A failure to *handle* an update is different - it is
+        logged against that update and the offset still advances, because an
+        update that raises once will raise every time and a poll loop stuck on
+        one poisoned message is a control plane that has stopped.
+        """
+        logger.info("telegram.poll_started", timeout=self._poll_timeout)
+        while not should_stop():
+            try:
+                self.poll_once()
+            except ProviderUnavailableError as exc:
+                logger.warning("telegram.poll_unavailable", error=str(exc))
+            except ProviderError as exc:
+                logger.error("telegram.poll_refused", error=str(exc))
+                raise
+
+    def poll_once(self) -> int:
+        """One ``getUpdates`` round. Returns how many updates were handled."""
+        offset = self._offsets.read()
+        updates = self._api.call(
+            "getUpdates",
+            {
+                "offset": offset + 1 if offset else None,
+                "timeout": self._poll_timeout,
+                "allowed_updates": _WANTED_UPDATES,
+            },
+        )
+        if not isinstance(updates, list):
+            return 0
+
+        handled = 0
+        for update in updates:
+            update_id = int(update.get("update_id", 0))
+            try:
+                self.handle(update)
+            # Broad on purpose: one malformed update must not stop the loop.
+            except Exception as exc:
+                logger.error(
+                    "telegram.update_failed",
+                    update_id=update_id,
+                    error=str(exc),
+                    error_type=type(exc).__name__,
+                )
+            # After handling, and even after a failure: see the docstring.
+            self._offsets.write(update_id)
+            handled += 1
+        return handled
+
+    # --- Dispatch -----------------------------------------------------------
+
+    def handle(self, update: dict[str, Any]) -> None:
+        if "callback_query" in update:
+            self._on_callback(update["callback_query"])
+        elif "message" in update:
+            self._on_message(update["message"])
+
+    def _on_message(self, message: dict[str, Any]) -> None:
+        user_id = int((message.get("from") or {}).get("id", 0))
+        chat_id = int((message.get("chat") or {}).get("id", 0))
+        text = str(message.get("text") or "").strip()
+
+        if not text.startswith("/"):
+            return
+
+        control = self._control_for(chat_id)
+        try:
+            control.authorise(user_id)
+        except UnauthorisedError:
+            # Audited inside authorise(). Nothing is sent back.
+            return
+
+        command, _, argument = text.partition(" ")
+        # "/status@crosbot" in a group is the same command.
+        command = command.split("@", 1)[0].lower()
+        argument = argument.strip()
+
+        try:
+            self._run_command(control, command, argument, user_id=user_id)
+        except CrosError as exc:
+            control.send(refusal_line(exc))
+
+    def _run_command(
+        self, control: ControlPlane, command: str, argument: str, *, user_id: int
+    ) -> None:
+        if command in ("/start", "/help"):
+            control.send(HELP)
+        elif command == "/queue":
+            self._send_queue(control)
+        elif command == "/campaign":
+            self._send_campaign(control, argument, user_id=user_id)
+        elif command == "/status":
+            control.send(status_card(control.status()))
+        elif command == "/kill":
+            self._kill(control, argument, user_id=user_id)
+        elif command == "/resume":
+            self._resume(control, argument, user_id=user_id)
+        else:
+            control.send(f"Unknown command {command}. Try /help.")
+
+    def _send_queue(self, control: ControlPlane) -> None:
+        """The summary, then a card per campaign.
+
+        Both, rather than a summary with a "show me" command: the summary is
+        what an operator reads to decide what to do, and the cards are what
+        they press. Splitting them across two round trips means the buttons are
+        one command further away at the moment a decision has just been made.
+        """
+        views = control.queue(limit=self._queue_limit)
+        control.send(queue_summary(views, control.now()))
+        for view in views:
+            control.present(view.campaign_id)
+
+    def _send_campaign(self, control: ControlPlane, argument: str, *, user_id: int) -> None:
+        try:
+            campaign_id = uuid.UUID(argument)
+        except ValueError:
+            control.send("Usage: /campaign <uuid>. The id is on the last line of each card.")
+            return
+        control.present(campaign_id, to_user_id=user_id)
+
+    def _kill(self, control: ControlPlane, reason: str, *, user_id: int) -> None:
+        """A reason is mandatory.
+
+        The switch is read later by whoever is deciding whether it is safe to
+        release, and "no reason recorded" is not something that person can act
+        on. It costs five seconds to type and it is the whole value of the
+        record.
+        """
+        if not reason:
+            control.send("Usage: /kill <reason>. The reason is recorded and is not optional.")
+            return
+        state = control.kill(reason=reason, by_user_id=user_id)
+        control.send(
+            "KILL SWITCH ACTIVE. No critical work will run.\n"
+            f"Reason: {state.reason}\n"
+            "Release it with /resume <reason> when the cause is resolved."
+        )
+
+    def _resume(self, control: ControlPlane, reason: str, *, user_id: int) -> None:
+        if not reason:
+            control.send("Usage: /resume <reason>. Say what was resolved.")
+            return
+        control.resume(reason=reason, by_user_id=user_id)
+        control.send(f"Kill switch released. Reason: {reason}\nCritical work may run again.")
+
+    def _on_callback(self, query: dict[str, Any]) -> None:
+        query_id = str(query.get("id", ""))
+        user_id = int((query.get("from") or {}).get("id", 0))
+        message = query.get("message") or {}
+        chat_id = int((message.get("chat") or {}).get("id", 0))
+        data = str(query.get("data") or "")
+
+        control = self._control_for(chat_id)
+        answer = TelegramNotificationProvider(self._api, chat_id=chat_id)
+
+        try:
+            action_id = uuid.UUID(data)
+        except ValueError:
+            # Callback data that is not one of our ids: either a stale build's
+            # button or somebody typing into the API. Neither is actionable.
+            logger.warning("telegram.callback_unrecognised", user_id=user_id)
+            answer.answer_callback(query_id, "This button is not one CROS issued.")
+            return
+
+        try:
+            outcome = control.press(action_id, by_user_id=user_id)
+        except UnauthorisedError:
+            answer.answer_callback(query_id, "Not authorised.")
+            return
+        except CrosError as exc:
+            answer.answer_callback(query_id, refusal_line(exc))
+            return
+
+        # The card itself has already been rewritten in place by press(); this
+        # is only the little toast on the button.
+        answer.answer_callback(query_id, _toast(outcome.message))
+
+
+def _toast(message: str) -> str:
+    """Telegram shows at most 200 characters, on one line."""
+    return " ".join(message.split())[:200]

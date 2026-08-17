@@ -13,19 +13,26 @@ from __future__ import annotations
 
 import io
 import itertools
+import json
 import uuid
 from datetime import UTC, datetime
 from typing import Any
 
+import httpx
 import pytest
 
 from cros.campaign.parsing import LLMBriefParser
 from cros.core.domain.enums import PublishMode
 from cros.core.domain.rules_spec import RulesSpec
-from cros.core.errors import ProviderError, UnsupportedCapabilityError
+from cros.core.errors import (
+    ProviderError,
+    ProviderUnavailableError,
+    UnsupportedCapabilityError,
+)
 from cros.core.ports.campaign_source import RawCampaign
 from cros.core.ports.llm import LLMMessage, LLMRequest
 from cros.core.ports.media_generation import AvatarRequest, VoiceRequest
+from cros.core.ports.notification import ActionButton, OutboundMessage
 from cros.core.ports.publisher import PublishRequest
 from cros.core.ports.transcription import TranscriptionRequest
 from cros.core.services.idempotency import content_hash, publish_key
@@ -35,12 +42,14 @@ from cros.infrastructure.fakes import (
     FakeBriefParser,
     FakeLLMClient,
     FakeMetricsProvider,
+    FakeNotificationProvider,
     FakeOfficialPublisher,
     FakeTranscriptionClient,
     FakeUnsupportedPublisher,
     FakeVoiceClient,
     InMemoryStorage,
 )
+from cros.infrastructure.telegram import BotApi, TelegramNotificationProvider
 
 pytestmark = pytest.mark.contract
 
@@ -427,3 +436,203 @@ class TestMetricsContract:
                 evidence_source=EvidenceSource.OFFICIAL_API,
                 views=-1,
             )
+
+
+# =============================================================================
+# NotificationProvider
+#
+# The case this module's docstring anticipates: a real adapter joins the
+# parameter list and must pass the assertions the fake always has. Telegram is
+# driven through an httpx MockTransport, so nothing here reaches the network -
+# the transport has nowhere to go.
+# =============================================================================
+
+
+class _RecordingTransport(httpx.MockTransport):
+    """Answers like the Bot API and keeps what it was asked."""
+
+    def __init__(self, *, fail_with: Exception | None = None) -> None:
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self._next_message_id = itertools.count(500)
+        self._fail_with = fail_with
+        super().__init__(self._handle)
+
+    def _handle(self, request: httpx.Request) -> httpx.Response:
+        if self._fail_with is not None:
+            raise self._fail_with
+        method = request.url.path.rsplit("/", 1)[-1]
+        payload = json.loads(request.content or b"{}")
+        self.calls.append((method, payload))
+        return httpx.Response(
+            200,
+            json={
+                "ok": True,
+                "result": {
+                    "message_id": next(self._next_message_id),
+                    "chat": {"id": payload.get("chat_id", 0)},
+                },
+            },
+        )
+
+
+def _telegram_provider(*, fail_with: Exception | None = None) -> Any:
+    transport = _RecordingTransport(fail_with=fail_with)
+    api = BotApi("123456:test-token", client=httpx.Client(transport=transport))
+    provider = TelegramNotificationProvider(api, chat_id=42)
+    # Hung on the provider so a test can inspect what was sent without every
+    # builder having to return a tuple its callers unpack.
+    provider.transport = transport  # type: ignore[attr-defined]
+    return provider
+
+
+def _fake_notifier(*, fail_with: Exception | None = None) -> Any:
+    return FakeNotificationProvider(chat_id=42, fail_with=fail_with)
+
+
+NOTIFIER_BUILDERS = [
+    pytest.param(_fake_notifier, id="fake"),
+    pytest.param(_telegram_provider, id="telegram"),
+]
+
+#: How each transport fails. The fake raises the exception it was given; the
+#: real one has to be broken at the socket, because a provider that could be
+#: told to fail is not being tested for what happens when it does.
+NOTIFIER_FAILURES = {
+    _fake_notifier: ProviderUnavailableError("transport is down"),
+    _telegram_provider: httpx.ConnectError("connection refused"),
+}
+
+
+@pytest.mark.parametrize("build", NOTIFIER_BUILDERS)
+class TestNotificationContract:
+    def test_send_reports_where_the_message_landed(self, build: Any) -> None:
+        """The coordinates are not decoration: they are how a card's buttons
+        get stripped once one of them has been pressed."""
+        delivered = build().send(OutboundMessage(text="hello"))
+        assert delivered.chat_id == 42
+        assert delivered.message_id > 0
+
+    def test_edit_keeps_the_message_in_place(self, build: Any) -> None:
+        provider = build()
+        delivered = provider.send(OutboundMessage(text="before"))
+        again = provider.edit(delivered, OutboundMessage(text="after"))
+        assert (again.chat_id, again.message_id) == (delivered.chat_id, delivered.message_id)
+
+    def test_a_message_can_carry_buttons(self, build: Any) -> None:
+        provider = build()
+        button = ActionButton(action_id=uuid.uuid4(), label="Approve")
+        delivered = provider.send(OutboundMessage(text="decide", buttons=(button,)))
+        assert delivered.message_id > 0
+
+    def test_a_failed_delivery_raises_rather_than_returning_nothing(self, build: Any) -> None:
+        """SPEC 4: an undelivered approval request is not an approval.
+
+        A provider that returned a falsy value here would let a caller read
+        "the operator never saw it" as "the operator did not approve it",
+        which is true, and then as "so carry on", which is not.
+        """
+        provider = build(fail_with=NOTIFIER_FAILURES[build])
+        with pytest.raises(ProviderUnavailableError):
+            provider.send(OutboundMessage(text="anything"))
+
+
+class TestTelegramCallbackData:
+    """The rule the whole control plane rests on (SPEC 4, SPEC 15)."""
+
+    def test_callback_data_is_the_action_id_and_nothing_else(self) -> None:
+        """Callback data is unsigned, replayable and 64 bytes.
+
+        Anything meaningful in it is forgeable by whoever holds the chat and
+        truncated by the limit. So the payload is one opaque id pointing at a
+        row that holds the entity, the action and the state it was rendered
+        against - and this test is what stops a convenience field being added
+        to it later.
+        """
+        provider = _telegram_provider()
+        action_id = uuid.uuid4()
+        provider.send(
+            OutboundMessage(
+                text="Approve this campaign?",
+                buttons=(ActionButton(action_id=action_id, label="Approve"),),
+            )
+        )
+
+        _, payload = provider.transport.calls[-1]
+        data = payload["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        assert data == str(action_id)
+        assert len(data.encode()) <= 64
+
+    def test_each_button_gets_its_own_row(self) -> None:
+        """Approve and Reject must not end up under the same thumb."""
+        provider = _telegram_provider()
+        provider.send(
+            OutboundMessage(
+                text="decide",
+                buttons=(
+                    ActionButton(action_id=uuid.uuid4(), label="Approve"),
+                    ActionButton(action_id=uuid.uuid4(), label="Reject"),
+                ),
+            )
+        )
+        keyboard = provider.transport.calls[-1][1]["reply_markup"]["inline_keyboard"]
+        assert [len(row) for row in keyboard] == [1, 1]
+
+    def test_over_long_text_is_truncated_rather_than_refused(self) -> None:
+        """Telegram rejects a message over 4096 characters.
+
+        An operator losing a card to a 400 they never see is worse than an
+        operator reading a card that says it was cut short.
+        """
+        provider = _telegram_provider()
+        provider.send(OutboundMessage(text="x" * 5000))
+        text = provider.transport.calls[-1][1]["text"]
+        assert len(text) <= 4096
+        assert text.endswith("truncated]")
+
+    def test_a_refusal_is_not_reported_as_unavailability(self) -> None:
+        """400 and 429 mean different things to a caller.
+
+        One says "this request was wrong", the other says "try later". A
+        control plane that retried the first would repeat a refusal for ever.
+        """
+
+        def refuse(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(400, json={"ok": False, "description": "chat not found"})
+
+        api = BotApi("123:t", client=httpx.Client(transport=httpx.MockTransport(refuse)))
+        with pytest.raises(ProviderError) as caught:
+            TelegramNotificationProvider(api, chat_id=42).send(OutboundMessage(text="hi"))
+        assert not isinstance(caught.value, ProviderUnavailableError)
+
+    def test_rate_limiting_is_reported_as_unavailability(self) -> None:
+        def throttle(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                429,
+                json={
+                    "ok": False,
+                    "description": "Too Many Requests",
+                    "parameters": {"retry_after": 7},
+                },
+            )
+
+        api = BotApi("123:t", client=httpx.Client(transport=httpx.MockTransport(throttle)))
+        with pytest.raises(ProviderUnavailableError) as caught:
+            TelegramNotificationProvider(api, chat_id=42).send(OutboundMessage(text="hi"))
+        assert caught.value.context["retry_after"] == 7
+
+    def test_the_bot_token_never_reaches_an_exception(self) -> None:
+        """The token lives in the request URL, and httpx puts the URL in its
+        error messages. Every one of those is caught and replaced, because an
+        exception string is a log line and a log line leaves the building."""
+        token = "123456:AAHveryverysecretvalue00000000000000"
+
+        def explode(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("connection refused", request=request)
+
+        api = BotApi(token, client=httpx.Client(transport=httpx.MockTransport(explode)))
+        with pytest.raises(ProviderUnavailableError) as caught:
+            api.call("getMe")
+
+        rendered = str(caught.value) + repr(caught.value.context)
+        assert token not in rendered
+        assert "AAHvery" not in rendered

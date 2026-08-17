@@ -18,12 +18,21 @@ or neither does.
 from __future__ import annotations
 
 import uuid
+from decimal import Decimal
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from cros.core.domain.enums import ScoreVerdict
+from cros.core.domain.enums import (
+    ConfidenceLevel,
+    ContentType,
+    SaturationLevel,
+    ScoreVerdict,
+)
+from cros.core.domain.rules_spec import PayoutModel
 from cros.core.economics.models import CampaignScore as Score
+from cros.core.economics.models import ScoreFactor, ScoreImpact
+from cros.core.ports.usage import Money
 from cros.infrastructure.postgres.models import CampaignScore
 
 
@@ -86,6 +95,49 @@ class ScoreStore:
             .limit(1)
         ).scalar_one_or_none()
 
+    @staticmethod
+    def score_of(row: CampaignScore) -> Score:
+        """Rehydrate the stored score into the domain object.
+
+        The mirror of ``CampaignRulesStore.spec_of``, and it exists for the
+        same reason: the control plane ranks and renders scores, and it must do
+        so through ``cros.core.economics`` rather than by reading columns. A
+        second renderer working off the ORM row is how the operator's queue
+        and the CLI end up disagreeing about what "best" means.
+
+        ``None`` survives as ``None`` in every optional field. Rehydrating an
+        absent cost as zero here would undo, in one line, the distinction the
+        engine and the schema both go out of their way to keep.
+        """
+        currency = row.currency
+        return Score(
+            verdict=ScoreVerdict(row.verdict),
+            content_type=ContentType(row.content_type),
+            payout_model=PayoutModel(row.payout_model),
+            currency=currency,
+            cost_per_clip=_money(row.cost_per_clip, currency),
+            revenue_per_unit=_money(row.revenue_per_unit, currency),
+            margin_per_unit=_money(row.margin_per_unit, currency),
+            break_even_views=row.break_even_views,
+            brief_minimum_views=row.brief_minimum_views,
+            capacity_posts=row.capacity_posts,
+            saturation=SaturationLevel(row.saturation),
+            confidence=ConfidenceLevel(row.confidence),
+            observation_count=row.observation_count,
+            expected_value=_money(row.expected_value, currency),
+            factors=tuple(
+                ScoreFactor(
+                    code=str(factor["code"]),
+                    label=str(factor["label"]),
+                    impact=ScoreImpact(factor["impact"]),
+                    detail=str(factor["detail"]),
+                )
+                for factor in row.factors
+            ),
+            policy_version=row.policy_version,
+            scored_at=row.scored_at,
+        )
+
     def recommended(self, session: Session, *, limit: int = 20) -> list[CampaignScore]:
         """The newest viable scores, most recent first.
 
@@ -104,6 +156,11 @@ class ScoreStore:
             .scalars()
             .all()
         )
+
+
+def _money(amount: Decimal | None, currency: str) -> Money | None:
+    """An absent amount stays absent. ``None`` is never a zero."""
+    return None if amount is None else Money(amount, currency)
 
 
 score_store = ScoreStore()

@@ -15,7 +15,7 @@ from functools import lru_cache
 from typing import Annotated
 
 from pydantic import Field, SecretStr, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from cros.core.errors import ConfigurationError
 
@@ -71,7 +71,13 @@ class Settings(BaseSettings):
 
     # --- Control plane (M5; inert in M0) ------------------------------------
     telegram_bot_token: SecretStr = SecretStr("")
-    telegram_allowed_user_ids: frozenset[int] = frozenset()
+    #: ``NoDecode`` is load-bearing. A collection field is a "complex" type to
+    #: pydantic-settings, and it JSON-decodes those in the env and dotenv
+    #: sources *before* any validator runs - so ``CROS_TELEGRAM_ALLOWED_USER_IDS=``
+    #: raised a SettingsError instead of reaching ``_parse_user_ids`` and
+    #: meaning "nobody". Fail-closed became fail-to-start, and the whole
+    #: process died at import for the value ``.env.example`` ships.
+    telegram_allowed_user_ids: Annotated[frozenset[int], NoDecode] = frozenset()
     telegram_action_ttl_seconds: Annotated[int, Field(ge=60, le=86_400)] = 3_600
 
     # --- Safety -------------------------------------------------------------

@@ -31,13 +31,14 @@ from cros.core.domain.enums import (
     PublishMode,
     ScoreVerdict,
 )
-from cros.core.domain.events import EventType
+from cros.core.domain.events import Actor, EventType
 from cros.core.domain.rules_spec import (
     PayoutModel,
     PayoutTerms,
     PublicationRules,
     RulesSpec,
 )
+from cros.core.domain.state_machine import CAMPAIGN_MACHINE
 from cros.core.errors import CrosError
 from cros.core.policies import load_economic_policy
 from cros.core.risk import RiskContext
@@ -48,7 +49,8 @@ from cros.infrastructure.postgres.models import Account, Campaign, CampaignRules
 from cros.infrastructure.postgres.models import CampaignScore as CampaignScoreRow
 from cros.infrastructure.postgres.models import EthicalReview as EthicalReviewRow
 from cros.infrastructure.postgres.scores import score_store
-from cros.infrastructure.workers import campaign_tasks, guards
+from cros.infrastructure.postgres.transitions import transition_service
+from cros.infrastructure.workers import campaign_tasks, guards, pipeline
 from cros.infrastructure.workers.tasks import ingest_campaign
 
 pytestmark = pytest.mark.integration
@@ -838,3 +840,217 @@ class TestSafety:
 
         with pytest.raises(CrosError, match="No brief parser is configured"):
             campaign_tasks.parse_campaign(campaign_id)
+
+
+# =============================================================================
+# Walking the whole thing in one call (M5)
+#
+# Until M5 the seven steps existed and nothing joined them up: this suite called
+# them in sequence, which proved they compose but left every caller doing it by
+# hand. ``pipeline.advance`` is what a button press drives.
+# =============================================================================
+
+
+@pytest.fixture
+def publishing() -> Iterator[None]:
+    """Declare that an authorised publishing path exists.
+
+    A test has to say so explicitly, because the system genuinely does not know
+    - no publisher adapter exists yet. That is the point of
+    ``configure_publishing``: the capability is asserted by whoever holds the
+    evidence, never assumed by the code that needs it.
+    """
+    pipeline.configure_publishing(RiskContext(publish_mode=PublishMode.OFFICIAL_API))
+    yield
+    pipeline.reset_publishing()
+
+
+@pytest.mark.usefixtures("wired", "publishing")
+class TestAdvance:
+    def test_one_call_carries_a_campaign_from_ingestion_to_recommended(
+        self,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+        healthy_account: uuid.UUID,
+    ) -> None:
+        campaign_tasks.configure_providers(
+            llm=_scripted_llm(PARSED_SPEC.model_dump(mode="json"), APPROVING_VERDICT)
+        )
+        campaign_id = _ingest(CLEAN_BRIEF, cleanup)
+
+        walk = pipeline.advance(campaign_id)
+
+        assert walk.finished_in == CampaignState.RECOMMENDED.value
+        assert _state(factory, campaign_id) == CampaignState.RECOMMENDED.value
+        assert walk.error is None
+        assert walk.visited[0] == CampaignState.DISCOVERED.value
+        assert CampaignState.SCORING.value in walk.visited
+
+    def test_the_walk_stops_where_a_human_is_owed_a_decision(
+        self,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+        healthy_account: uuid.UUID,
+    ) -> None:
+        """RECOMMENDED is not a step the pipeline can take.
+
+        Running past it would be the system approving a campaign, which is the
+        one thing SPEC 3.1 says it may never do.
+        """
+        campaign_tasks.configure_providers(
+            llm=_scripted_llm(PARSED_SPEC.model_dump(mode="json"), APPROVING_VERDICT)
+        )
+        campaign_id = _ingest(CLEAN_BRIEF, cleanup)
+        pipeline.advance(campaign_id)
+
+        again = pipeline.advance(campaign_id)
+        assert not again.moved
+        assert again.summary() == "stayed in RECOMMENDED"
+
+    def test_a_step_that_refuses_stops_the_walk_and_reports_why(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        """The campaign keeps the state the failed step left it in.
+
+        Not rolled back to the start, and not retried: a gate that just refused
+        will refuse again, and the second attempt would cost the same money for
+        the same answer.
+        """
+        campaign_tasks.reset_providers()
+        campaign_id = _ingest(CLEAN_BRIEF, cleanup)
+
+        walk = pipeline.advance(campaign_id)
+
+        assert walk.error is not None
+        assert "No brief parser is configured" in walk.error
+        assert walk.finished_in == CampaignState.DEDUPED.value
+        assert _state(factory, campaign_id) == CampaignState.DEDUPED.value
+
+    def test_a_released_campaign_is_re_parsed_before_any_gate_runs(
+        self,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+        healthy_account: uuid.UUID,
+    ) -> None:
+        """The gap M5 closed, end to end.
+
+        A campaign parked at REVIEW_REQUIRED and sent back to DEDUPED walks the
+        parser and all four gates again. The parse is served from cache when the
+        brief has not changed - a database read, not a second model call - which
+        is what makes re-entering this far back cheap enough to be the default
+        answer to "the operator fixed something".
+        """
+        campaign_tasks.configure_providers(
+            llm=_scripted_llm(PARSED_SPEC.model_dump(mode="json"), APPROVING_VERDICT)
+        )
+        campaign_id = _ingest(CLEAN_BRIEF, cleanup)
+        pipeline.advance(campaign_id)
+        assert _state(factory, campaign_id) == CampaignState.RECOMMENDED.value
+
+        # Park it, as an operator resolving a review would find it, then take
+        # the real REVIEW_REQUIRED -> DEDUPED edge rather than forcing DEDUPED
+        # directly: the edge is the thing M5 added and the thing under test.
+        _force_state(factory, campaign_id, CampaignState.REVIEW_REQUIRED)
+        session = factory()
+        try:
+            transition_service.transition(
+                session,
+                entity_type="campaign",
+                entity_id=campaign_id,
+                to_state=CampaignState.DEDUPED,
+                expected_from=CampaignState.REVIEW_REQUIRED,
+                actor=Actor.human("operator"),
+                reason="Re-parse requested by the operator.",
+            )
+            session.commit()
+        finally:
+            session.close()
+
+        # No new model answers are queued: a second parse or a second ethical
+        # review would raise on the exhausted script rather than pass.
+        walk = pipeline.advance(campaign_id)
+
+        assert walk.error is None
+        assert walk.finished_in == CampaignState.RECOMMENDED.value
+
+    def test_the_ethical_gate_can_be_re_driven_from_inside_itself(
+        self,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+        healthy_account: uuid.UUID,
+    ) -> None:
+        """What a crash between the gate's two transitions leaves behind.
+
+        ``campaign_tasks`` promises such a campaign is "visibly parked in the
+        gate - a state an operator can see and re-drive". Until M5 there was
+        nothing to re-drive it with, because the gate's entry transition had
+        already happened and re-running it would be refused.
+        """
+        campaign_tasks.configure_providers(
+            llm=_scripted_llm(PARSED_SPEC.model_dump(mode="json"), APPROVING_VERDICT)
+        )
+        campaign_id = _ingest(CLEAN_BRIEF, cleanup)
+        campaign_tasks.dedupe_campaign(campaign_id)
+        campaign_tasks.parse_campaign(campaign_id)
+
+        # Exactly what the entry transition does, and then nothing.
+        _force_state(factory, campaign_id, CampaignState.ETHICAL_REVIEW)
+
+        walk = pipeline.advance(campaign_id)
+        assert walk.error is None
+        assert walk.finished_in == CampaignState.RECOMMENDED.value
+
+
+@pytest.mark.usefixtures("wired")
+class TestAdvanceWithoutAPublishingCapability:
+    def test_the_walk_parks_at_the_risk_gate_rather_than_guessing(
+        self,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+        healthy_account: uuid.UUID,
+    ) -> None:
+        """The state of the system today, asserted rather than assumed.
+
+        No publisher adapter exists, so nobody can say whether an authorised
+        path to publish exists. Both available guesses are wrong in expensive
+        ways: OFFICIAL_API fabricates the capability the gate exists to check,
+        and UNSUPPORTED is terminal - it would record REJECTED_RISK against
+        every campaign because a later milestone has not shipped.
+
+        So the walk stops inside RISK_REVIEW: a non-terminal state an operator
+        can see, and one the same walk resumes from the moment M6 declares a
+        capability.
+        """
+        pipeline.reset_publishing()
+        campaign_tasks.configure_providers(
+            llm=_scripted_llm(PARSED_SPEC.model_dump(mode="json"), APPROVING_VERDICT)
+        )
+        campaign_id = _ingest(CLEAN_BRIEF, cleanup)
+
+        walk = pipeline.advance(campaign_id)
+
+        assert walk.error is not None
+        assert "publishing capability" in walk.error
+        assert walk.finished_in == CampaignState.RISK_REVIEW.value
+        assert not CAMPAIGN_MACHINE.is_terminal(walk.finished_in)
+
+    def test_declaring_the_capability_resumes_the_same_campaign(
+        self,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+        healthy_account: uuid.UUID,
+    ) -> None:
+        pipeline.reset_publishing()
+        campaign_tasks.configure_providers(
+            llm=_scripted_llm(PARSED_SPEC.model_dump(mode="json"), APPROVING_VERDICT)
+        )
+        campaign_id = _ingest(CLEAN_BRIEF, cleanup)
+        pipeline.advance(campaign_id)
+
+        pipeline.configure_publishing(RiskContext(publish_mode=PublishMode.OFFICIAL_API))
+        try:
+            walk = pipeline.advance(campaign_id)
+            assert walk.error is None
+            assert walk.finished_in == CampaignState.RECOMMENDED.value
+        finally:
+            pipeline.reset_publishing()

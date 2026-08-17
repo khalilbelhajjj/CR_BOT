@@ -143,6 +143,22 @@ services:
       minio: {condition: service_healthy}
       api: {condition: service_started}
 
+  # The operator's interface (M5). Long-polls Telegram, so it publishes no
+  # port and needs no inbound path: nothing reaches in, it reaches out.
+  #
+  # It refuses to start without CROS_TELEGRAM_BOT_TOKEN and a non-empty
+  # CROS_TELEGRAM_ALLOWED_USER_IDS, which is why it is the one service allowed
+  # to exit rather than restart forever - a misconfigured control plane should
+  # be visible in `docker compose ps`, not looping quietly.
+  control:
+    <<: *app-base
+    command: ["control"]
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      api: {condition: service_started}
+    restart: on-failure:3
+
   # ---------------------------------------------------------------------------
   # Scheduled backups (SPEC 32). Uses the postgres image for a version-matched
   # pg_dump: dumping with an older client than the server is a restore failure
