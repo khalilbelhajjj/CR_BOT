@@ -26,7 +26,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from cros.core.domain.enums import AssetState, CostCategory
 from cros.core.domain.events import EventType
 from cros.core.domain.rules_spec import ContentConstraints, RulesSpec
-from cros.core.errors import CrosError, ProviderError
+from cros.core.errors import CrosError, ProviderError, ProviderUnavailableError
 from cros.core.policies import load_content_policy
 from cros.core.ports.brief_parser import ParseResult
 from cros.core.ports.media_fetch import FetchRequest
@@ -431,8 +431,9 @@ def test_the_walk_stops_where_a_step_refused_and_carries_the_reason(
     cleanup: list[uuid.UUID],
     wired: tuple[InMemoryStorage, FakeMediaFetcher, FakeTranscriptionClient],
 ) -> None:
-    """No transcription adapter exists yet (open question 9), so this is the
-    walk an operator gets today: as far as STORED, then a reason."""
+    """A pipeline with no transcriber wired walks as far as STORED, then says
+    so. The refusal arrives at the step that needs the provider, not at
+    start-up, which is what lets an asset be ingested without one."""
     storage, fetcher, _transcriber = wired
     asset_tasks.reset_content()
     asset_tasks.configure_content(storage=storage, fetcher=fetcher)
@@ -443,6 +444,70 @@ def test_the_walk_stops_where_a_step_refused_and_carries_the_reason(
     assert walk.finished_in == AssetState.STORED.value
     assert walk.error is not None
     assert "transcription client" in walk.error
+
+
+def test_a_transcriber_that_is_unavailable_does_not_fail_the_asset(
+    factory: sessionmaker[Session],
+    cleanup: list[uuid.UUID],
+    wired: tuple[InMemoryStorage, FakeMediaFetcher, FakeTranscriptionClient],
+) -> None:
+    """faster-whisper missing, weights that will not load, a GPU refusing the
+    compute type: none of them is a statement about the media. The asset stays
+    in STORED and the walk carries the reason, so re-driving the same asset once
+    the model is installed is all that is needed - where FAILED would mean
+    re-ingesting the file to retry."""
+    storage, fetcher, _transcriber = wired
+    asset_tasks.reset_content()
+    asset_tasks.configure_content(
+        storage=storage,
+        fetcher=fetcher,
+        transcriber=FakeTranscriptionClient(
+            fail_with=ProviderUnavailableError("faster-whisper is not installed")
+        ),
+    )
+    asset_id = _register(cleanup)
+
+    walk = pipeline.advance_asset(asset_id)
+
+    assert walk.finished_in == AssetState.STORED.value
+    assert walk.error is not None and "not installed" in walk.error
+    session = factory()
+    try:
+        asset = session.get(Asset, asset_id)
+        assert asset is not None
+        assert asset.state == AssetState.STORED.value
+    finally:
+        session.close()
+
+
+def test_a_transcriber_that_fails_on_the_media_does_fail_the_asset(
+    factory: sessionmaker[Session],
+    cleanup: list[uuid.UUID],
+    wired: tuple[InMemoryStorage, FakeMediaFetcher, FakeTranscriptionClient],
+) -> None:
+    """The other side of the same rule. A decoder that cannot read this file has
+    said something about this file, and the asset carries it."""
+    storage, fetcher, _transcriber = wired
+    asset_tasks.reset_content()
+    asset_tasks.configure_content(
+        storage=storage,
+        fetcher=fetcher,
+        transcriber=FakeTranscriptionClient(
+            fail_with=ProviderError("Invalid data found when processing input")
+        ),
+    )
+    asset_id = _register(cleanup)
+
+    walk = pipeline.advance_asset(asset_id)
+
+    assert walk.finished_in == AssetState.FAILED.value
+    session = factory()
+    try:
+        asset = session.get(Asset, asset_id)
+        assert asset is not None
+        assert asset.state_reason and "Transcription failed" in asset.state_reason
+    finally:
+        session.close()
 
 
 @pytest.mark.usefixtures("wired")

@@ -46,7 +46,7 @@ from cros.core.content import detect as detect_spans
 from cros.core.domain.enums import AssetState
 from cros.core.domain.events import Actor, EventType
 from cros.core.domain.rules_spec import ContentConstraints
-from cros.core.errors import CrosError
+from cros.core.errors import CrosError, ProviderUnavailableError
 from cros.core.logging import get_logger
 from cros.core.policies import load_content_policy
 from cros.core.ports.media_fetch import FetchRequest, MediaFetcher
@@ -378,6 +378,13 @@ def transcribe_asset(asset_id: uuid.UUID) -> dict[str, Any]:
     # Outside the transaction: minutes of GPU, and no lock is held for them.
     try:
         call = transcriber.transcribe(TranscriptionRequest(storage_key=storage_key))
+    except ProviderUnavailableError:
+        # Not a failed asset. The model is missing, the weights would not load
+        # or the GPU refused the compute type - none of which is a statement
+        # about the media. It stays in STORED, and the walk reports the reason;
+        # burning the asset would mean re-ingesting the same file to retry once
+        # the provider is back.
+        raise
     except CrosError as exc:
         return _fail_asset(asset_id, reason=f"Transcription failed: {exc}")
 

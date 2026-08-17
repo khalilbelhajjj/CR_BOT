@@ -1,9 +1,11 @@
 # Resume here
 
-**M0, M1, M2, M3 and M5 are complete and verified.** Nothing is half-finished.
-898 tests pass with no infrastructure, **1010 with PostgreSQL and zero skips**,
-`ruff` and `mypy` are clean on 114 source files, and branch coverage on
-`cros.core` is 97.7% against a 90% gate — with `cros.core.content` at 100%.
+**M0, M1, M2, M3 and M5 are complete and verified**, and transcription is no
+longer a stub — open question 9 is answered and the faster-whisper adapter is
+wired. Nothing is half-finished. 935 tests pass with no infrastructure,
+**1049 with PostgreSQL and zero skips**, `ruff` and `mypy` are clean on 116
+source files, and branch coverage on `cros.core` is 97.7% against a 90% gate —
+with `cros.core.content` at 100%.
 
 **M4 (templates, content types A–E, FFmpeg, AI UGC, QC) is next.** M3 leaves it a
 queue of spans to cut and a `clips` table nobody has written to yet.
@@ -28,6 +30,9 @@ Verifying the suite needs two things a fresh clone does not have:
      postgres:
        ports:
          - "127.0.0.1:5432:5432"
+     minio:                      # for cli.assets, which stores media and
+       ports:                    # now reads it back to transcribe it
+         - "127.0.0.1:9000:9000"
    ```
 
 2. **Migrations.** Conftest expects the schema to exist and does not create it
@@ -41,10 +46,10 @@ Verifying the suite needs two things a fresh clone does not have:
 Then:
 
 ```powershell
-.venv\Scripts\python.exe -m pytest                # 898 passing, 112 skipped
+.venv\Scripts\python.exe -m pytest                # 935 passing, 114 skipped
 
 $env:CROS_TEST_DATABASE_URL="postgresql+psycopg://cros:<pw>@localhost:5432/cros"
-.venv\Scripts\python.exe -m pytest                # 1010 passing, 0 skipped (~4.5 min)
+.venv\Scripts\python.exe -m pytest                # 1049 passing, 0 skipped (~4.5 min)
 .venv\Scripts\python.exe -m ruff check src tests migrations
 .venv\Scripts\python.exe -m mypy src
 ```
@@ -61,6 +66,9 @@ The operator's way in:
 ---
 
 ## What M3 built
+
+*(Committed as `c23257d`. The transcription adapter that followed it is
+described under "Q9, answered" below.)*
 
 ```
 REGISTERED ──ingest──→ DOWNLOADING ──→ STORED ──transcribe──→ TRANSCRIBED ──detect──→ INDEXED
@@ -156,10 +164,12 @@ drift. One ORM annotation changed — `Transcript.segments` is now
    entity because a human asked; no timer calls either. Deliberate for now — a
    sweeper that retries a gate that just refused is a way to spend money on the
    same refusal repeatedly — but it is the obvious next orchestration piece.
-3. **An asset's duration comes from its transcript**, which ends at the last
-   thing anyone said, so it is at or before the end of the file. `record_duration`
-   deliberately does not overwrite a value already there; M4 owns FFmpeg and
-   should probe the container and write the real one.
+3. ~~**An asset's duration comes from its transcript**~~ — **closed for real
+   media.** faster-whisper reports the decoder's own `info.duration`, which is
+   the container's, and the adapter passes that through rather than the end of
+   the last segment. A transcript produced by a provider that reports no
+   duration would still fall back to the old behaviour, and `record_duration`
+   still does not overwrite a value already there.
 4. **`observation_count` is always 0** until M6/M7 record real posts, so every
    score reports EV as `UNKNOWN`. The EV code path is built and tested anyway.
 5. **The recipe quantities and the signal weights are stated, not measured.**
@@ -188,27 +198,58 @@ drift. One ORM annotation changed — `Transcript.segments` is now
 | 6 | Maximum AI/cloud budget per clip? | Answered — `0.50`/clip, `5.00`/day. Revisit for TYPE E. |
 | 7 | How many accounts per platform? | Allocation *data* |
 | 8 | Their age and approximate audience? | Eligibility *data* |
-| 9 | Local or rented GPU? *(GTX 1660 Ti, 6 GB — enough for faster-whisper `medium` in int8; `large-v3` will be tight)* | **The transcription adapter, which is the one thing M3 left unwired** |
+| 9 | Local or rented GPU? *(GTX 1660 Ti, 6 GB)* | **Answered — local.** `medium` in int8, adapter shipped; see below |
 | 10 | Maximum daily infrastructure budget? | Answered — `5.00` |
 | 11 | Maximum posts per account per day? | M6 rate limits; bounds `capacity_posts` today |
 | 12 | Extra categories to ban? | Edit the YAML; bump `policy_version`. No code. |
 
-**Q9 and Q5 are now the same shape of job and the two cheapest unblocks left.**
-Each is one adapter file behind a port that already exists, with a fake already
-passing the contract suite:
+### Q9, answered: `infrastructure/providers/whisper.py`
 
-- **Q9 → `TranscriptionClient`.** Write `infrastructure/providers/whisper.py`
-  (faster-whisper, `medium`, int8 on the 1660 Ti), wire it through
-  `asset_tasks.configure_content(transcriber=...)` at start-up and in
-  `cli/assets.py`, and add it to the parameter list in
-  `tests/contract/test_port_contracts.py`. Until it lands, an asset walks to
-  `STORED` and stops there saying so. **FFmpeg is not on the host** — it lives in
-  the container image only, and faster-whisper needs it to decode anything that
-  is not already WAV.
-- **Q5 → `LLMClient`.** Same shape, through `campaign_tasks.configure_providers`.
-  A campaign still reaches `SCORING` only through the integration suite's fake
-  LLM, so the control plane has been exercised against seeded campaigns rather
-  than one that arrived on its own.
+`WhisperTranscriber` implements `TranscriptionClient` against local
+faster-whisper, wired in `cli/assets.py` through
+`configure_content(transcriber=...)`, and in the contract suite's parameter list
+beside the fake — the same arrangement `HttpMediaFetcher` has, with the one
+thing a unit test cannot have (there, the network; here, the decoder) stubbed
+and everything else real.
+
+- **Optional install**: `pip install 'cros[transcription]'`. Absent, an asset
+  walks to `STORED` and stops there naming what to install.
+- **`ProviderUnavailableError` does not fail an asset.** `transcribe_asset`
+  re-raises it instead of transitioning to `FAILED`: a missing package, weights
+  that will not load and a GPU refusing a compute type are not statements about
+  the media. A decoder that choked on *this file* still fails the asset.
+- **The model identity is configuration, not what loaded.**
+  `faster-whisper/<model>@<compute_type>`, from `CROS_WHISPER_MODEL` and
+  `CROS_WHISPER_COMPUTE_TYPE`. The device is deliberately absent: `auto` may
+  pick a GPU today and a CPU tomorrow, which changes the speed and not the
+  weights, and a cache key that flipped with it would pay for the same
+  transcription twice.
+- **Confidence is `exp(avg_logprob)`** — the geometric mean of the token
+  probabilities the decoder reported, and nothing more. Where the field is
+  missing the confidence is `None`, because the detector's divisor counts only
+  the signals it actually has.
+- **Pin `CROS_WHISPER_LANGUAGE`.** Auto-detect is a guess: on the first real run
+  through this adapter, whisper labelled a minute of English narration `fr` at
+  0.61. The words survived; the label did not, and the label is what a
+  downstream language filter would believe. When it is pinned, the transcript
+  reports *no* detection confidence — faster-whisper answers `1.0` there, which
+  is true of what it did and false about the audio.
+
+**It has been run against real audio, not only stubs.** A 63-second WAV, host
+venv, `small` in int8 on CPU: model load 191 s cold (download included),
+13 s to decode, 11 segments, 18 candidates, 2 moments — the best
+`00:32.560–01:02.120` at 0.903, opening and closing on a sentence. The asset's
+`duration_s` is 63.205, which is the container's, not the end of the last
+sentence.
+- **FFmpeg is no longer a blocker here.** faster-whisper decodes through PyAV,
+  which ships the FFmpeg libraries in its wheel. There is still no `ffmpeg` on
+  the host, and M4 needs one to cut and encode.
+
+**Q5 is now the cheapest unblock left.** `LLMClient` through
+`campaign_tasks.configure_providers`, the same shape of job. A campaign still
+reaches `SCORING` only via the integration suite's fake LLM, so the control
+plane has been exercised against seeded campaigns rather than one that arrived
+on its own.
 
 Q2 and Q4 remain the largest open variables overall.
 
@@ -221,12 +262,30 @@ Q2 and Q4 remain the largest open variables overall.
   `docker compose` does anything; launch
   `C:\Program Files\Docker\Docker\Docker Desktop.exe` and wait for
   `docker info` to succeed.
-- FFmpeg is **not** on the host — container image only. This is a live problem
-  for the transcription adapter and for all of M4.
+- FFmpeg is **not** on the host — container image only. No longer a problem for
+  transcription (PyAV, which faster-whisper decodes through, ships the FFmpeg
+  libraries inside its wheel), and still a live one for all of M4, which has to
+  cut and encode.
+- `docker-compose.override.yml` now also publishes **MinIO** on
+  `127.0.0.1:9000`. `cli.assets` runs from the host venv, stores media and — now
+  that transcription is wired — reads it back out, so without this it reaches
+  the database and not the bucket. Running it from the host also needs
+  `CROS_S3_ENDPOINT=http://localhost:9000` and a `CROS_DATABASE_URL` pointing at
+  `localhost`, because `.env` names the container hostnames.
 - All three policy YAMLs ship via `[tool.setuptools.package-data]`
   (`cros = ["core/policies/*.yaml"]`). A wheel built without them starts and then
   fails on the first review, the first score or the first detection.
 - `.env` and `docker-compose.override.yml` are both gitignored and both are
   needed locally. Neither survives a clone.
+- **Three things in `.env` were wrong and are now fixed**, all of them the same
+  shape — a value that had drifted from the one the container was started with,
+  so nothing said so until something tried to connect:
+  - `CROS_DATABASE_URL` carried a password that was not `POSTGRES_PASSWORD`.
+    Every container that talks to the database was failing on it, which is why
+    `/ready` answered 503 while `docker compose ps` said healthy.
+  - `CROS_S3_ACCESS_KEY` and `CROS_S3_SECRET_KEY` were **empty**, so every S3
+    call was unsigned and MinIO answered 403. They are the `MINIO_ROOT_*` pair,
+    as `.env.example` shows. Nothing had noticed because the test suite uses
+    `InMemoryStorage` and never touches the bucket.
 - The full integration run takes about 4.5 minutes; the no-infrastructure run
   takes under 3 seconds.

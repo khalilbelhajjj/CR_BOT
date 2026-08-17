@@ -1,9 +1,11 @@
 """Port contract tests (SPEC 35: contract tests, SPEC 36: mock-first).
 
-One suite, parameterised over implementations. Today every parameter is a fake;
-when a real adapter arrives it is added to the same parameter list and must
-pass the same assertions unchanged. That is what makes "replaceable provider"
-(SPEC 37) a verified property rather than an aspiration.
+One suite, parameterised over implementations. A real adapter is added to the
+same parameter list as the fake it replaces and must pass the same assertions
+unchanged - the HTTPS fetcher and the faster-whisper transcriber both run here,
+each with the one thing it cannot have in a unit test stubbed out (the network,
+the decoder) and everything else real. That is what makes "replaceable
+provider" (SPEC 37) a verified property rather than an aspiration.
 
 These are behavioural tests, not call assertions. A test that only checks
 "``publish`` was called once" proves the test matches itself and nothing more.
@@ -17,13 +19,14 @@ import itertools
 import json
 import uuid
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
 
 from cros.campaign.parsing import LLMBriefParser
-from cros.core.domain.enums import PublishMode
+from cros.core.domain.enums import CostCategory, PublishMode
 from cros.core.domain.rules_spec import RulesSpec
 from cros.core.errors import (
     ProviderError,
@@ -53,6 +56,7 @@ from cros.infrastructure.fakes import (
     InMemoryStorage,
 )
 from cros.infrastructure.media import HttpMediaFetcher
+from cros.infrastructure.providers import WhisperTranscriber
 from cros.infrastructure.telegram import BotApi, TelegramNotificationProvider
 
 pytestmark = pytest.mark.contract
@@ -266,9 +270,40 @@ class TestBriefParserFailureContract:
 # =============================================================================
 
 
+_TRANSCRIBE_KEY = "assets/talk/source.mp4"
+_TRANSCRIBE_BYTES = b"\x00\x00\x00 ftypmp42 and some audio"
+
+
+def _fake_transcriber() -> FakeTranscriptionClient:
+    return FakeTranscriptionClient()
+
+
+def _whisper_transcriber() -> WhisperTranscriber:
+    """The real adapter, driven through a stubbed decoder.
+
+    The same arrangement as ``_http_fetcher`` below: faster-whisper is optional
+    and its weights are hundreds of megabytes, so the decoder is stubbed the way
+    the network is stubbed there. Everything between the port and the decoder -
+    staging the media out of storage, mapping segments, deriving the confidence,
+    counting the seconds - is the real adapter under test.
+    """
+    storage = InMemoryStorage()
+    storage.put(_TRANSCRIBE_KEY, io.BytesIO(_TRANSCRIBE_BYTES), content_type="video/mp4")
+    segments = (
+        SimpleNamespace(start=0.0, end=2.5, text=" A stubbed decoding.", avg_logprob=-0.11),
+        SimpleNamespace(start=2.5, end=6.0, text=" It lets the contract run.", avg_logprob=-0.2),
+    )
+    info = SimpleNamespace(language="en", language_probability=0.99, duration=6.0)
+    model = SimpleNamespace(transcribe=lambda audio, **_: (iter(segments), info))
+    return WhisperTranscriber(storage=storage, model=model)
+
+
+@pytest.mark.parametrize(
+    "build", [_fake_transcriber, _whisper_transcriber], ids=["fake", "whisper"]
+)
 class TestTranscriptionContract:
-    def test_segments_are_ordered_and_timed(self) -> None:
-        call = FakeTranscriptionClient().transcribe(TranscriptionRequest(storage_key="a.mp4"))
+    def test_segments_are_ordered_and_timed(self, build: Any) -> None:
+        call = build().transcribe(TranscriptionRequest(storage_key=_TRANSCRIBE_KEY))
         segments = call.result.segments
         assert segments
         for segment in segments:
@@ -276,11 +311,40 @@ class TestTranscriptionContract:
         for previous, following in itertools.pairwise(segments):
             assert following.start_s >= previous.start_s
 
-    def test_full_text_is_derived_from_segments(self) -> None:
-        call = FakeTranscriptionClient().transcribe(TranscriptionRequest(storage_key="a.mp4"))
+    def test_full_text_is_derived_from_segments(self, build: Any) -> None:
+        call = build().transcribe(TranscriptionRequest(storage_key=_TRANSCRIBE_KEY))
         for segment in call.result.segments:
             assert segment.text.strip() in call.result.text
 
+    def test_the_transcript_names_the_model_that_produced_it(self, build: Any) -> None:
+        """It is half of the cache key: ``(asset, model_id)`` is what stops the
+        same asset being transcribed twice, and what makes a model change
+        transcribe it again."""
+        client = build()
+        call = client.transcribe(TranscriptionRequest(storage_key=_TRANSCRIBE_KEY))
+        assert client.model_id
+        assert call.result.model == client.model_id
+
+    def test_the_duration_covers_every_segment(self, build: Any) -> None:
+        """``record_duration`` writes it, and M4 seeks inside it."""
+        call = build().transcribe(TranscriptionRequest(storage_key=_TRANSCRIBE_KEY))
+        assert call.result.duration_s >= max(s.end_s for s in call.result.segments)
+
+    def test_a_reported_confidence_is_a_probability(self, build: Any) -> None:
+        """And an unreported one is ``None``, never zero - the detector divides
+        by the weights of the signals it actually has."""
+        call = build().transcribe(TranscriptionRequest(storage_key=_TRANSCRIBE_KEY))
+        for segment in call.result.segments:
+            assert segment.confidence is None or 0.0 <= segment.confidence <= 1.0
+
+    def test_usage_counts_the_audio_it_was_billed_for(self, build: Any) -> None:
+        """Zero cost locally; the seconds are the unit a hosted API bills in."""
+        call = build().transcribe(TranscriptionRequest(storage_key=_TRANSCRIBE_KEY))
+        assert call.usage.category is CostCategory.TRANSCRIPTION
+        assert call.usage.units["audio_seconds"] > 0
+
+
+class TestTranscriptSegments:
     def test_negative_timings_are_rejected(self) -> None:
         from cros.core.ports.transcription import TranscriptSegment
 

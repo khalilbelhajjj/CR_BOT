@@ -46,7 +46,7 @@ Profit never justifies a forbidden or dangerous action.
 | **M1** | Parser, RulesSpec, ethical policy, EthicalGate, LegalGate, RiskGate, eligibility, pipeline tasks | ✅ **done** |
 | **M2** | EconomicEngine, cost model, break-even, saturation, capacity, ranking, scoring CLI | ✅ **done** |
 | **M5** | Telegram control plane, action vocabulary, one-shot tokens, pipeline orchestration *(moved ahead of M3/M4 — see below)* | ✅ **done** |
-| **M3** | Asset ingestion, SSRF-pinned fetcher, transcription, moment detection, indexing, asset CLI | ✅ **done** |
+| **M3** | Asset ingestion, SSRF-pinned fetcher, local faster-whisper transcription, moment detection, indexing, asset CLI | ✅ **done** |
 | M4 | Templates, content types A–E, FFmpeg, AI UGC, QC | ⬜ next |
 | M6 | Publisher adapters, assisted mode, idempotent publication | ⬜ |
 | M7 | Metrics, submissions, payouts, reconciliation, disputes, quarantine | ⬜ |
@@ -346,10 +346,33 @@ python -m cros.cli.assets --advance <asset-id>                # transcribe, then
 python -m cros.cli.assets --show <asset-id>                   # the ranked moments
 ```
 
-`--advance` stops at `STORED` and says so until a transcription client is wired
-through `configure_content(transcriber=...)`. There is no default transcriber:
-one that produced an empty transcript would produce an asset with no moments and
-no reason why. Which model runs there is open question 9.
+Transcription runs locally, on faster-whisper, and is an optional install:
+
+```bash
+pip install 'cros[transcription]'      # faster-whisper + CTranslate2
+```
+
+Without it, `--advance` still walks an asset to `STORED` and stops there naming
+what to install — and the asset is *not* failed. A missing model says nothing
+about the media, so it stays re-drivable; only a decoder that choked on *this
+file* fails the asset. There is still no default transcriber inside the
+pipeline: one that produced an empty transcript would produce an asset with no
+moments and no reason why.
+
+Which model runs is `CROS_WHISPER_MODEL` (default `medium`), with
+`CROS_WHISPER_DEVICE` (`auto`) and `CROS_WHISPER_COMPUTE_TYPE` (`int8`). The
+model and the compute type together are the transcript's cache key — changing
+either re-transcribes, deliberately, because different weights and a different
+quantisation produce different numbers. The device is not part of it: it changes
+the speed, not the output.
+
+**Pin `CROS_WHISPER_LANGUAGE` wherever the language is known.** Auto-detect is a
+guess, and on the first real run through this adapter whisper labelled a minute
+of English narration `fr` at 0.61 confidence — the words came out right and the
+label did not. Pinned, the transcript reports *no* detection confidence rather
+than the `1.0` the library returns: nothing was detected, it was told, and a
+confidence that is an echo of the caller's own input is the kind of number that
+later gets averaged into something.
 
 Nothing sweeps on a schedule. M5 added `workers/pipeline.py`, which walks one
 campaign as far as it can go and, since M3, one asset as well — but it runs
@@ -383,6 +406,7 @@ cros/
 │   │                          assets, transcripts, moments
 │   ├── telegram/            ← Bot API client, notification provider, poll loop
 │   ├── media/               ← HTTPS fetcher, pinned to the validated address
+│   ├── providers/           ← real AI adapters: faster-whisper transcription
 │   ├── storage/             ← S3/MinIO adapter
 │   ├── security/            ← SSRF guard, credential encryption
 │   ├── workers/             ← Celery app, execution guards, campaign tasks,

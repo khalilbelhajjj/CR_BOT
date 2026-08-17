@@ -66,6 +66,24 @@ class Settings(BaseSettings):
     s3_region: str = "us-east-1"
     s3_presign_ttl_seconds: Annotated[int, Field(ge=60, le=86_400)] = 900
 
+    # --- Transcription (M3; faster-whisper, running locally) ----------------
+    #: A model name faster-whisper knows ("tiny".."large-v3"), or a path to
+    #: converted weights on disk. ``medium`` in int8 is what a 6 GB card holds
+    #: comfortably; ``large-v3`` is tight on one.
+    whisper_model: str = "medium"
+    #: ``auto`` prefers CUDA and falls back to CPU. The device is deliberately
+    #: absent from the model identity: it changes the speed, not the weights.
+    whisper_device: str = "auto"
+    #: Quantisation, and half of the cache key. ``int8`` runs on anything;
+    #: ``int8_float16`` is faster on CUDA. Changing it re-transcribes, which is
+    #: correct - the numbers a different quantisation produces are different.
+    whisper_compute_type: str = "int8"
+    #: Pin the spoken language ("en", "fr", ...). Empty means auto-detect, which
+    #: is a guess: on the first real run through the adapter, whisper labelled a
+    #: minute of English narration "fr" at 0.61 confidence. The words came out
+    #: right and the label did not, so pin it wherever the language is known.
+    whisper_language: str = ""
+
     # --- Credential encryption ---------------------------------------------
     credential_encryption_key: SecretStr = SecretStr("")
 

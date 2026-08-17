@@ -19,10 +19,14 @@ against before anything is re-detected: edit ``content_policy.yaml``, bump
 ``detector_version``, preview against a real asset, and only then re-run.
 
 Ingestion needs providers wired, and this command wires the real ones: MinIO for
-storage and the SSRF-checked HTTPS fetcher for links. It deliberately does *not*
-wire a transcriber - there is no adapter to wire yet (open question 9), so
-``--advance`` walks an asset to ``STORED`` and stops there saying so, rather
-than appearing to work.
+storage, the SSRF-checked HTTPS fetcher for links, and local faster-whisper for
+transcription. The model loads on the first asset that needs it and not before,
+so ``--list`` and ``--show`` stay instant.
+
+With faster-whisper absent, ``--advance`` still walks an asset to ``STORED`` and
+stops there naming what to install. The asset is *not* failed: a missing model
+says nothing about the media, and re-driving the same asset once the model is
+installed is the whole point of stopping rather than failing.
 """
 
 from __future__ import annotations
@@ -33,6 +37,7 @@ import uuid
 from collections.abc import Sequence
 from pathlib import Path
 
+from cros.core.config import get_settings
 from cros.core.content import DetectionResult
 from cros.core.domain.enums import AssetState
 from cros.core.errors import CrosError
@@ -42,6 +47,7 @@ from cros.infrastructure.postgres.models import Asset
 from cros.infrastructure.postgres.moments import moment_store
 from cros.infrastructure.postgres.session import session_scope
 from cros.infrastructure.postgres.transcripts import transcript_store
+from cros.infrastructure.providers import WhisperTranscriber
 from cros.infrastructure.storage.s3_storage import S3Storage
 from cros.infrastructure.workers.asset_tasks import (
     configure_content,
@@ -132,10 +138,11 @@ def _ingest(args: argparse.Namespace) -> int:
 def _advance(asset_id: uuid.UUID) -> int:
     walk = advance_asset(asset_id)
     print(f"{asset_id}: {walk.summary()}")
-    if walk.finished_in == AssetState.STORED.value and not walk.error:
+    if walk.finished_in == AssetState.STORED.value:
         print(
-            "\nStopped at STORED: no transcription client is configured. "
-            "Wire one through configure_content(transcriber=...) - open question 9."
+            "\nStopped at STORED: nothing was transcribed, and the asset was not failed - "
+            "re-drive it once the reason above is dealt with.\n"
+            "If that reason is a missing model: pip install 'cros[transcription]'"
         )
     return 0 if walk.error is None else 1
 
@@ -202,10 +209,24 @@ def _show(asset_id: uuid.UUID) -> int:
 def _wire() -> None:
     """Wire the real adapters this command needs.
 
-    Storage and the fetcher only. There is no transcription adapter to wire, and
-    passing a fake here would make the command lie about what it did.
+    All three of them, and no fake among them: a fake here would make the
+    command lie about what it did. The transcriber shares the storage client
+    the pipeline stores media through, because it is the same bucket the media
+    has to come back out of.
     """
-    configure_content(storage=S3Storage(), fetcher=HttpMediaFetcher())
+    settings = get_settings()
+    storage = S3Storage(settings)
+    configure_content(
+        storage=storage,
+        fetcher=HttpMediaFetcher(),
+        transcriber=WhisperTranscriber(
+            storage=storage,
+            model_size=settings.whisper_model,
+            device=settings.whisper_device,
+            compute_type=settings.whisper_compute_type,
+            language=settings.whisper_language or None,
+        ),
+    )
 
 
 def _render_detection(result: DetectionResult) -> None:

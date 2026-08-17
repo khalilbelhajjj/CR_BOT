@@ -201,7 +201,10 @@ def _read_body(
     # typeshed does not declare it as a ``BinaryIO``. The cast is here rather
     # than a looser annotation on ``FetchedMedia.content``, which would weaken
     # the port for every implementation to accommodate one of them.
-    buffer = cast(BinaryIO, tempfile.SpooledTemporaryFile(max_size=_SPOOL_BYTES))
+    # SIM115: the buffer is the return value - it is handed to
+    # ``StorageProvider.put``, which reads it. Closing it here would hand the
+    # caller an empty file. It is closed on every failure path below.
+    buffer = cast(BinaryIO, tempfile.SpooledTemporaryFile(max_size=_SPOOL_BYTES))  # noqa: SIM115
     size = 0
     try:
         for chunk in response.iter_bytes():
