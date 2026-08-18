@@ -45,9 +45,11 @@ from cros.core.content.models import quantize_time
 from cros.core.domain.enums import ClipState, ContentType
 from cros.core.domain.events import Actor, EventType
 from cros.core.domain.rules_spec import ContentConstraints
+from cros.core.economics.budget import BudgetVerdict, check_render_budget
 from cros.core.errors import CrosError
 from cros.core.logging import get_logger
-from cros.core.policies import load_render_policy
+from cros.core.policies import EconomicPolicy, load_economic_policy, load_render_policy
+from cros.core.ports.usage import Money
 from cros.core.ports.video import RenderRequest, VideoRenderer
 from cros.core.render import (
     CaptionCue,
@@ -222,6 +224,14 @@ def generate_clip(clip_id: uuid.UUID) -> dict[str, Any]:
 
     if result.plan is None:
         return _refuse(clip_id, result, source)
+
+    # Before the encode, not after it. The ceilings have existed since M2 and
+    # only scoring respected them; this is the render path finally asking the
+    # same question, at the one moment where the answer can still prevent the
+    # spend rather than explain it.
+    verdict = _budget_verdict(result.plan.content_type)
+    if not verdict.allowed:
+        return _refuse_over_budget(clip_id, result, verdict)
 
     output_key = f"{STORAGE_PREFIX}/{clip_id}/clip.mp4"
     call = renderer.render(
@@ -671,6 +681,73 @@ def _refuse(clip_id: uuid.UUID, result: PlanResult, source: SourceMedia) -> dict
         entity_type="clip",
         entity_id=str(clip_id),
         refusals=[factor.code for factor in result.refusals],
+    )
+
+
+def _budget_verdict(content_type: ContentType) -> BudgetVerdict:
+    """Price this clip and ask both ceilings about it.
+
+    Its own short session, deliberately. The planning and probing above happen
+    outside a transaction because they are slow, and today's spend has to be
+    read as late as possible - a total computed before a probe that took a
+    minute is a total that may already be wrong. One round trip against an
+    operation measured in minutes is not a cost worth optimising.
+    """
+    policy = load_economic_policy()
+    amount = policy.cost_per_clip(content_type)
+    estimated = None if amount is None else Money(amount, policy.currency)
+
+    with session_scope() as session:
+        remaining = _remaining_daily_budget(session, policy)
+
+    return check_render_budget(
+        estimated=estimated,
+        per_clip_ceiling=Money(policy.budgets.max_cost_per_clip, policy.currency),
+        remaining_today=remaining,
+    )
+
+
+def _remaining_daily_budget(session: Session, policy: EconomicPolicy) -> Money:
+    """Today's infrastructure ceiling minus what today has already spent.
+
+    The day is UTC, matching every other timestamp in the system, and the same
+    reckoning ``campaign_tasks`` uses to bound the capacity a score claims. A
+    negative result is passed through rather than clamped: "we are already over"
+    and "there is nothing left" are different facts, and both refuse.
+    """
+    midnight = _clock.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    spent = cost_store.spend_since(session, midnight, currency=policy.currency)
+    return Money(policy.budgets.max_daily_infrastructure_cost, policy.currency) - spent
+
+
+def _refuse_over_budget(
+    clip_id: uuid.UUID, result: PlanResult, verdict: BudgetVerdict
+) -> dict[str, Any]:
+    """Record why nothing was encoded, and leave the clip where it is.
+
+    The same shape as :func:`_refuse`, for the same reason: a clip refused on
+    budget is not a failed clip. The plan is sound and is written to the row -
+    it is what *would* have been encoded, and the operator comparing it against
+    the ceiling is the point. What changes is the explanation of why the clip is
+    still in ``MOMENT_DETECTED``, and re-driving it after the ceiling moves, or
+    after midnight, is the route through.
+    """
+    with session_scope() as session:
+        clip = clip_store.get(session, clip_id)
+        clip.render_plan = result.payload()
+        clip.state_reason = verdict.reason
+
+    logger.warning(
+        "clip.render_over_budget",
+        clip_id=str(clip_id),
+        code=verdict.code,
+        content_type=result.plan.content_type.value if result.plan else None,
+    )
+    raise CrosError(
+        verdict.reason,
+        entity_type="clip",
+        entity_id=str(clip_id),
+        refusals=[verdict.code],
     )
 
 

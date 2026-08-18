@@ -2,15 +2,16 @@
 
 **M0, M1, M2, M3 and M5 are complete and verified**, and transcription is no
 longer a stub — open question 9 is answered and the faster-whisper adapter is
-wired. Nothing is half-finished. **1332 tests pass with PostgreSQL and zero
-skips**, `ruff` and `mypy` are clean on 140 source files.
+wired. Nothing is half-finished. **1346 tests pass with PostgreSQL and zero
+skips**, `ruff` and `mypy` are clean on 141 source files.
 
 **M4 is closed** against its declared scope — templates, content types A–D, the
 render planner, QC, the FFmpeg renderer, the clip pipeline and `cros.cli.clips`.
 A real file has gone end to end (see "M4, verified against a real render"), and
 `--approve` / `--reject` now make `VIDEO_REVIEW_REQUIRED` actually leavable. Two
-things sit deliberately *outside* M4's criteria and remain open: the render-path
-budget guard and Telegram clip cards. See "Closing M4" below.
+things sat deliberately *outside* M4's criteria; the render-path budget guard is
+now done (Known gaps #8), and **Telegram clip cards are the one that remains**.
+See "Closing M4" below.
 
 **Eligibility now answers "what do I do about it?"** — a campaign that no
 account qualifies for names the fix instead of dying at `NOT_ELIGIBLE`, and the
@@ -104,10 +105,10 @@ Verifying the suite needs two things a fresh clone does not have:
 Then:
 
 ```powershell
-.venv\Scripts\python.exe -m pytest                # 1178 passing, 154 skipped
+.venv\Scripts\python.exe -m pytest                # 1190 passing, 156 skipped
 
 $env:CROS_TEST_DATABASE_URL="postgresql+psycopg://cros:<pw>@127.0.0.1:5432/cros"
-.venv\Scripts\python.exe -m pytest                # 1332 passing, 0 skipped (~4.5 min)
+.venv\Scripts\python.exe -m pytest                # 1346 passing, 0 skipped (~4.5 min)
 .venv\Scripts\python.exe -m ruff check src tests migrations
 .venv\Scripts\python.exe -m mypy src
 ```
@@ -502,11 +503,17 @@ drift. One ORM annotation changed — `Transcript.segments` is now
 7. ~~**AI UGC does not fit the `$0.50` per-clip ceiling**~~ — **no longer a gap,
    it is a decision.** TYPE E is out of scope; the test that fires if the
    ceiling is raised to admit it stays. See "The pivot" at the top.
-8. **The per-clip and per-day budgets are not enforced in the render path.**
-   Costs are recorded (`COMPUTE`, at zero for local FFmpeg) but nothing checks a
-   ceiling before encoding. With TYPE E gone the exposure is ~1.4 cents a clip,
-   so this is a backstop rather than a live risk — but an unbounded loop over an
-   asset's moments is still an unbounded loop.
+8. ~~**The per-clip and per-day budgets are not enforced in the render path.**~~
+   — **closed 2026-08-18.** `core/economics/budget.py:check_render_budget` is
+   asked in `generate_clip` after planning and *before* the encode; an
+   over-budget clip keeps its state, keeps its plan on the row, and the renderer
+   is never called. It is still a backstop — the shipped recipes cost ~1.3 cents
+   against a 0.50 ceiling and local FFmpeg records compute at zero, so nothing
+   can fire it today — which is exactly why it went in now rather than on the day
+   a paid renderer is wired. Two things it deliberately does: it refuses an
+   *unpriceable* content type rather than waving it through (no recipe means the
+   cost is unknown, not zero), and it reports the per-clip breach before the
+   daily one, because only the second is fixed by waiting.
 9. **Nothing carries clips to Telegram yet.** No longer a dead end — `cli.clips
    --approve` / `--reject` decide, and `--show` looks. But the decision is at a
    terminal, not on the phone: `core/control/actions.py` is campaign-only, so

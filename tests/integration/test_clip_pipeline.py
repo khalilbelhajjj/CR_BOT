@@ -30,12 +30,14 @@ from cros.core.domain.events import Actor, EventType
 from cros.core.domain.rules_spec import ContentConstraints, RulesSpec
 from cros.core.domain.state_machine import get_machine
 from cros.core.errors import CrosError, KillSwitchActiveError
-from cros.core.policies import load_render_policy
+from cros.core.policies import load_economic_policy, load_render_policy
 from cros.core.ports.brief_parser import ParseResult
+from cros.core.ports.usage import Money, Usage
 from cros.core.render import MediaProbe, TemplateSpec
 from cros.infrastructure.fakes import FakeVideoRenderer, InMemoryStorage
 from cros.infrastructure.postgres import session as session_module
 from cros.infrastructure.postgres.campaign_rules import campaign_rules_store
+from cros.infrastructure.postgres.costs import cost_store
 from cros.infrastructure.postgres.kill_switch import PostgresKillSwitch
 from cros.infrastructure.postgres.models import (
     Asset,
@@ -470,6 +472,93 @@ def test_a_refused_plan_leaves_the_clip_where_it_is_and_says_why(
         session.commit()
     finally:
         session.close()
+
+
+def test_a_day_with_no_budget_left_encodes_nothing(
+    factory: sessionmaker[Session],
+    cleanup: list[uuid.UUID],
+    template: uuid.UUID,
+    wired: tuple[InMemoryStorage, FakeVideoRenderer],
+) -> None:
+    """The ceiling asked before the encode, not discovered after it.
+
+    Scoring has refused to recommend over-budget work since M2; the render path
+    checked nothing, so a clip driven by hand spent whatever it spent and the
+    first record was a ``costs`` row written afterwards.
+    """
+    storage, renderer = wired
+    asset_id, moment_id = _asset_with_moment(factory, cleanup, storage, renderer=renderer)
+
+    # Today's whole infrastructure budget, and then some, already gone.
+    session = factory()
+    try:
+        cost_store.record(
+            session,
+            Usage(
+                provider="test",
+                category=CostCategory.COMPUTE,
+                cost=Money(Decimal("6.00")),
+            ),
+            asset_id=asset_id,
+            fallback_identity={"asset": asset_id, "purpose": "budget-test"},
+        )
+        session.commit()
+    finally:
+        session.close()
+
+    clip_id = clip_tasks.create_clip(moment_id, template_name=_template_name(factory, template))
+
+    walk = pipeline.advance_clip(clip_id)
+
+    assert walk.finished_in == ClipState.MOMENT_DETECTED.value
+    assert walk.error is not None and "infrastructure budget" in walk.error
+    # The point of the guard: the renderer was never asked to do anything.
+    assert renderer.requests == []
+
+    clip = _clip(factory, clip_id)
+    # The plan is on the row even though nothing ran. It is what *would* have
+    # been encoded, and comparing it against the ceiling is the operator's job.
+    assert clip.render_plan is not None
+    assert clip.render_plan["plan"] is not None
+    assert "budget" in (clip.state_reason or "")
+
+
+def test_a_clip_over_the_per_clip_ceiling_encodes_nothing(
+    factory: sessionmaker[Session],
+    cleanup: list[uuid.UUID],
+    template: uuid.UUID,
+    wired: tuple[InMemoryStorage, FakeVideoRenderer],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The other ceiling, and the one waiting does not fix.
+
+    The shipped recipes cost about a penny against a 0.50 ceiling, so this can
+    only be provoked by moving the ceiling - which is the honest way to test a
+    backstop that today's numbers cannot reach.
+    """
+    storage, renderer = wired
+    real = load_economic_policy()
+    monkeypatch.setattr(
+        clip_tasks,
+        "load_economic_policy",
+        lambda: real.model_copy(
+            update={
+                "budgets": real.budgets.model_copy(
+                    update={"max_cost_per_clip": Decimal("0.0001")}
+                )
+            }
+        ),
+    )
+    _asset_id, moment_id = _asset_with_moment(factory, cleanup, storage, renderer=renderer)
+    clip_id = clip_tasks.create_clip(moment_id, template_name=_template_name(factory, template))
+
+    walk = pipeline.advance_clip(clip_id)
+
+    assert walk.finished_in == ClipState.MOMENT_DETECTED.value
+    assert walk.error is not None and "per-clip ceiling" in walk.error
+    assert renderer.requests == []
+    # Not "come back tomorrow": this refusal is the same tomorrow.
+    assert "operator's call" in (_clip(factory, clip_id).state_reason or "")
 
 
 def test_a_clip_whose_file_does_not_match_its_plan_fails_qc(
