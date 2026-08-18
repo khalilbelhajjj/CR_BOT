@@ -17,7 +17,11 @@ from typing import Any, Final
 
 from cros.core.domain.rules_spec import RulesSpec
 
-PARSER_VERSION: Final[str] = "1.0"
+#: Bumped when the schema or the instructions change: the parse cache is
+#: keyed on (parser_version, content_hash), so a brief already read under
+#: the old prompt has to be read again rather than served a spec that
+#: could not have contained a ladder.
+PARSER_VERSION: Final[str] = "1.1"
 
 
 def rules_schema() -> dict[str, Any]:
@@ -46,6 +50,12 @@ The single rule that matters: record only what the brief actually states.
 - `rights_grant` is only for an explicit statement that you may use, clip or
   republish the advertiser's material. An instruction to make clips is not a
   rights grant. If in doubt, leave it null.
+- A ladder goes in `payout.tiers`, ascending, with `payout.model_type` set to
+  TIERED and no `payout.rate`. `payout.tier_basis` is the one field never to
+  guess: MARGINAL means views inside each band earn that band's rate, and
+  WHOLE_AMOUNT means the band reached sets the rate for every view. The same
+  ladder pays very differently under the two, so unless the brief makes it
+  explicit leave it UNKNOWN and copy the sentence into `unparsed_clauses`.
 - `content.allowed_content_types` is only for types the brief explicitly
   permits. An empty list means the brief was silent, which downstream is read
   as "not permitted", so never populate it to be helpful.

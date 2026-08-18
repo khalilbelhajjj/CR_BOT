@@ -30,6 +30,40 @@ class PayoutModel(StrEnum):
     UNKNOWN = "UNKNOWN"
 
 
+class TierBasis(StrEnum):
+    """How a payout ladder pays out - the one thing a tiered brief must say.
+
+    Two briefs can state the same ladder and mean different things by it, and
+    the difference is not a rounding error. "0.50 per thousand to 100k, then
+    1.50" pays 125 for 150k views read one way and 225 read the other.
+
+    So there is no default worth having. A brief that does not make it explicit
+    is ``UNKNOWN``, which is unquantified, which sends the campaign to a human -
+    the same answer CROS gives to a brief that states no rate at all.
+    """
+
+    #: Views inside each band earn that band's rate, the way income tax works.
+    MARGINAL = "MARGINAL"
+    #: The highest band reached sets the rate for *every* view, not only the
+    #: ones above its threshold.
+    WHOLE_AMOUNT = "WHOLE_AMOUNT"
+    UNKNOWN = "UNKNOWN"
+
+
+class PayoutTier(BaseModel):
+    """One band of a ladder: a threshold, and the rate that applies from it.
+
+    ``min_views`` is where the band starts, so a ladder whose first band starts
+    above zero is a brief stating that the views below it are unpaid - which is
+    a floor, and is folded into the qualifying-views floor the engine reports.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    min_views: Annotated[int, Field(ge=0)]
+    rate: Annotated[Decimal, Field(ge=0, description="Amount per thousand views in this band.")]
+
+
 class ModificationPolicy(StrEnum):
     """What the brief allows to be done to the source material."""
 
@@ -74,6 +108,39 @@ class PayoutTerms(BaseModel):
     #: Views below this threshold earn nothing.
     minimum_views: int | None = None
     payment_delay_days: int | None = None
+    #: The ladder, for ``TIERED``. Ascending by ``min_views``; empty for every
+    #: other payout model, where a ladder would be a contradiction rather than
+    #: extra information.
+    tiers: tuple[PayoutTier, ...] = ()
+    #: Which reading of the ladder the brief states. See :class:`TierBasis` -
+    #: there is deliberately no usable default.
+    tier_basis: TierBasis = TierBasis.UNKNOWN
+
+    @model_validator(mode="after")
+    def _check_tiers(self) -> PayoutTerms:
+        """A ladder has to be a ladder: ascending, and only where it belongs.
+
+        Both refusals are about reading the brief back later. Unsorted bands
+        would make ``revenue_at`` walk them in the wrong order and return a
+        number nobody could reproduce from the brief; a ladder on a flat payout
+        model is two contradictory statements of what the campaign pays, and
+        picking one of them silently is the kind of guess this project refuses.
+        """
+        if not self.tiers:
+            return self
+
+        if self.model_type is not PayoutModel.TIERED:
+            raise ValueError(
+                f"tiers are only meaningful for TIERED payouts, not {self.model_type.value}"
+            )
+
+        thresholds = [tier.min_views for tier in self.tiers]
+        if thresholds != sorted(thresholds) or len(set(thresholds)) != len(thresholds):
+            raise ValueError(
+                "payout tiers must be strictly ascending by min_views, "
+                f"got {thresholds}"
+            )
+        return self
 
     @property
     def is_quantified(self) -> bool:
@@ -82,7 +149,15 @@ class PayoutTerms(BaseModel):
         The EconomicEngine refuses to score an unquantified campaign rather
         than substituting a guessed rate (SPEC 46).
         """
-        return self.model_type is not PayoutModel.UNKNOWN and self.rate is not None
+        if self.model_type is PayoutModel.UNKNOWN:
+            return False
+        if self.model_type is PayoutModel.TIERED:
+            # A ladder needs its bands *and* the reading of them. Either one
+            # missing leaves a figure that cannot be computed rather than one
+            # that can be computed roughly, which is the same situation a
+            # missing rate puts every other model in.
+            return bool(self.tiers) and self.tier_basis is not TierBasis.UNKNOWN
+        return self.rate is not None
 
 
 class ContentConstraints(BaseModel):

@@ -26,6 +26,7 @@ from decimal import Decimal
 from cros.control.views import CampaignView, ClipView, StatusView
 from cros.core.control import CLIP_ENTITY, ActionSpec
 from cros.core.domain.enums import ConfidenceLevel, Remedy, SaturationLevel
+from cros.core.domain.rules_spec import PayoutModel
 from cros.core.economics import CampaignScore, rank_key
 from cros.core.errors import (
     ActionAlreadyConsumedError,
@@ -210,10 +211,23 @@ def score_lines(score: CampaignScore) -> list[str]:
     lines = [f"As {score.content_type.value}: {cost}"]
 
     if score.revenue_per_unit is not None:
-        lines.append(
-            f"Pays {_amount(score.revenue_per_unit.amount)} {score.currency} "
-            f"per {score.payout_model.value.lower()} unit"
-        )
+        if score.payout_model is PayoutModel.TIERED:
+            # Never as a bare rate. A ladder's entry band is the *lowest* thing
+            # a clip can earn, and printing it the way a flat rate is printed
+            # invites the operator to multiply it by a view count and believe
+            # the answer.
+            lines.append(
+                f"Pays {_amount(score.revenue_per_unit.amount)} {score.currency} "
+                "per thousand views in the entry band, rising with the ladder"
+            )
+            ladder = next((f for f in score.factors if f.code == "payout_tiered"), None)
+            if ladder is not None:
+                lines.append(ladder.label)
+        else:
+            lines.append(
+                f"Pays {_amount(score.revenue_per_unit.amount)} {score.currency} "
+                f"per {score.payout_model.value.lower()} unit"
+            )
 
     if score.margin_per_unit is not None:
         lines.append(f"Margin {_amount(score.margin_per_unit.amount)} {score.currency} per unit")

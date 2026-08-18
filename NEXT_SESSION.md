@@ -2,8 +2,8 @@
 
 **M0, M1, M2, M3 and M5 are complete and verified**, and transcription is no
 longer a stub — open question 9 is answered and the faster-whisper adapter is
-wired. Nothing is half-finished. **1379 tests pass with PostgreSQL and zero
-skips**, `ruff` and `mypy` are clean on 141 source files.
+wired. Nothing is half-finished. **1416 tests pass with PostgreSQL and zero
+skips**, `ruff` and `mypy` are clean on 142 source files.
 
 **M4 is closed** against its declared scope — templates, content types A–D, the
 render planner, QC, the FFmpeg renderer, the clip pipeline and `cros.cli.clips`.
@@ -105,10 +105,10 @@ Verifying the suite needs two things a fresh clone does not have:
 Then:
 
 ```powershell
-.venv\Scripts\python.exe -m pytest                # 1214 passing, 165 skipped
+.venv\Scripts\python.exe -m pytest                # 1250 passing, 166 skipped
 
 $env:CROS_TEST_DATABASE_URL="postgresql+psycopg://cros:<pw>@127.0.0.1:5432/cros"
-.venv\Scripts\python.exe -m pytest                # 1379 passing, 0 skipped (~4.5 min)
+.venv\Scripts\python.exe -m pytest                # 1416 passing, 0 skipped (~4.5 min)
 .venv\Scripts\python.exe -m ruff check src tests migrations
 .venv\Scripts\python.exe -m mypy src
 ```
@@ -271,6 +271,77 @@ read, and reconstructing one would mean re-deciding a legal question from prose.
 **`_score_context` was the wrong address.** Known gaps #1 named it as a read
 site; the types are chosen one level up, in `_score_rules`, and `_score_context`
 supplies eligibility and budget only. The fix went where the choice is made.
+
+## The ladder: the last payout model CROS could not price
+
+`PayoutModel.TIERED` has been in the enum since M1 and unrepresentable ever
+since: `PayoutTerms` carried one rate and no rungs, so the engine refused every
+tiered brief rather than pricing a ladder as if it were flat. The refusal was
+correct and permanent — every tiered campaign went to a human to do by hand.
+
+| Component | Where |
+|---|---|
+| The rungs and the reading | `core/domain/rules_spec.py:PayoutTier`, `TierBasis` |
+| The arithmetic, pure | `core/economics/tiers.py` |
+| Pricing one | `core/economics/engine.py:_tiered` |
+| Telling the model how to read one | `campaign/parsing/prompt.py`, `PARSER_VERSION` 1.1 |
+| Saying so on a card | `control/render.py:score_lines` |
+
+No migration: `campaign_rules.rules_spec` is JSONB and the schema the parser
+answers in is generated from `RulesSpec` itself, so the rungs came along free.
+
+### The distinction the whole thing turns on
+
+Two briefs can state the same ladder and mean different things by it:
+
+```
+"0.50 per thousand to 100k, then 1.50"     at 150k views
+    MARGINAL      100 x 0.50 + 50 x 1.50  =  125
+    WHOLE_AMOUNT  150 x 1.50              =  225
+```
+
+That is most of the answer, not a rounding error, so **there is no default worth
+having**. A brief that does not make it explicit carries `TierBasis.UNKNOWN`,
+which makes the payout unquantified, which sends the campaign to a human — the
+same answer CROS already gave a brief that states no rate at all. What it no
+longer does is refuse the briefs that *are* clear.
+
+### The invariants it added
+
+1. **The rungs are the rate.** `is_quantified` for TIERED asks for tiers *and* a
+   basis, and does not ask for `payout.rate` — requiring a flat rate as well
+   would have left every tiered brief unquantified, which is the gap.
+2. **An unreadable ladder parks at the parse, not at the score.** It is
+   unquantified, so `requires_human_review` catches it before any gate spends a
+   model call on a brief nobody can price. Cheaper, and it was free.
+3. **Break-even walks the whole ladder.** A ladder whose first rung starts above
+   zero is a brief saying those views are unpaid, and the break-even carries it:
+   10k unpaid at the bottom means covering the cost with the views above it.
+4. **A card never prints the entry rate the way a flat rate is printed.** The
+   entry band is the *lowest* thing a clip can earn; shown as `Pays 0.50 per
+   tiered unit` it invites the operator to multiply by a view count and believe
+   the answer — the same class of misreading as taking break-even for a
+   forecast. The card says "in the entry band, rising with the ladder" and
+   prints the rungs underneath.
+5. **A spec refuses a ladder that is not one.** Rungs must ascend strictly, and
+   only a TIERED payout may carry them: a ladder on a flat model is two
+   contradictory statements of what the campaign pays.
+6. **`PARSER_VERSION` went to 1.1.** The parse cache is keyed on
+   `(parser_version, content_hash)`, so a brief already read under the old
+   prompt is read again rather than served a spec that could not have held a
+   ladder.
+
+### What it did not do
+
+**The rate for `WHOLE_AMOUNT` is not assumed to rise.** `_break_even_whole`
+tries every band rather than the one the answer "should" fall in, because a
+brief may pay *less* at the top and reporting a break-even the ladder does not
+offer would be worse than reporting none.
+
+**Nothing measures which reading real briefs use.** The four canned readings are
+`MARGINAL`, `WHOLE_AMOUNT` and the two absences. If real campaign briefs turn
+out to state ladders in a shape neither covers, the parser will put the sentence
+in `unparsed_clauses` and the campaign will park — visibly, which is the point.
 
 ## Clip cards: the decision moved to where the operator is
 
@@ -589,8 +660,10 @@ drift. One ORM annotation changed — `Transcript.segments` is now
    clips corrects the second. M3 now produces real `costs` rows for
    transcription — at zero, which is honest for a local model, and the
    `audio_seconds` unit is what a hosted API's bill would be checked against.
-6. **`PayoutModel.TIERED` is unmodellable.** `PayoutTerms` has one rate and no
-   tier table, so a ladder is refused rather than mispriced as flat.
+6. ~~**`PayoutModel.TIERED` is unmodellable.**~~ — **closed 2026-08-18.** See
+   "The ladder" below. A tiered brief that says how it is read now scores; one
+   that does not still parks, but for the ambiguity it actually has rather than
+   for being tiered at all.
 7. ~~**AI UGC does not fit the `$0.50` per-clip ceiling**~~ — **no longer a gap,
    it is a decision.** TYPE E is out of scope; the test that fires if the
    ceiling is raised to admit it stays. See "The pivot" at the top.

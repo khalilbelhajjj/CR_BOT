@@ -51,6 +51,9 @@ from cros.core.economics.models import (
     ScoreImpact,
 )
 from cros.core.economics.ranking import rank_key
+from cros.core.economics.tiers import break_even_views as tier_break_even
+from cros.core.economics.tiers import describe as tiers_describe
+from cros.core.economics.tiers import effective_rate as tier_effective_rate
 from cros.core.policies.economic_loader import EconomicPolicy
 from cros.core.ports.usage import Money
 
@@ -347,17 +350,12 @@ def _payout_arithmetic(
     work: _Working,
 ) -> tuple[Money | None, Money | None, int | None, int | None]:
     """Revenue per unit, margin per unit, break-even views, and the brief's floor."""
-    rate = payout.rate
-    # ``rate is None`` is already part of ``is_quantified``; naming it keeps the
-    # narrowing explicit instead of leaning on an assert, which disappears under
-    # ``python -O`` exactly when the guarantee would matter.
-    if not payout.is_quantified or rate is None:
+    if not payout.is_quantified:
         work.add(
             "payout_unquantified",
             "The brief does not quantify what it pays",
             ScoreImpact.REFUSAL,
-            "No rate, or no payout model. Substituting a plausible rate would make the "
-            "whole score fiction, so the campaign goes to a human instead.",
+            _unquantified_detail(payout),
         )
         return None, None, None, None
 
@@ -373,13 +371,14 @@ def _payout_arithmetic(
         return None, None, None, None
 
     if payout.model_type is PayoutModel.TIERED:
-        work.add(
-            "payout_tiered_unmodelled",
-            "The brief pays on a tier ladder, which CROS cannot yet represent",
-            ScoreImpact.REFUSAL,
-            "A single rate cannot express a ladder, and pricing it as if it were flat "
-            "would silently mis-state every figure below it.",
-        )
+        return _tiered(payout, cost, currency, work)
+
+    rate = payout.rate
+    # ``rate is None`` is already part of ``is_quantified`` for every model that
+    # reaches here; naming it keeps the narrowing explicit instead of leaning on
+    # an assert, which disappears under ``python -O`` exactly when the guarantee
+    # would matter.
+    if rate is None:  # pragma: no cover - is_quantified has already refused
         return None, None, None, None
 
     revenue = Money(rate, currency)
@@ -387,6 +386,94 @@ def _payout_arithmetic(
     if payout.model_type in _VIEW_DENOMINATED:
         return _view_denominated(payout, revenue, cost, work)
     return _post_denominated(payout, revenue, cost, work)
+
+
+def _unquantified_detail(payout: PayoutTerms) -> str:
+    """Why this particular brief could not be priced.
+
+    A tiered brief fails this check for a different reason than a flat one, and
+    telling the operator "no rate" about a brief that states four of them would
+    send them looking for something that is already there. What is missing is
+    the ladder, or the reading of it.
+    """
+    if payout.model_type is not PayoutModel.TIERED:
+        return (
+            "No rate, or no payout model. Substituting a plausible rate would make the "
+            "whole score fiction, so the campaign goes to a human instead."
+        )
+    if not payout.tiers:
+        return (
+            "The brief pays on a ladder and none of its bands were parsed. The rungs are "
+            "the rate here, so there is nothing to price against."
+        )
+    return (
+        "The brief pays on a ladder but does not say how it is read: whether views in "
+        "each band earn that band's rate, or whether the band reached sets the rate for "
+        "every view. On the same ladder those differ by most of the answer, so a human "
+        "reads the brief rather than CROS picking one."
+    )
+
+
+def _tiered(
+    payout: PayoutTerms, cost: Money | None, currency: str, work: _Working
+) -> tuple[Money | None, Money | None, int | None, int | None]:
+    """Price a ladder (SPEC 18).
+
+    ``revenue_per_unit`` is the *entry* band's rate rather than a blend, and it
+    is labelled as such. A ladder has no single rate per thousand views, and the
+    blended figure changes with every view added - putting it in the field that
+    every other model fills with a fixed rate would produce a number that looks
+    comparable across campaigns and is not.
+
+    Margin stays ``None``, as it does for every view-denominated payout: what a
+    clip earns depends on views nobody has forecast, and break-even is the
+    honest form of the answer.
+    """
+    tiers = payout.tiers
+    basis = payout.tier_basis
+    entry = Money(tiers[0].rate, currency)
+
+    work.add(
+        "payout_tiered",
+        # The ladder is in the *label*, not only the detail: the label is what a
+        # card has room for, and "pays on a ladder" without the rungs tells an
+        # operator that the number beside it is wrong without telling them what
+        # is right.
+        f"Paid on a ladder - {tiers_describe(tiers, basis)}",
+        ScoreImpact.DISCLOSURE,
+        f"{tiers_describe(tiers, basis)}. The rate below is the entry band's; what a "
+        "clip actually earns per thousand views depends on how far up the ladder it "
+        "gets, which is why break-even is computed over the whole ladder rather than "
+        "from that one figure.",
+    )
+
+    floor = _brief_view_floor(payout, entry, work)
+
+    if cost is None:
+        return entry, None, None, floor
+
+    break_even = tier_break_even(tiers, basis, cost.amount)
+    if break_even is None:
+        work.add(
+            "payout_tiered_never_covers_cost",
+            "No number of views covers a clip's cost on this ladder",
+            ScoreImpact.REFUSAL,
+            f"{tiers_describe(tiers, basis)} against {cost.display()} per clip. Read as "
+            "a ladder that was misread rather than an advertiser who pays nothing, "
+            "because the second conclusion is terminal and the evidence is a parse.",
+        )
+        return entry, None, None, floor
+
+    blended = tier_effective_rate(tiers, basis, break_even)
+    work.add(
+        "break_even_computed",
+        f"Break-even at {break_even} views",
+        ScoreImpact.DISCLOSURE,
+        f"{cost.display()} per clip, covered at {break_even} views - an average of "
+        f"{blended} per thousand across the ladder by that point. This is where a clip "
+        "stops losing money, not a forecast that it will get there.",
+    )
+    return entry, None, break_even, floor
 
 
 def _view_denominated(
@@ -455,7 +542,20 @@ def _brief_view_floor(payout: PayoutTerms, revenue: Money | None, work: _Working
     floors: list[tuple[int, str]] = []
     if payout.minimum_views is not None:
         floors.append((payout.minimum_views, "the brief's stated minimum_views"))
-    if payout.minimum_payout is not None and revenue is not None and not revenue.is_zero:
+
+    if payout.tiers:
+        # A ladder whose first rung starts above zero is a brief saying the
+        # views below it are unpaid, which is a floor by another name.
+        first = payout.tiers[0].min_views
+        if first > 0:
+            floors.append((first, "the first rung of the ladder"))
+        if payout.minimum_payout is not None:
+            implied = tier_break_even(
+                payout.tiers, payout.tier_basis, payout.minimum_payout
+            )
+            if implied is not None:
+                floors.append((implied, f"the {payout.minimum_payout} minimum payout"))
+    elif payout.minimum_payout is not None and revenue is not None and not revenue.is_zero:
         implied = math.ceil(payout.minimum_payout * _VIEWS_PER_UNIT / revenue.amount)
         floors.append((implied, f"the {payout.minimum_payout} minimum payout"))
 

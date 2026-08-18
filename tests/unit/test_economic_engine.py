@@ -39,8 +39,10 @@ from cros.core.domain.rules_spec import (
     ModificationPolicy,
     PayoutModel,
     PayoutTerms,
+    PayoutTier,
     PublicationRules,
     RulesSpec,
+    TierBasis,
 )
 from cros.core.economics import AccountCapacity, ScoreContext, best_of, score
 from cros.core.economics.models import CampaignScore, ScoreImpact
@@ -56,6 +58,13 @@ from cros.core.ports.usage import Money
 pytestmark = pytest.mark.unit
 
 NOW = datetime(2026, 8, 16, 12, 0, tzinfo=UTC)
+
+#: "0.50 per thousand up to 100k, 1.50 after" - the ladder the tier tests use,
+#: repeated here so an engine expectation can be checked by hand against it.
+_LADDER = (
+    PayoutTier(min_views=0, rate=Decimal("0.50")),
+    PayoutTier(min_views=100_000, rate=Decimal("1.50")),
+)
 
 #: A price table with one round number in it, so that every expectation below
 #: can be checked by hand. One TYPE B clip costs 0.10; TYPE E costs 1.00 and is
@@ -307,11 +316,79 @@ class TestRefusals:
         assert "payout_unquantified" in _codes(result)
         assert result.revenue_per_unit is None
 
-    def test_a_tier_ladder_is_refused_rather_than_priced_as_flat(self) -> None:
-        rules = _rules(payout=PayoutTerms(model_type=PayoutModel.TIERED, rate=Decimal("2")))
+    def test_a_ladder_nobody_can_read_is_refused_rather_than_priced(self) -> None:
+        """A tiered brief with no rungs and no basis is as unpriceable as a
+        brief with no rate - and now refused for that reason rather than for
+        being tiered at all."""
+        rules = _rules(payout=PayoutTerms(model_type=PayoutModel.TIERED))
         result = _score(rules)
-        assert "payout_tiered_unmodelled" in _codes(result)
+        assert "payout_unquantified" in _codes(result)
         assert result.break_even_views is None
+
+    def test_a_ladder_without_a_basis_is_refused_and_says_which_reading_is_missing(
+        self,
+    ) -> None:
+        """The rungs are there; what is missing is which of the two readings
+        the brief means, and the operator must be told that rather than sent
+        looking for a rate that is already present."""
+        rules = _rules(payout=PayoutTerms(model_type=PayoutModel.TIERED, tiers=_LADDER))
+        result = _score(rules)
+
+        assert "payout_unquantified" in _codes(result)
+        detail = next(f.detail for f in result.factors if f.code == "payout_unquantified")
+        assert "does not say how it is read" in detail
+
+    def test_a_readable_ladder_is_priced_over_the_whole_ladder(self) -> None:
+        """The gap this closes. A ladder that states its basis is scored, not
+        parked, and the break-even walks every band rather than the first."""
+        rules = _rules(
+            payout=PayoutTerms(
+                model_type=PayoutModel.TIERED,
+                tiers=_LADDER,
+                tier_basis=TierBasis.MARGINAL,
+            )
+        )
+        result = _score(rules)
+
+        assert "payout_tiered" in _codes(result)
+        assert "payout_unquantified" not in _codes(result)
+        assert result.break_even_views is not None
+        # The entry band's rate, labelled as such - a ladder has no one rate.
+        assert result.revenue_per_unit is not None
+        assert result.revenue_per_unit.amount == Decimal("0.50")
+
+    def test_a_ladder_that_pays_nothing_at_any_height_is_refused(self) -> None:
+        rules = _rules(
+            payout=PayoutTerms(
+                model_type=PayoutModel.TIERED,
+                tiers=(PayoutTier(min_views=0, rate=Decimal("0")),),
+                tier_basis=TierBasis.MARGINAL,
+            )
+        )
+        result = _score(rules)
+
+        assert "payout_tiered_never_covers_cost" in _codes(result)
+        assert result.break_even_views is None
+
+    def test_a_ladder_whose_first_rung_is_paid_sets_a_qualifying_floor(self) -> None:
+        """A ladder starting at 10k is a brief saying the first 10k are unpaid,
+        which is a floor by another name and belongs where the other floors
+        are reported."""
+        rules = _rules(
+            payout=PayoutTerms(
+                model_type=PayoutModel.TIERED,
+                tiers=(PayoutTier(min_views=10_000, rate=Decimal("1")),),
+                tier_basis=TierBasis.MARGINAL,
+            )
+        )
+        result = _score(rules)
+
+        assert result.brief_minimum_views == 10_000
+        # And the break-even carries it: the first 10k earn nothing, so the
+        # cost has to be covered by the views *above* the rung. 0.10 a clip at
+        # 1.00 per thousand is 100 paid views, on top of 10k unpaid ones.
+        assert result.break_even_views == 10_100
+        assert result.required_views == 10_100
 
     def test_a_foreign_currency_is_refused_rather_than_converted(self) -> None:
         rules = _rules(
@@ -362,11 +439,11 @@ class TestRefusals:
     def test_a_rejection_outranks_a_refusal(self) -> None:
         """A passed deadline is not made doable by a human looking at it."""
         rules = _rules(
-            payout=PayoutTerms(model_type=PayoutModel.TIERED, rate=Decimal("2")),
+            payout=PayoutTerms(model_type=PayoutModel.TIERED),
             ends_at=(NOW - timedelta(days=1)).isoformat(),
         )
         result = _score(rules)
-        assert {"payout_tiered_unmodelled", "deadline_passed"} <= _codes(result)
+        assert {"payout_unquantified", "deadline_passed"} <= _codes(result)
         assert result.verdict is ScoreVerdict.NOT_WORTHWHILE
 
 

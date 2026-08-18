@@ -38,8 +38,10 @@ from cros.core.domain.rules_spec import (
     ContentConstraints,
     PayoutModel,
     PayoutTerms,
+    PayoutTier,
     PublicationRules,
     RulesSpec,
+    TierBasis,
 )
 from cros.core.domain.state_machine import CAMPAIGN_MACHINE
 from cros.core.errors import CrosError
@@ -931,29 +933,89 @@ class TestScoring:
         cleanup: list[uuid.UUID],
         healthy_account: uuid.UUID,
     ) -> None:
-        """Parked rather than abandoned: a tier ladder is a gap in CROS."""
+        """Parked rather than abandoned: what CROS cannot read, a human can.
+
+        The ladder is stated and the *reading* of it is not - whether each band
+        pays its own rate or the band reached reprices everything. On the same
+        rungs those differ by most of the answer, so this is a brief to hand to
+        a person rather than one to guess at.
+        """
         tiered = PARSED_SPEC.model_copy(
             update={
-                "payout": PayoutTerms(model_type=PayoutModel.TIERED, rate=Decimal("2")),
+                "payout": PayoutTerms(
+                    model_type=PayoutModel.TIERED,
+                    tiers=(
+                        PayoutTier(min_views=0, rate=Decimal("0.50")),
+                        PayoutTier(min_views=100_000, rate=Decimal("1.50")),
+                    ),
+                ),
+            }
+        )
+        campaign_tasks.configure_providers(
+            llm=_scripted_llm(tiered.model_dump(mode="json"), APPROVING_VERDICT)
+        )
+        campaign_id = _ingest(
+            "Edit our podcast into shorts. Payment rises with views. Include #ad please.",
+            cleanup,
+        )
+        campaign_tasks.dedupe_campaign(campaign_id)
+
+        outcome = campaign_tasks.parse_campaign(campaign_id)
+
+        # Parked at the parse, not at the score: an unreadable payout is
+        # unquantified, and `requires_human_review` sends it to a person before
+        # any gate spends a model call on a brief nobody can price anyway.
+        assert outcome["state"] == CampaignState.REVIEW_REQUIRED.value
+        assert _state(factory, campaign_id) == CampaignState.REVIEW_REQUIRED.value
+
+    def test_a_readable_tier_ladder_is_priced_end_to_end(
+        self,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+        healthy_account: uuid.UUID,
+    ) -> None:
+        """Known gaps #6, closed against a real database.
+
+        A ladder that states how it is read now reaches RECOMMENDED instead of
+        a human's inbox, and the break-even on the row is computed over the
+        whole ladder rather than from its entry rate.
+        """
+        tiered = PARSED_SPEC.model_copy(
+            update={
+                "payout": PayoutTerms(
+                    model_type=PayoutModel.TIERED,
+                    tier_basis=TierBasis.MARGINAL,
+                    tiers=(
+                        PayoutTier(min_views=0, rate=Decimal("0.50")),
+                        PayoutTier(min_views=100_000, rate=Decimal("1.50")),
+                    ),
+                ),
             }
         )
         campaign_id = _run_to_scoring_with(
             tiered,
             cleanup,
-            "Edit our podcast into shorts. Payment rises with views. Include #ad please.",
+            "Clip our podcast. We pay 0.50 per 1000 views, 1.50 per 1000 past 100k. #ad",
         )
 
         outcome = campaign_tasks.score_campaign(campaign_id)
-        assert outcome["state"] == CampaignState.REVIEW_REQUIRED.value
+
+        assert outcome["state"] == CampaignState.RECOMMENDED.value
+        assert outcome["break_even_views"] and outcome["break_even_views"] > 0
 
         session = factory()
         try:
             row = session.execute(
                 select(CampaignScoreRow).where(CampaignScoreRow.campaign_id == campaign_id)
             ).scalar_one()
-            assert row.verdict == ScoreVerdict.UNSCOREABLE.value
+            assert row.verdict == ScoreVerdict.VIABLE.value
             codes = {factor["code"] for factor in row.factors}
-            assert "payout_tiered_unmodelled" in codes
+            assert "payout_tiered" in codes
+            assert "payout_unquantified" not in codes
+            # The ladder itself is in the record, so the figure above can be
+            # checked against the rungs it was computed from.
+            ladder = next(f for f in row.factors if f["code"] == "payout_tiered")
+            assert "MARGINAL" in ladder["detail"]
         finally:
             session.close()
 

@@ -23,6 +23,7 @@ from cros.control.render import (
     expected_value_line,
     queue_summary,
     refusal_line,
+    score_lines,
     status_card,
 )
 from cros.control.views import CampaignView, ClipView, StatusView
@@ -492,3 +493,49 @@ def test_a_clip_refusal_names_the_clip_and_the_clip_command() -> None:
 
     assert "the clip has moved on" in line
     assert "campaign" not in line
+
+
+def test_a_tiered_card_never_shows_the_entry_rate_as_a_flat_rate() -> None:
+    """A ladder's entry band is the *lowest* thing a clip can earn.
+
+    Printed the way a flat rate is printed, it invites the operator to multiply
+    it by a view count and believe the answer - which is the same class of
+    misreading as taking break-even for a forecast, and this renderer exists to
+    refuse both.
+    """
+    score = CampaignScore(
+        verdict=ScoreVerdict.VIABLE,
+        content_type=ContentType.CREATIVE_CLIP,
+        payout_model=PayoutModel.TIERED,
+        currency="USD",
+        cost_per_clip=Money(Decimal("0.0135")),
+        revenue_per_unit=Money(Decimal("0.50")),
+        margin_per_unit=None,
+        break_even_views=27,
+        brief_minimum_views=None,
+        capacity_posts=3,
+        saturation=SaturationLevel.UNKNOWN,
+        confidence=ConfidenceLevel.NO_DATA,
+        observation_count=0,
+        expected_value=None,
+        factors=(
+            ScoreFactor(
+                code="payout_tiered",
+                label="Paid on a ladder - from 0: 0.50, from 100000: 1.50 "
+                "(per 1000 views, MARGINAL)",
+                impact=ScoreImpact.DISCLOSURE,
+                detail="the rungs and how they are read",
+            ),
+        ),
+        policy_version="test",
+        scored_at=NOW,
+    )
+
+    lines = score_lines(score)
+    text = "\n".join(lines)
+
+    assert "entry band" in text
+    assert "Paid on a ladder" in text
+    assert "from 100000: 1.50" in text
+    # The flat-rate phrasing every other payout model gets must not appear.
+    assert "per tiered unit" not in text
