@@ -205,10 +205,16 @@ class TestTheCardTellsTheOperatorWhatToDo:
     def test_the_instruction_names_how_to_link_a_channel(self) -> None:
         """An instruction whose next step is undocumented is not an instruction.
 
-        The card is read on a phone by somebody who then has to go and do
-        something at a terminal, so the command goes on the card.
+        Both routes, and the phone one first. This card is read on a phone far
+        more often than at a terminal, and for a long time it named only the
+        shell command - the one thing the reader could not run from where they
+        were standing.
         """
-        assert "python -m cros.cli.accounts --add" in self._parked(Remedy.NEW_CHANNEL)
+        card = self._parked(Remedy.NEW_CHANNEL)
+
+        assert "/link <platform> <handle>" in card
+        assert "python -m cros.cli.accounts --add" in card
+        assert card.index("/link") < card.index("python -m")
 
     def test_the_headline_survives_a_clipped_reason(self) -> None:
         """The instruction is a constant; the detail is the part that may clip.

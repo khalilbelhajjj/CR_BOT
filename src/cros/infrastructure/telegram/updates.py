@@ -32,7 +32,14 @@ from collections.abc import Callable
 from typing import Any, Final, Protocol
 
 from cros.control import ControlPlane
-from cros.control.render import clip_queue_summary, queue_summary, refusal_line, status_card
+from cros.control.render import (
+    accounts_card,
+    clip_queue_summary,
+    linked_line,
+    queue_summary,
+    refusal_line,
+    status_card,
+)
 from cros.core.errors import CrosError, ProviderError, ProviderUnavailableError, UnauthorisedError
 from cros.core.logging import get_logger
 from cros.infrastructure.telegram.client import BotApi
@@ -55,6 +62,11 @@ HELP = """CROS control plane.
 /campaign <id> - one campaign in full, with its buttons
 /clips     - clips waiting to be watched, oldest first
 /clip <id> - one clip in full, with its buttons
+/accounts  - the publishing channels, and what each cannot yet answer
+/link <platform> <handle> [k=v ...] - link a channel. k=v may be
+             followers, niche, country, language, name, max_posts_per_day
+/healthy <account-id> <reason> - declare a channel fit to publish.
+             The reason is recorded and is not optional.
 /status    - kill switch, and what is where
 /kill <reason>   - stop all critical work. Requires a reason.
 /resume <reason> - release the kill switch. Always a human act.
@@ -62,6 +74,44 @@ HELP = """CROS control plane.
 
 Buttons are single-use. A card in old scrollback is not a live button: press it
 and CROS will tell you the campaign has moved on rather than act on it."""
+
+
+#: ``key=value`` keys ``/link`` accepts, mapped onto the account columns.
+#:
+#: A closed set, and unknown keys are refused rather than ignored. The failure
+#: that matters is silent: an operator types ``follower=1200``, the field is
+#: dropped, and the channel goes on failing every brief that tests followers
+#: while the person who supplied the number waits for it to work.
+_LINK_FIELDS: dict[str, str] = {
+    "followers": "followers",
+    "niche": "niche",
+    "country": "primary_country",
+    "language": "primary_language",
+    "name": "display_name",
+    "max_posts_per_day": "max_posts_per_day",
+}
+
+#: The two that are counts rather than words.
+_LINK_INTS = frozenset({"followers", "max_posts_per_day"})
+
+
+def _link_fields(pairs: list[str]) -> dict[str, object]:
+    """Parse ``key=value`` arguments, refusing anything unrecognised."""
+    fields: dict[str, object] = {}
+    for pair in pairs:
+        key, sep, value = pair.partition("=")
+        if not sep or not value:
+            raise ValueError(f"Could not read {pair!r}; expected key=value.")
+        if key not in _LINK_FIELDS:
+            raise ValueError(f"Unknown field {key!r}.")
+        if key in _LINK_INTS:
+            try:
+                fields[_LINK_FIELDS[key]] = int(value)
+            except ValueError:
+                raise ValueError(f"{key} must be a whole number, got {value!r}.") from None
+        else:
+            fields[_LINK_FIELDS[key]] = value
+    return fields
 
 
 class OffsetStore(Protocol):
@@ -189,6 +239,12 @@ class TelegramUpdates:
             self._send_clip_queue(control)
         elif command == "/clip":
             self._send_clip(control, argument, user_id=user_id)
+        elif command == "/accounts":
+            control.send(accounts_card(control.accounts()))
+        elif command == "/link":
+            self._link(control, argument, user_id=user_id)
+        elif command == "/healthy":
+            self._assert_health(control, argument, user_id=user_id)
         elif command == "/status":
             control.send(status_card(control.status()))
         elif command == "/kill":
@@ -230,6 +286,58 @@ class TelegramUpdates:
             control.send("Usage: /clip <uuid>. The id is on the last line of each card.")
             return
         control.present_clip(clip_id, to_user_id=user_id)
+
+    def _link(self, control: ControlPlane, argument: str, *, user_id: int) -> None:
+        """``/link tiktok @handle niche=fitness country=FR``.
+
+        Positional platform and handle, then ``key=value`` for the optional
+        facts. Unknown keys are refused rather than dropped: a typo silently
+        swallowed here becomes a channel that fails a brief for a metric the
+        operator believes they supplied.
+        """
+        parts = argument.split()
+        if len(parts) < 2:
+            control.send(
+                "Usage: /link <platform> <handle> [key=value ...]\n"
+                f"Optional keys: {', '.join(sorted(_LINK_FIELDS))}"
+            )
+            return
+
+        platform, handle, *rest = parts
+        try:
+            fields = _link_fields(rest)
+        except ValueError as exc:
+            control.send(f"{exc}\nOptional keys: {', '.join(sorted(_LINK_FIELDS))}")
+            return
+
+        view = control.link_account(
+            platform=platform, handle=handle, by_user_id=user_id, **fields
+        )
+        control.send(linked_line(view))
+
+    def _assert_health(self, control: ControlPlane, argument: str, *, user_id: int) -> None:
+        """``/healthy <account-id> <reason>``.
+
+        The reason is mandatory for the reason ``/kill``'s is: this is the act
+        that lets CROS allocate work to a channel, it is a claim about the world
+        that nothing here can check, and a year later somebody will want to know
+        who made it.
+        """
+        account_id, _, reason = argument.partition(" ")
+        try:
+            parsed = uuid.UUID(account_id)
+        except ValueError:
+            control.send(
+                "Usage: /healthy <account-id> <reason>. The id is on each line of "
+                "/accounts, and the reason is recorded and is not optional."
+            )
+            return
+
+        view = control.assert_health(parsed, reason=reason, by_user_id=user_id)
+        control.send(
+            f"{view.label} is now {view.health}. It will be considered for allocation.\n"
+            "Press [RE-EVALUATE] on a parked campaign to try it again."
+        )
 
     def _send_campaign(self, control: ControlPlane, argument: str, *, user_id: int) -> None:
         try:

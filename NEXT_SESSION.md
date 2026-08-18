@@ -2,7 +2,7 @@
 
 **M0, M1, M2, M3 and M5 are complete and verified**, and transcription is no
 longer a stub — open question 9 is answered and the faster-whisper adapter is
-wired. Nothing is half-finished. **1416 tests pass with PostgreSQL and zero
+wired. Nothing is half-finished. **1430 tests pass with PostgreSQL and zero
 skips**, `ruff` and `mypy` are clean on 142 source files.
 
 **M4 is closed** against its declared scope — templates, content types A–D, the
@@ -105,10 +105,10 @@ Verifying the suite needs two things a fresh clone does not have:
 Then:
 
 ```powershell
-.venv\Scripts\python.exe -m pytest                # 1250 passing, 166 skipped
+.venv\Scripts\python.exe -m pytest                # 1257 passing, 173 skipped
 
 $env:CROS_TEST_DATABASE_URL="postgresql+psycopg://cros:<pw>@127.0.0.1:5432/cros"
-.venv\Scripts\python.exe -m pytest                # 1416 passing, 0 skipped (~4.5 min)
+.venv\Scripts\python.exe -m pytest                # 1430 passing, 0 skipped (~4.5 min)
 .venv\Scripts\python.exe -m ruff check src tests migrations
 .venv\Scripts\python.exe -m mypy src
 ```
@@ -121,6 +121,7 @@ The operator's way in:
 .venv\Scripts\python.exe -m cros.cli.score --all --dry-run
 .venv\Scripts\python.exe -m cros.cli.assets --list
 .venv\Scripts\python.exe -m cros.cli.accounts --list      # the publishing channels
+                                                          # (or /accounts on Telegram)
 .venv\Scripts\python.exe -m cros.cli.clips --list        # and /clips on the phone
 ```
 
@@ -271,6 +272,57 @@ read, and reconstructing one would mean re-deciding a legal question from prose.
 **`_score_context` was the wrong address.** Known gaps #1 named it as a read
 site; the types are chosen one level up, in `_score_rules`, and `_score_context`
 supplies eligibility and budget only. The fix went where the choice is made.
+
+## Linking a channel from the phone
+
+The remedy work gave a parked campaign a `[RE-EVALUATE]` button and a card
+saying "create a channel, link it to the system". The card then named
+`python -m cros.cli.accounts --add` — the one thing an operator holding a phone
+cannot run. The loop the remedy exists to close was open at its last step.
+
+| Component | Where |
+|---|---|
+| The commands | `/accounts`, `/link`, `/healthy` in `telegram/updates.py` |
+| Argument parsing, and what it refuses | `telegram/updates.py:_link_fields` |
+| The plane's inventory methods | `control/service.py:link_account`, `assert_health`, `accounts` |
+| What a card shows | `control/views.py:AccountView`, `control/render.py:accounts_card` |
+| The one list of testable fields | `postgres/accounts.py:TESTABLE_FIELDS` |
+
+```
+campaign parks ─→ [RE-EVALUATE] card ─→ /link tiktok @handle niche=fitness
+                                          ↓  (UNKNOWN health: satisfies nothing)
+                                        /healthy <id> <reason>
+                                          ↓
+                                        press [RE-EVALUATE]
+```
+
+### The invariants it added
+
+1. **Linking never grants health.** `link_account` passes `AccountHealth.UNKNOWN`
+   regardless of what it is given. If one message could both create a channel
+   and declare it fit to publish, the reason recorded for that declaration would
+   be whatever was convenient to type. `/healthy` is its own command with its
+   own mandatory reason, the same bargain `/kill` strikes.
+2. **An unknown key is refused, not dropped.** `follower=1200` is a typo, and a
+   silently discarded field is a channel that goes on failing every brief
+   testing followers while the person who supplied the number waits for it to
+   work. `_link_fields` refuses anything outside its closed set and says what
+   the set is.
+3. **One list of what eligibility can test.** `TESTABLE_FIELDS` moved from the
+   CLI into the store, so the phone card and `--check` cannot disagree about
+   what a channel is still missing.
+4. **This is inventory, not a decision, and stays outside SPEC 4.** Nothing here
+   moves any entity through any state machine, which is why it is a typed
+   command rather than a one-shot button. It is still authorised: `link_account`
+   and `assert_health` both call `authorise` first.
+5. **The card names both routes, phone first.** It is read on a phone far more
+   often than at a terminal, and for a while it named only the terminal.
+
+### What it did not do
+
+**Nothing refreshes a follower count.** Known gaps #10 stands: these figures are
+whatever a human last typed, on a phone now as well as at a terminal. That waits
+on Q4 and a platform API.
 
 ## The ladder: the last payout model CROS could not price
 
@@ -690,11 +742,12 @@ drift. One ORM annotation changed — `Transcript.segments` is now
     `RESOLVE_UNKNOWNS` remedy is resolved by the operator looking it up, and a
     follower count can silently go stale under an eligibility decision. When Q4
     is answered, a refresh job is the obvious first use of the access.
-11. **`--add` cannot be driven from Telegram.** The card names a shell command,
-    which is right for a single-operator system on one machine and would be
-    wrong the moment CROS is used from a phone alone. Linking a channel is
-    inventory, not a decision, so it is not blocked by SPEC 4 — it simply has no
-    transport yet.
+11. ~~**`--add` cannot be driven from Telegram.**~~ — **closed 2026-08-18.**
+    `/accounts`, `/link <platform> <handle> [k=v ...]` and `/healthy <id>
+    <reason>` close the RE-EVALUATE loop on a phone. Linking never grants
+    health, whatever is passed: `UNKNOWN` blocks allocation (SPEC 49), and the
+    assertion that a channel is fit to publish keeps its own command and its own
+    mandatory reason. See "Linking a channel from the phone" below.
 
 ---
 

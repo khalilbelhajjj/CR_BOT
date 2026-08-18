@@ -94,6 +94,33 @@ class ClipView:
 
 
 @dataclass(frozen=True, slots=True)
+class AccountView:
+    """One publishing channel, as much as an operator needs to see on a phone.
+
+    ``unestablished`` is the field this exists for. An unknown metric is not a
+    zero: a brief that tests followers rejects an account whose follower count
+    nobody has typed in (SPEC 17), so "what is still missing" is the difference
+    between a channel that can satisfy a campaign and one that cannot, and it
+    belongs on the card rather than behind a second command.
+    """
+
+    account_id: uuid.UUID
+    platform: str
+    handle: str
+    health: str
+    allocatable: bool
+    #: Labels of the things eligibility can test and this account has not
+    #: established. Empty means every testable field is filled in.
+    unestablished: tuple[str, ...] = ()
+    followers: int | None = None
+    niche: str | None = None
+
+    @property
+    def label(self) -> str:
+        return f"{self.platform}:{self.handle}"
+
+
+@dataclass(frozen=True, slots=True)
 class StatusView:
     """The system at a glance."""
 

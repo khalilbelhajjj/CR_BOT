@@ -23,7 +23,7 @@ import uuid
 from datetime import datetime
 from decimal import Decimal
 
-from cros.control.views import CampaignView, ClipView, StatusView
+from cros.control.views import AccountView, CampaignView, ClipView, StatusView
 from cros.core.control import CLIP_ENTITY, ActionSpec
 from cros.core.domain.enums import ConfidenceLevel, Remedy, SaturationLevel
 from cros.core.domain.rules_spec import PayoutModel
@@ -68,7 +68,12 @@ _REMEDY_HEADLINES: dict[Remedy, str] = {
 #: How to link a channel, named on the card rather than left as an exercise.
 #: An instruction whose next step is undocumented is an instruction nobody can
 #: follow at 2am.
-_LINK_HINT = "Link one with:  python -m cros.cli.accounts --add"
+_LINK_HINT = "  or at a terminal:  python -m cros.cli.accounts --add"
+
+#: The same instruction for somebody holding a phone. The card that asks
+#: for a channel is read on a phone far more often than at the terminal
+#: the shell command assumes.
+_LINK_TELEGRAM_HINT = "Link one with:  /link <platform> <handle>"
 
 #: Said when the card has no video attached to it.
 #:
@@ -177,6 +182,69 @@ def clip_queue_summary(views: list[ClipView]) -> str:
     return "\n".join(lines)
 
 
+def accounts_card(views: list[AccountView]) -> str:
+    """Every linked channel, and what each one still cannot answer.
+
+    The unestablished fields are on the list rather than behind a per-account
+    command, because the question an operator opens this to answer is "why did
+    my campaign say I have no channel for it" - and the answer is usually a
+    metric nobody typed in rather than a channel nobody made.
+    """
+    if not views:
+        return (
+            "No channels are linked, so every campaign fails eligibility before "
+            "its requirements are read.\n" + _LINK_TELEGRAM_HINT
+        )
+
+    lines = [f"{len(views)} linked channel(s):"]
+    for view in views:
+        lines.append("")
+        lines.append(f"{view.label}  [{view.health}]")
+        if not view.allocatable:
+            lines.append(
+                f"  Health is {view.health}: fails every brief before any "
+                "requirement is read."
+            )
+        if view.followers is not None:
+            lines.append(f"  followers {view.followers:,}")
+        if view.niche:
+            lines.append(f"  niche {view.niche}")
+        if view.unestablished:
+            lines.append(f"  not established: {', '.join(view.unestablished)}")
+        lines.append(f"  id {view.account_id}")
+    return "\n".join(lines)
+
+
+def linked_line(view: AccountView) -> str:
+    """What to say when a channel has just been linked.
+
+    It ends by naming the next command rather than congratulating anybody. A
+    freshly linked channel is at ``UNKNOWN`` health and satisfies nothing, and
+    the failure this exists to prevent is an operator creating the channel the
+    card asked for, pressing RE-EVALUATE, and watching the campaign park again
+    for a reason that is nowhere on the screen.
+    """
+    lines = [f"Linked {view.label} as {view.account_id}."]
+    if view.allocatable:
+        lines.append(f"Health {view.health}: it will be considered for allocation.")
+    else:
+        lines.append(
+            f"Health is {view.health}, and only HEALTHY channels are allocated "
+            "(SPEC 49), so this does not satisfy a campaign yet. When you are ready:"
+        )
+        lines.append("")
+        lines.append(f"  /healthy {view.account_id} new channel for this campaign")
+    if view.unestablished:
+        lines.append("")
+        lines.append(
+            "Still not established: "
+            + ", ".join(view.unestablished)
+            + ". A brief testing one of those rejects this channel - unknown is not "
+            "zero, and CROS does not guess a figure to clear a threshold."
+        )
+    return "\n".join(lines)
+
+
 def remedy_lines(remedy: Remedy | None) -> list[str]:
     """The one thing to do about a parked campaign, or nothing at all.
 
@@ -192,6 +260,10 @@ def remedy_lines(remedy: Remedy | None) -> list[str]:
         return []
     lines = ["", headline]
     if remedy is Remedy.NEW_CHANNEL:
+        # Both, deliberately. The card is read on a phone and at a terminal,
+        # and an instruction naming only the other one is an instruction the
+        # reader cannot follow from where they are.
+        lines.append(_LINK_TELEGRAM_HINT)
         lines.append(_LINK_HINT)
     return lines
 

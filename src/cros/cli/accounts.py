@@ -40,20 +40,9 @@ from datetime import UTC, datetime
 from cros.core.domain.enums import AccountHealth
 from cros.core.domain.events import Actor
 from cros.core.errors import CrosError
-from cros.infrastructure.postgres.accounts import account_store
+from cros.infrastructure.postgres.accounts import TESTABLE_FIELDS, account_store
 from cros.infrastructure.postgres.models import Account
 from cros.infrastructure.postgres.session import session_scope
-
-#: What eligibility can test, and the account field each one reads. Printed by
-#: ``--check`` so an operator sees the same list the gate does.
-_TESTABLE: tuple[tuple[str, str], ...] = (
-    ("platform", "platform"),
-    ("followers", "followers"),
-    ("niche", "niche"),
-    ("country", "primary_country"),
-    ("language", "primary_language"),
-    ("account age", "platform_created_at"),
-)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -180,7 +169,7 @@ def _check(account_id: uuid.UUID) -> int:
         print()
 
         unknown: list[str] = []
-        for label, field in _TESTABLE:
+        for label, field in TESTABLE_FIELDS:
             value = getattr(row, field)
             if field == "platform_created_at" and value is not None:
                 value = f"{max((now - value).days, 0)} day(s)"

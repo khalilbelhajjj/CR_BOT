@@ -34,6 +34,7 @@ import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -44,8 +45,13 @@ from cros.control.dispatch import (
     NullDispatcher,
     RefusingClipDecider,
 )
-from cros.control.render import applied_line, campaign_card, clip_card, refusal_line
-from cros.control.views import CampaignView, ClipView, StatusView
+from cros.control.render import (
+    applied_line,
+    campaign_card,
+    clip_card,
+    refusal_line,
+)
+from cros.control.views import AccountView, CampaignView, ClipView, StatusView
 from cros.core.clock import Clock, SystemClock, ensure_utc
 from cros.core.control import (
     CAMPAIGN_ENTITY,
@@ -55,7 +61,7 @@ from cros.core.control import (
     actions_for,
     spec_for,
 )
-from cros.core.domain.enums import CampaignState, ClipState, Remedy
+from cros.core.domain.enums import AccountHealth, CampaignState, ClipState, Remedy
 from cros.core.domain.events import Actor, EntityType, EventType
 from cros.core.errors import (
     ActionStateMismatchError,
@@ -72,12 +78,13 @@ from cros.core.ports.notification import (
 )
 from cros.core.ports.storage import StorageProvider
 from cros.core.services.kill_switch import KillSwitchState
+from cros.infrastructure.postgres.accounts import TESTABLE_FIELDS, account_store
 from cros.infrastructure.postgres.actions import ActionStore, ConsumedAction, action_store
 from cros.infrastructure.postgres.audit import AuditLog, audit_log
 from cros.infrastructure.postgres.campaign_rules import campaign_rules_store
 from cros.infrastructure.postgres.clips import clip_store
 from cros.infrastructure.postgres.kill_switch import PostgresKillSwitch
-from cros.infrastructure.postgres.models import Campaign, Clip, Template
+from cros.infrastructure.postgres.models import Account, Campaign, Clip, Template
 from cros.infrastructure.postgres.scores import score_store
 from cros.infrastructure.postgres.session import session_scope
 from cros.infrastructure.postgres.transitions import TransitionService, transition_service
@@ -256,6 +263,70 @@ class ControlPlane:
     def clip(self, clip_id: uuid.UUID) -> ClipView:
         with session_scope() as session:
             return self._clip_view(session, clip_store.get(session, clip_id))
+
+    # =========================================================================
+    # Inventory
+    #
+    # Linking a channel is not a decision about a campaign, so it is not the
+    # button vocabulary's business (SPEC 4): nothing here moves any entity
+    # through any state machine. It is here because the RE-EVALUATE card asks
+    # the operator to go and make a channel, and until now the only way to
+    # answer that was to walk to a terminal.
+    # =========================================================================
+
+    def accounts(self) -> list[AccountView]:
+        with session_scope() as session:
+            return [self._account_view(row) for row in account_store.all(session)]
+
+    def link_account(
+        self, *, platform: str, handle: str, by_user_id: int, **fields: Any
+    ) -> AccountView:
+        """Link one channel at ``UNKNOWN`` health.
+
+        Never at ``HEALTHY``, whatever is passed: asserting that a channel is
+        fit to publish is a separate act with its own recorded reason, and a
+        path that could do both in one message would be a path where the
+        reason is whatever was convenient to type.
+        """
+        self.authorise(by_user_id)
+        with session_scope() as session:
+            row = account_store.add(
+                session,
+                platform=platform,
+                handle=handle,
+                actor=Actor.human(str(by_user_id)),
+                health=AccountHealth.UNKNOWN,
+                **fields,
+            )
+            return self._account_view(row)
+
+    def assert_health(
+        self, account_id: uuid.UUID, *, reason: str, by_user_id: int
+    ) -> AccountView:
+        """Declare a channel fit to publish. The reason is not optional.
+
+        ``UNKNOWN`` blocks allocation (SPEC 49), so this is the act that makes a
+        channel able to satisfy a campaign, and it is a claim about the world
+        that CROS cannot check. The reason is the only record of who claimed it
+        and why - the same bargain ``/kill`` strikes.
+        """
+        self.authorise(by_user_id)
+        if not reason.strip():
+            raise CrosError(
+                "a health assertion needs a reason; nothing else records who "
+                "claimed this channel was fit to publish",
+                entity_type="account",
+                entity_id=str(account_id),
+            )
+        with session_scope() as session:
+            row = account_store.set_health(
+                session,
+                account_id,
+                health=AccountHealth.HEALTHY,
+                reason=reason,
+                actor=Actor.human(str(by_user_id)),
+            )
+            return self._account_view(row)
 
     # =========================================================================
     # Presenting a decision
@@ -733,6 +804,27 @@ class ControlPlane:
                 "control.presign_failed", clip_id=str(clip_id), error=str(exc)
             )
             return None
+
+    def _account_view(self, row: Account) -> AccountView:
+        """Flatten an account row, naming what eligibility still cannot test.
+
+        The same list ``cli.accounts --check`` prints, from the same constant,
+        so the card and the terminal never disagree about what is missing.
+        """
+        unestablished = tuple(
+            label for label, field in TESTABLE_FIELDS if getattr(row, field) is None
+        )
+        health = AccountHealth(row.health)
+        return AccountView(
+            account_id=row.id,
+            platform=row.platform,
+            handle=row.handle,
+            health=row.health,
+            allocatable=health.allows_allocation,
+            unestablished=unestablished,
+            followers=row.followers,
+            niche=row.niche,
+        )
 
     @staticmethod
     def _campaign_row(session: Session, campaign_id: uuid.UUID) -> Campaign:

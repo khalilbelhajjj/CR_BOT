@@ -31,7 +31,7 @@ from cros.control import ControlPlane, NullDispatcher
 from cros.control.dispatch import TaskClipDecider
 from cros.core.clock import FrozenClock
 from cros.core.control import CLIP_ENTITY, ControlAction, spec_for
-from cros.core.domain.enums import CampaignState, ClipState, Remedy
+from cros.core.domain.enums import AccountHealth, CampaignState, ClipState, Remedy
 from cros.core.domain.events import Actor, EventType
 from cros.core.errors import (
     ActionAlreadyConsumedError,
@@ -44,7 +44,13 @@ from cros.infrastructure.fakes import FakeNotificationProvider
 from cros.infrastructure.postgres import session as session_module
 from cros.infrastructure.postgres.actions import ActionStore
 from cros.infrastructure.postgres.kill_switch import PostgresKillSwitch
-from cros.infrastructure.postgres.models import Campaign, Clip, Event, TelegramAction
+from cros.infrastructure.postgres.models import (
+    Account,
+    Campaign,
+    Clip,
+    Event,
+    TelegramAction,
+)
 from cros.infrastructure.postgres.transitions import TransitionService
 from cros.infrastructure.workers import guards
 
@@ -261,6 +267,153 @@ def _clip_reason(factory: sessionmaker[Session], clip_id: uuid.UUID) -> str:
         return str(row.reason)
     finally:
         session.close()
+
+
+# =============================================================================
+# Inventory: answering the RE-EVALUATE card without walking to a terminal
+# =============================================================================
+
+
+@pytest.fixture
+def linked(factory: sessionmaker[Session]) -> Iterator[list[str]]:
+    """Handles created by a test, removed afterwards."""
+    handles: list[str] = []
+    yield handles
+
+    session = factory()
+    try:
+        if handles:
+            session.execute(delete(Account).where(Account.handle.in_(handles)))
+        session.commit()
+    finally:
+        session.close()
+
+
+class TestLinkingAChannel:
+    """Known gaps #11. The card said "create one, link it to the system" and
+    then named a shell command, which is the one thing an operator holding a
+    phone cannot run."""
+
+    def test_a_channel_can_be_linked_from_the_control_plane(
+        self,
+        control: ControlPlane,
+        factory: sessionmaker[Session],
+        linked: list[str],
+    ) -> None:
+        handle = f"@t-{uuid.uuid4().hex[:8]}"
+        linked.append(handle)
+
+        view = control.link_account(
+            platform="tiktok", handle=handle, by_user_id=OPERATOR, niche="fitness"
+        )
+
+        assert view.label == f"tiktok:{handle}"
+        assert view.niche == "fitness"
+        session = factory()
+        try:
+            row = session.get(Account, view.account_id)
+            assert row is not None and row.niche == "fitness"
+        finally:
+            session.close()
+
+    def test_linking_never_grants_health(
+        self, control: ControlPlane, linked: list[str]
+    ) -> None:
+        """The invariant the whole command is shaped around.
+
+        ``UNKNOWN`` blocks allocation (SPEC 49). If linking could arrive at
+        HEALTHY, the assertion that a channel is fit to publish would be made
+        by whoever typed the fastest message, with no recorded reason.
+        """
+        handle = f"@t-{uuid.uuid4().hex[:8]}"
+        linked.append(handle)
+
+        view = control.link_account(platform="tiktok", handle=handle, by_user_id=OPERATOR)
+
+        assert view.health == AccountHealth.UNKNOWN.value
+        assert not view.allocatable
+
+    def test_a_fresh_channel_says_what_it_still_cannot_answer(
+        self, control: ControlPlane, linked: list[str]
+    ) -> None:
+        """An unknown metric is not a zero - it fails a brief that tests it -
+        so the gap belongs in front of the operator before they press
+        RE-EVALUATE, not after it parks again."""
+        handle = f"@t-{uuid.uuid4().hex[:8]}"
+        linked.append(handle)
+
+        view = control.link_account(platform="tiktok", handle=handle, by_user_id=OPERATOR)
+
+        assert "followers" in view.unestablished
+        assert "platform" not in view.unestablished
+
+    def test_health_can_be_asserted_and_is_recorded_with_its_reason(
+        self,
+        control: ControlPlane,
+        factory: sessionmaker[Session],
+        linked: list[str],
+    ) -> None:
+        handle = f"@t-{uuid.uuid4().hex[:8]}"
+        linked.append(handle)
+        view = control.link_account(platform="tiktok", handle=handle, by_user_id=OPERATOR)
+
+        healthy = control.assert_health(
+            view.account_id, reason="new channel, made for this campaign", by_user_id=OPERATOR
+        )
+
+        assert healthy.allocatable
+        session = factory()
+        try:
+            row = session.get(Account, view.account_id)
+            assert row is not None
+            assert row.health_reason == "new channel, made for this campaign"
+        finally:
+            session.close()
+
+    def test_a_health_assertion_without_a_reason_is_refused(
+        self,
+        control: ControlPlane,
+        factory: sessionmaker[Session],
+        linked: list[str],
+    ) -> None:
+        """The same bargain /kill strikes. This is the act that lets CROS
+        allocate work to a channel, and it is a claim nothing here can check."""
+        handle = f"@t-{uuid.uuid4().hex[:8]}"
+        linked.append(handle)
+        view = control.link_account(platform="tiktok", handle=handle, by_user_id=OPERATOR)
+
+        with pytest.raises(CrosError, match="needs a reason"):
+            control.assert_health(view.account_id, reason="   ", by_user_id=OPERATOR)
+
+        session = factory()
+        try:
+            row = session.get(Account, view.account_id)
+            assert row is not None
+            assert row.health == AccountHealth.UNKNOWN.value
+        finally:
+            session.close()
+
+    def test_a_stranger_cannot_link_or_bless_a_channel(
+        self, control: ControlPlane, linked: list[str]
+    ) -> None:
+        """Inventory is not a decision, but it is still not everybody's."""
+        handle = f"@t-{uuid.uuid4().hex[:8]}"
+
+        with pytest.raises(UnauthorisedError):
+            control.link_account(platform="tiktok", handle=handle, by_user_id=STRANGER)
+
+    def test_linking_the_same_channel_twice_is_refused(
+        self, control: ControlPlane, linked: list[str]
+    ) -> None:
+        """The friendly behaviour - quietly update - is the wrong one: a second
+        run is far likelier to be a typo than an intention, and it would
+        overwrite the metrics of a channel already carrying history."""
+        handle = f"@t-{uuid.uuid4().hex[:8]}"
+        linked.append(handle)
+        control.link_account(platform="tiktok", handle=handle, by_user_id=OPERATOR)
+
+        with pytest.raises(CrosError, match="already linked"):
+            control.link_account(platform="tiktok", handle=handle, by_user_id=OPERATOR)
 
 
 # =============================================================================

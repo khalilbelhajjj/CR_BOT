@@ -50,6 +50,22 @@ MUTABLE_FIELDS: tuple[str, ...] = (
 )
 
 
+#: What eligibility can test, and the account column each one reads.
+#:
+#: Here rather than in the CLI because two readers need it - ``cli.accounts
+#: --check`` at a terminal and the Telegram account card on a phone - and a
+#: second copy is a second list to forget to update when the gate learns to
+#: test something new.
+TESTABLE_FIELDS: tuple[tuple[str, str], ...] = (
+    ("platform", "platform"),
+    ("followers", "followers"),
+    ("niche", "niche"),
+    ("country", "primary_country"),
+    ("language", "primary_language"),
+    ("account age", "platform_created_at"),
+)
+
+
 class AccountStore:
     def __init__(self, clock: Clock | None = None, audit: AuditLog | None = None) -> None:
         self._clock = clock or SystemClock()

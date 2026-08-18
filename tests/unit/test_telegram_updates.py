@@ -26,7 +26,7 @@ from cros.core.errors import (
 )
 from cros.core.services.kill_switch import KillSwitchState
 from cros.infrastructure.telegram.offsets import MemoryOffsetStore
-from cros.infrastructure.telegram.updates import TelegramUpdates
+from cros.infrastructure.telegram.updates import TelegramUpdates, _link_fields
 
 pytestmark = pytest.mark.unit
 
@@ -315,3 +315,40 @@ def test_the_memory_offset_never_rewinds() -> None:
     offsets.write(50)
     offsets.write(20)
     assert offsets.read() == 50
+
+
+# =============================================================================
+# /link argument parsing
+# =============================================================================
+
+
+def test_link_fields_map_onto_the_account_columns() -> None:
+    fields = _link_fields(["niche=fitness", "country=FR", "followers=1240"])
+
+    assert fields == {"niche": "fitness", "primary_country": "FR", "followers": 1240}
+
+
+def test_an_unknown_link_field_is_refused_rather_than_dropped() -> None:
+    """The failure that matters is silent: an operator types ``follower=1200``,
+    the field is quietly discarded, and the channel goes on failing every brief
+    that tests followers while the person who supplied the number waits."""
+    with pytest.raises(ValueError, match="Unknown field"):
+        _link_fields(["follower=1200"])
+
+
+def test_a_count_that_is_not_a_number_is_refused() -> None:
+    with pytest.raises(ValueError, match="whole number"):
+        _link_fields(["followers=lots"])
+
+
+@pytest.mark.parametrize("bad", ["niche", "niche=", "=fitness"])
+def test_something_that_is_not_a_pair_is_refused(bad: str) -> None:
+    with pytest.raises(ValueError):
+        _link_fields([bad])
+
+
+def test_no_optional_fields_is_not_an_error() -> None:
+    """The two positional arguments are the whole requirement; a channel with
+    nothing else known about it is a legitimate thing to link, and the card
+    says which metrics are still missing."""
+    assert _link_fields([]) == {}
