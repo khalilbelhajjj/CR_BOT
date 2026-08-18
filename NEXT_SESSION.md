@@ -2,8 +2,8 @@
 
 **M0, M1, M2, M3 and M5 are complete and verified**, and transcription is no
 longer a stub — open question 9 is answered and the faster-whisper adapter is
-wired. Nothing is half-finished. **1430 tests pass with PostgreSQL and zero
-skips**, `ruff` and `mypy` are clean on 142 source files.
+wired. Nothing is half-finished. **1473 tests pass with PostgreSQL and zero
+skips**, `ruff` and `mypy` are clean on 147 source files.
 
 **M4 is closed** against its declared scope — templates, content types A–D, the
 render planner, QC, the FFmpeg renderer, the clip pipeline and `cros.cli.clips`.
@@ -12,6 +12,13 @@ A real file has gone end to end (see "M4, verified against a real render"), and
 things sat deliberately *outside* M4's criteria and both are now done: the
 render-path budget guard (Known gaps #8) and Telegram clip cards (Known gaps
 #9). See "Closing M4" below.
+
+**M6's assisted half is shipped.** A rendered, approved clip can now be
+prepared for publication, handed to a human as a package, and recorded as live
+against the URL they paste back - `cros.cli.publish`, `workers/publish_tasks.py`,
+`infrastructure/publishing/`. The *adapters* are still blocked on developer
+access nobody has, and that is the only part of M6 that is. See "Assisted
+publication" below.
 
 **Eligibility now answers "what do I do about it?"** — a campaign that no
 account qualifies for names the fix instead of dying at `NOT_ELIGIBLE`, and the
@@ -43,6 +50,13 @@ longer thrown away into an event payload. See "The clearance" below.
 3. **Google Drive as a `CampaignSource` — audited 2026-08-18, deferred.** It
    fits the port cleanly and is *after* the LLM, not before. See "Drive
    ingestion" below.
+4. **Publishing from the phone, if you want it.** `cros.cli.publish` is a
+   terminal command, and every other decision has moved to Telegram. The
+   reason this one did not follow the clip cards is real and not laziness:
+   `--confirm` needs a **URL**, a button carries no free text, and there are
+   no canned answers for a link the way there were for the four rejection
+   reasons. It needs a reply-to-message flow the control plane does not have
+   yet. Worth doing, worth costing first.
 
 ## The pivot: clipping first
 
@@ -105,10 +119,10 @@ Verifying the suite needs two things a fresh clone does not have:
 Then:
 
 ```powershell
-.venv\Scripts\python.exe -m pytest                # 1257 passing, 173 skipped
+.venv\Scripts\python.exe -m pytest                # 1280 passing, 193 skipped
 
 $env:CROS_TEST_DATABASE_URL="postgresql+psycopg://cros:<pw>@127.0.0.1:5432/cros"
-.venv\Scripts\python.exe -m pytest                # 1430 passing, 0 skipped (~4.5 min)
+.venv\Scripts\python.exe -m pytest                # 1473 passing, 0 skipped (~4.5 min)
 .venv\Scripts\python.exe -m ruff check src tests migrations
 .venv\Scripts\python.exe -m mypy src
 ```
@@ -123,7 +137,157 @@ The operator's way in:
 .venv\Scripts\python.exe -m cros.cli.accounts --list      # the publishing channels
                                                           # (or /accounts on Telegram)
 .venv\Scripts\python.exe -m cros.cli.clips --list        # and /clips on the phone
+.venv\Scripts\python.exe -m cros.cli.publish --pending   # prepared, waiting for you
 ```
+
+---
+
+## Assisted publication: M6's half that never needed access
+
+M6's scope line is "publisher adapters, assisted mode, idempotent publication".
+Two of the three are shipped. The adapters are the blocked part, and they are
+blocked on something no amount of work here unblocks: TikTok and YouTube
+developer access (open questions 2 and 4).
+
+**Assisted mode was never blocked by that, and it is not a consolation prize.**
+It calls no API, holds no token and needs no audit, because the final action is
+a person uploading a file on their own phone. The port has always called it a
+first-class success case; what makes that true rather than a nice sentence is
+the package - the file behind a short-lived link, the caption exactly as it
+should be pasted with the disclosure and hashtags the brief obliges already in
+it, and numbered steps ending in how to tell CROS it is done. "Post this
+somewhere with a good caption" is what a vague version would say, and it shifts
+every decision back onto an operator at 2am.
+
+| Component | Where |
+|---|---|
+| The adapter | `infrastructure/publishing/assisted.py` |
+| The two steps, and the human between them | `infrastructure/workers/publish_tasks.py` |
+| The table M7 will measure | `infrastructure/postgres/posts.py` |
+| The operator's way in | `cros.cli.publish` |
+| The wiring that declares it | `infrastructure/providers/wiring.py` |
+
+```
+HUMAN_APPROVED --prepare_publication--> PUBLISH_PENDING
+                                          (a person posts it, by hand)
+PUBLISH_PENDING --confirm_published--> PUBLISHED
+                --record_failure-----> PUBLISH_FAILED
+```
+
+### The invariants it added
+
+1. **Nothing here claims anything was published.** `prepare_publication` hands
+   over a package and records a post in `PENDING`; only `confirm_published` - a
+   human, with a URL - reaches `PUBLISHED`. A step that optimistically marked a
+   clip published would put the first fabricated fact into the exact table M7
+   exists to measure.
+2. **The URL is mandatory, and it is the point.** It is the only handle CROS has
+   on a post it did not make: M7 measures from it, a dispute is argued from it,
+   a takedown is checked against it. A confirmation without one would record
+   that something exists somewhere.
+3. **`publish()` raises; it never returns `published=False`.** An unpublished
+   result is the shape a caller forgets to check, and the cost of forgetting is
+   a clip recorded as published that nobody uploaded.
+4. **Idempotent on (clip, account, platform)**, through a derived key, before
+   any adapter exists. Once one does, this is the difference between one upload
+   and two - and idempotency that starts being true only then is idempotency
+   nobody has tested.
+5. **Only a channel declared fit to publish may be posted as** (SPEC 29, 49).
+   `HEALTHY` and `WATCH` pass; `QUARANTINE`, `DISABLED` and `UNKNOWN` are
+   refused, naming the command that changes it. `AccountHealth.allows_publication`
+   had existed since M0 and had never been called by anything - this is the path
+   it was written for. The check sits *before* the idempotency lookup, because
+   re-reading an existing attempt is exactly how an operator would be handed the
+   download link a second time for a channel that has since been pulled.
+6. **The kill switch stops preparation and not confirmation.** The same
+   asymmetry the clip decisions carry: preparing is work the system does and is
+   halted; a clip a human already posted is *already public*, and refusing to
+   write that down would leave CROS's picture of the world wrong in the one
+   direction that matters.
+7. **The obligations are re-read from the brief at hand-off**, not copied onto
+   the post row at preparation. The caption on the row is what was recorded
+   then; the disclosure and the hashtags are what the campaign requires *now*,
+   because publishing against a stale disclosure is the failure that costs
+   something.
+
+### The older gap it closed on the way
+
+`pipeline.configure_publishing` has existed since M2 carrying the comment "M6
+will own this call", and **nothing outside the tests had ever called it**. The
+risk gate refuses to assess a campaign whose publishing capability nobody
+declared - correctly, since there was none - so *every* real campaign stopped at
+`LEGAL_REVIEW` with "no publishing capability is declared". Assisted mode is a
+capability: verified, needing no credential, performable today. So the
+composition root can now declare it honestly -
+`configure_publishing_from_settings` registers one publisher per platform *and*
+tells the pipeline, from the same entry points that wire the model. The gate
+prices `ASSISTED` as a LOW factor for needing a person, which is what it is.
+
+Publishing is wired **unconditionally**, before the model and regardless of it:
+a machine with no `CROS_ANTHROPIC_API_KEY` cannot parse a brief and can still
+hand a rendered clip to a human. Two different failures; they should not share a
+fate.
+
+### Verified against the real stack, and the bug that only that found
+
+The M4 lesson again, and it cost one command to learn twice: **an adapter over
+something external is not verified by its unit tests.** The suite was green -
+the package asserted field by field - and the first real
+`--prepare` against the running stack printed a download link nobody could open:
+
+```
+Video:   http://minio:9000/cros-media/clips/.../clip.mp4?X-Amz-...
+```
+
+`minio:9000` resolves on the compose network and nowhere else. The link was
+correctly signed, correctly short-lived, and useless to the human it exists for
+- the "post this somewhere with a good caption" failure wearing a different
+coat. Every fake storage in the suite returns a URL-shaped string, so nothing
+was ever going to catch it.
+
+Fixed properly rather than by string surgery: `CROS_S3_PUBLIC_ENDPOINT`, and a
+second boto3 client that signs operator-facing links against it. **SigV4 signs
+the host**, so rewriting the host of a finished URL yields a link that looks
+right and is refused by the store - the worst of the three outcomes. Unset means
+"the two addresses are the same", which is true on a single-host dev box and of
+a real S3 account. `tests/unit/test_s3_presigning.py` pins it, including that the
+signatures differ.
+
+What was actually run, against Postgres and MinIO in Docker:
+
+| Step | Result |
+|---|---|
+| `--pending` | listed a post prepared in an earlier session |
+| `--prepare` with an `UNKNOWN` channel | refused, naming the `--health` command |
+| `--prepare` with the channel declared `HEALTHY` | package printed, post `PENDING`, clip `PUBLISH_PENDING` |
+| the link, before the fix | `http://minio:9000/...` - unresolvable off the compose network |
+| the link, after the fix | reachable, and the signature accepted - `404 NoSuchKey`, because that fixture clip's file is not in the bucket |
+| the same link for a clip whose file *is* there | `200`, 10,416,245 bytes downloaded |
+| `--failed --reason "..."` | post `FAILED`, clip `PUBLISH_FAILED` |
+
+Nothing was posted anywhere and no URL was invented: the smoke attempt was
+closed with `--failed` and a reason saying exactly that, and the channel was put
+back to `UNKNOWN`. **`--confirm` was deliberately not exercised**, because the
+only way to exercise it is to write a URL into `posts`, and a made-up one is the
+first fabricated row in the table M7 exists to measure. It is covered by the
+integration suite, against a database, where the row is deleted afterwards.
+
+### What it did not do
+
+- **No automatic adapter.** Not started, deliberately. See "The M6 publisher
+  spike" below for the conditions the first real upload has to meet - both
+  platforms lock unaudited API output to private, and YouTube's is unappealable.
+- **No Telegram card.** `--confirm` needs a URL and a button carries no free
+  text. Item 4 of "Tomorrow".
+- **No account allocation.** `--prepare` is *told* which channel to post as. The
+  eligibility gate knows which accounts qualify for a campaign but does not
+  persist the answer, so choosing for the operator would mean re-deriving a
+  decision from the brief at publication time.
+- **The risk gate's context is still a constant.** `configure_publishing` takes
+  one `RiskContext` for every campaign, so `target_platforms` is empty and
+  `quarantined_accounts` is 0 always. Neither can talk a level *down* - both
+  only add factors - but a real quarantine on a target platform is a MEDIUM
+  factor the gate will not raise. Known gaps #12.
 
 ---
 
@@ -704,8 +868,11 @@ drift. One ORM annotation changed — `Transcript.segments` is now
    the last segment. A transcript produced by a provider that reports no
    duration would still fall back to the old behaviour, and `record_duration`
    still does not overwrite a value already there.
-4. **`observation_count` is always 0** until M6/M7 record real posts, so every
-   score reports EV as `UNKNOWN`. The EV code path is built and tested anyway.
+4. **`observation_count` is always 0**, so every score reports EV as
+   `UNKNOWN`. Half of the reason is gone: `posts` rows now exist, because
+   assisted publication writes them. What is still missing is the other half
+   - nothing *measures* a live post, which is M7. The EV code path is built
+   and tested anyway.
 5. **The recipe quantities and the signal weights are stated, not measured.**
    Both shift every result in the same direction, invisibly. `costs.amount_estimated`
    vs `amount_actual` corrects the first (V7 #7); M7's measurement of published
@@ -748,6 +915,23 @@ drift. One ORM annotation changed — `Transcript.segments` is now
     health, whatever is passed: `UNKNOWN` blocks allocation (SPEC 49), and the
     assertion that a channel is fit to publish keeps its own command and its own
     mandatory reason. See "Linking a channel from the phone" below.
+
+12. **The risk gate reads a constant, not a campaign.**
+    `pipeline.configure_publishing` takes one `RiskContext` for the whole
+    process, so `publish_mode` is now true and the other two fields are
+    defaults for every campaign: `target_platforms` empty and
+    `quarantined_accounts` 0. Neither can talk a level down - both only add
+    factors - so the failure is silence rather than a wrong verdict: a
+    brief that permits only platforms nobody has an account on, and a real
+    quarantine on a target platform, are two MEDIUM/HIGH factors the gate
+    will not raise. The fix is `_risk_step` building the context per
+    campaign from the accounts table, which is a read it does not do today.
+13. **Publishing has no card.** Every other decision has moved to the
+    phone; this one is still `cros.cli.publish` in a terminal, because
+    `--confirm` needs a URL and a button carries no free text. The four
+    canned rejection buttons worked because a rejection has categories; a
+    link has none. It needs a reply-to-message flow the control plane does
+    not have.
 
 ---
 
@@ -848,7 +1032,9 @@ the first one anybody can reach.
 
 ### 2. The M6 publisher spike — blocked on access
 
-No TikTok or YouTube developer access yet; registration pending. When it lands:
+**Assisted mode shipped without it** (see "Assisted publication" above), so
+what is left here is only the automatic path. No TikTok or YouTube developer
+access yet; registration pending. When it lands:
 
 - **A script under `scripts/`, wired to nothing.** Not an adapter yet. An
   adapter that exists is an adapter something can call, and the first version
@@ -915,6 +1101,13 @@ Q2 and Q4 remain the largest open variables overall.
   `CROS_S3_ENDPOINT=http://127.0.0.1:9000` and a `CROS_DATABASE_URL` pointing at
   `127.0.0.1`, because `.env` names the container hostnames. Use the literal
   IPv4 address in both, for the `::1` reason in the next note.
+- **`CROS_S3_PUBLIC_ENDPOINT` is new and this machine needs it.** It is the
+  address presigned links are signed against, and it is not the address CROS
+  talks to storage on: `.env` names `minio:9000`, which resolves on the
+  compose network only, so every operator-facing link built from it is
+  unopenable. Set `CROS_S3_PUBLIC_ENDPOINT=http://127.0.0.1:9000` beside it.
+  Unset is not a failure - it means the two addresses are the same - which is
+  why the wrong link is silent rather than loud.
 - All three policy YAMLs ship via `[tool.setuptools.package-data]`
   (`cros = ["core/policies/*.yaml"]`). A wheel built without them starts and then
   fails on the first review, the first score or the first detection.

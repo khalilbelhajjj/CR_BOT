@@ -60,6 +60,15 @@ class Settings(BaseSettings):
 
     # --- Object storage -----------------------------------------------------
     s3_endpoint: str = "http://localhost:9000"
+    #: The endpoint to sign *operator-facing* links against, when it differs
+    #: from the one CROS itself talks to. In the container stack they do differ:
+    #: ``http://minio:9000`` resolves on the compose network and nowhere else,
+    #: so a presigned URL built from it is a download link that works for every
+    #: process in the system and for none of the humans it is handed to. Empty
+    #: means "they are the same", which is true of a single-host dev machine and
+    #: of a real S3 account. It cannot be a rewrite of the finished URL: SigV4
+    #: signs the host, so the endpoint has to be chosen before signing.
+    s3_public_endpoint: str = ""
     s3_access_key: SecretStr = SecretStr("")
     s3_secret_key: SecretStr = SecretStr("")
     s3_bucket: str = "cros-media"

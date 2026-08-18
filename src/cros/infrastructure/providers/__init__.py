@@ -13,6 +13,7 @@ from cros.infrastructure.providers.whisper import WhisperTranscriber
 from cros.infrastructure.providers.wiring import (
     build_llm_client,
     configure_providers_from_settings,
+    configure_publishing_from_settings,
 )
 
 __all__ = [
@@ -20,4 +21,5 @@ __all__ = [
     "WhisperTranscriber",
     "build_llm_client",
     "configure_providers_from_settings",
+    "configure_publishing_from_settings",
 ]

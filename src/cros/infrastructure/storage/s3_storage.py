@@ -8,7 +8,10 @@ Two properties the rest of the system relies on:
 
 * **Buckets are private.** Readers get a presigned URL with a short TTL. A clip
   awaiting review is not public information, and a permanent public link
-  outlives the review that justified it (SPEC 39).
+  outlives the review that justified it (SPEC 39). Those links are signed
+  against ``CROS_S3_PUBLIC_ENDPOINT`` where it is set, because the address the
+  system reaches storage on and the address the operator's browser can resolve
+  are not the same address in a container stack.
 * **Every upload is digested.** The SHA-256 computed while streaming is what
   lets ingestion deduplicate assets and lets QC prove the file reviewed on
   Telegram is the file that was published.
@@ -50,6 +53,28 @@ class S3Storage:
                 retries={"max_attempts": 3},
             ),
         )
+        #: A second client, identical but for the endpoint, used only to sign
+        #: links a human will open. See ``Settings.s3_public_endpoint``: the
+        #: address CROS reaches MinIO on is not always an address the operator's
+        #: browser can resolve, and a package whose download link 404s at the
+        #: DNS layer is the "post this somewhere" failure in another costume.
+        #: Same client object when nothing was declared, so the ordinary case
+        #: pays nothing.
+        self._presign_client = self._client
+        public = self._settings.s3_public_endpoint.strip()
+        if public and public != self._settings.s3_endpoint:
+            self._presign_client = boto3.client(
+                "s3",
+                endpoint_url=public,
+                aws_access_key_id=self._settings.s3_access_key.get_secret_value(),
+                aws_secret_access_key=self._settings.s3_secret_key.get_secret_value(),
+                region_name=self._settings.s3_region,
+                config=BotoConfig(
+                    signature_version="s3v4",
+                    s3={"addressing_style": "path"},
+                    retries={"max_attempts": 3},
+                ),
+            )
 
     # --- Bucket lifecycle ---------------------------------------------------
 
@@ -158,8 +183,9 @@ class S3Storage:
         )
 
     def presigned_url(self, key: str, *, ttl_seconds: int | None = None) -> str:
+        """A short-lived link, signed against the endpoint a human can reach."""
         ttl = ttl_seconds or self._settings.s3_presign_ttl_seconds
-        url: str = self._client.generate_presigned_url(
+        url: str = self._presign_client.generate_presigned_url(
             "get_object",
             Params={"Bucket": self._bucket, "Key": key},
             ExpiresIn=ttl,

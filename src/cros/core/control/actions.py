@@ -314,10 +314,11 @@ ACTION_SPECS: Final[Mapping[ControlAction, ActionSpec]] = {
             event_type=EventType.VIDEO_APPROVED,
             label="Approve",
             reason="Approved by the operator after watching it.",
-            # No follow-up. Approving a campaign asks a human to go and join it;
-            # approving a clip asks for nothing, because publishing is M6's and
-            # does not exist. A follow-up to PUBLISH_PENDING here would park
-            # clips in a state with nothing behind it.
+            # No follow-up, and the reason changed with M6 without changing the
+            # answer. It used to be that PUBLISH_PENDING had nothing behind it;
+            # now it has an assisted publisher, and the step still cannot be
+            # automatic - preparing a publication needs the account to post as,
+            # which is a choice this card was never asked to make.
         ),
         *(
             ActionSpec(

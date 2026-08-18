@@ -1,0 +1,563 @@
+"""Publishing an approved clip, against a real database (SPEC 26, M6).
+
+M6's automatic adapters are blocked on developer access nobody has yet. Assisted
+mode is the half that never needed it: CROS prepares, a human posts, a human
+confirms. What only Postgres shows is that the two halves compose - that a
+prepared clip is idempotent against a retry, that nothing reaches ``PUBLISHED``
+without a person and a URL, and that a failure is recorded rather than silently
+retried.
+
+The property worth stating up front, because the whole of M7 rests on it: **the
+``posts`` table never contains a claim CROS made up.** A row exists because a
+clip was prepared; it becomes ``LIVE`` because a human said so and produced a
+link.
+"""
+
+from __future__ import annotations
+
+import io
+import uuid
+from collections.abc import Iterator
+from datetime import UTC, datetime
+
+import pytest
+from sqlalchemy import Engine, delete
+from sqlalchemy.orm import Session, sessionmaker
+
+from cros.core.domain.enums import (
+    AccountHealth,
+    CampaignState,
+    ClipState,
+    PostState,
+    PublishMode,
+)
+from cros.core.domain.events import Actor
+from cros.core.domain.rules_spec import ContentConstraints, RulesSpec
+from cros.core.errors import CrosError, KillSwitchActiveError
+from cros.core.ports.brief_parser import ParseResult
+from cros.infrastructure.fakes import InMemoryStorage
+from cros.infrastructure.postgres import session as session_module
+from cros.infrastructure.postgres.campaign_rules import campaign_rules_store
+from cros.infrastructure.postgres.kill_switch import PostgresKillSwitch
+from cros.infrastructure.postgres.models import Account, Campaign, Clip, Post
+from cros.infrastructure.postgres.posts import post_store
+from cros.infrastructure.publishing import AssistedPublisher
+from cros.infrastructure.workers import guards, publish_tasks
+
+pytestmark = pytest.mark.integration
+
+NOW = datetime(2026, 8, 18, 12, 0, tzinfo=UTC)
+MEDIA_KEY = "clips/test/clip.mp4"
+
+
+@pytest.fixture
+def factory(db_engine: Engine) -> sessionmaker[Session]:
+    return sessionmaker(bind=db_engine, expire_on_commit=False, future=True)
+
+
+@pytest.fixture
+def wired(
+    db_engine: Engine,
+    factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[InMemoryStorage]:
+    """The publish tasks commit for real, so they need the real session scope."""
+    monkeypatch.setattr(session_module, "_engine", db_engine)
+    monkeypatch.setattr(session_module, "_session_factory", factory)
+    switch = PostgresKillSwitch(session_factory=factory)
+    guards.set_kill_switch(switch)
+    switch.deactivate(reason="test setup", actor="tests")
+
+    storage = InMemoryStorage()
+    storage.put(MEDIA_KEY, io.BytesIO(b"a rendered clip"), content_type="video/mp4")
+    publish_tasks.configure_publishers(AssistedPublisher("tiktok", storage=storage))
+
+    yield storage
+
+    publish_tasks.reset_publishers()
+    switch.deactivate(reason="test teardown", actor="tests")
+    guards.set_kill_switch(None)
+
+
+@pytest.fixture
+def cleanup(factory: sessionmaker[Session]) -> Iterator[list[uuid.UUID]]:
+    created: list[uuid.UUID] = []
+    yield created
+
+    session = factory()
+    try:
+        if created:
+            session.execute(delete(Post).where(Post.clip_id.in_(created)))
+            session.execute(delete(Post).where(Post.account_id.in_(created)))
+            session.execute(delete(Clip).where(Clip.id.in_(created)))
+            session.execute(delete(Account).where(Account.id.in_(created)))
+            session.execute(delete(Campaign).where(Campaign.id.in_(created)))
+        session.commit()
+    finally:
+        session.close()
+
+
+def _campaign_with(
+    factory: sessionmaker[Session],
+    created: list[uuid.UUID],
+    constraints: ContentConstraints,
+) -> uuid.UUID:
+    """A campaign whose current spec carries these content rules."""
+    session = factory()
+    try:
+        campaign = Campaign(
+            source="test-source",
+            external_id=f"ext-{uuid.uuid4().hex[:12]}",
+            title="Publish pipeline test campaign",
+            raw_brief=f"brief {uuid.uuid4().hex}",
+            content_hash=uuid.uuid4().hex * 2,
+            state=CampaignState.ACTIVE.value,
+            discovered_at=NOW,
+        )
+        session.add(campaign)
+        session.flush()
+        campaign_rules_store.save(
+            session,
+            campaign_id=campaign.id,
+            result=ParseResult(
+                rules=RulesSpec(advertiser="Acme", summary="x", content=constraints),
+                parser_version="test-parser",
+                model_id=None,
+                content_hash=uuid.uuid4().hex,
+            ),
+        )
+        session.commit()
+        created.append(campaign.id)
+        return campaign.id
+    finally:
+        session.close()
+
+
+def _approved_clip(
+    factory: sessionmaker[Session],
+    created: list[uuid.UUID],
+    *,
+    campaign_id: uuid.UUID | None = None,
+) -> uuid.UUID:
+    session = factory()
+    try:
+        clip = Clip(
+            content_type="B_CREATIVE_CLIP",
+            state=ClipState.HUMAN_APPROVED.value,
+            state_reason="approved by a test",
+            campaign_id=campaign_id,
+            storage_key=MEDIA_KEY,
+            duration_s=29.5,
+            width=1080,
+            height=1920,
+        )
+        session.add(clip)
+        session.commit()
+        created.append(clip.id)
+        return clip.id
+    finally:
+        session.close()
+
+
+def _account(
+    factory: sessionmaker[Session],
+    created: list[uuid.UUID],
+    *,
+    health: AccountHealth = AccountHealth.HEALTHY,
+) -> uuid.UUID:
+    session = factory()
+    try:
+        account = Account(
+            platform="tiktok",
+            handle=f"@pub-{uuid.uuid4().hex[:8]}",
+            health=health.value,
+            health_changed_at=NOW,
+        )
+        session.add(account)
+        session.commit()
+        created.append(account.id)
+        return account.id
+    finally:
+        session.close()
+
+
+def _state(factory: sessionmaker[Session], model: type, entity_id: uuid.UUID) -> str:
+    session = factory()
+    try:
+        row = session.get(model, entity_id)
+        assert row is not None
+        return str(row.state)
+    finally:
+        session.close()
+
+
+@pytest.mark.usefixtures("wired")
+class TestPreparing:
+    def test_an_approved_clip_becomes_a_package_and_a_pending_post(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        clip_id = _approved_clip(factory, cleanup)
+        account_id = _account(factory, cleanup)
+
+        result = publish_tasks.prepare_publication(clip_id, account_id)
+
+        assert result["mode"] == PublishMode.ASSISTED.value
+        assert result["media_url"]
+        assert _state(factory, Clip, clip_id) == ClipState.PUBLISH_PENDING.value
+        assert _state(factory, Post, uuid.UUID(result["post_id"])) == PostState.PENDING.value
+
+    def test_preparing_claims_nothing_was_published(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        """The invariant the whole milestone rests on.
+
+        A step that optimistically marked a clip published would put the first
+        fabricated fact into the exact table M7 exists to measure.
+        """
+        clip_id = _approved_clip(factory, cleanup)
+        account_id = _account(factory, cleanup)
+
+        result = publish_tasks.prepare_publication(clip_id, account_id)
+
+        session = factory()
+        try:
+            post = session.get(Post, uuid.UUID(result["post_id"]))
+            assert post is not None
+            assert post.url is None
+            assert post.published_at is None
+            assert post.external_post_id is None
+        finally:
+            session.close()
+
+    def test_preparing_twice_returns_the_first_attempt(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        """SPEC 15, and the reason it is built before automatic adapters exist.
+
+        Once a real adapter lands this is the difference between one upload and
+        two, and idempotency that starts being true only then is idempotency
+        nobody has tested.
+        """
+        clip_id = _approved_clip(factory, cleanup)
+        account_id = _account(factory, cleanup)
+
+        first = publish_tasks.prepare_publication(clip_id, account_id)
+        second = publish_tasks.prepare_publication(clip_id, account_id)
+
+        assert first["post_id"] == second["post_id"]
+        session = factory()
+        try:
+            assert len(post_store.for_clip(session, clip_id)) == 1
+        finally:
+            session.close()
+
+    def test_a_clip_that_was_never_approved_is_refused(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        account_id = _account(factory, cleanup)
+        session = factory()
+        try:
+            clip = Clip(
+                content_type="B_CREATIVE_CLIP",
+                state=ClipState.VIDEO_REVIEW_REQUIRED.value,
+                storage_key=MEDIA_KEY,
+            )
+            session.add(clip)
+            session.commit()
+            cleanup.append(clip.id)
+            clip_id = clip.id
+        finally:
+            session.close()
+
+        with pytest.raises(CrosError, match="not in the expected state"):
+            publish_tasks.prepare_publication(clip_id, account_id)
+
+    @pytest.mark.parametrize(
+        "health",
+        [AccountHealth.QUARANTINE, AccountHealth.DISABLED, AccountHealth.UNKNOWN],
+        ids=["quarantine", "disabled", "unknown"],
+    )
+    def test_a_channel_that_is_not_fit_to_publish_is_refused(
+        self,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+        health: AccountHealth,
+    ) -> None:
+        """SPEC 29 and 49, on the one path that acts on them.
+
+        ``UNKNOWN`` is in this list on purpose: it is where every account
+        starts, so an operator who linked a channel and never declared it fit
+        gets told so here rather than posting as it.
+        """
+        clip_id = _approved_clip(factory, cleanup)
+        account_id = _account(factory, cleanup, health=health)
+
+        with pytest.raises(CrosError, match="may not be published as"):
+            publish_tasks.prepare_publication(clip_id, account_id)
+
+        assert _state(factory, Clip, clip_id) == ClipState.HUMAN_APPROVED.value
+        session = factory()
+        try:
+            assert post_store.for_clip(session, clip_id) == []
+        finally:
+            session.close()
+
+    def test_a_watched_channel_may_still_publish(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        """``WATCH`` is a channel worth watching, not one withdrawn from
+        service - and refusing it would make the only way to keep publishing a
+        health downgrade nobody believes."""
+        clip_id = _approved_clip(factory, cleanup)
+        account_id = _account(factory, cleanup, health=AccountHealth.WATCH)
+
+        result = publish_tasks.prepare_publication(clip_id, account_id)
+
+        assert result["state"] == PostState.PENDING.value
+
+    def test_a_channel_quarantined_after_preparation_stops_handing_out_the_link(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        """The reason the check sits before the idempotency lookup.
+
+        Re-reading an existing attempt is exactly how an operator would be
+        handed the download link a second time, and the post row already
+        recorded is not a licence to post as a channel that has since been
+        pulled. The recorded attempt stays; what stops is the invitation.
+        """
+        clip_id = _approved_clip(factory, cleanup)
+        account_id = _account(factory, cleanup)
+        first = publish_tasks.prepare_publication(clip_id, account_id)
+
+        session = factory()
+        try:
+            account = session.get(Account, account_id)
+            assert account is not None
+            account.health = AccountHealth.QUARANTINE.value
+            session.commit()
+        finally:
+            session.close()
+
+        with pytest.raises(CrosError, match="may not be published as"):
+            publish_tasks.prepare_publication(clip_id, account_id)
+
+        assert (
+            _state(factory, Post, uuid.UUID(first["post_id"])) == PostState.PENDING.value
+        )
+
+    def test_a_platform_with_no_publisher_refuses_rather_than_guessing(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        """Declared, never defaulted - the rule the renderer and the model both
+        follow. A default here would decide how something gets published."""
+        clip_id = _approved_clip(factory, cleanup)
+        session = factory()
+        try:
+            account = Account(
+                platform="youtube",
+                handle=f"@yt-{uuid.uuid4().hex[:8]}",
+                health=AccountHealth.HEALTHY.value,
+                health_changed_at=NOW,
+            )
+            session.add(account)
+            session.commit()
+            cleanup.append(account.id)
+            account_id = account.id
+        finally:
+            session.close()
+
+        with pytest.raises(CrosError, match="No publisher is configured"):
+            publish_tasks.prepare_publication(clip_id, account_id)
+
+
+@pytest.mark.usefixtures("wired")
+class TestConfirming:
+    def test_a_human_with_a_url_makes_it_live(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        clip_id = _approved_clip(factory, cleanup)
+        account_id = _account(factory, cleanup)
+        prepared = publish_tasks.prepare_publication(clip_id, account_id)
+
+        publish_tasks.confirm_published(
+            uuid.UUID(prepared["post_id"]),
+            url="https://tiktok.com/@x/video/123",
+            actor=Actor.human("operator"),
+            external_post_id="123",
+        )
+
+        assert _state(factory, Clip, clip_id) == ClipState.PUBLISHED.value
+        session = factory()
+        try:
+            post = session.get(Post, uuid.UUID(prepared["post_id"]))
+            assert post is not None
+            assert post.state == PostState.LIVE.value
+            assert post.url == "https://tiktok.com/@x/video/123"
+            # The timestamp M7 measures from, set at the only moment CROS knows
+            # something is really on a platform.
+            assert post.published_at is not None
+        finally:
+            session.close()
+
+    def test_a_confirmation_without_a_url_is_refused(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        """It is the only handle CROS has on a post it did not make: M7
+        measures from it, a dispute is argued from it, a takedown is checked
+        against it."""
+        clip_id = _approved_clip(factory, cleanup)
+        account_id = _account(factory, cleanup)
+        prepared = publish_tasks.prepare_publication(clip_id, account_id)
+
+        with pytest.raises(CrosError, match="needs the URL"):
+            publish_tasks.confirm_published(
+                uuid.UUID(prepared["post_id"]), url="  ", actor=Actor.human("operator")
+            )
+
+        assert _state(factory, Clip, clip_id) == ClipState.PUBLISH_PENDING.value
+
+    def test_a_failure_is_recorded_with_its_reason_and_is_terminal(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        clip_id = _approved_clip(factory, cleanup)
+        account_id = _account(factory, cleanup)
+        prepared = publish_tasks.prepare_publication(clip_id, account_id)
+
+        publish_tasks.record_failure(
+            uuid.UUID(prepared["post_id"]),
+            reason="the account was rate limited",
+            actor=Actor.human("operator"),
+        )
+
+        assert _state(factory, Clip, clip_id) == ClipState.PUBLISH_FAILED.value
+        assert (
+            _state(factory, Post, uuid.UUID(prepared["post_id"])) == PostState.FAILED.value
+        )
+
+    def test_a_failure_without_a_reason_is_refused(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        clip_id = _approved_clip(factory, cleanup)
+        account_id = _account(factory, cleanup)
+        prepared = publish_tasks.prepare_publication(clip_id, account_id)
+
+        with pytest.raises(CrosError, match="needs a reason"):
+            publish_tasks.record_failure(
+                uuid.UUID(prepared["post_id"]), reason="", actor=Actor.human("operator")
+            )
+
+    def test_confirming_a_post_that_already_landed_is_refused(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        """One post, one outcome. A second confirmation would move a clip that
+        is already terminal and write a second published_at over the first."""
+        clip_id = _approved_clip(factory, cleanup)
+        account_id = _account(factory, cleanup)
+        prepared = publish_tasks.prepare_publication(clip_id, account_id)
+        publish_tasks.confirm_published(
+            uuid.UUID(prepared["post_id"]),
+            url="https://tiktok.com/@x/video/1",
+            actor=Actor.human("operator"),
+        )
+
+        with pytest.raises(CrosError, match="not in the expected state"):
+            publish_tasks.confirm_published(
+                uuid.UUID(prepared["post_id"]),
+                url="https://tiktok.com/@x/video/2",
+                actor=Actor.human("operator"),
+            )
+
+
+@pytest.mark.usefixtures("wired")
+class TestTheKillSwitch:
+    def test_it_stops_preparation(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        clip_id = _approved_clip(factory, cleanup)
+        account_id = _account(factory, cleanup)
+        guards.get_kill_switch().activate(reason="testing", actor="tests")
+
+        with pytest.raises(KillSwitchActiveError):
+            publish_tasks.prepare_publication_guarded(clip_id, account_id)
+
+        assert _state(factory, Clip, clip_id) == ClipState.HUMAN_APPROVED.value
+
+    def test_it_does_not_stop_a_confirmation(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        """A clip a human already posted is already public. Refusing to write
+        that down would leave CROS's picture of the world wrong in the one
+        direction that matters: a live post it does not know about cannot be
+        measured, disputed or taken down.
+        """
+        clip_id = _approved_clip(factory, cleanup)
+        account_id = _account(factory, cleanup)
+        prepared = publish_tasks.prepare_publication(clip_id, account_id)
+        guards.get_kill_switch().activate(reason="testing", actor="tests")
+
+        publish_tasks.confirm_published(
+            uuid.UUID(prepared["post_id"]),
+            url="https://tiktok.com/@x/video/9",
+            actor=Actor.human("operator"),
+        )
+
+        assert _state(factory, Clip, clip_id) == ClipState.PUBLISHED.value
+
+
+@pytest.mark.usefixtures("wired")
+class TestWhatTheBriefObliges:
+    """The caption's mandated parts come from the brief, not the render plan.
+
+    ``render_plan.captions`` is the burned-in subtitle spec - a property of the
+    video. What a brief dictates about the words *under* a post is the
+    disclosure, the call to action, the hashtags and the mentions, and every one
+    of those is an obligation rather than a suggestion: a missing
+    paid-partnership disclosure is an undisclosed advertisement.
+    """
+
+    def test_the_required_disclosure_and_tags_reach_the_package(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        campaign_id = _campaign_with(
+            factory,
+            cleanup,
+            ContentConstraints(
+                required_disclosure="Paid partnership with Acme.",
+                required_hashtags=("#ad",),
+                required_mentions=("@acme",),
+            ),
+        )
+        clip_id = _approved_clip(factory, cleanup, campaign_id=campaign_id)
+        account_id = _account(factory, cleanup)
+
+        result = publish_tasks.prepare_publication(clip_id, account_id)
+
+        assert "Paid partnership with Acme." in result["caption"]
+        assert "#ad" in result["caption"]
+        assert "@acme" in result["caption"]
+
+    def test_a_brief_that_mandates_no_wording_leaves_the_caption_to_the_operator(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        """Empty, not invented. A sentence CROS wrote is a claim the advertiser
+        never made, and the operator can see a blank and fill it."""
+        campaign_id = _campaign_with(factory, cleanup, ContentConstraints())
+        clip_id = _approved_clip(factory, cleanup, campaign_id=campaign_id)
+        account_id = _account(factory, cleanup)
+
+        result = publish_tasks.prepare_publication(clip_id, account_id)
+
+        assert result["caption"] == ""
+
+    def test_a_clip_belonging_to_no_campaign_still_prepares(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        """Legitimate: the operator is publishing something of their own, and
+        there is no brief to obey."""
+        clip_id = _approved_clip(factory, cleanup)
+        account_id = _account(factory, cleanup)
+
+        result = publish_tasks.prepare_publication(clip_id, account_id)
+
+        assert result["caption"] == ""
+        assert result["media_url"]

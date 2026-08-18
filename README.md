@@ -38,7 +38,7 @@ Profit never justifies a forbidden or dangerous action.
 
 ---
 
-## Status: M4 (templates, render planner, FFmpeg, QC, clip CLI) — complete
+## Status: M6 (assisted publication) — the half that needs no platform API
 
 | Milestone | Scope | Status |
 |---|---|---|
@@ -48,7 +48,7 @@ Profit never justifies a forbidden or dangerous action.
 | **M5** | Telegram control plane, action vocabulary, one-shot tokens, pipeline orchestration *(moved ahead of M3/M4 — see below)* | ✅ **done** |
 | **M3** | Asset ingestion, SSRF-pinned fetcher, local faster-whisper transcription, moment detection, indexing, asset CLI | ✅ **done** |
 | **M4** | Templates, content types A–D, render planner, FFmpeg, QC, clip CLI | ✅ **done** |
-| M6 | Publisher adapters, assisted mode, idempotent publication | ⬜ |
+| **M6** | Publisher adapters, assisted mode, idempotent publication | 🟡 **assisted mode done**; adapters blocked on platform access |
 | M7 | Metrics, submissions, payouts, reconciliation, disputes, quarantine | ⬜ |
 | M8 | Prediction tracking, calibration, exploration, allocation optimisation | ⬜ |
 
@@ -473,7 +473,8 @@ advancement, not withdrawal, and the person who has just halted everything is
 the one who should still be able to clear the review queue.
 
 **Approving does not publish.** The clip stops at `HUMAN_APPROVED` and nothing
-picks it up — `HUMAN_APPROVED → PUBLISH_PENDING` is M6, and no publisher exists.
+picks it up, because publishing has to be told *which channel to post as* — a
+decision, not a step. Step 8 makes it.
 
 Rendering needs FFmpeg. It is not a Python dependency and not optional at this
 step: `CROS_FFMPEG_PATH` and `CROS_FFPROBE_PATH` default to bare names looked up
@@ -496,6 +497,50 @@ campaign as far as it can go and, since M3 and M4, one asset and one clip as
 well — but it runs because a human asked it to, from a Telegram button or the
 CLI, never on a timer. A sweeper over stalled campaigns is still deliberately
 unbuilt.
+
+### 8. Publish it — CROS prepares, you post
+
+```bash
+python -m cros.cli.publish --prepare <clip-id> --account <account-id>  # the package
+python -m cros.cli.publish --pending                                   # what is waiting
+python -m cros.cli.publish --confirm <post-id> --url https://...       # it is up
+python -m cros.cli.publish --failed <post-id> --reason "..."           # it is not
+```
+
+`--prepare` produces a short-lived download link, the caption exactly as it
+should be pasted — with the disclosure and the hashtags the brief obliges
+already in it — and numbered steps ending in how to tell CROS it is done. That
+is the whole of **assisted mode**, and the port calls it a first-class success
+case rather than a degraded one: it needs no API, no token and no audit, because
+the final action is a person on their own phone.
+
+**Nothing in this step claims anything was published.** `--prepare` records a
+post in `PENDING` and moves the clip to `PUBLISH_PENDING`. Only `--confirm`,
+with a URL a human pasted, reaches `PUBLISHED` — and the URL is mandatory,
+because it is the only handle CROS has on a post it did not make: M7 measures
+from it, a dispute is argued from it, and a takedown is checked against it.
+
+Preparation is idempotent on (clip, account, platform). Preparing twice returns
+the first attempt rather than making a second post — once real adapters exist
+that is the difference between one upload and two, and idempotency that starts
+being true only then is idempotency nobody has tested.
+
+Only a channel declared fit to publish may be posted as (`HEALTHY` or `WATCH`).
+A new channel starts at `UNKNOWN` and is refused here, naming the command that
+changes it — see step 4.
+
+The kill switch stops `--prepare` and not `--confirm`. The asymmetry is the same
+one the clip decisions carry: preparing is work the system does and is halted,
+but a clip a human already posted is *already public*, and refusing to write
+that down would leave CROS's picture of the world wrong in the one direction
+that matters.
+
+**Automatic publication is not here**, and that is the blocked half of M6. No
+TikTok or YouTube developer access has been granted, so no adapter is written;
+when access lands it goes behind the same `Publisher` port these commands
+already call, and the commands do not change. Both platforms lock unaudited API
+output to private — YouTube's unappealably — so the first real upload will be a
+throwaway on a test account.
 
 ---
 
@@ -525,15 +570,18 @@ cros/
 │   │                          assets, transcripts, moments
 │   ├── telegram/            ← Bot API client, notification provider, poll loop
 │   ├── media/               ← HTTPS fetcher, pinned to the validated address
-│   ├── providers/           ← real AI adapters: faster-whisper transcription
+│   ├── providers/           ← real AI adapters: faster-whisper transcription,
+│   │                          the Anthropic client, and the wiring that
+│   │                          attaches both plus the publishers
+│   ├── publishing/          ← assisted publication: CROS prepares, a human posts
 │   ├── video/               ← the FFmpeg renderer: plan in, measured file out
 │   ├── storage/             ← S3/MinIO adapter
 │   ├── security/            ← SSRF guard, credential encryption
 │   ├── workers/             ← Celery app, execution guards, campaign tasks,
-│   │                          asset tasks, and the walk that drives both
+│   │                          asset, clip and publish tasks, and the walk
 │   └── fakes/               ← in-memory implementation of every port
 ├── cli/                     ← `python -m cros.cli.control`, `.score`, `.assets`,
-│                              `.clips`, `.inbox`, `.accounts`
+│                              `.clips`, `.inbox`, `.accounts`, `.publish`
 └── api/                     ← health, readiness, status
 ```
 
@@ -771,6 +819,7 @@ ever hardcoded. Secrets are typed `SecretStr`, so an accidental `repr()` renders
 | `CROS_DATABASE_URL` | PostgreSQL DSN (`postgresql+psycopg://`) |
 | `CROS_REDIS_URL` | Celery broker. **Never a source of truth.** |
 | `CROS_S3_ENDPOINT` / `_ACCESS_KEY` / `_SECRET_KEY` / `_BUCKET` | Object storage |
+| `CROS_S3_PUBLIC_ENDPOINT` | The address **operator-facing** presigned links are signed against, when it differs from the one above. In the container stack it does. |
 | `CROS_CREDENTIAL_ENCRYPTION_KEY` | Fernet key for stored OAuth tokens |
 | `CROS_TELEGRAM_BOT_TOKEN` | Control plane. The `control` service refuses to start without it. |
 | `CROS_TELEGRAM_ALLOWED_USER_IDS` | Comma-separated. **Empty = nobody authorised.** |
@@ -815,11 +864,19 @@ Two decisions are **never** automated:
 RECOMMENDED → [APPROVE] → MANUAL_JOIN_REQUIRED → you join → [I JOINED] → ACTIVE
 ```
 
-**Publishing a video** — every publication requires visual review.
+**Publishing a video** — and it is two human acts, not one.
 
 ```
-QC_PENDING → VIDEO_REVIEW_REQUIRED → [APPROVE & PUBLISH] → PUBLISH_PENDING → PUBLISHED
+QC_PENDING → VIDEO_REVIEW_REQUIRED → [APPROVE] → HUMAN_APPROVED
+           → --prepare (a person posts it) → PUBLISH_PENDING
+           → --confirm <url> → PUBLISHED
 ```
+
+The first is visual review: a machine never leaves `VIDEO_REVIEW_REQUIRED`,
+because QC checks the file against its plan and not whether the clip is any
+good. The second is the publication itself, which today is assisted — CROS
+prepares the package and a human posts it, then pastes back the URL. Nothing
+reaches `PUBLISHED` without that URL.
 
 Control-plane buttons carry only an opaque `action_id` pointing at a
 `telegram_actions` row holding the expected state and an expiry. Consumption is

@@ -24,10 +24,14 @@ where starting up to fail later is worse than not starting.
 from __future__ import annotations
 
 from cros.core.config import Settings, get_settings
+from cros.core.domain.enums import PublishMode
 from cros.core.errors import ConfigurationError
 from cros.core.logging import get_logger
 from cros.core.ports.llm import LLMClient
+from cros.core.risk.engine import RiskContext
 from cros.infrastructure.providers.anthropic_llm import AnthropicLLMClient
+from cros.infrastructure.publishing import ASSISTED_PLATFORMS, AssistedPublisher
+from cros.infrastructure.storage.s3_storage import S3Storage
 
 logger = get_logger(__name__)
 
@@ -45,10 +49,53 @@ def build_llm_client(settings: Settings | None = None) -> LLMClient:
     )
 
 
+def configure_publishing_from_settings(settings: Settings | None = None) -> PublishMode:
+    """Register the assisted publishers and declare what publishing can do.
+
+    Two registrations, one fact. ``publish_tasks`` learns which publisher serves
+    each platform; the pipeline learns what the risk gate may assume about
+    execution (SPEC 6.1). They are done together because they are the same
+    claim, and a process that knew one without the other would either refuse to
+    hand a package to a human or assess a campaign against a capability nothing
+    can perform.
+
+    **This is the call the risk gate has been waiting for since M2.** Until now
+    nothing outside the tests declared a capability, so every real campaign
+    stopped at ``LEGAL_REVIEW`` with "no publishing capability is declared" -
+    correctly, because there was none. ``ASSISTED`` is not a consolation prize
+    here: it is a path that is *verified* to work, needs no credential and no
+    audit, and the gate prices it honestly as a LOW factor for needing a person.
+
+    Needs no key and therefore never refuses: the storage client is built from
+    settings that always exist, and the final action is a human's.
+    """
+    from cros.infrastructure.workers import pipeline, publish_tasks
+
+    resolved = settings or get_settings()
+    storage = S3Storage(resolved)
+    publish_tasks.configure_publishers(
+        *(AssistedPublisher(platform, storage=storage) for platform in ASSISTED_PLATFORMS)
+    )
+    pipeline.configure_publishing(RiskContext(publish_mode=PublishMode.ASSISTED))
+
+    logger.info(
+        "providers.publishing_configured",
+        mode=PublishMode.ASSISTED.value,
+        platforms=list(ASSISTED_PLATFORMS),
+    )
+    return PublishMode.ASSISTED
+
+
 def configure_providers_from_settings(
     settings: Settings | None = None, *, strict: bool = False
 ) -> bool:
     """Wire the campaign pipeline's providers. Returns whether it wired.
+
+    The boolean is about the *model*, which is the only part that can be
+    unconfigured: publishing is wired first and unconditionally, because
+    assisted mode needs no credential to be true. A machine with no API key
+    still declares an honest publishing capability and still stops at the first
+    brief, which are two different failures and should look like it.
 
     Imported inside the function rather than at module scope: ``campaign_tasks``
     pulls in the Celery app and the whole worker package, and this module is
@@ -57,6 +104,8 @@ def configure_providers_from_settings(
     from cros.infrastructure.workers import campaign_tasks
 
     resolved = settings or get_settings()
+    configure_publishing_from_settings(resolved)
+
     try:
         client = build_llm_client(resolved)
     except ConfigurationError:

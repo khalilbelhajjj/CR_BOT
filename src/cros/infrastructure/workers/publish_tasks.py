@@ -1,0 +1,453 @@
+"""Publishing an approved clip (SPEC 26, SPEC 6.1, M6).
+
+Two steps and a human between them::
+
+    HUMAN_APPROVED --prepare_publication--> PUBLISH_PENDING
+                                              (a person posts it by hand)
+    PUBLISH_PENDING --confirm_published--> PUBLISHED
+                    --record_failure-----> PUBLISH_FAILED
+
+M6's scope line is "publisher adapters, assisted mode, idempotent publication".
+The *adapters* are blocked on developer access that does not exist yet (open
+questions 2 and 4). Assisted mode is not, and never was: it calls no API, holds
+no token, and needs no audit, because the final action is a person uploading a
+file. What is built here is the part that can be built honestly today.
+
+**Nothing here claims anything was published.** ``prepare_publication`` hands a
+package to a human and records a post in ``PENDING``; only
+``confirm_published`` - a human, with a URL - moves anything to ``PUBLISHED``.
+A step that optimistically marked a clip published would put the first
+fabricated fact into the exact table M7 exists to measure.
+
+**The kill switch stops preparation and does not stop confirmation.** The same
+asymmetry the clip decisions carry: preparing is work the system does and is
+halted, but a clip that a human already posted is *already public*, and refusing
+to record that would leave CROS's picture of the world wrong in the direction
+that matters - a live post it does not know about cannot be measured, disputed
+or taken down.
+"""
+
+from __future__ import annotations
+
+import uuid
+from typing import Any
+
+from sqlalchemy.orm import Session
+
+from cros.core.domain.enums import AccountHealth, ClipState, PostState
+from cros.core.domain.events import Actor, EventType
+from cros.core.domain.rules_spec import ContentConstraints
+from cros.core.errors import CrosError
+from cros.core.logging import get_logger
+from cros.core.ports.publisher import AssistedPackage, Publisher, PublishRequest
+from cros.core.services.idempotency import publish_key
+from cros.infrastructure.postgres.accounts import account_store
+from cros.infrastructure.postgres.campaign_rules import campaign_rules_store
+from cros.infrastructure.postgres.clips import clip_store
+from cros.infrastructure.postgres.models import Post
+from cros.infrastructure.postgres.posts import post_store
+from cros.infrastructure.postgres.session import session_scope
+from cros.infrastructure.postgres.transitions import transition_service
+from cros.infrastructure.workers.celery_app import celery_app
+from cros.infrastructure.workers.guards import critical_task
+
+logger = get_logger(__name__)
+
+_SYSTEM = Actor.system("publish_pipeline")
+
+
+# =============================================================================
+# Provider wiring
+# =============================================================================
+
+#: Publishers by platform. Declared, never defaulted - the same rule the
+#: renderer and the LLM follow. An unset platform refuses rather than falling
+#: back to something that would produce a publication nobody specified.
+_publishers: dict[str, Publisher] = {}
+
+
+def configure_publishers(*publishers: Publisher) -> None:
+    """Register the publishers this process may use, by platform."""
+    for publisher in publishers:
+        _publishers[publisher.platform] = publisher
+
+
+def reset_publishers() -> None:
+    _publishers.clear()
+
+
+def _require_publisher(platform: str) -> Publisher:
+    publisher = _publishers.get(platform)
+    if publisher is None:
+        raise CrosError(
+            f"No publisher is configured for {platform}",
+            remediation=(
+                "call configure_publishers(AssistedPublisher(platform, storage=...)); "
+                "there is no default, because a default would decide how something "
+                "gets published"
+            ),
+            platform=platform,
+        )
+    return publisher
+
+
+# =============================================================================
+# 1. Prepare
+# =============================================================================
+
+
+def prepare_publication(clip_id: uuid.UUID, account_id: uuid.UUID) -> dict[str, Any]:
+    """HUMAN_APPROVED -> PUBLISH_PENDING, and a package for a human.
+
+    Idempotent on ``(clip, account, platform)``. Preparing the same clip for the
+    same account twice returns the first attempt rather than a second post -
+    once real adapters exist that is the difference between one upload and two,
+    and it should not start being true only then.
+    """
+    with session_scope() as session:
+        clip = clip_store.get(session, clip_id)
+        account = account_store.get(session, account_id)
+        _require_publishable(account)
+        platform = account.platform
+        publisher = _require_publisher(platform)
+
+        key = publish_key(clip_id, account_id, platform)
+        existing = post_store.find_by_key(session, key)
+        if existing is not None:
+            logger.info(
+                "publish.already_prepared", clip_id=str(clip_id), post_id=str(existing.id)
+            )
+            return _prepared(
+                existing, _package(session, publisher, clip, account, existing)
+            )
+
+        _require_clip_state(clip, ClipState.HUMAN_APPROVED)
+        if clip.storage_key is None:
+            raise CrosError(
+                "the clip has no rendered file to publish",
+                entity_type="clip",
+                entity_id=str(clip_id),
+            )
+
+        caption = _caption(_constraints(session, clip))
+        post, _created = post_store.create(
+            session,
+            clip_id=clip_id,
+            account_id=account_id,
+            campaign_id=clip.campaign_id,
+            platform=platform,
+            mode=publisher.capability(),
+            caption=caption,
+            idempotency_key=key,
+            reason=f"Prepared for manual publication on {platform}.",
+        )
+
+        transition_service.transition(
+            session,
+            entity_type="clip",
+            entity_id=clip_id,
+            to_state=ClipState.PUBLISH_PENDING,
+            expected_from=ClipState.HUMAN_APPROVED,
+            actor=_SYSTEM,
+            reason=(
+                f"Prepared for {publisher.capability().value} publication on "
+                f"{platform} as {account.handle}."
+            ),
+            event_type=EventType.PUBLISH_REQUESTED,
+            output=post_store.snapshot(post),
+        )
+        package = _package(session, publisher, clip, account, post)
+
+    logger.info(
+        "publish.prepared",
+        clip_id=str(clip_id),
+        post_id=str(post.id),
+        platform=platform,
+        mode=publisher.capability().value,
+    )
+    return _prepared(post, package)
+
+
+# =============================================================================
+# 2. Confirm, or not
+# =============================================================================
+
+
+def confirm_published(
+    post_id: uuid.UUID,
+    *,
+    url: str,
+    actor: Actor,
+    external_post_id: str | None = None,
+) -> dict[str, Any]:
+    """A human posted it, and here is where it lives.
+
+    The URL is required and not optional. It is the only handle CROS has on a
+    post it did not make: M7 measures from it, a dispute is argued from it, and
+    a takedown is checked against it. A confirmation without one would record
+    that something exists somewhere.
+    """
+    if not url.strip():
+        raise CrosError(
+            "a confirmation needs the URL of the published post; it is what M7 "
+            "measures and what a dispute is argued from",
+            entity_type="post",
+            entity_id=str(post_id),
+        )
+
+    with session_scope() as session:
+        post = post_store.get(session, post_id)
+        _require_post_state(post, PostState.PENDING)
+
+        post_store.record_live(session, post, url=url.strip(), external_post_id=external_post_id)
+
+        # Two transitions for two facts: a human submitted it, and it is live.
+        # In assisted mode they happen in the same breath, but they are
+        # different claims and the second is the one M7 reads.
+        transition_service.transition(
+            session,
+            entity_type="post",
+            entity_id=post_id,
+            to_state=PostState.SUBMITTED,
+            expected_from=PostState.PENDING,
+            actor=actor,
+            reason="Posted by hand by the operator.",
+            event_type=EventType.PUBLISHED,
+        )
+        transition_service.transition(
+            session,
+            entity_type="post",
+            entity_id=post_id,
+            to_state=PostState.LIVE,
+            expected_from=PostState.SUBMITTED,
+            actor=actor,
+            reason=f"Confirmed live at {url.strip()}.",
+            event_type=EventType.PUBLISHED,
+            output=post_store.snapshot(post),
+        )
+        transition_service.transition(
+            session,
+            entity_type="clip",
+            entity_id=post.clip_id,
+            to_state=ClipState.PUBLISHED,
+            expected_from=ClipState.PUBLISH_PENDING,
+            actor=actor,
+            reason=f"Published on {post.platform} at {url.strip()}.",
+            event_type=EventType.PUBLISHED,
+        )
+        clip_id = post.clip_id
+
+    logger.info("publish.confirmed", post_id=str(post_id), clip_id=str(clip_id), url=url)
+    return {"post_id": str(post_id), "clip_id": str(clip_id), "state": PostState.LIVE.value}
+
+
+def record_failure(post_id: uuid.UUID, *, reason: str, actor: Actor) -> dict[str, Any]:
+    """It did not get posted, and why.
+
+    Terminal for this attempt. Trying again means a *new* attempt against a
+    different account or a re-rendered clip, so the reason is the only record
+    of what went wrong with this one - the same bargain a clip rejection makes.
+    """
+    if not reason.strip():
+        raise CrosError(
+            "a publication failure needs a reason; nothing else records what "
+            "stopped it",
+            entity_type="post",
+            entity_id=str(post_id),
+        )
+
+    with session_scope() as session:
+        post = post_store.get(session, post_id)
+        _require_post_state(post, PostState.PENDING)
+
+        transition_service.transition(
+            session,
+            entity_type="post",
+            entity_id=post_id,
+            to_state=PostState.FAILED,
+            expected_from=PostState.PENDING,
+            actor=actor,
+            reason=reason,
+            event_type=EventType.PUBLISH_FAILED,
+        )
+        transition_service.transition(
+            session,
+            entity_type="clip",
+            entity_id=post.clip_id,
+            to_state=ClipState.PUBLISH_FAILED,
+            expected_from=ClipState.PUBLISH_PENDING,
+            actor=actor,
+            reason=reason,
+            event_type=EventType.PUBLISH_FAILED,
+        )
+        clip_id = post.clip_id
+
+    logger.info("publish.failed", post_id=str(post_id), clip_id=str(clip_id), reason=reason)
+    return {"post_id": str(post_id), "clip_id": str(clip_id), "state": PostState.FAILED.value}
+
+
+# =============================================================================
+# Helpers
+# =============================================================================
+
+
+def _package(
+    session: Session, publisher: Publisher, clip: Any, account: Any, post: Post
+) -> AssistedPackage:
+    """Build the manual package for an already-recorded attempt.
+
+    The hashtags and mentions are read from the brief here rather than stored
+    on the post, so a re-read after the brief was re-parsed reflects what the
+    campaign requires *now*. The caption on the row is what was recorded at
+    hand-off; the obligations are re-derived, because publishing against a
+    stale disclosure is the failure that matters.
+    """
+    constraints = _constraints(session, clip)
+    return publisher.prepare_assisted(
+        PublishRequest(
+            clip_id=post.clip_id,
+            account_id=post.account_id,
+            platform=post.platform,
+            media_key=clip.storage_key or "",
+            caption=post.caption or "",
+            hashtags=() if constraints is None else constraints.required_hashtags,
+            mentions=() if constraints is None else constraints.required_mentions,
+            idempotency_key=post.idempotency_key,
+            metadata={"handle": account.handle},
+        )
+    )
+
+
+def _prepared(post: Post, package: AssistedPackage) -> dict[str, Any]:
+    return {
+        "post_id": str(post.id),
+        "clip_id": str(post.clip_id),
+        "state": post.state,
+        "platform": post.platform,
+        "mode": post.mode,
+        "media_url": package.media_url,
+        "caption": package.caption,
+        "instructions": list(package.instructions),
+    }
+
+
+def _constraints(session: Session, clip: Any) -> ContentConstraints | None:
+    """The brief's content rules for this clip, or ``None``.
+
+    ``None`` for a clip cut from an asset that belongs to no campaign, which is
+    legitimate: the operator is publishing something of their own, and there is
+    no brief to obey.
+    """
+    if clip.campaign_id is None:
+        return None
+    row = campaign_rules_store.current(session, clip.campaign_id)
+    if row is None:
+        return None
+    return campaign_rules_store.spec_of(row).content
+
+
+def _caption(constraints: ContentConstraints | None) -> str:
+    """The parts of the caption the *brief* mandates, and nothing else.
+
+    Not the render plan: ``render_plan.captions`` is the burned-in subtitle
+    spec, which is a property of the video rather than of the post. What a
+    brief actually dictates about the words under a post is the disclosure and
+    the call to action, and those are obligations - a missing paid-partnership
+    disclosure is an undisclosed advertisement.
+
+    What it does *not* do is write the post for the operator. An empty result
+    means the brief mandated no wording, and the operator supplies their own;
+    a sentence CROS invented would be a claim the advertiser never made.
+    """
+    if constraints is None:
+        return ""
+    parts = [
+        text
+        for text in (constraints.required_disclosure, constraints.required_cta)
+        if text and text.strip()
+    ]
+    return " ".join(part.strip() for part in parts)
+
+
+def _require_publishable(account: Any) -> None:
+    """Only a channel declared fit to publish may be posted as (SPEC 29, 49).
+
+    Checked *before* the idempotency lookup, not only before a first
+    preparation. What this refuses is handing a package to a human, and a
+    channel that fell to ``QUARANTINE`` after an attempt was recorded is one
+    the operator must not post as now - re-reading an existing attempt is
+    exactly how they would be handed the link a second time.
+
+    ``WATCH`` passes: it is a channel worth watching, not one withdrawn from
+    service, and the distinction is the enum's own
+    (:attr:`AccountHealth.allows_publication`). ``UNKNOWN`` does not, which is
+    the whole point of a health field that starts there - an account CROS knows
+    nothing about is not an account it may publish as.
+
+    The clip stays where it is. Preparation never began, so there is nothing to
+    unwind and no post row claiming an attempt that was not made.
+    """
+    health = AccountHealth(account.health)
+    if health.allows_publication:
+        return
+
+    raise CrosError(
+        f"account {account.handle} is {health.value} and may not be published as",
+        remediation=(
+            "publish as a different account, or - if this one is fit again - say so "
+            f"with: python -m cros.cli.accounts --health {account.id} "
+            '--state HEALTHY --reason "..."'
+        ),
+        entity_type="account",
+        entity_id=str(account.id),
+        health=health.value,
+    )
+
+
+def _require_clip_state(clip: Any, expected: ClipState) -> None:
+    if clip.state != expected.value:
+        raise CrosError(
+            "clip is not in the expected state",
+            entity_type="clip",
+            entity_id=str(clip.id),
+            expected=expected.value,
+            actual=clip.state,
+        )
+
+
+def _require_post_state(post: Post, expected: PostState) -> None:
+    if post.state != expected.value:
+        raise CrosError(
+            "post is not in the expected state",
+            entity_type="post",
+            entity_id=str(post.id),
+            expected=expected.value,
+            actual=post.state,
+        )
+
+
+# =============================================================================
+# Kill-switch-guarded entry points
+#
+# Preparing is guarded; confirming and recording a failure are not. A clip a
+# human already posted is already public, and refusing to write that down would
+# leave CROS's picture of the world wrong in the one direction that matters.
+# =============================================================================
+
+prepare_publication_guarded = critical_task("prepare_publication")(prepare_publication)
+
+
+@celery_app.task(name="cros.critical.prepare_publication")
+def prepare_publication_task(clip_id: str, account_id: str) -> dict[str, Any]:
+    return prepare_publication_guarded(uuid.UUID(clip_id), uuid.UUID(account_id))
+
+
+__all__ = [
+    "configure_publishers",
+    "confirm_published",
+    "prepare_publication",
+    "prepare_publication_guarded",
+    "prepare_publication_task",
+    "record_failure",
+    "reset_publishers",
+]

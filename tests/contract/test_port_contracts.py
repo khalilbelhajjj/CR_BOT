@@ -40,7 +40,7 @@ from cros.core.ports.llm import LLMClient, LLMMessage, LLMRequest
 from cros.core.ports.media_fetch import FetchRequest
 from cros.core.ports.media_generation import AvatarRequest, VoiceRequest
 from cros.core.ports.notification import ActionButton, OutboundMessage
-from cros.core.ports.publisher import PublishRequest
+from cros.core.ports.publisher import Publisher, PublishRequest
 from cros.core.ports.transcription import TranscriptionRequest
 from cros.core.ports.video import RenderRequest
 from cros.core.render.models import (
@@ -69,6 +69,7 @@ from cros.infrastructure.fakes import (
 )
 from cros.infrastructure.media import HttpMediaFetcher
 from cros.infrastructure.providers import WhisperTranscriber
+from cros.infrastructure.publishing import AssistedPublisher
 from cros.infrastructure.telegram import BotApi, TelegramNotificationProvider
 
 pytestmark = pytest.mark.contract
@@ -880,3 +881,68 @@ class TestTelegramCallbackData:
         rendered = str(caught.value) + repr(caught.value.context)
         assert token not in rendered
         assert "AAHvery" not in rendered
+
+
+# =============================================================================
+# Publisher
+#
+# One implementation today, and it is the honest one: assisted mode needs no
+# platform API, which is why it exists while the adapters wait on developer
+# access. When a real adapter lands it joins this parameter list and has to
+# satisfy the same assertions - above all that ``capability()`` reports what is
+# verified rather than what is hoped for, and that anything it cannot do
+# automatically raises rather than returning a result that says so quietly.
+# =============================================================================
+
+
+def _assisted_publisher() -> AssistedPublisher:
+    storage = InMemoryStorage()
+    storage.put("clips/1/clip.mp4", io.BytesIO(b"clip"), content_type="video/mp4")
+    return AssistedPublisher("tiktok", storage=storage)
+
+
+_PUBLISH_REQUEST = PublishRequest(
+    clip_id=uuid.UUID("0f000000-0000-4000-8000-000000000001"),
+    account_id=uuid.UUID("0a000000-0000-4000-8000-000000000002"),
+    platform="tiktok",
+    media_key="clips/1/clip.mp4",
+    caption="a clip",
+    hashtags=("#ad",),
+    idempotency_key="contract-key",
+)
+
+
+@pytest.mark.parametrize("build", [_assisted_publisher], ids=["assisted"])
+class TestRealPublisherContract:
+    """The shipped adapters, against the port the fakes above define.
+
+    Separate from ``TestPublisherContract`` because that one pins the
+    *contract* using fakes that can reach every rung of the ladder; this
+    one pins the implementations that actually exist, of which there is
+    one. A real API adapter joins this parameter list when access lands.
+    """
+
+    def test_it_declares_a_capability_from_the_ladder(self, build: Any) -> None:
+        assert build().capability() in set(PublishMode)
+
+    def test_a_manual_package_is_always_available(self, build: Any) -> None:
+        """The port says "always", and it is the promise that keeps the system
+        able to publish at all while no automatic path is authorised."""
+        package = build().prepare_assisted(_PUBLISH_REQUEST)
+
+        assert package.media_url
+        assert package.instructions
+
+    def test_a_publisher_that_cannot_publish_automatically_raises(self, build: Any) -> None:
+        """Never a ``PublishResult`` carrying ``published=False``. That is the
+        shape a caller forgets to check, and the cost of forgetting is a clip
+        recorded as published that nobody uploaded."""
+        publisher = build()
+        if publisher.capability() in (PublishMode.OFFICIAL_API, PublishMode.AUTHORIZED_INTEGRATION):
+            pytest.skip("this publisher has an automatic path")
+
+        with pytest.raises(UnsupportedCapabilityError):
+            publisher.publish(_PUBLISH_REQUEST)
+
+    def test_it_satisfies_the_protocol(self, build: Any) -> None:
+        assert isinstance(build(), Publisher)

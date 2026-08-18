@@ -895,8 +895,11 @@ def test_the_cli_approves_a_clip(
 
     printed = capsys.readouterr().out
     assert ClipState.HUMAN_APPROVED.value in printed
-    # Said out loud, because "approved" reads like "published" to a tired human.
-    assert "publishing is M6" in printed
+    # Said out loud, because "approved" reads like "published" to a tired human,
+    # and now that a publisher exists the message has to name the command that
+    # does it rather than the milestone that did not.
+    assert "Nothing picks it up on its own" in printed
+    assert "cros.cli.publish --prepare" in printed
     assert _clip(factory, clip_id).state == ClipState.HUMAN_APPROVED.value
 
 

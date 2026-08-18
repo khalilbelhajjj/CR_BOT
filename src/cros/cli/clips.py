@@ -28,8 +28,9 @@ it is its own piece of work. The decision itself lives in
 rather than growing a second copy of the rules.
 
 **Approving does not publish.** It moves the clip to ``HUMAN_APPROVED`` and
-stops there, because ``HUMAN_APPROVED -> PUBLISH_PENDING`` is M6 and no
-publisher exists yet.
+stops there, because ``HUMAN_APPROVED -> PUBLISH_PENDING`` has to be told which
+channel to post as, and that is a decision rather than a step. The command that
+asks for it is ``cros.cli.publish``.
 """
 
 from __future__ import annotations
@@ -204,8 +205,11 @@ def _approve(clip_id: uuid.UUID, reason: str | None) -> int:
     result = approve_clip_guarded(clip_id, reason=reason, actor=Actor.human("cli"))
     print(f"{clip_id}: {result['state']}")
     print(
-        "\nApproved, and that is as far as it goes: publishing is M6 and no publisher "
-        "is wired.\nNothing will pick this clip up on its own."
+        "\nApproved. Nothing picks it up on its own, and that is deliberate: "
+        "publishing has to be told\nwhich channel to post as, and that is a "
+        "decision.\n\n"
+        "  python -m cros.cli.accounts --list\n"
+        f"  python -m cros.cli.publish --prepare {clip_id} --account <account-id>"
     )
     return 0
 
