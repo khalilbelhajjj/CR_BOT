@@ -56,6 +56,56 @@ Profit never justifies a forbidden or dangerous action.
 there waiting for a human, and the only way to see it was a CLI. It is now the
 operator interface, and the CLI is the fallback rather than the way in.
 
+### What "finished" means
+
+The milestone table says when the *code* is done. This says when the *system*
+is, and they are not the same sentence:
+
+> A brief arrives by email, is parsed, scored and gated; the clips it justifies
+> are cut and approved from a phone; the approved ones are published; and the
+> views and the money that come back are recorded and reconciled against what
+> CROS predicted — with no number anywhere in the system that CROS invented.
+
+Every clause of that is built **except the last one**. The decision layers, the
+operator interface, the content pipeline and the publication hand-off are
+complete and consistent. Nothing measures the outcome, so the loop does not
+close: `observation_count` is 0 for every campaign, which is why every score
+still reports expected value as `UNKNOWN` with `NO_DATA` confidence. **M7 is
+what finishes the sentence.** M8 is the optional tail — calibration is only
+worth anything once M7 has months of history to calibrate against.
+
+### What is left, and who it is waiting on
+
+Four things wait on the operator rather than on code, and they gate more than
+they look like they do:
+
+| Thing | What it unblocks |
+|---|---|
+| `CROS_ANTHROPIC_API_KEY` | Nothing parses a brief in production today — the front of the pipeline runs only through the test suite's fake parser. It is also the last unmeasured price in `economic_policy.yaml`. |
+| One real channel, with real KPIs, declared `HEALTHY` | Eligibility and allocation are deciding against an empty table. Inventing follower counts would break the rule the whole project is built on. |
+| TikTok / YouTube developer access (Q2, Q4) | M6's automatic adapters. **Staying assisted forever is a legitimate answer** — nothing else in the system depends on the automatic path existing. |
+| Rotating the Telegram bot token | Hygiene: `httpx` was logging it at INFO before that was fixed. |
+
+Everything else needs nothing from outside:
+
+1. **M7, in the same assisted spirit as M6.** Metrics, submissions, payouts,
+   reconciliation, disputes, quarantine. It does *not* need platform APIs: the
+   operator records the views and the payout the same way they paste the post
+   URL, and reconciliation is arithmetic over what was recorded. This is what
+   turns `UNKNOWN` into a number, and it is the precondition for "earned
+   automation" ever being computable.
+2. **A publish card on Telegram.** Every other decision has moved to the phone;
+   this one has not, because `--confirm` needs a URL and a button carries no
+   free text.
+3. **Per-campaign risk context.** The gate reads one process-wide `RiskContext`,
+   so a real quarantine on a target platform is a factor it never raises.
+4. Account allocation, a scheduled sweeper (deliberately unbuilt), and Google
+   Drive as a second `CampaignSource` (audited, deferred).
+
+Two things are decided and not open: **TYPE E is out of scope**, and **earned
+automation is deferred behind M7** and reshaped from a boolean into a scoped,
+expiring, revocable grant.
+
 ### Clipping first: TYPE E is out of scope
 
 **AI UGC (TYPE E) is deliberately not being built.** The decision is

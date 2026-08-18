@@ -29,34 +29,55 @@ to link a publishing channel at all.
 **The oldest gap in this file is closed** — what rights actually cleared is no
 longer thrown away into an event payload. See "The clearance" below.
 
-## Tomorrow, in order
+## What "finished" means, and what is left
 
-1. **Finish the LLM integration** (open question 5 — *answered: Anthropic Claude,
-   `claude-opus-5`*). The adapter, the wiring and the config are shipped and
-   green; `AnthropicLLMClient` is behind the `LLMClient` port,
-   `configure_providers_from_settings` is called from the Celery
-   `worker_process_init` signal and from `cli.control`, and the
-   composition-root gap is closed — `_require_parser()` returns a real
-   `LLMBriefParser` once a key is set. **Blocked on one thing: an API key.**
-   Set `CROS_ANTHROPIC_API_KEY` in `.env`, then drive a real brief
-   `DISCOVERED → RECOMMENDED` against the live API and record the actual cost
-   per gate. That first real number is what corrects `llm_brief_parse: 0.004`
-   in `economic_policy.yaml` (V7 #7) — it has never been measured.
-2. ~~**Then close M1 properly.**~~ **Done — `cleared_types` is persisted.** The
-   oldest gap in the file is closed: the LegalGate's clearance now lands on
-   `campaign_rules.cleared_content_types` (migration `f41a6d38b2c9`) and both
-   readers that were using the brief's superset now read it. See "The
-   clearance" below.
-3. **Google Drive as a `CampaignSource` — audited 2026-08-18, deferred.** It
-   fits the port cleanly and is *after* the LLM, not before. See "Drive
-   ingestion" below.
-4. **Publishing from the phone, if you want it.** `cros.cli.publish` is a
-   terminal command, and every other decision has moved to Telegram. The
-   reason this one did not follow the clip cards is real and not laziness:
-   `--confirm` needs a **URL**, a button carries no free text, and there are
-   no canned answers for a link the way there were for the four rejection
-   reasons. It needs a reply-to-message flow the control plane does not have
-   yet. Worth doing, worth costing first.
+The milestone table says when the code is done. This says when the system is:
+
+> A brief arrives by email, is parsed, scored and gated; the clips it justifies
+> are cut and approved from a phone; the approved ones are published; and the
+> views and the money that come back are recorded and reconciled against what
+> CROS predicted - with **no number anywhere in the system that CROS invented**.
+
+Every clause is built except the last. Nothing measures an outcome, so the loop
+does not close: `observation_count` is 0 everywhere, every score reports EV as
+`UNKNOWN`, and the two "stated, not measured" gaps (#4, #5) cannot be closed by
+anything else. **M7 finishes the sentence.** M8 is the optional tail - there is
+nothing to calibrate until M7 has history.
+
+### Waiting on the operator, not on code
+
+| # | Thing | What it unblocks |
+|---|---|---|
+| 1 | `CROS_ANTHROPIC_API_KEY` | No brief is parsed in production today; the front of the pipeline runs only through the suite's fake. Also corrects `llm_brief_parse: 0.004`, the last unmeasured price. |
+| 2 | One real channel, real KPIs, declared `HEALTHY` | Eligibility and allocation decide against an empty table. Inventing follower counts breaks the project's own rule. |
+| 3 | TikTok / YouTube developer access (Q2, Q4) | M6's automatic adapters, and nothing else. **Staying assisted forever is a legitimate answer.** |
+| 4 | Rotating the Telegram bot token | `httpx` logged it at INFO before that was fixed; unknown whether it was rotated. |
+
+### Buildable now, in the order that pays
+
+1. **M7, assisted-style** - and the blocker everyone assumed is gone. It was
+   always "M7 needs real posts"; posts exist now. It does **not** need platform
+   APIs: the operator records views and payouts the same way they paste the post
+   URL, and reconciliation is arithmetic over what was recorded. This is the
+   only remaining work that changes what CROS can *tell* you rather than what it
+   can do.
+2. **A publish card on Telegram** (Known gaps #13). Needs a reply-to-message
+   flow: a URL cannot be a button.
+3. **Per-campaign `RiskContext`** (Known gaps #12).
+4. **Finish the LLM measurement** once the key exists: drive one real brief
+   `DISCOVERED -> RECOMMENDED` and record the cost per gate. The adapter, the
+   wiring and the config are shipped and green; a ready-to-run harness sits at
+   the scratchpad's `live_brief_run.py`.
+5. Account allocation, the scheduled sweeper (Known gaps #2, deliberate), and
+   Google Drive as a second `CampaignSource` (audited 2026-08-18, deferred - it
+   fits the port cleanly and is *after* the LLM, not before).
+
+### Closed, do not relitigate
+
+- **TYPE E is out of scope** (the pivot, below).
+- **Earned automation is deferred behind M7**, and reshaped from an
+  `auto_publish` boolean into a scoped, expiring, revocable grant.
+- **M1's `cleared_types` gap** - the clearance is persisted; see below.
 
 ## The pivot: clipping first
 
