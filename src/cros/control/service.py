@@ -43,7 +43,7 @@ from cros.control.render import applied_line, campaign_card, refusal_line
 from cros.control.views import CampaignView, StatusView
 from cros.core.clock import Clock, SystemClock, ensure_utc
 from cros.core.control import ActionSpec, ControlAction, actions_for, spec_for
-from cros.core.domain.enums import CampaignState
+from cros.core.domain.enums import CampaignState, Remedy
 from cros.core.domain.events import Actor, EntityType, EventType
 from cros.core.errors import (
     ActionStateMismatchError,
@@ -229,7 +229,10 @@ class ControlPlane:
         created - a card that looks live and refuses every press.
         """
         view = self.campaign(campaign_id)
-        specs = actions_for("campaign", view.state)
+        # The remedy narrows the vocabulary; it never widens it. Every spec it
+        # can select was already legal from ``view.state``, so a wrong remedy
+        # on a row costs an oddly worded button and nothing more.
+        specs = actions_for("campaign", view.state, remedy=view.remedy)
 
         with session_scope() as session:
             buttons = tuple(
@@ -490,6 +493,7 @@ class ControlPlane:
             state_reason=row.state_reason,
             score=None if score_row is None else score_store.score_of(score_row),
             ends_at=row.ends_at or _spec_deadline(session, row.id),
+            remedy=None if row.review_remedy is None else Remedy(row.review_remedy),
         )
 
 

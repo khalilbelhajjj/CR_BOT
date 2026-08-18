@@ -34,12 +34,12 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Final
 
-from cros.core.domain.enums import AssetState, CampaignState, ContentType
+from cros.core.domain.enums import AssetState, CampaignState, ClipState, ContentType
 from cros.core.errors import CrosError
 from cros.core.logging import get_logger
 from cros.core.risk import RiskContext
 from cros.infrastructure.postgres.campaign_rules import campaign_rules_store
-from cros.infrastructure.postgres.models import Asset, Campaign
+from cros.infrastructure.postgres.models import Asset, Campaign, Clip
 from cros.infrastructure.postgres.session import session_scope
 from cros.infrastructure.workers.asset_tasks import (
     detect_moments_guarded,
@@ -57,6 +57,10 @@ from cros.infrastructure.workers.campaign_tasks import (
     score_campaign_guarded,
 )
 from cros.infrastructure.workers.celery_app import celery_app
+from cros.infrastructure.workers.clip_tasks import (
+    generate_clip_guarded,
+    qc_clip_guarded,
+)
 
 logger = get_logger(__name__)
 
@@ -279,6 +283,61 @@ ASSET_STEPS: Final[Mapping[str, Callable[[uuid.UUID], dict[str, Any]]]] = {
 MAX_ASSET_STEPS: Final[int] = 6
 
 
+# =============================================================================
+# The clip pipeline
+#
+# Two steps, and then a person. States absent from the table are where a clip
+# waits for something no machine here does:
+#
+#   QC_PENDING              only reachable inside qc_clip, which leaves it in
+#                           the same call. A clip found here is one whose check
+#                           crashed midway, and re-driving it would re-check a
+#                           file nothing has changed - so it stops for a human.
+#   VIDEO_REVIEW_REQUIRED   M5's reviewer. A machine cannot watch a video.
+#   QC_FAILED               terminal. A new clip, not this one (SPEC 25).
+#   HUMAN_APPROVED onwards  M6's work.
+# =============================================================================
+
+CLIP_STEPS: Final[Mapping[str, Callable[[uuid.UUID], dict[str, Any]]]] = {
+    ClipState.MOMENT_DETECTED: generate_clip_guarded,
+    ClipState.CLIP_GENERATED: qc_clip_guarded,
+}
+
+#: Two steps. Anything past this is a cycle.
+MAX_CLIP_STEPS: Final[int] = 4
+
+
+def advance_clip(clip_id: uuid.UUID, *, max_steps: int = MAX_CLIP_STEPS) -> Walk:
+    """Run steps until the clip reaches one nothing handles.
+
+    Which, for a clip, is almost immediately: ``VIDEO_REVIEW_REQUIRED`` is a
+    state only a person leaves, and ``QC_FAILED`` is terminal. The walk exists
+    for the two machine steps between a moment and that decision, and stops at
+    the door of the human exactly as the campaign walk stops at
+    ``RECOMMENDED``.
+    """
+    return _walk(
+        clip_id,
+        steps=CLIP_STEPS,
+        read_state=clip_state,
+        entity_type="clip",
+        max_steps=max_steps,
+    )
+
+
+def clip_stops_at(state: str) -> bool:
+    """True when nothing in the pipeline advances a clip in ``state``."""
+    return state not in CLIP_STEPS
+
+
+def clip_state(clip_id: uuid.UUID) -> str:
+    with session_scope() as session:
+        clip = session.get(Clip, clip_id)
+        if clip is None:
+            raise CrosError("clip not found", entity_type="clip", entity_id=str(clip_id))
+        return str(clip.state)
+
+
 def advance_asset(asset_id: uuid.UUID, *, max_steps: int = MAX_ASSET_STEPS) -> Walk:
     """Run steps until the asset reaches one nothing handles.
 
@@ -321,27 +380,31 @@ def _risk_step(campaign_id: uuid.UUID) -> dict[str, Any]:
             ),
             campaign_id=str(campaign_id),
         )
-    return risk_review_campaign_guarded(campaign_id, _brief_types(campaign_id), _publishing)
+    return risk_review_campaign_guarded(campaign_id, _assessable_types(campaign_id), _publishing)
 
 
-def _brief_types(campaign_id: uuid.UUID) -> tuple[ContentType, ...]:
-    """The content types the brief permits.
+def _assessable_types(campaign_id: uuid.UUID) -> tuple[ContentType, ...]:
+    """The content types the risk gate should assess.
 
-    The *right* input here is the set the legal gate cleared, which is computed
-    at that gate and survives only in its event payload - the same known gap
-    that makes ``score_campaign`` price over a superset. Until
-    ``cleared_content_types`` is persisted, the brief's own list is the closest
-    honest answer, and it errs the safe way: assessing more types can only
-    raise a risk level, never lower one.
+    The right input is the set the legal gate cleared, and the risk gate runs
+    immediately after it, so on the nominal path the clearance is on the row by
+    the time this is read. Against a spec the gate has not run on the clearance
+    is unknown, and the brief's own list is the fallback - which errs the safe
+    way, since assessing more types can only raise a risk level, never lower
+    one.
 
-    An empty tuple means the brief named no types, and it is passed through as
-    an empty tuple rather than expanded to "all of them" - the gates read that
-    as "nothing type-specific to check", which is what an unstated list is.
+    An empty tuple is passed through rather than expanded to "all of them",
+    whichever list it came from - the gates read it as "nothing type-specific
+    to check", which is what both an unstated list and an empty clearance mean
+    to a gate that assesses types one at a time.
     """
     with session_scope() as session:
         row = campaign_rules_store.current(session, campaign_id)
         if row is None:
             return ()
+        cleared = campaign_rules_store.cleared_types_of(row)
+        if cleared is not None:
+            return cleared
         return campaign_rules_store.spec_of(row).content.allowed_content_types
 
 

@@ -30,9 +30,12 @@ from cros.core.domain.enums import (
     ContentType,
     PublishMode,
     ScoreVerdict,
+    Verdict,
 )
 from cros.core.domain.events import Actor, EventType
 from cros.core.domain.rules_spec import (
+    AudienceRequirements,
+    ContentConstraints,
     PayoutModel,
     PayoutTerms,
     PublicationRules,
@@ -41,9 +44,11 @@ from cros.core.domain.rules_spec import (
 from cros.core.domain.state_machine import CAMPAIGN_MACHINE
 from cros.core.errors import CrosError
 from cros.core.policies import load_economic_policy
+from cros.core.ports.brief_parser import ParseResult
 from cros.core.risk import RiskContext
 from cros.infrastructure.fakes import FakeLLMClient
 from cros.infrastructure.postgres import session as session_module
+from cros.infrastructure.postgres.campaign_rules import campaign_rules_store
 from cros.infrastructure.postgres.kill_switch import PostgresKillSwitch
 from cros.infrastructure.postgres.models import Account, Campaign, CampaignRules, Cost, Event
 from cros.infrastructure.postgres.models import CampaignScore as CampaignScoreRow
@@ -70,6 +75,22 @@ PARSED_SPEC = RulesSpec(
 )
 
 APPROVING_VERDICT = {"verdict": "APPROVE", "reasoning": "Nothing in the policy is engaged."}
+
+#: A brief that names one production type, so asking the legal gate about any
+#: other one is refused and the clearance comes back empty.
+RESTRICTED_SPEC = PARSED_SPEC.model_copy(
+    update={"content": ContentConstraints(allowed_content_types=(ContentType.CREATIVE_CLIP,))}
+)
+
+#: A brief that permits two, so "what the brief allows" and "what rights
+#: cleared" are different sets and it is visible which one was priced.
+PERMISSIVE_SPEC = PARSED_SPEC.model_copy(
+    update={
+        "content": ContentConstraints(
+            allowed_content_types=(ContentType.CREATIVE_CLIP, ContentType.CAMPAIGN_SPECIFIC)
+        )
+    }
+)
 
 
 # =============================================================================
@@ -397,6 +418,402 @@ def _run_to_scoring_with(spec: RulesSpec, created: list[uuid.UUID], brief: str) 
     )
     campaign_tasks.check_eligibility_campaign(campaign_id)
     return campaign_id
+
+
+# =============================================================================
+# Eligibility, and the difference between "no" and "not yet"
+# =============================================================================
+
+
+def _run_to_eligibility(spec: RulesSpec, created: list[uuid.UUID], brief: str) -> dict[str, Any]:
+    campaign_tasks.configure_providers(
+        llm=_scripted_llm(spec.model_dump(mode="json"), APPROVING_VERDICT)
+    )
+    campaign_id = _ingest(brief, created)
+    campaign_tasks.dedupe_campaign(campaign_id)
+    campaign_tasks.parse_campaign(campaign_id)
+    campaign_tasks.ethical_review_campaign(campaign_id)
+    campaign_tasks.legal_review_campaign(campaign_id, (ContentType.CREATIVE_CLIP,))
+    campaign_tasks.risk_review_campaign(
+        campaign_id,
+        (ContentType.CREATIVE_CLIP,),
+        RiskContext(publish_mode=PublishMode.OFFICIAL_API),
+    )
+    outcome = campaign_tasks.check_eligibility_campaign(campaign_id)
+    outcome["id"] = campaign_id
+    return outcome
+
+
+@pytest.mark.usefixtures("wired")
+class TestEligibilityRemedies:
+    """SPEC 17, and the reason ``NOT_ELIGIBLE`` is not the answer to everything.
+
+    ``NOT_ELIGIBLE`` is terminal. Reaching it because the operator does not own
+    a channel on the platform the brief names throws away a campaign that one
+    afternoon's work would qualify for - and does it silently, since the
+    terminal state has no card and no button. The gate therefore parks the
+    campaign and records what to do about it.
+    """
+
+    def test_a_brief_needing_a_channel_we_lack_parks_with_the_remedy(
+        self,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+        healthy_account: uuid.UUID,
+    ) -> None:
+        """The fixture account is on tiktok; this brief only allows youtube."""
+        spec = PARSED_SPEC.model_copy(
+            update={"publication": PublicationRules(allowed_platforms=("youtube",))}
+        )
+        outcome = _run_to_eligibility(spec, cleanup, CLEAN_BRIEF + " YouTube only.")
+
+        assert outcome["state"] == CampaignState.REVIEW_REQUIRED.value
+        assert outcome["remedy"] == "NEW_CHANNEL"
+
+        session = factory()
+        try:
+            row = session.get(Campaign, outcome["id"])
+            assert row is not None
+            # On the row, not only in the event. A conclusion the system
+            # needs and nothing can query is the mistake ``cleared_types`` made
+            # from M1 until it became ``campaign_rules.cleared_content_types``.
+            assert row.review_remedy == "NEW_CHANNEL"
+            assert "requires a new dedicated channel" in (row.state_reason or "")
+            assert "Platform: youtube" in (row.state_reason or "")
+        finally:
+            session.close()
+
+    def test_a_brief_needing_history_still_ends_terminal(
+        self,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+        healthy_account: uuid.UUID,
+    ) -> None:
+        """No new channel would qualify, so there is no bounded job to offer.
+
+        The other half of the rule: parking every rejection would turn
+        REVIEW_REQUIRED into a queue of campaigns nobody can ever act on.
+        """
+        spec = PARSED_SPEC.model_copy(
+            update={"audience": AudienceRequirements(min_followers=5_000_000)}
+        )
+        outcome = _run_to_eligibility(spec, cleanup, CLEAN_BRIEF + " Large accounts only.")
+
+        assert outcome["state"] == CampaignState.NOT_ELIGIBLE.value
+        assert outcome["remedy"] == "ESTABLISHED_CHANNEL"
+
+    def test_an_eligible_campaign_carries_no_remedy(
+        self,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+        healthy_account: uuid.UUID,
+    ) -> None:
+        outcome = _run_to_eligibility(PARSED_SPEC, cleanup, CLEAN_BRIEF + " Anywhere.")
+
+        assert outcome["state"] == CampaignState.SCORING.value
+        assert outcome["remedy"] is None
+
+        session = factory()
+        try:
+            row = session.get(Campaign, outcome["id"])
+            assert row is not None
+            assert row.review_remedy is None
+        finally:
+            session.close()
+
+    def test_re_entering_the_gates_clears_the_remedy(
+        self,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+        healthy_account: uuid.UUID,
+    ) -> None:
+        """What the operator's RE-EVALUATE press does, taken at the task level.
+
+        ``TransitionService`` writes the remedy with the state and defaults it
+        to NULL, so the move out of REVIEW_REQUIRED clears it without anyone
+        having to remember to.
+        """
+        spec = PARSED_SPEC.model_copy(
+            update={"publication": PublicationRules(allowed_platforms=("youtube",))}
+        )
+        outcome = _run_to_eligibility(spec, cleanup, CLEAN_BRIEF + " YouTube exclusive.")
+        campaign_id = outcome["id"]
+
+        session = factory()
+        try:
+            transition_service.transition(
+                session,
+                entity_type="campaign",
+                entity_id=campaign_id,
+                to_state=CampaignState.ETHICAL_REVIEW,
+                expected_from=CampaignState.REVIEW_REQUIRED,
+                actor=Actor.human("operator"),
+                reason="The operator reports the missing channel is now linked.",
+            )
+            session.commit()
+            row = session.get(Campaign, campaign_id)
+            assert row is not None
+            assert row.review_remedy is None
+        finally:
+            session.close()
+
+
+# =============================================================================
+# What rights actually cleared
+#
+# The LegalGate has always computed this and always thrown it away into an
+# event payload. These are the tests that it now lands where the two stages
+# that need it can read it - and that NULL and [] stay different claims.
+# =============================================================================
+
+
+@pytest.mark.usefixtures("wired")
+class TestClearedContentTypes:
+    def test_the_legal_gate_writes_its_clearance_onto_the_spec(
+        self,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        campaign_tasks.configure_providers(
+            llm=_scripted_llm(PARSED_SPEC.model_dump(mode="json"), APPROVING_VERDICT)
+        )
+        campaign_id = _ingest(CLEAN_BRIEF, cleanup)
+        campaign_tasks.dedupe_campaign(campaign_id)
+        campaign_tasks.parse_campaign(campaign_id)
+        campaign_tasks.ethical_review_campaign(campaign_id)
+
+        # Before the gate: unknown, not empty. Readers fall back to the brief,
+        # which is what every reader did before the column existed.
+        assert _cleared(factory, campaign_id) is None
+
+        campaign_tasks.legal_review_campaign(campaign_id, (ContentType.CREATIVE_CLIP,))
+
+        assert _cleared(factory, campaign_id) == (ContentType.CREATIVE_CLIP,)
+
+    def test_a_refused_type_is_recorded_as_cleared_nothing_not_as_unknown(
+        self,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """A REJECT clears nothing, and ``[]`` says so where ``None`` would not.
+
+        The two are one value apart in the database and opposite claims in the
+        reader: ``None`` sends scoring back to the brief's own list, which is
+        exactly the superset this column exists to stop it pricing.
+        """
+        campaign_tasks.configure_providers(
+            llm=_scripted_llm(RESTRICTED_SPEC.model_dump(mode="json"), APPROVING_VERDICT)
+        )
+        campaign_id = _ingest(CLEAN_BRIEF + " Creative edits only.", cleanup)
+        campaign_tasks.dedupe_campaign(campaign_id)
+        campaign_tasks.parse_campaign(campaign_id)
+        campaign_tasks.ethical_review_campaign(campaign_id)
+        # A type this brief does not permit: refused, and nothing is cleared.
+        outcome = campaign_tasks.legal_review_campaign(campaign_id, (ContentType.DIRECT_CLIP,))
+
+        assert outcome["verdict"] == Verdict.REJECT.value
+        assert _cleared(factory, campaign_id) == ()
+
+        session = factory()
+        try:
+            row = campaign_rules_store.current(session, campaign_id)
+            assert row is not None
+            # The stored value itself, not only what the reader makes of it.
+            assert row.cleared_content_types == []
+        finally:
+            session.close()
+
+    def test_scoring_prices_the_cleared_type_and_not_the_rest_of_the_brief(
+        self,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+        healthy_account: uuid.UUID,
+    ) -> None:
+        """The gap this closes, stated as a test.
+
+        The brief permits two types and rights clear one. The uncleared type
+        must not be priced at all - not as the winner, and not as the runner-up
+        that ``best_of`` discloses on the winner either.
+        """
+        campaign_id = _run_to_scoring_with(
+            PERMISSIVE_SPEC, cleanup, CLEAN_BRIEF + " Edits or campaign-specific, your call."
+        )
+
+        outcome = campaign_tasks.score_campaign(campaign_id)
+
+        assert outcome["state"] == CampaignState.RECOMMENDED.value
+        # ``_run_to_scoring_with`` sends only CREATIVE_CLIP through the gate.
+        assert outcome["content_type"] == ContentType.CREATIVE_CLIP.value
+        scored = [
+            event
+            for event in _events(factory, campaign_id)
+            if event.event_type == EventType.CAMPAIGN_SCORED.value
+        ]
+        factors = scored[-1].payload["output"]["factors"]
+        assert not [f for f in factors if f["code"] == "alternative_content_type"]
+
+    def test_asking_to_price_an_uncleared_type_parks_rather_than_answering(
+        self,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+        healthy_account: uuid.UUID,
+    ) -> None:
+        """A price for work rights forbid is worse than no price.
+
+        It is the input to a decision to do that work. So an operator naming an
+        uncleared type is narrowed to nothing and the campaign goes to a human,
+        rather than coming back with a number.
+        """
+        campaign_id = _run_to_scoring_with(
+            PERMISSIVE_SPEC, cleanup, CLEAN_BRIEF + " Edits or campaign-specific, either is fine."
+        )
+
+        outcome = campaign_tasks.score_campaign(campaign_id, (ContentType.CAMPAIGN_SPECIFIC,))
+
+        assert outcome["state"] == CampaignState.REVIEW_REQUIRED.value
+        assert _state(factory, campaign_id) == CampaignState.REVIEW_REQUIRED.value
+
+        session = factory()
+        try:
+            row = session.get(Campaign, campaign_id)
+            assert row is not None
+            assert "cleared no production type" in (row.state_reason or "")
+        finally:
+            session.close()
+
+    def test_a_preview_of_an_uncleared_type_shows_nothing(
+        self,
+        cleanup: list[uuid.UUID],
+        healthy_account: uuid.UUID,
+    ) -> None:
+        """The read-only path narrows the same way, and moves nothing.
+
+        A preview that answered where the task refuses would be a way to get
+        the forbidden number anyway.
+        """
+        campaign_id = _run_to_scoring_with(
+            PERMISSIVE_SPEC, cleanup, CLEAN_BRIEF + " Edits or campaign-specific, as you like."
+        )
+
+        assert campaign_tasks.preview_score(campaign_id, (ContentType.CAMPAIGN_SPECIFIC,)) is None
+        priced = campaign_tasks.preview_score(campaign_id)
+        assert priced is not None
+        assert priced.content_type is ContentType.CREATIVE_CLIP
+
+    def test_a_re_read_of_the_same_brief_keeps_the_clearance_it_earned(
+        self,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """A cached parse is the same spec, so the gate's conclusion still holds.
+
+        Re-parsing an unchanged brief hits the cache on
+        ``(campaign_id, parser_version, content_hash)`` and reuses the row - the
+        thing that stops a rediscovered campaign being billed thirty times (V7
+        #4/#8). The clearance travels with it, correctly: it was a statement
+        about this spec, and this is still that spec.
+        """
+        campaign_tasks.configure_providers(
+            llm=_scripted_llm(PARSED_SPEC.model_dump(mode="json"), APPROVING_VERDICT)
+        )
+        campaign_id = _ingest(CLEAN_BRIEF, cleanup)
+        campaign_tasks.dedupe_campaign(campaign_id)
+        campaign_tasks.parse_campaign(campaign_id)
+        campaign_tasks.ethical_review_campaign(campaign_id)
+        campaign_tasks.legal_review_campaign(campaign_id, (ContentType.CREATIVE_CLIP,))
+        assert _cleared(factory, campaign_id) == (ContentType.CREATIVE_CLIP,)
+
+        # Back to the first gate, the only re-entry SPEC 5.4 allows, and parse
+        # again. No provider call is queued: a cache hit must not need one.
+        session = factory()
+        try:
+            transition_service.transition(
+                session,
+                entity_type="campaign",
+                entity_id=campaign_id,
+                to_state=CampaignState.REVIEW_REQUIRED,
+                expected_from=CampaignState.RISK_REVIEW,
+                actor=Actor.human("operator"),
+                reason="The operator wants the brief read again.",
+            )
+            transition_service.transition(
+                session,
+                entity_type="campaign",
+                entity_id=campaign_id,
+                to_state=CampaignState.DEDUPED,
+                expected_from=CampaignState.REVIEW_REQUIRED,
+                actor=Actor.human("operator"),
+                reason="Re-parse from the first gate.",
+            )
+            session.commit()
+        finally:
+            session.close()
+        campaign_tasks.parse_campaign(campaign_id)
+
+        assert _cleared(factory, campaign_id) == (ContentType.CREATIVE_CLIP,)
+
+    def test_a_newly_parsed_spec_starts_without_the_previous_clearance(
+        self,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """Why the column is on the spec and not on the campaign.
+
+        A clearance is a statement about one interpretation of a brief. A new
+        interpretation - a new parser version, a changed brief - has not been
+        reviewed, and a row born holding the old answer would assert a legal
+        conclusion nobody reached about it. The superseded row keeps its own
+        answer, because it is still the spec that decision was taken on.
+        """
+        campaign_tasks.configure_providers(
+            llm=_scripted_llm(PARSED_SPEC.model_dump(mode="json"), APPROVING_VERDICT)
+        )
+        campaign_id = _ingest(CLEAN_BRIEF, cleanup)
+        campaign_tasks.dedupe_campaign(campaign_id)
+        campaign_tasks.parse_campaign(campaign_id)
+        campaign_tasks.ethical_review_campaign(campaign_id)
+        campaign_tasks.legal_review_campaign(campaign_id, (ContentType.CREATIVE_CLIP,))
+
+        session = factory()
+        try:
+            superseded = campaign_rules_store.current(session, campaign_id)
+            assert superseded is not None
+            superseded_id = superseded.id
+
+            campaign_rules_store.save(
+                session,
+                campaign_id=campaign_id,
+                result=ParseResult(
+                    rules=RESTRICTED_SPEC,
+                    parser_version="test-parser-2",
+                    model_id="scripted-model-1",
+                    content_hash="a" * 64,
+                ),
+            )
+            session.commit()
+
+            current = campaign_rules_store.current(session, campaign_id)
+            assert current is not None
+            assert current.id != superseded_id
+            assert campaign_rules_store.cleared_types_of(current) is None
+
+            old = session.get(CampaignRules, superseded_id)
+            assert old is not None
+            assert campaign_rules_store.cleared_types_of(old) == (ContentType.CREATIVE_CLIP,)
+        finally:
+            session.close()
+
+
+def _cleared(
+    factory: sessionmaker[Session], campaign_id: uuid.UUID
+) -> tuple[ContentType, ...] | None:
+    session = factory()
+    try:
+        row = campaign_rules_store.current(session, campaign_id)
+        assert row is not None
+        return campaign_rules_store.cleared_types_of(row)
+    finally:
+        session.close()
 
 
 # =============================================================================

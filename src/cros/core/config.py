@@ -84,6 +84,96 @@ class Settings(BaseSettings):
     #: right and the label did not, so pin it wherever the language is known.
     whisper_language: str = ""
 
+    # --- Rendering (M4; FFmpeg on this machine) -----------------------------
+    #: Left as bare names, they are looked up on PATH. Set them explicitly where
+    #: FFmpeg is installed somewhere the worker's PATH does not reach.
+    ffmpeg_path: str = "ffmpeg"
+    ffprobe_path: str = "ffprobe"
+    #: A .ttf for burned-in fixed text. Unset, a template with a text overlay is
+    #: refused rather than rendered without it - a missing overlay is exactly
+    #: what QC cannot see.
+    ffmpeg_font_path: str = ""
+    #: The family libass looks for in burned captions. It falls back to whatever
+    #: the system has, which is one of the things the human review is for.
+    caption_font: str = "Arial"
+
+    # --- Language model (open question 5) -----------------------------------
+    #: The parser and the ethical gate both run through this. Unset, the
+    #: pipeline refuses at ``PARSED`` rather than starting on a default nobody
+    #: chose - the same rule every other provider in CROS follows.
+    anthropic_api_key: SecretStr = SecretStr("")
+    #: Both callers are gates, and a wrong verdict costs more than a call.
+    llm_model: str = "claude-opus-5"
+    #: Thinking depth. ``medium`` is the working default for schema-constrained
+    #: extraction; raise it if the parser starts missing clauses.
+    llm_effort: str = "medium"
+    #: Added to each caller's answer budget to pay for thinking, which shares
+    #: the same ceiling. See ``providers.anthropic_llm``.
+    llm_thinking_headroom: Annotated[int, Field(ge=0, le=64_000)] = 4096
+    llm_timeout_seconds: Annotated[float, Field(gt=0, le=600)] = 120.0
+    llm_max_retries: Annotated[int, Field(ge=0, le=10)] = 2
+
+    def require_llm(self) -> str:
+        """The API key, or refuse naming what to set.
+
+        Called at composition time, not at import: a CLI that never parses a
+        brief (``cli.clips``, ``cli.accounts``) must keep working on a machine
+        with no key on it.
+        """
+        key = self.anthropic_api_key.get_secret_value()
+        if not key:
+            raise ConfigurationError(
+                "No language model is configured, so briefs cannot be parsed or "
+                "ethically reviewed",
+                remediation="set CROS_ANTHROPIC_API_KEY",
+            )
+        return key
+
+    # --- Campaign discovery by email (M4+) ----------------------------------
+    #: A dedicated mailbox, not a personal one: everything arriving there is
+    #: meant to be a brief, which is what makes the allowlist below an addition
+    #: rather than a filter over somebody's whole correspondence.
+    imap_host: str = ""
+    imap_port: Annotated[int, Field(ge=1, le=65_535)] = 993
+    imap_username: str = ""
+    imap_password: SecretStr = SecretStr("")
+    imap_folder: str = "INBOX"
+    #: Addresses and domains briefs may come from; a domain carries its leading
+    #: "@". **Empty means nothing is pre-trusted**, so every message arrives
+    #: quarantined - visible, rather than silently accepted.
+    email_allowed_senders: Annotated[frozenset[str], NoDecode] = frozenset()
+
+    @field_validator("email_allowed_senders", mode="before")
+    @classmethod
+    def _parse_senders(cls, value: object) -> object:
+        """Accept ``"@a.example,b@c.example"``. Same ``NoDecode`` reason as the
+        Telegram allowlist: a collection field is JSON-decoded before any
+        validator runs, so an empty value would fail to start rather than mean
+        "nobody"."""
+        if value is None or value == "":
+            return frozenset()
+        if isinstance(value, str):
+            return frozenset(part.strip().lower() for part in value.split(",") if part.strip())
+        return value
+
+    def require_mailbox(self) -> tuple[str, int, str, str, str]:
+        """Host, port, username, password and folder, or refuse.
+
+        Called only by the poller. An unset mailbox is not a failure to start -
+        everything else in CROS works without one - but it is a refusal at the
+        step that would otherwise connect to nothing.
+        """
+        password = self.imap_password.get_secret_value()
+        if not (self.imap_host and self.imap_username and password):
+            raise ConfigurationError(
+                "The brief mailbox is not configured",
+                remediation=(
+                    "set CROS_IMAP_HOST, CROS_IMAP_USERNAME and CROS_IMAP_PASSWORD; "
+                    "use a dedicated address, not a personal inbox"
+                ),
+            )
+        return (self.imap_host, self.imap_port, self.imap_username, password, self.imap_folder)
+
     # --- Credential encryption ---------------------------------------------
     credential_encryption_key: SecretStr = SecretStr("")
 

@@ -10,7 +10,7 @@ from __future__ import annotations
 import pytest
 
 from cros.core.control import ACTION_SPECS, ControlAction, actions_for, spec_for
-from cros.core.domain.enums import CampaignState
+from cros.core.domain.enums import CampaignState, Remedy
 from cros.core.domain.state_machine import get_machine
 from cros.core.errors import CrosError
 
@@ -114,6 +114,102 @@ def test_an_unknown_action_is_refused_not_defaulted() -> None:
         spec_for("promote_to_active")
 
 
+class TestRemedyGatedActions:
+    """One state, several reasons to be in it, different words for each.
+
+    REVIEW_REQUIRED holds campaigns parked for unrelated causes. "Re-run gates"
+    is right for one parked on an unpriceable payout and wrong for one waiting
+    on a channel that did not exist an hour ago, so the remedy stored on the
+    row decides which of the two an operator is shown.
+    """
+
+    def test_re_evaluate_is_not_offered_without_a_remedy(self) -> None:
+        """A campaign parked for an unrelated reason must not get this button.
+
+        Offering it would promise that linking an account fixes something it
+        has nothing to do with.
+        """
+        offered = {spec.action for spec in actions_for("campaign", CampaignState.REVIEW_REQUIRED)}
+        assert ControlAction.RE_EVALUATE not in offered
+        assert ControlAction.RERUN_GATES in offered
+
+    @pytest.mark.parametrize("remedy", [Remedy.NEW_CHANNEL, Remedy.RESOLVE_UNKNOWNS])
+    def test_an_actionable_remedy_replaces_the_general_button(self, remedy: Remedy) -> None:
+        """One button for one decision, not two that do the same thing."""
+        offered = [
+            spec.action
+            for spec in actions_for("campaign", CampaignState.REVIEW_REQUIRED, remedy=remedy)
+        ]
+        assert ControlAction.RE_EVALUATE in offered
+        assert ControlAction.RERUN_GATES not in offered
+
+    @pytest.mark.parametrize("remedy", [Remedy.ESTABLISHED_CHANNEL, Remedy.NONE])
+    def test_an_unactionable_remedy_offers_no_re_evaluation(self, remedy: Remedy) -> None:
+        """There is nothing to go and do, so there is no button that says there is."""
+        offered = {
+            spec.action
+            for spec in actions_for("campaign", CampaignState.REVIEW_REQUIRED, remedy=remedy)
+        }
+        assert ControlAction.RE_EVALUATE not in offered
+        assert ControlAction.RERUN_GATES in offered
+
+    def test_a_remedy_only_narrows_what_is_offered(self) -> None:
+        """The safety property behind gating buttons on a database column.
+
+        Every action a remedy can select was already legal from the state, so
+        a wrong ``review_remedy`` on a row costs an oddly worded card - never a
+        transition nobody reviewed.
+        """
+        ungated = {
+            spec.action for spec in actions_for("campaign", CampaignState.REVIEW_REQUIRED)
+        }
+        for remedy in Remedy:
+            gated = {
+                spec.action
+                for spec in actions_for("campaign", CampaignState.REVIEW_REQUIRED, remedy=remedy)
+            }
+            extra = gated - ungated
+            for action in extra:
+                superseded = ACTION_SPECS[action].supersedes
+                assert superseded is not None and superseded in ungated, (
+                    f"{action.value} appears only under remedy {remedy.value} "
+                    "without superseding an action that is always offered"
+                )
+
+    @pytest.mark.parametrize(
+        "action",
+        [a for a, s in ACTION_SPECS.items() if s.supersedes is not None],
+        ids=lambda a: a.value,
+    )
+    def test_a_superseding_action_makes_the_identical_move(self, action: ControlAction) -> None:
+        """Presentation may vary with the remedy. The transition may not.
+
+        This is what makes remedy-gated buttons cheap: a replacement is a
+        rewording of a move that was already reviewed, so the worst a bad
+        remedy can do is choose the wrong sentence.
+        """
+        spec = ACTION_SPECS[action]
+        assert spec.supersedes is not None
+        replaced = ACTION_SPECS[spec.supersedes]
+        assert spec.entity_type == replaced.entity_type
+        assert spec.expected_state == replaced.expected_state
+        assert spec.target_states == replaced.target_states
+        assert spec.terminal is replaced.terminal
+
+    def test_re_evaluation_re_enters_at_the_first_gate(self) -> None:
+        """SPEC 5.4, and the trap this button was one line away from setting.
+
+        The natural target is ELIGIBILITY_CHECK - that is the gate that
+        refused. It would reach SCORING without passing the ethical, legal and
+        risk gates, which is exactly the bypass the machine exists to refuse.
+        Going round from ETHICAL_REVIEW costs a cached read; the brief has not
+        changed, only the account inventory has.
+        """
+        spec = spec_for(ControlAction.RE_EVALUATE)
+        assert spec.target_state == CampaignState.ETHICAL_REVIEW
+        assert spec.target_state != CampaignState.ELIGIBILITY_CHECK
+
+
 def test_action_values_are_stable_strings() -> None:
     """These are persisted in ``telegram_actions.action`` and read back by a
     process that may be a different build. Renaming one is a data migration,
@@ -124,6 +220,7 @@ def test_action_values_are_stable_strings() -> None:
         "joined",
         "not_joined",
         "rerun_gates",
+        "re_evaluate",
         "reparse",
         "discard",
     }

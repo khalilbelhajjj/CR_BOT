@@ -12,6 +12,7 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from typing import ClassVar
 
 import pytest
 
@@ -27,6 +28,7 @@ from cros.core.domain.enums import (
     CampaignState,
     ConfidenceLevel,
     ContentType,
+    Remedy,
     SaturationLevel,
     ScoreVerdict,
 )
@@ -148,6 +150,123 @@ def test_sub_cent_costs_keep_their_precision() -> None:
 # =============================================================================
 # Cards and queues
 # =============================================================================
+
+
+class TestTheCardTellsTheOperatorWhatToDo:
+    """"No eligible accounts" is true and useless.
+
+    A card that reports a failure without naming the next step is a dead end
+    with a scroll bar. These tests hold the wording that replaces it.
+    """
+
+    #: The reason each remedy actually arrives with, as the engine writes it.
+    #: Pairing a remedy with another remedy's prose would make these tests pass
+    #: on a card no operator will ever see.
+    _REASONS: ClassVar[dict[Remedy, str]] = {
+        Remedy.NEW_CHANNEL: (
+            "None of the 2 account(s) meet the brief's requirements. This campaign "
+            "requires a new dedicated channel: no account currently qualifies. "
+            "Platform: youtube; Niche: cooking"
+        ),
+        Remedy.RESOLVE_UNKNOWNS: (
+            "None of the 2 account(s) meet the brief's requirements. An account on "
+            "file may already qualify - CROS cannot tell, because the brief tests "
+            "facts that are not established: tiktok:@a: followers is not established."
+        ),
+        Remedy.ESTABLISHED_CHANNEL: (
+            "None of the 2 account(s) meet the brief's requirements. This brief needs "
+            "an account with history, so a new channel would not qualify either: the "
+            "brief needs at least 50,000 followers."
+        ),
+        Remedy.NONE: "None of the 2 account(s) meet the brief's requirements.",
+    }
+
+    def _parked(self, remedy: Remedy) -> str:
+        return campaign_card(
+            _view(
+                state=CampaignState.REVIEW_REQUIRED,
+                score=None,
+                remedy=remedy,
+                state_reason=self._REASONS[remedy],
+            ),
+            NOW,
+        )
+
+    def test_a_missing_channel_asks_for_one_and_names_the_button(self) -> None:
+        card = self._parked(Remedy.NEW_CHANNEL)
+        assert "This campaign requires a new dedicated channel." in card
+        assert "create one, link it to the system" in card
+        assert "[RE-EVALUATE]" in card
+
+    def test_the_instruction_names_how_to_link_a_channel(self) -> None:
+        """An instruction whose next step is undocumented is not an instruction.
+
+        The card is read on a phone by somebody who then has to go and do
+        something at a terminal, so the command goes on the card.
+        """
+        assert "python -m cros.cli.accounts --add" in self._parked(Remedy.NEW_CHANNEL)
+
+    def test_the_headline_survives_a_clipped_reason(self) -> None:
+        """The instruction is a constant; the detail is the part that may clip.
+
+        ``state_reason`` is prose assembled at the gate and trimmed to fit. If
+        the sentence telling the operator what to do were built from it, the
+        ending - which is the instruction - would be the part at risk.
+        """
+        card = campaign_card(
+            _view(
+                state=CampaignState.REVIEW_REQUIRED,
+                score=None,
+                remedy=Remedy.NEW_CHANNEL,
+                state_reason="detail. " * 200,
+            ),
+            NOW,
+        )
+        assert "press [RE-EVALUATE] to continue." in card
+
+    def test_a_refresh_is_not_confused_with_a_new_channel(self) -> None:
+        """The account may already exist; do not send anybody shopping."""
+        card = self._parked(Remedy.RESOLVE_UNKNOWNS)
+        assert "may qualify" in card
+        assert "Refresh the account" in card
+        assert "requires a new dedicated channel" not in card
+
+    def test_a_brief_needing_history_offers_no_button(self) -> None:
+        """Nothing to press, so nothing that looks pressable."""
+        card = self._parked(Remedy.ESTABLISHED_CHANNEL)
+        assert "No new channel would qualify either" in card
+        assert "[RE-EVALUATE]" not in card
+
+    def test_a_campaign_with_no_remedy_gains_no_extra_words(self) -> None:
+        """Most parked campaigns are not waiting on an account."""
+        plain = campaign_card(
+            _view(state=CampaignState.REVIEW_REQUIRED, score=None, remedy=None), NOW
+        )
+        assert "RE-EVALUATE" not in plain
+        assert "channel" not in plain
+
+    def test_none_is_an_absence_not_an_instruction(self) -> None:
+        """``NONE`` means nothing would help, which the reason already says.
+
+        Dressing it up under a heading would make an absence look like a task.
+        """
+        card = self._parked(Remedy.NONE)
+        assert "RE-EVALUATE" not in card
+
+    def test_the_queue_flags_the_cheapest_campaign_to_unblock(self) -> None:
+        """One account away is the best reason to open a campaign first."""
+        summary = queue_summary(
+            [
+                _view(
+                    title="Needs a channel",
+                    state=CampaignState.REVIEW_REQUIRED,
+                    score=None,
+                    remedy=Remedy.NEW_CHANNEL,
+                )
+            ],
+            NOW,
+        )
+        assert "needs a new channel" in summary
 
 
 def test_the_card_carries_the_id_needed_to_ask_for_it_again() -> None:

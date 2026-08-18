@@ -18,7 +18,9 @@ import io
 import itertools
 import json
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime
+from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any
 
@@ -26,7 +28,7 @@ import httpx
 import pytest
 
 from cros.campaign.parsing import LLMBriefParser
-from cros.core.domain.enums import CostCategory, PublishMode
+from cros.core.domain.enums import ContentType, CostCategory, PublishMode
 from cros.core.domain.rules_spec import RulesSpec
 from cros.core.errors import (
     ProviderError,
@@ -34,12 +36,21 @@ from cros.core.errors import (
     UnsupportedCapabilityError,
 )
 from cros.core.ports.campaign_source import RawCampaign
-from cros.core.ports.llm import LLMMessage, LLMRequest
+from cros.core.ports.llm import LLMClient, LLMMessage, LLMRequest
 from cros.core.ports.media_fetch import FetchRequest
 from cros.core.ports.media_generation import AvatarRequest, VoiceRequest
 from cros.core.ports.notification import ActionButton, OutboundMessage
 from cros.core.ports.publisher import PublishRequest
 from cros.core.ports.transcription import TranscriptionRequest
+from cros.core.ports.video import RenderRequest
+from cros.core.render.models import (
+    BurnCaptions,
+    FitMode,
+    Position,
+    Reframe,
+    RenderPlan,
+    Trim,
+)
 from cros.core.services.idempotency import content_hash, publish_key
 from cros.infrastructure.fakes import (
     FakeAssistedPublisher,
@@ -52,6 +63,7 @@ from cros.infrastructure.fakes import (
     FakeOfficialPublisher,
     FakeTranscriptionClient,
     FakeUnsupportedPublisher,
+    FakeVideoRenderer,
     FakeVoiceClient,
     InMemoryStorage,
 )
@@ -158,6 +170,21 @@ class TestLLMContract:
         client = FakeLLMClient()  # nothing queued
         with pytest.raises(ProviderError):
             client.complete(LLMRequest(messages=(LLMMessage("user", "x"),)))
+
+    def test_the_shipped_adapter_satisfies_the_port(self) -> None:
+        """The fake is not the only implementation any more.
+
+        A structural check rather than a behavioural one - the real adapter's
+        behaviour is pinned in ``tests/unit/test_anthropic_llm.py``, against a
+        stubbed transport. What this asserts is the thing a suite that only
+        ever ran against a fake cannot: that the object the worker actually
+        wires in is shaped like the port the domain calls.
+        """
+        from cros.infrastructure.providers.anthropic_llm import AnthropicLLMClient
+
+        client = AnthropicLLMClient("test-key", client=object())
+        assert isinstance(client, LLMClient)
+        assert client.model_id
 
 
 # =============================================================================
@@ -417,6 +444,90 @@ class TestMediaFetchContract:
         call = build().fetch(FetchRequest(url=_FETCH_URL))
         assert call.usage.cost.is_zero
         assert call.usage.units["bytes"] == len(_FETCH_BYTES)
+
+
+# =============================================================================
+# VideoRenderer
+#
+# One implementation today. The real FFmpeg adapter joins this parameter list
+# when it lands, and has to satisfy the same assertions: the file that comes
+# back is measured rather than described, and a plan that burns captions with
+# no cues is refused rather than rendered blank.
+# =============================================================================
+
+_RENDER_PLAN = RenderPlan(
+    source_storage_key="assets/1/source",
+    content_type=ContentType.CREATIVE_CLIP,
+    start_s=Decimal("10.000"),
+    end_s=Decimal("40.000"),
+    width=1080,
+    height=1920,
+    fps=None,
+    ops=(
+        Trim(start_s=Decimal("10.000"), end_s=Decimal("40.000")),
+        Reframe(width=1080, height=1920, fit=FitMode.CROP, background="#000000"),
+    ),
+    template_name="vertical",
+    template_version=1,
+    renderer_version="ffmpeg-1.0",
+)
+
+
+def _fake_renderer() -> FakeVideoRenderer:
+    return FakeVideoRenderer(storage=InMemoryStorage())
+
+
+@pytest.mark.parametrize("build", [_fake_renderer], ids=["fake"])
+class TestVideoRendererContract:
+    def test_the_clip_is_stored_where_it_was_asked_for(self, build: Any) -> None:
+        renderer = build()
+        call = renderer.render(RenderRequest(plan=_RENDER_PLAN, output_key="clips/1/clip.mp4"))
+        assert call.result.storage_key == "clips/1/clip.mp4"
+
+    def test_what_comes_back_is_a_measurement_not_the_plan_repeated(self, build: Any) -> None:
+        """QC compares the probe with the plan, so a renderer that echoed the
+        plan back as its probe would make QC unable to detect anything."""
+        call = build().render(RenderRequest(plan=_RENDER_PLAN, output_key="clips/1/clip.mp4"))
+        probe = call.result.probe
+        assert probe.size_bytes > 0
+        assert call.result.checksum_sha256
+
+    def test_the_same_plan_renders_to_the_same_bytes(self, build: Any) -> None:
+        """Which is what makes a re-render detectable as a re-render."""
+        first = build().render(RenderRequest(plan=_RENDER_PLAN, output_key="clips/1/clip.mp4"))
+        second = build().render(RenderRequest(plan=_RENDER_PLAN, output_key="clips/1/clip.mp4"))
+        assert first.result.checksum_sha256 == second.result.checksum_sha256
+
+    def test_burning_captions_without_cues_is_refused(self, build: Any) -> None:
+        """A caption track that silently came out empty is indistinguishable
+        from a template that never wanted one."""
+        plan = replace(
+            _RENDER_PLAN,
+            ops=(
+                *_RENDER_PLAN.ops,
+                BurnCaptions(
+                    position=Position.BOTTOM,
+                    font_size_ratio=Decimal("0.045"),
+                    max_chars_per_line=42,
+                    max_lines=2,
+                    box_colour="#000000",
+                    text_colour="#FFFFFF",
+                ),
+            ),
+        )
+        with pytest.raises(ProviderError):
+            build().render(RenderRequest(plan=plan, output_key="clips/1/clip.mp4"))
+
+    def test_rendering_is_accounted_for_even_when_it_is_free(self, build: Any) -> None:
+        """Local compute costs nothing and is still counted: the seconds are
+        what a hosted renderer would bill, and what M7 reconciles against."""
+        call = build().render(RenderRequest(plan=_RENDER_PLAN, output_key="clips/1/clip.mp4"))
+        assert call.usage.category is CostCategory.COMPUTE
+        assert call.usage.units["clip_seconds"] > 0
+
+    def test_probing_something_that_was_never_stored_raises(self, build: Any) -> None:
+        with pytest.raises(ProviderError):
+            build().probe("clips/nothing/here.mp4")
 
 
 # =============================================================================

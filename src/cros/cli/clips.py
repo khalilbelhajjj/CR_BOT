@@ -1,0 +1,336 @@
+"""Turn indexed moments into clips, and see what came out (SPEC 24).
+
+    python -m cros.cli.clips --templates                        # what can be made
+    python -m cros.cli.clips --add-template name --spec t.json  # add or revise one
+    python -m cros.cli.clips --from-moment <id> --template name # create a clip
+    python -m cros.cli.clips --advance <clip-id>                # render, then check
+    python -m cros.cli.clips --plan <clip-id>                   # plan only, write nothing
+    python -m cros.cli.clips --list                             # what is where
+    python -m cros.cli.clips --show <clip-id>                   # one clip and its QC
+    python -m cros.cli.clips --approve <clip-id>                # a person watched it
+    python -m cros.cli.clips --reject <clip-id> --reason "..."  # terminal
+
+``--plan`` is a genuine preview, for the same reason ``cli.assets --preview`` is:
+the planner is pure, so the plan it prints is the plan a render would execute.
+It is what a template change should be checked against before anything is
+encoded - and it is free, where a render is minutes of CPU.
+
+The walk stops at ``VIDEO_REVIEW_REQUIRED``. That is not a gap: a machine cannot
+watch a video, and the whole point of QC being narrow is that a human still
+decides. ``--approve`` and ``--reject`` are the two ways out of that state, and
+they are the whole reason M4 can be finished: a pipeline that renders clips
+nobody can accept has not produced anything usable.
+
+A Telegram clip card is a better place for this decision than a terminal, and
+it is deliberately not here - M5's vocabulary is campaign-only, and re-opening
+it is its own piece of work. The decision itself lives in
+``workers.clip_tasks``, so a card added later calls the same two functions
+rather than growing a second copy of the rules.
+
+**Approving does not publish.** It moves the clip to ``HUMAN_APPROVED`` and
+stops there, because ``HUMAN_APPROVED -> PUBLISH_PENDING`` is M6 and no
+publisher exists yet.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import uuid
+from collections.abc import Sequence
+from pathlib import Path
+
+from cros.core.config import get_settings
+from cros.core.domain.enums import ClipState
+from cros.core.domain.events import Actor
+from cros.core.errors import CrosError
+from cros.core.policies import load_render_policy
+from cros.core.render import TemplateSpec
+from cros.infrastructure.postgres.clips import clip_store
+from cros.infrastructure.postgres.models import Clip
+from cros.infrastructure.postgres.session import session_scope
+from cros.infrastructure.postgres.templates import template_store
+from cros.infrastructure.storage.s3_storage import S3Storage
+from cros.infrastructure.video import FfmpegRenderer
+from cros.infrastructure.workers.clip_tasks import (
+    approve_clip_guarded,
+    configure_clips,
+    create_clip,
+    preview_plan,
+    reject_clip,
+)
+from cros.infrastructure.workers.pipeline import advance_clip
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
+
+    try:
+        if args.templates:
+            return _templates()
+        if args.add_template:
+            return _add_template(args.add_template, args.spec)
+        if args.list:
+            return _list()
+        if args.show:
+            return _show(args.show)
+        # Deciding needs no renderer: the file already exists and nothing is
+        # re-encoded. Kept above _wire() so a review still works on a machine
+        # with no FFmpeg on it.
+        if args.approve:
+            return _approve(args.approve, args.reason)
+        if args.reject:
+            return _reject(args.reject, args.reason)
+
+        _wire()
+        if args.plan:
+            return _plan(args.plan)
+        if args.advance:
+            return _advance(args.advance)
+        return _from_moment(args.from_moment, args.template, args.parent)
+    except CrosError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m cros.cli.clips",
+        description="Cut indexed moments into clips and check what came out.",
+    )
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--templates", action="store_true", help="list render templates")
+    action.add_argument("--add-template", metavar="NAME", help="add or revise a template")
+    action.add_argument("--from-moment", type=uuid.UUID, help="create a clip from a moment")
+    action.add_argument("--advance", type=uuid.UUID, help="render and check one clip")
+    action.add_argument("--plan", type=uuid.UUID, help="plan one clip, rendering nothing")
+    action.add_argument("--list", action="store_true", help="recent clips and their states")
+    action.add_argument("--show", type=uuid.UUID, help="one clip, with its plan and QC")
+    action.add_argument("--approve", type=uuid.UUID, help="a person watched it and accepts it")
+    action.add_argument(
+        "--reject", type=uuid.UUID, help="a person watched it and refuses it; terminal"
+    )
+
+    parser.add_argument("--spec", type=Path, help="JSON template spec, for --add-template")
+    parser.add_argument(
+        "--reason",
+        help="why - required for --reject, optional for --approve",
+    )
+    parser.add_argument("--template", help="template name, for --from-moment")
+    parser.add_argument(
+        "--parent",
+        type=uuid.UUID,
+        help="the rejected clip this one replaces; makes a variant rather than a duplicate",
+    )
+    return parser
+
+
+# =============================================================================
+# Templates
+# =============================================================================
+
+
+def _templates() -> int:
+    with session_scope() as session:
+        rows = template_store.all(session)
+        if not rows:
+            print("No templates. Add one with --add-template NAME --spec spec.json")
+            return 0
+        print(f"{'NAME':28} {'VER':>3}  {'TYPE':20} {'FRAME':>11}  ACTIVE")
+        for row in rows:
+            spec = template_store.spec_of(row)
+            frame = f"{spec.width}x{spec.height}"
+            print(
+                f"{row.name:28} {row.version:>3}  {row.content_type:20} {frame:>11}  "
+                f"{'yes' if row.is_active else 'no'}"
+            )
+            changes = spec.modifications()
+            if changes:
+                print(f"{'':28} {'':>3}  modifies: {', '.join(changes)}")
+    return 0
+
+
+def _add_template(name: str, spec_path: Path | None) -> int:
+    if spec_path is None:
+        print("error: --add-template needs --spec pointing at a JSON file", file=sys.stderr)
+        return 1
+    try:
+        document = json.loads(spec_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"error: cannot read {spec_path}: {exc}", file=sys.stderr)
+        return 1
+
+    # Validated here rather than at first render: a template with a misspelled
+    # key is a watermark that silently is not there.
+    spec = TemplateSpec(**document)
+    with session_scope() as session:
+        row = template_store.create(session, name=name, spec=spec)
+        print(
+            f"Added {row.name} v{row.version}: {spec.content_type.value} at "
+            f"{spec.width}x{spec.height} ({spec.aspect_ratio})"
+        )
+        changes = spec.modifications()
+        print(f"Modifies: {', '.join(changes) if changes else 'nothing'}")
+    return 0
+
+
+# =============================================================================
+# Clips
+# =============================================================================
+
+
+def _from_moment(
+    moment_id: uuid.UUID | None, template: str | None, parent: uuid.UUID | None
+) -> int:
+    if moment_id is None or not template:
+        print("error: --from-moment needs --template NAME", file=sys.stderr)
+        return 1
+    clip_id = create_clip(moment_id, template_name=template, parent_clip_id=parent)
+    print(f"Clip {clip_id}")
+    return _advance(clip_id)
+
+
+def _advance(clip_id: uuid.UUID) -> int:
+    walk = advance_clip(clip_id)
+    print(f"{clip_id}: {walk.summary()}")
+    if walk.finished_in == ClipState.VIDEO_REVIEW_REQUIRED.value:
+        print("\nWaiting for a human to watch it. QC checked the file, not the content.")
+    return 0 if walk.error is None else 1
+
+
+def _approve(clip_id: uuid.UUID, reason: str | None) -> int:
+    """Accept a clip. The only way out of VIDEO_REVIEW_REQUIRED that goes on."""
+    result = approve_clip_guarded(clip_id, reason=reason, actor=Actor.human("cli"))
+    print(f"{clip_id}: {result['state']}")
+    print(
+        "\nApproved, and that is as far as it goes: publishing is M6 and no publisher "
+        "is wired.\nNothing will pick this clip up on its own."
+    )
+    return 0
+
+
+def _reject(clip_id: uuid.UUID, reason: str | None) -> int:
+    """Refuse a clip, permanently.
+
+    The reason is checked here as well as in the task so the operator gets the
+    argument name back rather than a domain error - and it is checked in the
+    task too, because the CLI is not the only caller a clip decision will ever
+    have.
+    """
+    if not reason or not reason.strip():
+        print(
+            "error: --reject needs --reason. It is terminal - the clip can never be "
+            "revived - and\nthe reason is the only record of what was wrong with it.",
+            file=sys.stderr,
+        )
+        return 2
+
+    result = reject_clip(clip_id, reason=reason, actor=Actor.human("cli"))
+    print(f"{clip_id}: {result['state']}")
+    print(
+        "\nTerminal. This clip can never be published.\n"
+        "To try again, cut a new one: --from-moment <moment-id> --template <name> "
+        f"--parent {clip_id}"
+    )
+    return 0
+
+
+def _plan(clip_id: uuid.UUID) -> int:
+    """Plan without rendering, and print what a render would do."""
+    result = preview_plan(clip_id)
+    print("PREVIEW - nothing was rendered and the clip was not moved.\n")
+    print(result.explain())
+    if result.factors:
+        print("\nFactors:")
+        for factor in result.factors:
+            print(f"  [{factor.impact.value}] {factor.label}")
+            print(f"      {factor.detail}")
+    if result.plan is not None:
+        print("\nOperations:")
+        for op in result.plan.ops:
+            print(f"  {op.kind:16} {op.payload()}")
+    return 0
+
+
+def _list() -> int:
+    with session_scope() as session:
+        clips = clip_store.recent(session)
+        if not clips:
+            print("No clips have been made.")
+            return 0
+        print(f"{'CLIP':38}  {'STATE':22} {'DURATION':>8} {'FRAME':>10} {'SIZE':>12}")
+        for clip in clips:
+            print(f"{clip.id!s:38}  {clip_store.render(clip)}")
+    return 0
+
+
+def _show(clip_id: uuid.UUID) -> int:
+    with session_scope() as session:
+        clip = clip_store.get(session, clip_id)
+        print(f"Clip       {clip.id}")
+        print(f"State      {clip.state}  ({clip.state_reason or 'no reason recorded'})")
+        print(f"Type       {clip.content_type}")
+        print(f"Asset      {clip.asset_id or '-'}   Moment {clip.moment_id or '-'}")
+        print(f"Storage    {clip.storage_key or '-'}")
+        print(f"Checksum   {clip.checksum_sha256 or '-'}")
+        print(f"Renderer   {clip.renderer_version or '-'}")
+        _render_plan(clip)
+        _render_qc(clip)
+    return 0
+
+
+def _render_plan(clip: Clip) -> None:
+    document = clip.render_plan or {}
+    if not document:
+        print("\nNo plan. Nothing has tried to render this clip yet.")
+        return
+    plan = document.get("plan")
+    print(f"\nPlan       {'refused' if plan is None else plan['duration_s'] + 's'}")
+    if plan is not None:
+        frame = f"{plan['width']}x{plan['height']} ({plan['aspect_ratio']})"
+        print(f"           {frame} from {plan['start_s']}s")
+        print(f"           {', '.join(op['kind'] for op in plan['ops'])}")
+    for factor in document.get("factors", []):
+        print(f"  [{factor['impact']}] {factor['label']}")
+
+
+def _render_qc(clip: Clip) -> None:
+    report = clip.qc_report or {}
+    if not report:
+        print("\nNo QC report.")
+        return
+    print(f"\nQC         {'passed' if report.get('passed') else 'FAILED'}")
+    for check in report.get("checks", []):
+        print(
+            f"  {check['outcome']:8} {check['code']:28} "
+            f"expected {check['expected']} / got {check['observed']}"
+        )
+
+
+# =============================================================================
+# Wiring
+# =============================================================================
+
+
+def _wire() -> None:
+    """Wire the real renderer this command needs.
+
+    The same storage client the clip is written into and the source is read out
+    of, and FFmpeg wherever the settings say it lives.
+    """
+    settings = get_settings()
+    configure_clips(
+        renderer=FfmpegRenderer(
+            storage=S3Storage(settings),
+            policy=load_render_policy(),
+            ffmpeg_path=settings.ffmpeg_path,
+            ffprobe_path=settings.ffprobe_path,
+            font_path=settings.ffmpeg_font_path or None,
+            caption_font=settings.caption_font,
+        )
+    )
+
+
+if __name__ == "__main__":  # pragma: no cover - exercised as a subprocess
+    raise SystemExit(main())

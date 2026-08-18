@@ -22,6 +22,7 @@ import uuid
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
+from cros.core.domain.enums import ContentType
 from cros.core.domain.rules_spec import RulesSpec
 from cros.core.ports.brief_parser import ParseResult
 from cros.infrastructure.postgres.models import CampaignRules
@@ -84,6 +85,44 @@ class CampaignRulesStore:
         )
         session.add(row)
         return row
+
+    def record_cleared_types(
+        self,
+        session: Session,
+        *,
+        campaign_id: uuid.UUID,
+        cleared: tuple[ContentType, ...],
+    ) -> CampaignRules | None:
+        """Store what the LegalGate cleared against the current spec.
+
+        Written on every verdict, not only APPROVE: "the gate ran and cleared
+        nothing" is a conclusion worth holding, and it is the one that stops a
+        later stage pricing a type the rights forbid. Returns ``None`` when no
+        spec is current, which is the caller's cue that there was nothing to
+        review in the first place.
+        """
+        row = self.current(session, campaign_id)
+        if row is None:
+            return None
+        row.cleared_content_types = [t.value for t in cleared]
+        return row
+
+    @staticmethod
+    def cleared_types_of(row: CampaignRules) -> tuple[ContentType, ...] | None:
+        """The cleared set, or ``None`` if the gate has not run on this spec.
+
+        The distinction is the point: ``None`` means "unknown, fall back to the
+        brief", and an empty tuple means "nothing is cleared". Collapsing them
+        would turn a refusal into an absence of one.
+
+        A stored value that is no longer a ``ContentType`` fails loudly here for
+        the same reason ``spec_of`` validates on the way out - a row written by
+        an older schema should not quietly narrow or widen a legal conclusion.
+        """
+        stored = row.cleared_content_types
+        if stored is None:
+            return None
+        return tuple(ContentType(value) for value in stored)
 
     @staticmethod
     def spec_of(row: CampaignRules) -> RulesSpec:

@@ -1,0 +1,772 @@
+"""The FFmpeg renderer (SPEC 24).
+
+Executes a :class:`~cros.core.render.models.RenderPlan` by building a filter
+chain and running ``ffmpeg`` once, then measures the file it wrote with
+``ffprobe``. Everything decided is decided in the plan; this module only
+translates it, which is what keeps "what the clip is" reviewable without reading
+a filtergraph.
+
+Five things here are load-bearing:
+
+**The argument vector is a list and there is no shell.** Caption text comes from
+a transcript and overlay text comes from a template, and both are strings a
+human typed or a model produced. A filtergraph is a small language with its own
+metacharacters, so text is escaped for *that* language before it goes in, and
+never for a shell, because no shell is involved.
+
+**A missing binary is not a failed clip.** ``ffmpeg`` absent, ``ffprobe`` absent
+and a build without libx264 all raise ``ProviderUnavailableError``, which the
+pipeline re-raises rather than treating as a broken source - the same rule the
+transcription adapter follows.
+
+**Every operation in the plan is executed or the plan is refused.** A renderer
+that quietly skipped an operation it did not recognise would produce a file that
+passes QC on duration and frame size while missing the watermark the brief
+demanded, and QC cannot see a missing watermark.
+
+**Renders are bit-exact.** ``-fflags +bitexact`` and friends keep the encoder
+from writing an encoding date into the container, so the same plan over the same
+source produces the same bytes - which is what makes a re-render detectable as a
+re-render rather than as a different clip.
+
+**The clip is measured, not described.** What comes back is ``ffprobe``'s
+reading of the file on disk. A renderer that reported the plan back as its own
+output would leave QC comparing a number with itself.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+from collections.abc import Callable, Sequence
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import Any, Final
+
+from cros.core.domain.enums import CostCategory
+from cros.core.errors import ProviderError, ProviderUnavailableError
+from cros.core.logging import get_logger
+from cros.core.policies.render_loader import RenderPolicy
+from cros.core.ports.storage import StorageProvider
+from cros.core.ports.usage import Money, ProviderCall, Usage
+from cros.core.ports.video import RenderedClip, RenderRequest
+from cros.core.render.models import (
+    BurnCaptions,
+    CaptionCue,
+    DrawText,
+    FitMode,
+    MediaProbe,
+    NormaliseAudio,
+    Overlay,
+    Position,
+    Reframe,
+    RenderPlan,
+    Trim,
+)
+
+logger = get_logger(__name__)
+
+RENDERER_ID: Final[str] = "ffmpeg"
+
+#: Encoder names, by the codec the policy states. The policy speaks in codecs;
+#: FFmpeg wants an encoder, and they are not the same word.
+_VIDEO_ENCODERS: Final[dict[str, str]] = {"h264": "libx264", "hevc": "libx265"}
+_AUDIO_ENCODERS: Final[dict[str, str]] = {"aac": "aac", "opus": "libopus"}
+
+#: Where burned text sits, as a y expression FFmpeg understands. The margins are
+#: a twentieth of the frame: closer than that and a phone's own interface - the
+#: caption bar, the like button - sits on top of it.
+_TEXT_Y: Final[dict[Position, str]] = {
+    Position.TOP: "h/20",
+    Position.CENTER: "(h-text_h)/2",
+    Position.BOTTOM: "h-text_h-h/20",
+}
+
+#: The same three places for an image overlay.
+_OVERLAY_XY: Final[dict[Position, tuple[str, str]]] = {
+    Position.TOP: ("(W-w)/2", "H/20"),
+    Position.CENTER: ("(W-w)/2", "(H-h)/2"),
+    Position.BOTTOM: ("(W-w)/2", "H-h-H/20"),
+}
+
+#: libass alignment codes: 8 is top-centre, 5 middle-centre, 2 bottom-centre.
+_ASS_ALIGNMENT: Final[dict[Position, int]] = {
+    Position.TOP: 8,
+    Position.CENTER: 5,
+    Position.BOTTOM: 2,
+}
+
+_COPY_CHUNK_BYTES: Final[int] = 1024 * 1024
+
+#: Filenames inside the per-render workspace. FFmpeg runs with that directory as
+#: its working directory so these can be named without a path.
+CAPTIONS_FILE: Final[str] = "captions.ass"
+FONT_FILE: Final[str] = "font.ttf"
+
+#: **No path ever enters a filtergraph.**
+#:
+#: A filter argument is unescaped more than once on its way to the filter, and
+#: the escaping needed differs by level. On Windows a path carries both of the
+#: characters that matter - the drive's colon separates options and the
+#: separators are backslashes - and the first real render produced
+#: ``UsersMSIAppDataLocal...`` from a perfectly ordinary temp path, because the
+#: backslashes were consumed as escapes and the colon split the option.
+#:
+#: The fix is not more escaping. Everything a filter needs by name is written
+#: into the workspace and named without a path, which leaves nothing to escape.
+_NO_PATHS_IN_THE_GRAPH = True
+
+#: A run that has not finished by now is not going to. Thirty seconds of video
+#: takes seconds; this is the bound on a hung encoder, not a performance target.
+DEFAULT_TIMEOUT_S: Final[int] = 900
+
+
+class FfmpegRenderer:
+    """A :class:`~cros.core.ports.video.VideoRenderer` backed by the binaries."""
+
+    def __init__(
+        self,
+        *,
+        storage: StorageProvider,
+        policy: RenderPolicy,
+        ffmpeg_path: str = "ffmpeg",
+        ffprobe_path: str = "ffprobe",
+        font_path: str | None = None,
+        caption_font: str = "Arial",
+        timeout_s: int = DEFAULT_TIMEOUT_S,
+        runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    ) -> None:
+        self._storage = storage
+        self._policy = policy
+        self._ffmpeg = ffmpeg_path
+        self._ffprobe = ffprobe_path
+        #: FFmpeg's ``drawtext`` needs a font file on most builds. Left unset,
+        #: a plan that burns fixed text is refused rather than rendered without
+        #: it - which is the failure QC cannot see.
+        self._font_path = font_path
+        #: The family libass looks for. It falls back to whatever the system has
+        #: when this one is absent, which is why the clip is reviewed by a human
+        #: before it is published rather than after.
+        self._caption_font = caption_font
+        self._timeout_s = timeout_s
+        self._runner = runner or _run
+
+    @property
+    def renderer_id(self) -> str:
+        return RENDERER_ID
+
+    # --- Port ---------------------------------------------------------------
+
+    def render(self, request: RenderRequest) -> ProviderCall[RenderedClip]:
+        plan = request.plan
+        self._require_binary(self._ffmpeg, "ffmpeg")
+        started = time.monotonic()
+
+        with tempfile.TemporaryDirectory(prefix="cros-render-") as workspace:
+            work = Path(workspace)
+            source = self._stage(plan.source_storage_key, work / f"source{_suffix(plan)}")
+            output = work / "clip.mp4"
+            argv = self._build_argv(request, source=source, output=output, work=work)
+
+            logger.info(
+                "ffmpeg.render.start",
+                output_key=request.output_key,
+                duration_s=str(plan.duration_s),
+                ops=[op.kind for op in plan.ops],
+            )
+            completed = self._runner(argv, self._timeout_s, str(work))
+            if completed.returncode != 0:
+                raise ProviderError(
+                    "FFmpeg refused to render this plan",
+                    renderer=RENDERER_ID,
+                    output_key=request.output_key,
+                    returncode=completed.returncode,
+                    stderr=_tail(completed.stderr),
+                )
+            if not output.exists() or output.stat().st_size == 0:
+                raise ProviderError(
+                    "FFmpeg reported success and wrote nothing",
+                    renderer=RENDERER_ID,
+                    output_key=request.output_key,
+                    stderr=_tail(completed.stderr),
+                )
+
+            probe = self._probe_file(output)
+            payload = output.read_bytes()
+
+        checksum = hashlib.sha256(payload).hexdigest()
+        stored = self._storage.put(
+            request.output_key,
+            io.BytesIO(payload),
+            content_type="video/mp4",
+            metadata={**request.metadata, "checksum_sha256": checksum},
+        )
+        latency_ms = int((time.monotonic() - started) * 1000)
+        logger.info(
+            "ffmpeg.render.done",
+            output_key=stored.key,
+            size_bytes=probe.size_bytes,
+            duration_s=str(probe.duration_s),
+            latency_ms=latency_ms,
+        )
+        return ProviderCall(
+            result=RenderedClip(
+                storage_key=stored.key, checksum_sha256=checksum, probe=probe
+            ),
+            usage=Usage(
+                provider=RENDERER_ID,
+                category=CostCategory.COMPUTE,
+                # Zero, and meant literally: this is local CPU on hardware
+                # already paid for. The seconds are what a hosted encoder bills.
+                cost=Money.zero(),
+                units={"clip_seconds": probe.duration_s},
+                latency_ms=latency_ms,
+            ),
+        )
+
+    def probe(self, storage_key: str) -> ProviderCall[MediaProbe]:
+        self._require_binary(self._ffprobe, "ffprobe")
+        started = time.monotonic()
+        with tempfile.TemporaryDirectory(prefix="cros-probe-") as workspace:
+            path = self._stage(storage_key, Path(workspace) / "media")
+            probe = self._probe_file(path)
+        return ProviderCall(
+            result=probe,
+            usage=Usage(
+                provider=RENDERER_ID,
+                category=CostCategory.COMPUTE,
+                cost=Money.zero(),
+                latency_ms=int((time.monotonic() - started) * 1000),
+            ),
+        )
+
+    # --- Building the command ----------------------------------------------
+
+    def _build_argv(
+        self,
+        request: RenderRequest,
+        *,
+        source: Path,
+        output: Path,
+        work: Path,
+    ) -> list[str]:
+        plan = request.plan
+        trim = _only_trim(plan)
+        encode = self._policy.encode
+
+        argv: list[str] = [self._ffmpeg, "-hide_banner", "-nostdin", "-y"]
+        # Bit-exact: no encoder string, no encoding date in the container. Two
+        # renders of one plan are then the same file, byte for byte.
+        argv += ["-fflags", "+bitexact", "-flags:v", "+bitexact", "-flags:a", "+bitexact"]
+        # Before ``-i``: this is the fast seek, and it makes the output's
+        # timestamps start at zero.
+        argv += ["-ss", str(trim.start_s), "-t", str(plan.duration_s), "-i", str(source)]
+
+        watermark = _first_overlay(plan)
+        if watermark is not None:
+            argv += ["-i", str(self._stage(watermark.storage_key, work / "watermark"))]
+
+        video_chain = self._video_chain(request, work=work)
+        if watermark is not None:
+            argv += ["-filter_complex", _overlay_graph(video_chain, watermark), "-map", "[out]"]
+            argv += ["-map", "0:a?"]
+        elif video_chain:
+            argv += ["-vf", video_chain]
+
+        audio = _first_normalise(plan)
+        if audio is not None:
+            argv += ["-af", f"loudnorm=I={audio.target_lufs}:TP=-1.5:LRA=11"]
+
+        argv += [
+            "-c:v",
+            _encoder(encode.video_codec, _VIDEO_ENCODERS, "video"),
+            "-crf",
+            str(encode.crf),
+            "-preset",
+            encode.preset,
+            "-pix_fmt",
+            encode.pixel_format,
+            "-c:a",
+            _encoder(encode.audio_codec, _AUDIO_ENCODERS, "audio"),
+            "-b:a",
+            f"{encode.audio_bitrate_kbps}k",
+            "-ar",
+            str(encode.audio_sample_rate_hz),
+            "-movflags",
+            "+faststart",
+        ]
+        if plan.fps is not None:
+            argv += ["-r", str(plan.fps)]
+        argv.append(str(output))
+        return argv
+
+    def _video_chain(self, request: RenderRequest, *, work: Path) -> str:
+        """The ``-vf`` chain, in the order the plan lists its operations.
+
+        Order is the plan's, not this module's: a watermark sized against the
+        output frame has to come after the reframe, and the plan already says so.
+        """
+        filters: list[str] = []
+        for op in request.plan.ops:
+            if isinstance(op, Trim | Overlay | NormaliseAudio):
+                continue  # handled outside the -vf chain
+            if isinstance(op, Reframe):
+                filters.append(_reframe_filter(op))
+            elif isinstance(op, BurnCaptions):
+                filters.append(self._captions_filter(op, request, work=work))
+            elif isinstance(op, DrawText):
+                filters.append(self._draw_text_filter(op, request.plan, work=work))
+            else:  # pragma: no cover - the union is closed; this is the guard
+                raise ProviderError(
+                    "This renderer does not implement an operation in the plan",
+                    renderer=RENDERER_ID,
+                    operation=getattr(op, "kind", type(op).__name__),
+                )
+        return ",".join(filters)
+
+    def _captions_filter(self, op: BurnCaptions, request: RenderRequest, *, work: Path) -> str:
+        if not request.captions:
+            raise ProviderError(
+                "The plan burns captions and no cues were supplied",
+                renderer=RENDERER_ID,
+                output_key=request.output_key,
+                remediation="pass the transcript cues covering the clip's span",
+            )
+        start = _only_trim(request.plan).start_s
+        (work / CAPTIONS_FILE).write_text(
+            _ass(
+                request.captions,
+                offset_s=start,
+                op=op,
+                width=request.plan.width,
+                height=request.plan.height,
+                font_name=self._caption_font,
+            ),
+            encoding="utf-8",
+        )
+        # The bare filename, and FFmpeg runs with the workspace as its working
+        # directory. See ``_NO_PATHS_IN_THE_GRAPH``.
+        return f"ass={CAPTIONS_FILE}"
+
+    def _draw_text_filter(self, op: DrawText, plan: RenderPlan, *, work: Path) -> str:
+        if not self._font_path:
+            raise ProviderUnavailableError(
+                "No font is configured, so fixed text cannot be burned in",
+                renderer=RENDERER_ID,
+                remediation=(
+                    "set CROS_FFMPEG_FONT_PATH to a .ttf on this machine; without it "
+                    "the overlay would be silently missing from the clip"
+                ),
+            )
+        # Copied in beside the caption file, for the same reason.
+        destination = work / FONT_FILE
+        if not destination.exists():
+            try:
+                shutil.copyfile(self._font_path, destination)
+            except OSError as exc:
+                raise ProviderUnavailableError(
+                    "The configured font cannot be read",
+                    renderer=RENDERER_ID,
+                    font_path=self._font_path,
+                    error=str(exc),
+                ) from exc
+        return (
+            "drawtext="
+            f"fontfile={FONT_FILE}:"
+            f"text='{_escape_text(op.text)}':"
+            f"fontsize={_font_points(op.font_size_ratio, plan.height)}:"
+            f"fontcolor={_ffmpeg_colour(op.text_colour)}:"
+            "x=(w-text_w)/2:"
+            f"y={_TEXT_Y[op.position]}"
+        )
+
+    # --- Running and measuring ----------------------------------------------
+
+    def _probe_file(self, path: Path) -> MediaProbe:
+        self._require_binary(self._ffprobe, "ffprobe")
+        completed = self._runner(
+            [
+                self._ffprobe,
+                "-v",
+                "error",
+                "-print_format",
+                "json",
+                "-show_format",
+                "-show_streams",
+                str(path),
+            ],
+            self._timeout_s,
+        )
+        if completed.returncode != 0:
+            raise ProviderError(
+                "ffprobe could not read the file",
+                renderer=RENDERER_ID,
+                path=str(path),
+                stderr=_tail(completed.stderr),
+            )
+        try:
+            document = json.loads(completed.stdout)
+        except json.JSONDecodeError as exc:
+            raise ProviderError(
+                "ffprobe returned something that is not JSON",
+                renderer=RENDERER_ID,
+                path=str(path),
+                error=str(exc),
+            ) from exc
+
+        streams = document.get("streams", [])
+        video = next((s for s in streams if s.get("codec_type") == "video"), None)
+        audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
+        if video is None:
+            raise ProviderError(
+                "The file has no video stream",
+                renderer=RENDERER_ID,
+                path=str(path),
+            )
+
+        return MediaProbe(
+            duration_s=_duration_of(document, video),
+            width=int(video["width"]),
+            height=int(video["height"]),
+            size_bytes=path.stat().st_size,
+            has_audio=audio is not None,
+            video_codec=video.get("codec_name"),
+            audio_codec=None if audio is None else audio.get("codec_name"),
+            fps=_frame_rate(video),
+        )
+
+    def _stage(self, storage_key: str, destination: Path) -> Path:
+        """Copy an object out of storage onto local disk for FFmpeg to open."""
+        try:
+            with destination.open("wb") as handle:
+                shutil.copyfileobj(self._storage.get(storage_key), handle, _COPY_CHUNK_BYTES)
+        except OSError as exc:
+            raise ProviderError(
+                "Cannot stage media for rendering",
+                renderer=RENDERER_ID,
+                storage_key=storage_key,
+                error=str(exc),
+            ) from exc
+        return destination
+
+    def _require_binary(self, path: str, name: str) -> None:
+        if shutil.which(path) is None and not os.path.isfile(path):
+            raise ProviderUnavailableError(
+                f"{name} is not on this machine, so nothing can be rendered",
+                renderer=RENDERER_ID,
+                looked_for=path,
+                remediation=(
+                    f"install FFmpeg and put {name} on PATH, or set the path explicitly; "
+                    "the container image already carries it"
+                ),
+            )
+
+
+# =============================================================================
+# Filter fragments
+# =============================================================================
+
+
+def _reframe_filter(op: Reframe) -> str:
+    """Scale then crop, or scale then pad. Never scale alone: that distorts."""
+    if op.fit is FitMode.CROP:
+        return (
+            f"scale={op.width}:{op.height}:force_original_aspect_ratio=increase,"
+            f"crop={op.width}:{op.height}"
+        )
+    return (
+        f"scale={op.width}:{op.height}:force_original_aspect_ratio=decrease,"
+        f"pad={op.width}:{op.height}:(ow-iw)/2:(oh-ih)/2:color={_ffmpeg_colour(op.background)}"
+    )
+
+
+def _overlay_graph(video_chain: str, watermark: Overlay) -> str:
+    """The filter_complex for a clip with an image composited over it."""
+    base = f"[0:v]{video_chain}[base]" if video_chain else "[0:v]null[base]"
+    mark = (
+        f"[1:v]scale=iw*{watermark.scale_ratio}:-1,"
+        "format=rgba,"
+        f"colorchannelmixer=aa={watermark.opacity}[mark]"
+    )
+    x, y = _OVERLAY_XY[watermark.position]
+    return f"{base};{mark};[base][mark]overlay={x}:{y}[out]"
+
+
+def _ass(
+    cues: Sequence[CaptionCue],
+    *,
+    offset_s: Decimal,
+    op: BurnCaptions,
+    width: int,
+    height: int,
+    font_name: str,
+) -> str:
+    """The cues as an ASS script, written rather than converted.
+
+    Two reasons it is not a SubRip file with ``force_style``:
+
+    **Font size only means something against a resolution.** libass scales
+    ``FontSize`` against the script's ``PlayResY``, which defaults to 288 when
+    nothing declares one - so a template asking for 4.5% of the height got 30%
+    of it, and the first real render came out with three words filling the
+    frame. Declaring ``PlayResX/Y`` as the output frame makes the ratio mean
+    exactly what the template says.
+
+    **Braces are code in this format.** ``{...}`` is an override block: text
+    from a transcript could otherwise reposition, recolour or hide itself. They
+    are replaced with parentheses on the way in, which changes a character
+    nobody types in speech and closes the injection.
+
+    Times are rebased onto the clip. The transcript's times are the source's,
+    and a caption file with source timestamps puts every line on screen minutes
+    after the words were said.
+    """
+    size = _font_points(op.font_size_ratio, height)
+    side_margin = max(1, width // 20)
+    bottom_margin = max(1, height // 16)
+    header = (
+        "[Script Info]\n"
+        "ScriptType: v4.00+\n"
+        f"PlayResX: {width}\n"
+        f"PlayResY: {height}\n"
+        # 0 is libass's own balanced wrapping, and it is the safety net under
+        # the character cap below: the cap keeps the line count predictable,
+        # and this keeps a line from leaving the frame when the cap is wrong -
+        # which it will sometimes be, because it is a heuristic about glyph
+        # widths and not a measurement of them.
+        "WrapStyle: 0\n"
+        "ScaledBorderAndShadow: yes\n"
+        "\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, "
+        "BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, "
+        "BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        f"Style: Default,{font_name},{size},{_ass_colour(op.text_colour)},"
+        f"{_ass_colour(op.text_colour)},{_ass_colour(op.box_colour)},"
+        # BorderStyle 3 is the opaque box the template asked for, and the
+        # "Outline" value is its padding: at zero, libass draws no box at all
+        # and the text is white on whatever happens to be behind it.
+        f"{_ass_colour(op.box_colour)},0,0,0,0,100,100,0,0,3,{max(1, size // 10)},0,"
+        f"{_ASS_ALIGNMENT[op.position]},{side_margin},{side_margin},{bottom_margin},1\n"
+        "\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    )
+    per_line = _characters_per_line(
+        width=width, side_margin=side_margin, size=size, ceiling=op.max_chars_per_line
+    )
+    lines: list[str] = []
+    for cue in cues:
+        start = max(Decimal("0"), cue.start_s - offset_s)
+        end = max(start, cue.end_s - offset_s)
+        text = "\\N".join(_wrap(_ass_text(cue.text), per_line, op.max_lines))
+        lines.append(
+            f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},Default,,0,0,0,,{text}"
+        )
+    return header + "\n".join(lines) + "\n"
+
+
+def _characters_per_line(*, width: int, side_margin: int, size: int, ceiling: int) -> int:
+    """How many characters fit across the frame at this font size.
+
+    A heuristic, and stated as one: a proportional font has no character width,
+    and half the point size is the usual stand-in for the average advance of
+    Latin text. It is the smaller of this and what the template asked for,
+    because a template's number is written without knowing the frame - 42
+    characters is reasonable at 720p and overflows a 1080-wide clip at 4.5% of
+    a 1920 height, which is exactly what the first real render did.
+    """
+    usable = max(1, width - 2 * side_margin)
+    fits = int(usable / max(1, size * 0.5))
+    return max(8, min(ceiling, fits))
+
+
+def _ass_text(text: str) -> str:
+    """Transcript text with the format's own syntax neutralised."""
+    return text.replace("{", "(").replace("}", ")").replace("\n", " ")
+
+
+def _wrap(text: str, width: int, max_lines: int) -> list[str]:
+    """Greedy wrap, then drop what does not fit.
+
+    Dropping rather than shrinking: a caption that overflows its box covers the
+    speaker's face, and a caption in a font nobody chose is a different defect
+    from a caption that is one line short.
+    """
+    lines: list[str] = []
+    current = ""
+    for word in text.split():
+        candidate = f"{current} {word}".strip()
+        if len(candidate) <= width:
+            current = candidate
+            continue
+        if current:
+            lines.append(current)
+        current = word
+        if len(lines) == max_lines:
+            break
+    if current and len(lines) < max_lines:
+        lines.append(current)
+    return lines[:max_lines] or [text[:width]]
+
+
+def _ass_time(seconds: Decimal) -> str:
+    """``h:mm:ss.cc`` - centiseconds, which is all the format carries."""
+    total = int(seconds)
+    centis = int((seconds - total) * 100)
+    return f"{total // 3600:d}:{total // 60 % 60:02d}:{total % 60:02d}.{centis:02d}"
+
+
+def _font_points(ratio: Decimal, height: int) -> int:
+    """A ratio of the frame height as the integer FFmpeg wants."""
+    return max(1, int(ratio * Decimal(height)))
+
+
+def _ffmpeg_colour(value: str) -> str:
+    """``#RRGGBB`` as FFmpeg's ``0xRRGGBB``."""
+    return "0x" + value.lstrip("#")
+
+
+def _ass_colour(value: str) -> str:
+    """``#RRGGBB`` as libass's ``&HAABBGGRR`` - opaque, and byte-reversed."""
+    rgb = value.lstrip("#")
+    return f"&H00{rgb[4:6]}{rgb[2:4]}{rgb[0:2]}"
+
+
+def _escape_text(text: str) -> str:
+    """Escape a string for a filtergraph option, not for a shell.
+
+    The characters that matter are the filtergraph's own: a backslash, a quote,
+    a colon separating options, and a percent introducing an expansion. A
+    transcript containing "so: it's 50% better" would otherwise end the option
+    early and produce a filter error - or, worse, a filter that means something
+    else.
+    """
+    for character, replacement in (
+        ("\\", r"\\"),
+        ("'", r"\'"),
+        (":", r"\:"),
+        ("%", r"\%"),
+        ("\n", " "),
+    ):
+        text = text.replace(character, replacement)
+    return text
+
+
+# =============================================================================
+# Reading the plan and ffprobe's answer
+# =============================================================================
+
+
+def _only_trim(plan: RenderPlan) -> Trim:
+    for op in plan.ops:
+        if isinstance(op, Trim):
+            return op
+    raise ProviderError(
+        "The plan has no trim, so there is no span to render",
+        renderer=RENDERER_ID,
+    )
+
+
+def _first_overlay(plan: RenderPlan) -> Overlay | None:
+    return next((op for op in plan.ops if isinstance(op, Overlay)), None)
+
+
+def _first_normalise(plan: RenderPlan) -> NormaliseAudio | None:
+    return next((op for op in plan.ops if isinstance(op, NormaliseAudio)), None)
+
+
+def _encoder(codec: str, table: dict[str, str], kind: str) -> str:
+    try:
+        return table[codec]
+    except KeyError as exc:  # pragma: no cover - the loader allows only these
+        raise ProviderUnavailableError(
+            f"This renderer has no {kind} encoder for {codec!r}",
+            renderer=RENDERER_ID,
+            known=sorted(table),
+        ) from exc
+
+
+def _duration_of(document: dict[str, Any], video: dict[str, Any]) -> Decimal:
+    """The container's duration, falling back to the video stream's.
+
+    Some muxers write it in one place and some in the other. A file with neither
+    is a file ffprobe could not measure, and saying so beats reporting zero.
+    """
+    for candidate in (document.get("format", {}).get("duration"), video.get("duration")):
+        if candidate is None:
+            continue
+        try:
+            return Decimal(str(candidate)).quantize(Decimal("0.001"))
+        except InvalidOperation:  # pragma: no cover - defensive
+            continue
+    raise ProviderError("ffprobe reported no duration for the file", renderer=RENDERER_ID)
+
+
+def _frame_rate(video: dict[str, Any]) -> Decimal | None:
+    """``30000/1001`` as a decimal, or ``None`` when it is not reported."""
+    raw = video.get("avg_frame_rate") or video.get("r_frame_rate")
+    if not raw or "/" not in str(raw):
+        return None
+    numerator, _, denominator = str(raw).partition("/")
+    try:
+        divisor = Decimal(denominator)
+        if divisor == 0:
+            return None
+        return (Decimal(numerator) / divisor).quantize(Decimal("0.001"))
+    except InvalidOperation:  # pragma: no cover - defensive
+        return None
+
+
+def _suffix(plan: RenderPlan) -> str:
+    suffix = Path(plan.source_storage_key).suffix
+    return suffix if len(suffix) <= 8 else ""
+
+
+def _tail(stderr: str | None, limit: int = 800) -> str:
+    """The end of FFmpeg's output, which is where the reason is."""
+    if not stderr:
+        return ""
+    return stderr[-limit:]
+
+
+def _run(
+    argv: Sequence[str], timeout_s: int, cwd: str | None = None
+) -> subprocess.CompletedProcess[str]:
+    """Run a binary with no shell, capturing both streams.
+
+    ``cwd`` is the render workspace, and it is what lets the filtergraph name
+    the caption file and the font without a path - see
+    :data:`_NO_PATHS_IN_THE_GRAPH`.
+
+    ``shell=False`` is the default and is restated in this comment rather than
+    in the call, because it is the property that makes the escaping above about
+    a filtergraph rather than about a command line.
+    """
+    try:
+        return subprocess.run(  # noqa: S603 - argv is a list, never a shell string
+            list(argv),
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+            cwd=cwd,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ProviderError(
+            "FFmpeg did not finish in time and was stopped",
+            renderer=RENDERER_ID,
+            timeout_s=timeout_s,
+        ) from exc
+    except OSError as exc:
+        raise ProviderUnavailableError(
+            "Could not start FFmpeg",
+            renderer=RENDERER_ID,
+            error=str(exc),
+        ) from exc

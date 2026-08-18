@@ -54,6 +54,7 @@ def ingest_campaign(
     raw_brief: str,
     url: str | None = None,
     advertiser: str | None = None,
+    extra: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Persist a discovered campaign exactly once.
 
@@ -64,6 +65,11 @@ def ingest_campaign(
        retry is a no-op rather than a duplicate;
     3. **transact** - the row and its audit event in one transaction;
     4. **complete** - store the outcome so a later retry can return it.
+
+    ``extra`` is whatever the source knows that the campaign columns have no
+    room for - for email, whether the sender was verified and why. It goes on
+    the row rather than only into the audit event, because a human deciding
+    whether to trust a brief needs to see it beside the brief.
 
     Returns ``{"campaign_id": ..., "created": bool}``. ``created=False`` means
     a previous attempt already did the work - a normal outcome, not an error.
@@ -93,6 +99,7 @@ def ingest_campaign(
             state_reason="Ingested from source",
             state_changed_at=SystemClock().now(),
             discovered_at=SystemClock().now(),
+            extra=extra or {},
         )
         session.add(campaign)
         session.flush()  # assigns the UUIDv7 default
@@ -105,7 +112,12 @@ def ingest_campaign(
             entity_id=campaign_id,
             actor=Actor(ActorKind.SYSTEM, f"discovery:{source}"),
             reason=f"Campaign ingested from {source}",
-            input_={"source": source, "external_id": external_id, "title": title},
+            input_={
+                "source": source,
+                "external_id": external_id,
+                "title": title,
+                **(extra or {}),
+            },
             decision={"state": CampaignState.DISCOVERED.value},
             output={"campaign_id": str(campaign_id), "content_hash": digest},
         )

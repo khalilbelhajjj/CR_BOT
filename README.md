@@ -38,7 +38,7 @@ Profit never justifies a forbidden or dangerous action.
 
 ---
 
-## Status: M3 (assets, transcription, moments, indexing) — complete
+## Status: M4 (templates, render planner, FFmpeg, QC, clip CLI) — complete
 
 | Milestone | Scope | Status |
 |---|---|---|
@@ -47,7 +47,7 @@ Profit never justifies a forbidden or dangerous action.
 | **M2** | EconomicEngine, cost model, break-even, saturation, capacity, ranking, scoring CLI | ✅ **done** |
 | **M5** | Telegram control plane, action vocabulary, one-shot tokens, pipeline orchestration *(moved ahead of M3/M4 — see below)* | ✅ **done** |
 | **M3** | Asset ingestion, SSRF-pinned fetcher, local faster-whisper transcription, moment detection, indexing, asset CLI | ✅ **done** |
-| M4 | Templates, content types A–E, FFmpeg, AI UGC, QC | ⬜ next |
+| **M4** | Templates, content types A–D, render planner, FFmpeg, QC, clip CLI | ✅ **done** |
 | M6 | Publisher adapters, assisted mode, idempotent publication | ⬜ |
 | M7 | Metrics, submissions, payouts, reconciliation, disputes, quarantine | ⬜ |
 | M8 | Prediction tracking, calibration, exploration, allocation optimisation | ⬜ |
@@ -55,6 +55,29 @@ Profit never justifies a forbidden or dangerous action.
 **M5 ran before M3/M4** because a campaign reached `RECOMMENDED` and stopped
 there waiting for a human, and the only way to see it was a CLI. It is now the
 operator interface, and the CLI is the fallback rather than the way in.
+
+### Clipping first: TYPE E is out of scope
+
+**AI UGC (TYPE E) is deliberately not being built.** The decision is
+economic before it is anything else:
+
+| Type | Cost per clip | Against the $0.50 ceiling |
+|---|---|---|
+| A_DIRECT_CLIP | 0.011500 | 2% |
+| B_CREATIVE_CLIP | 0.013500 | 3% |
+| C_CAMPAIGN_SPECIFIC | 0.013500 | 3% |
+| D_NO_MODIFICATION | 0.011500 | 2% |
+| ~~E_AI_UGC~~ | ~~0.523750~~ | ~~105%~~ |
+
+TYPE E is 38× the next most expensive type and the only one that breaches the
+ceiling. Dropping it does not merely relieve the budget - it makes the per-clip
+ceiling a backstop that never fires, and it removes the two provider choices
+(voice, avatar) that nobody has made.
+
+The recipe and `test_ai_ugc_does_not_fit_the_shipped_ceiling` **stay**. They are
+now the record of why TYPE E is out, and that test fires the moment someone
+raises the ceiling far enough to let it back in. The render planner refuses a
+TYPE E template outright, saying the same thing in the same words.
 
 **M0–M2 and M5 contain zero real provider integrations** other than Telegram
 itself, which is the operator's own transport rather than a content or
@@ -168,6 +191,34 @@ An unlisted Telegram user gets no reply at all and the attempt is audited; an
 empty allowlist authorises nobody, so an unconfigured control plane is closed
 rather than open. The kill switch is checked for anything that moves a campaign
 *forward*, and never for the actions that park or discard one.
+
+**A refusal that names the fix.** A campaign no account qualifies for used to
+end at the terminal `NOT_ELIGIBLE` — true, and a dead end with no card and no
+button. The eligibility gate now also computes a *remedy*, and a campaign whose
+remedy is a bounded job an operator can finish is parked instead:
+
+```
+This campaign requires a new dedicated channel. Please create one, link it to
+the system, and press [RE-EVALUATE] to continue.
+Link one with:  python -m cros.cli.accounts --add
+Platform: tiktok; Niche: cooking
+```
+
+The remedy is derived from **the brief**, never from the rejection codes — the
+gate reports one failure per account, so a remedy inferred from what is visible
+would send somebody to build a channel that fails the same brief for a reason
+nobody mentioned. The question asked instead is whether a channel created today
+would satisfy the brief at all: platform, niche, country, language and a
+follower *ceiling* are picked at creation, while a follower minimum, an age
+minimum or an engagement rate are not, and one of those makes the answer no. A
+brief needing history therefore still reaches `NOT_ELIGIBLE`, because "grow an
+account to 50,000 followers" is a wait rather than a job.
+
+`[RE-EVALUATE]` re-enters at `ETHICAL_REVIEW`, not at the gate that refused:
+re-entering at `ELIGIBILITY_CHECK` would reach the economic engine without
+passing the ethical, legal and risk gates. It is offered only to campaigns whose
+stored remedy calls for it, and it supersedes the general "Re-run gates" button
+rather than appearing beside it.
 
 M5 also closed the gap that made its own buttons hollow: `workers/pipeline.py`
 walks a campaign through whatever steps its state calls for and stops at the
@@ -326,7 +377,28 @@ python -m cros.cli.control --check    # verifies the token and the allowlist, th
 
 Then message the bot `/help`.
 
-### 4. Score what is waiting
+### 4. Link a publishing channel
+
+A fresh install owns no accounts, and eligibility is checked against the ones on
+file — so until at least one is linked, every campaign parks asking for one.
+
+```bash
+python -m cros.cli.accounts --add --platform tiktok --handle @yours \
+    --niche fitness --country FR --language fr --created 2024-05-01
+python -m cros.cli.accounts --health <id> --state HEALTHY --reason "..."
+python -m cros.cli.accounts --check <id>    # what a brief could test, and what it finds
+```
+
+`--add` deliberately leaves health at `UNKNOWN`, and `UNKNOWN` blocks
+allocation: an account CROS cannot establish the state of is not a healthy
+account. Asserting otherwise is a human act with consequences, so it is its own
+command with its own required reason. `--add` prints the exact line to run next
+rather than leaving you to discover it after a campaign parks a second time.
+
+An unknown metric is not a zero — a brief that tests it rejects the account
+rather than assuming a number — which is what `--check` is for.
+
+### 5. Score what is waiting
 
 ```bash
 python -m cros.cli.score --all --dry-run     # price the backlog, write nothing
@@ -338,7 +410,7 @@ The dry run is a genuine preview: the engine is pure, so the same inputs produce
 the same score the real run would write. Use it to sanity-check the price table
 against real campaigns before letting anything transition.
 
-### 5. Index some media
+### 6. Index some media
 
 ```bash
 python -m cros.cli.assets --file talk.mp4 --campaign <uuid>   # store and register it
@@ -374,10 +446,56 @@ than the `1.0` the library returns: nothing was detected, it was told, and a
 confidence that is an echo of the caller's own input is the kind of number that
 later gets averaged into something.
 
+### 7. Cut a clip
+
+```bash
+python -m cros.cli.clips --add-template vertical --spec vertical.json  # what to make
+python -m cros.cli.clips --from-moment <moment-id> --template vertical # cut it
+python -m cros.cli.clips --plan <clip-id>                              # plan only
+python -m cros.cli.clips --show <clip-id>                              # plan + QC
+python -m cros.cli.clips --approve <clip-id>                           # you watched it
+python -m cros.cli.clips --reject <clip-id> --reason "..."             # terminal
+```
+
+The pipeline stops at `VIDEO_REVIEW_REQUIRED` and a machine never leaves it: QC
+checked the *file against its plan*, not whether the clip is any good. `--approve`
+and `--reject` are the two ways out.
+
+`--reject` requires a reason because `HUMAN_REJECTED` has no outgoing
+transitions — no retry, replay or race can revive that clip, so the reason is
+the only surviving record of what was wrong with it. Trying again means cutting
+a new clip with `--parent <rejected-id>`, which makes a variant rather than a
+duplicate. `--approve` takes an optional reason, since approval is the outcome a
+button would express with no free text at all.
+
+The kill switch blocks `--approve` and not `--reject`: the switch stops
+advancement, not withdrawal, and the person who has just halted everything is
+the one who should still be able to clear the review queue.
+
+**Approving does not publish.** The clip stops at `HUMAN_APPROVED` and nothing
+picks it up — `HUMAN_APPROVED → PUBLISH_PENDING` is M6, and no publisher exists.
+
+Rendering needs FFmpeg. It is not a Python dependency and not optional at this
+step: `CROS_FFMPEG_PATH` and `CROS_FFPROBE_PATH` default to bare names looked up
+on `PATH`. Without it the step refuses and names what to install, exactly as
+transcription does — a missing renderer is not a broken clip.
+
+`--plan` is a genuine preview for the same reason `assets --preview` is: the
+planner is pure, so what it prints is what a render would execute. It costs one
+probe where a render costs minutes.
+
+The walk stops at `VIDEO_REVIEW_REQUIRED`, and that is the design rather than a
+gap. **QC answers "is this the file we planned", never "is this a good clip".**
+It checks duration, frame, size, audio track and codec — all facts about a
+container. Whether the clip is worth posting needs a viewer, and a number
+attached to that question would be the most expensive kind of fabrication: one
+that looks like it replaces the human review it cannot.
+
 Nothing sweeps on a schedule. M5 added `workers/pipeline.py`, which walks one
-campaign as far as it can go and, since M3, one asset as well — but it runs
-because a human asked it to, from a Telegram button or the CLI, never on a
-timer. A sweeper over stalled campaigns is still deliberately unbuilt.
+campaign as far as it can go and, since M3 and M4, one asset and one clip as
+well — but it runs because a human asked it to, from a Telegram button or the
+CLI, never on a timer. A sweeper over stalled campaigns is still deliberately
+unbuilt.
 
 ---
 
@@ -389,6 +507,7 @@ cros/
 │   ├── domain/              ← states, transitions, events, RulesSpec
 │   ├── economics/           ← cost, break-even, saturation, capacity, ranking
 │   ├── content/             ← moment detection: which span is worth cutting
+│   ├── render/              ← what a clip will be, and whether the file matches
 │   ├── control/             ← what a human may do, declared as data
 │   ├── policies/            ← ethical, economic and content policy YAML + loaders
 │   ├── ports/               ← the interfaces to the outside world
@@ -407,12 +526,14 @@ cros/
 │   ├── telegram/            ← Bot API client, notification provider, poll loop
 │   ├── media/               ← HTTPS fetcher, pinned to the validated address
 │   ├── providers/           ← real AI adapters: faster-whisper transcription
+│   ├── video/               ← the FFmpeg renderer: plan in, measured file out
 │   ├── storage/             ← S3/MinIO adapter
 │   ├── security/            ← SSRF guard, credential encryption
 │   ├── workers/             ← Celery app, execution guards, campaign tasks,
 │   │                          asset tasks, and the walk that drives both
 │   └── fakes/               ← in-memory implementation of every port
-├── cli/                     ← `python -m cros.cli.control`, `.score`, `.assets`
+├── cli/                     ← `python -m cros.cli.control`, `.score`, `.assets`,
+│                              `.clips`, `.inbox`, `.accounts`
 └── api/                     ← health, readiness, status
 ```
 

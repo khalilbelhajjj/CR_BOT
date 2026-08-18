@@ -1,0 +1,714 @@
+"""The clip pipeline (SPEC 24, SPEC 25).
+
+Two steps carry a detected moment to something a human can approve::
+
+    MOMENT_DETECTED -> CLIP_GENERATED -> QC_PENDING -> VIDEO_REVIEW_REQUIRED
+                                                    -> QC_FAILED
+
+``generate_clip`` plans and renders; ``qc_clip`` measures what came out and
+compares it with what was planned. M6 takes over at ``VIDEO_REVIEW_REQUIRED``,
+which is a state only a person leaves.
+
+The shapes are the asset pipeline's, for the asset pipeline's reasons.
+
+**The plan is written down before the render runs.** A crash between the two
+leaves a clip in ``MOMENT_DETECTED`` carrying the plan it was trying to execute,
+which is something an operator can read. The alternative - discovering the plan
+by re-running the planner later - would produce whatever today's policy says
+rather than what that render was actually attempting.
+
+**QC checks the plan that ran, not a fresh one.** ``clips.render_plan`` is read
+back and rebuilt for the check. Re-planning would compare the file against a
+plan nothing ever executed, and it would do so most misleadingly exactly when
+somebody had just edited the render policy.
+
+**Judging is two transitions, not one.** The clip moves into ``QC_PENDING``
+before anything is measured, so a crash mid-check leaves a state that says a
+check was underway rather than one that claims the clip was never examined.
+
+**Providers are declared, never defaulted.** As in ``asset_tasks``, leaving the
+renderer unset makes the step refuse rather than fall back to something that
+would produce a file nobody asked for.
+"""
+
+from __future__ import annotations
+
+import uuid
+from dataclasses import dataclass, replace
+from decimal import Decimal
+from typing import Any, Final
+
+from sqlalchemy.orm import Session
+
+from cros.core.clock import Clock, SystemClock
+from cros.core.content.models import quantize_time
+from cros.core.domain.enums import ClipState, ContentType
+from cros.core.domain.events import Actor, EventType
+from cros.core.domain.rules_spec import ContentConstraints
+from cros.core.errors import CrosError
+from cros.core.logging import get_logger
+from cros.core.policies import load_render_policy
+from cros.core.ports.video import RenderRequest, VideoRenderer
+from cros.core.render import (
+    CaptionCue,
+    PlanResult,
+    SourceMedia,
+    Span,
+    TemplateSpec,
+    check_clip,
+    plan_clip,
+    plan_from_payload,
+)
+from cros.infrastructure.postgres.assets import asset_store
+from cros.infrastructure.postgres.campaign_rules import campaign_rules_store
+from cros.infrastructure.postgres.clips import clip_store
+from cros.infrastructure.postgres.costs import cost_store
+from cros.infrastructure.postgres.models import Asset, Clip, Moment
+from cros.infrastructure.postgres.session import session_scope
+from cros.infrastructure.postgres.templates import template_store
+from cros.infrastructure.postgres.transcripts import transcript_store
+from cros.infrastructure.postgres.transitions import transition_service
+from cros.infrastructure.workers.celery_app import celery_app
+from cros.infrastructure.workers.guards import critical_task
+
+logger = get_logger(__name__)
+
+_SYSTEM = Actor.system("clip_pipeline")
+
+#: Where rendered clips live in the bucket.
+STORAGE_PREFIX: Final[str] = "clips"
+
+
+# =============================================================================
+# Provider wiring
+# =============================================================================
+
+_renderer: VideoRenderer | None = None
+_clock: Clock = SystemClock()
+
+
+def configure_clips(
+    *, renderer: VideoRenderer | None = None, clock: Clock | None = None
+) -> None:
+    """Inject the providers the clip pipeline runs against."""
+    global _renderer, _clock
+    if renderer is not None:
+        _renderer = renderer
+    if clock is not None:
+        _clock = clock
+
+
+def reset_clips() -> None:
+    """Unwire everything, so the pipeline refuses to run. Tests and shutdown."""
+    global _renderer, _clock
+    _renderer = None
+    _clock = SystemClock()
+
+
+def _require_renderer() -> VideoRenderer:
+    if _renderer is None:
+        raise CrosError(
+            "No video renderer is configured",
+            remediation=(
+                "call configure_clips(renderer=...) during start-up; there is no "
+                "default, because a default would produce a file nobody specified"
+            ),
+        )
+    return _renderer
+
+
+# =============================================================================
+# 1. Create
+# =============================================================================
+
+
+def create_clip(
+    moment_id: uuid.UUID,
+    *,
+    template_name: str,
+    template_version: int | None = None,
+    parent_clip_id: uuid.UUID | None = None,
+) -> uuid.UUID:
+    """Create a clip row for one moment under one template, and return its id.
+
+    Not guarded by the kill switch: naming what should be cut costs nothing and
+    touches nothing. What the switch stops is :func:`generate_clip`, which is
+    the step that encodes.
+
+    A moment already cut by this template under this renderer returns the clip
+    that exists rather than a second one. Regenerating deliberately - a variant
+    after a rejection - passes ``parent_clip_id`` and is never deduplicated
+    against the clip it replaces.
+    """
+    policy = load_render_policy()
+    with session_scope() as session:
+        moment = _moment(session, moment_id)
+        asset = asset_store.get(session, moment.asset_id)
+        template = template_store.by_name(session, template_name, version=template_version)
+        spec = template_store.spec_of(template)
+
+        if parent_clip_id is None:
+            existing = clip_store.find_existing(
+                session,
+                moment_id=moment_id,
+                template_id=template.id,
+                renderer_version=policy.renderer_version,
+            )
+            if existing is not None:
+                logger.info(
+                    "create_clip.exists",
+                    clip_id=str(existing.id),
+                    moment_id=str(moment_id),
+                    template=f"{template.name} v{template.version}",
+                )
+                return existing.id
+
+        clip = clip_store.create(
+            session,
+            content_type=spec.content_type,
+            campaign_id=asset.campaign_id,
+            asset_id=asset.id,
+            moment_id=moment_id,
+            template_id=template.id,
+            parent_clip_id=parent_clip_id,
+            renderer_version=policy.renderer_version,
+            reason=(
+                f"From {moment.reason or 'a detected moment'} under "
+                f"{template.name} v{template.version}."
+            ),
+        )
+        logger.info(
+            "clip.created",
+            clip_id=str(clip.id),
+            moment_id=str(moment_id),
+            template=f"{template.name} v{template.version}",
+        )
+        return clip.id
+
+
+# =============================================================================
+# 2. Generate
+# =============================================================================
+
+
+def generate_clip(clip_id: uuid.UUID) -> dict[str, Any]:
+    """MOMENT_DETECTED -> CLIP_GENERATED, or a refusal that changes no state.
+
+    A refused plan is not a failed clip. The clip machine has no failure state
+    before QC, and deliberately: "the brief forbids editing" and "this template
+    is 16:9 and the brief wants 9:16" are answers about the *template*, fixed by
+    choosing another one and re-driving this clip - not by throwing it away.
+    """
+    renderer = _require_renderer()
+    policy = load_render_policy()
+
+    with session_scope() as session:
+        clip = clip_store.get(session, clip_id)
+        _require_clip_state(clip, ClipState.MOMENT_DETECTED)
+        inputs = _gather(session, clip)
+
+    # Outside the transaction: probing and encoding, neither holding a lock.
+    source = _measure_source(renderer, inputs.source)
+    result = plan_clip(
+        span=inputs.span,
+        source=source,
+        template=inputs.spec,
+        template_name=inputs.template_name,
+        template_version=inputs.template_version,
+        constraints=inputs.constraints,
+        policy=policy,
+        now=_clock.now(),
+    )
+
+    if result.plan is None:
+        return _refuse(clip_id, result, source)
+
+    output_key = f"{STORAGE_PREFIX}/{clip_id}/clip.mp4"
+    call = renderer.render(
+        RenderRequest(
+            plan=result.plan,
+            output_key=output_key,
+            captions=inputs.captions if result.plan.has("burn_captions") else (),
+            metadata={"clip_id": str(clip_id), "asset_id": str(inputs.asset_id)},
+        )
+    )
+    rendered = call.result
+
+    with session_scope() as session:
+        clip = clip_store.get(session, clip_id)
+        clip_store.record_plan(
+            session,
+            clip,
+            plan_payload=result.payload(),
+            renderer_version=result.plan.renderer_version,
+        )
+        clip_store.record_rendered(
+            session,
+            clip,
+            storage_key=rendered.storage_key,
+            checksum=rendered.checksum_sha256,
+            size_bytes=rendered.probe.size_bytes,
+            duration_s=float(rendered.probe.duration_s),
+            width=rendered.probe.width,
+            height=rendered.probe.height,
+        )
+        cost_store.record(
+            session,
+            call.usage,
+            clip_id=clip_id,
+            campaign_id=clip.campaign_id,
+            fallback_identity={"clip": clip_id, "purpose": "render"},
+        )
+        transition_service.transition(
+            session,
+            entity_type="clip",
+            entity_id=clip_id,
+            to_state=ClipState.CLIP_GENERATED,
+            expected_from=ClipState.MOMENT_DETECTED,
+            actor=Actor.provider(renderer.renderer_id),
+            reason=result.explain(),
+            event_type=EventType.CLIP_GENERATED,
+            policy_version=result.policy_version,
+            output={
+                "storage_key": rendered.storage_key,
+                "checksum_sha256": rendered.checksum_sha256,
+                "size_bytes": rendered.probe.size_bytes,
+                "duration_s": str(rendered.probe.duration_s),
+                "frame": f"{rendered.probe.width}x{rendered.probe.height}",
+                "plan": result.payload(),
+            },
+        )
+
+    logger.info(
+        "clip.generated",
+        clip_id=str(clip_id),
+        storage_key=rendered.storage_key,
+        duration_s=str(rendered.probe.duration_s),
+        size_bytes=rendered.probe.size_bytes,
+    )
+    return {
+        "clip_id": str(clip_id),
+        "state": ClipState.CLIP_GENERATED.value,
+        "storage_key": rendered.storage_key,
+        "duration_s": str(rendered.probe.duration_s),
+    }
+
+
+def preview_plan(clip_id: uuid.UUID) -> PlanResult:
+    """Plan a clip and write nothing.
+
+    A genuine preview, not an approximation of one: the planner is pure, so the
+    same inputs through the same policy produce exactly the plan a render would
+    execute. It is what a template change should be checked against before
+    anything is encoded - it costs a probe, where a render costs minutes.
+    """
+    renderer = _require_renderer()
+    policy = load_render_policy()
+    with session_scope() as session:
+        inputs = _gather(session, clip_store.get(session, clip_id))
+    return plan_clip(
+        span=inputs.span,
+        source=_measure_source(renderer, inputs.source),
+        template=inputs.spec,
+        template_name=inputs.template_name,
+        template_version=inputs.template_version,
+        constraints=inputs.constraints,
+        policy=policy,
+        now=_clock.now(),
+    )
+
+
+# =============================================================================
+# 3. QC
+# =============================================================================
+
+
+def qc_clip(clip_id: uuid.UUID) -> dict[str, Any]:
+    """CLIP_GENERATED -> QC_PENDING -> VIDEO_REVIEW_REQUIRED, or -> QC_FAILED.
+
+    ``QC_FAILED`` is terminal (SPEC 25): a failed clip is never revived, and
+    producing another one means rendering a new clip from the same moment. That
+    is why the checks are narrow enough to fail only when the renderer did not
+    do what it was told.
+    """
+    renderer = _require_renderer()
+    policy = load_render_policy()
+
+    with session_scope() as session:
+        clip = clip_store.get(session, clip_id)
+        _require_clip_state(clip, ClipState.CLIP_GENERATED)
+        if not clip.storage_key or not clip.render_plan:
+            raise CrosError(
+                "clip is CLIP_GENERATED but carries no file or no plan",
+                entity_type="clip",
+                entity_id=str(clip_id),
+                remediation="re-render it; there is nothing here to check",
+            )
+        storage_key = clip.storage_key
+        plan_payload = dict(clip.render_plan)
+        transition_service.transition(
+            session,
+            entity_type="clip",
+            entity_id=clip_id,
+            to_state=ClipState.QC_PENDING,
+            expected_from=ClipState.CLIP_GENERATED,
+            actor=_SYSTEM,
+            reason="Checking the file against the plan it was rendered from.",
+        )
+
+    try:
+        plan = plan_from_payload(plan_payload["plan"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise CrosError(
+            "the stored render plan cannot be read back, so nothing can be checked "
+            "against it",
+            entity_type="clip",
+            entity_id=str(clip_id),
+            detail=str(exc),
+        ) from exc
+
+    probe = renderer.probe(storage_key).result
+    report = check_clip(plan=plan, probe=probe, policy=policy, now=_clock.now())
+
+    with session_scope() as session:
+        clip = clip_store.get(session, clip_id)
+        clip_store.record_qc(session, clip, report.payload())
+        transition_service.transition(
+            session,
+            entity_type="clip",
+            entity_id=clip_id,
+            to_state=(
+                ClipState.VIDEO_REVIEW_REQUIRED if report.passed else ClipState.QC_FAILED
+            ),
+            expected_from=ClipState.QC_PENDING,
+            actor=_SYSTEM,
+            reason=report.explain(),
+            event_type=EventType.QC_PASSED if report.passed else EventType.QC_FAILED,
+            policy_version=report.policy_version,
+            output=report.payload(),
+        )
+
+    logger.info(
+        "clip.checked",
+        clip_id=str(clip_id),
+        passed=report.passed,
+        failed=[check.code for check in report.failures],
+    )
+    return {
+        "clip_id": str(clip_id),
+        "state": (
+            ClipState.VIDEO_REVIEW_REQUIRED.value if report.passed else ClipState.QC_FAILED.value
+        ),
+        "passed": report.passed,
+        "failed": [check.code for check in report.failures],
+    }
+
+
+# =============================================================================
+# The human's decision
+#
+# ``VIDEO_REVIEW_REQUIRED`` is the one clip state no machine may leave, and
+# these are the two ways out of it. They live here rather than in the CLI for
+# the reason every other transition does: a transport that could decide would
+# be a second place the rules live, and the next transport - a Telegram clip
+# card, whenever M5 is re-opened for one - has to reach the same two functions
+# rather than reimplement them.
+#
+# **Approval does not publish.** It moves the clip to ``HUMAN_APPROVED`` and
+# stops. ``HUMAN_APPROVED -> PUBLISH_PENDING`` is M6's, and it is deliberately
+# absent from ``CLIP_STEPS`` so that no walk carries a clip past the approval
+# into a publisher that does not exist yet.
+# =============================================================================
+
+
+def approve_clip(clip_id: uuid.UUID, *, reason: str | None = None, actor: Actor) -> dict[str, Any]:
+    """VIDEO_REVIEW_REQUIRED -> HUMAN_APPROVED. A person watched it.
+
+    ``reason`` is optional here and mandatory in :func:`reject_clip`, and the
+    asymmetry is deliberate rather than an oversight. Approval is the outcome a
+    button would express with no free text at all - the campaign vocabulary
+    records a fixed "Approved by the operator." - so demanding prose on the
+    happy path buys nothing. A rejection is terminal, and a terminal decision
+    with no recorded reason cannot be acted on afterwards.
+    """
+    with session_scope() as session:
+        clip = clip_store.get(session, clip_id)
+        _require_clip_state(clip, ClipState.VIDEO_REVIEW_REQUIRED)
+        transition_service.transition(
+            session,
+            entity_type="clip",
+            entity_id=clip_id,
+            to_state=ClipState.HUMAN_APPROVED,
+            expected_from=ClipState.VIDEO_REVIEW_REQUIRED,
+            actor=actor,
+            reason=reason or "Approved by the operator after watching it.",
+            event_type=EventType.VIDEO_APPROVED,
+            output={"decision": "approved"},
+        )
+
+    logger.info("clip.approved", clip_id=str(clip_id), actor=actor.render())
+    return {
+        "clip_id": str(clip_id),
+        "state": ClipState.HUMAN_APPROVED.value,
+        "decision": "approved",
+    }
+
+
+def reject_clip(clip_id: uuid.UUID, *, reason: str, actor: Actor) -> dict[str, Any]:
+    """VIDEO_REVIEW_REQUIRED -> HUMAN_REJECTED. Terminal, structurally (SPEC 25).
+
+    ``HUMAN_REJECTED`` has no outgoing transitions, so no retry, replay or race
+    can walk this clip into ``PUBLISHED``. Making another attempt means creating
+    a *new* clip with ``--parent``, which is why the reason matters: it is the
+    only record of what was wrong with the one being replaced.
+    """
+    if not reason.strip():
+        raise CrosError(
+            "a rejection needs a reason; it is terminal and nothing else records why",
+            entity_type="clip",
+            entity_id=str(clip_id),
+        )
+
+    with session_scope() as session:
+        clip = clip_store.get(session, clip_id)
+        _require_clip_state(clip, ClipState.VIDEO_REVIEW_REQUIRED)
+        transition_service.transition(
+            session,
+            entity_type="clip",
+            entity_id=clip_id,
+            to_state=ClipState.HUMAN_REJECTED,
+            expected_from=ClipState.VIDEO_REVIEW_REQUIRED,
+            actor=actor,
+            reason=reason,
+            event_type=EventType.VIDEO_REJECTED,
+            output={"decision": "rejected"},
+        )
+
+    logger.info("clip.rejected", clip_id=str(clip_id), actor=actor.render())
+    return {
+        "clip_id": str(clip_id),
+        "state": ClipState.HUMAN_REJECTED.value,
+        "decision": "rejected",
+    }
+
+
+# =============================================================================
+# Gathering what a plan needs
+# =============================================================================
+
+
+@dataclass(frozen=True, slots=True)
+class _Inputs:
+    """Everything read out of the database in one transaction.
+
+    Gathered in one go and then let go of: the plan and the render happen with
+    no session open, so nothing below holds a row or a lock while FFmpeg runs.
+    """
+
+    asset_id: uuid.UUID
+    source: SourceMedia
+    span: Span | None
+    spec: TemplateSpec
+    template_name: str
+    template_version: int
+    constraints: ContentConstraints | None
+    captions: tuple[CaptionCue, ...]
+
+
+def _gather(session: Session, clip: Clip) -> _Inputs:
+    if clip.asset_id is None or clip.template_id is None:
+        raise CrosError(
+            "clip has no asset or no template, so nothing can be planned",
+            entity_type="clip",
+            entity_id=str(clip.id),
+        )
+    asset = asset_store.get(session, clip.asset_id)
+    if not asset.storage_key:
+        raise CrosError(
+            "the asset behind this clip was never stored",
+            entity_type="clip",
+            entity_id=str(clip.id),
+            asset_id=str(asset.id),
+        )
+    template = template_store.get(session, clip.template_id)
+    spec = template_store.spec_of(template)
+
+    span: Span | None = None
+    if clip.moment_id is not None:
+        moment = _moment(session, clip.moment_id)
+        # Back to exact milliseconds at the same boundary M3 converted them at:
+        # the column is double precision, and the plan, the audit payload and
+        # the FFmpeg seek should all read the value the detector chose.
+        span = Span(
+            start_s=quantize_time(Decimal(str(moment.start_s))),
+            end_s=quantize_time(Decimal(str(moment.end_s))),
+        )
+    elif spec.content_type is not ContentType.NO_MODIFICATION:
+        raise CrosError(
+            "clip names no moment and its production type is a cut",
+            entity_type="clip",
+            entity_id=str(clip.id),
+            content_type=spec.content_type.value,
+        )
+
+    return _Inputs(
+        asset_id=asset.id,
+        source=SourceMedia(
+            storage_key=asset.storage_key,
+            # The transcript's duration when nothing has probed the container.
+            # A source with no duration at all cannot be planned against.
+            duration_s=_source_duration(asset),
+            media_type=asset.media_type,
+        ),
+        span=span,
+        spec=spec,
+        template_name=template.name,
+        template_version=template.version,
+        constraints=_constraints_for(session, asset),
+        captions=_cues(session, asset.id, span),
+    )
+
+
+def _measure_source(renderer: VideoRenderer, source: SourceMedia) -> SourceMedia:
+    """Probe the source so the plan is made against the file, not a guess.
+
+    Everything the planner does with geometry - which way a crop discards frame,
+    whether audio is expected - is a disclosure or an adjustment rather than a
+    refusal, so a probe that fails is survivable: the plan is made against what
+    is known and says that the frame was not measured.
+    """
+    try:
+        probe = renderer.probe(source.storage_key).result
+    except CrosError as exc:
+        logger.warning(
+            "clip.source_probe_failed", storage_key=source.storage_key, error=str(exc)
+        )
+        return source
+    return replace(
+        source,
+        duration_s=probe.duration_s,
+        width=probe.width,
+        height=probe.height,
+        has_audio=probe.has_audio,
+    )
+
+
+def _source_duration(asset: Asset) -> Decimal:
+    if asset.duration_s is None:
+        raise CrosError(
+            "the asset has no measured duration, so no span can be checked against it",
+            entity_type="asset",
+            entity_id=str(asset.id),
+            remediation="transcribe or probe the asset first",
+        )
+    return Decimal(str(asset.duration_s))
+
+
+def _cues(
+    session: Session, asset_id: uuid.UUID, span: Span | None
+) -> tuple[CaptionCue, ...]:
+    """The transcript segments that overlap the span, as caption cues.
+
+    Read whether or not the template burns captions: the read is cheap, the
+    template may change between planning and rendering, and a renderer asked to
+    burn captions with no cues refuses rather than producing a silent-looking
+    clip.
+    """
+    row = transcript_store.current(session, asset_id)
+    if row is None or span is None:
+        return ()
+    transcript = transcript_store.transcript_of(row)
+    return tuple(
+        CaptionCue(
+            start_s=Decimal(str(segment.start_s)),
+            end_s=Decimal(str(segment.end_s)),
+            text=segment.text,
+        )
+        for segment in transcript.segments
+        if Decimal(str(segment.end_s)) > span.start_s
+        and Decimal(str(segment.start_s)) < span.end_s
+        and segment.text.strip()
+    )
+
+
+def _constraints_for(session: Session, asset: Asset) -> ContentConstraints | None:
+    if asset.campaign_id is None:
+        return None
+    row = campaign_rules_store.current(session, asset.campaign_id)
+    if row is None:
+        return None
+    return campaign_rules_store.spec_of(row).content
+
+
+def _moment(session: Session, moment_id: uuid.UUID) -> Moment:
+    moment = session.get(Moment, moment_id)
+    if moment is None:
+        raise CrosError("moment not found", entity_type="moment", entity_id=str(moment_id))
+    return moment
+
+
+def _refuse(clip_id: uuid.UUID, result: PlanResult, source: SourceMedia) -> dict[str, Any]:
+    """Record why no clip was planned, and leave the clip where it is.
+
+    The reasons go onto the row rather than only into a log line, because they
+    are what the operator acts on: "the brief does not accept 16:9" is fixed by
+    choosing a different template and re-driving this same clip.
+    """
+    with session_scope() as session:
+        clip = clip_store.get(session, clip_id)
+        clip.render_plan = result.payload()
+        # Written directly: the clip did not move, and what changed is the
+        # explanation of why it is still where it is.
+        clip.state_reason = result.explain()
+    logger.warning(
+        "clip.plan_refused",
+        clip_id=str(clip_id),
+        storage_key=source.storage_key,
+        reasons=[factor.code for factor in result.refusals],
+    )
+    raise CrosError(
+        result.explain(),
+        entity_type="clip",
+        entity_id=str(clip_id),
+        refusals=[factor.code for factor in result.refusals],
+    )
+
+
+def _require_clip_state(clip: Clip, expected: ClipState) -> None:
+    """Fail before doing work when the clip is not where we expect."""
+    if clip.state != expected.value:
+        raise CrosError(
+            "clip is not in the expected state",
+            entity_type="clip",
+            entity_id=str(clip.id),
+            expected=expected.value,
+            actual=clip.state,
+        )
+
+
+# =============================================================================
+# Kill-switch-guarded entry points
+# =============================================================================
+
+generate_clip_guarded = critical_task("generate_clip")(generate_clip)
+qc_clip_guarded = critical_task("qc_clip")(qc_clip)
+
+#: Approving is guarded; rejecting is not, and the asymmetry is the same one
+#: ``ControlPlane._ensure_allowed`` applies to campaigns. The switch stops
+#: advancement, not withdrawal: an approval moves a clip toward publication and
+#: is exactly the work an operator who threw the switch meant to halt, while a
+#: rejection only reduces what the system will do. Blocking that would make the
+#: switch harder to use in the emergency it exists for and prevent nothing -
+#: the person who has just halted everything is the one who should still be
+#: able to clear the review queue.
+approve_clip_guarded = critical_task("approve_clip")(approve_clip)
+
+
+@celery_app.task(name="cros.critical.generate_clip")
+def generate_clip_task(clip_id: str) -> dict[str, Any]:
+    return generate_clip_guarded(uuid.UUID(clip_id))
+
+
+@celery_app.task(name="cros.critical.qc_clip")
+def qc_clip_task(clip_id: str) -> dict[str, Any]:
+    return qc_clip_guarded(uuid.UUID(clip_id))

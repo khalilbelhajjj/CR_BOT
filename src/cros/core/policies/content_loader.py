@@ -16,7 +16,7 @@ I/O when it is merely imported, and an architecture test enforces that.
 from __future__ import annotations
 
 import hashlib
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Final
@@ -25,6 +25,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from cros.core.errors import ConfigurationError
+from cros.core.policies.scalars import exact_decimal
 
 DEFAULT_CONTENT_POLICY_PATH: Final[Path] = Path(__file__).with_name("content_policy.yaml")
 
@@ -45,25 +46,10 @@ SIGNAL_CODES: Final[tuple[str, ...]] = (
 )
 
 
-def _decimal(value: object, *, field: str) -> Decimal:
-    """Parse a YAML scalar into an exact ``Decimal``.
-
-    ``float`` is refused outright, exactly as in the economic loader. These are
-    not amounts of money, but they are inputs to a score that is claimed to be
-    reproducible, and ``0.35`` written unquoted is not exactly thirty-five
-    hundredths on any machine.
-    """
-    if isinstance(value, float):
-        raise ValueError(
-            f"{field} must be quoted so it parses exactly (got the float {value!r}); "
-            f'write "{value}" instead'
-        )
-    if isinstance(value, bool) or not isinstance(value, str | int | Decimal):
-        raise ValueError(f"{field} must be a quoted decimal string or an integer, got {value!r}")
-    try:
-        return Decimal(value)
-    except InvalidOperation as exc:
-        raise ValueError(f"{field} is not a valid decimal: {value!r}") from exc
+#: ``float`` is refused outright, exactly as in the economic loader. These are
+#: not amounts of money, but they are inputs to a score that is claimed to be
+#: reproducible.
+_decimal = exact_decimal
 
 
 class ClipWindow(BaseModel):

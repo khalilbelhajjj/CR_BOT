@@ -1,0 +1,124 @@
+# CROS render policy (SPEC 24)
+#
+# The fourth policy file, and the first one that decides what a *file* looks
+# like rather than what a decision concludes. It holds every number used to turn
+# a detected moment into an encoded clip, and to check afterwards that the clip
+# is the one that was planned.
+#
+# Bump `policy_version` on every change, and bump `renderer_version` whenever a
+# change alters the bytes that come out. Every clip records the renderer version
+# it was produced under; the loader also digests the file, so a forgotten bump is
+# still detectable.
+#
+# --- The one thing to understand before editing ------------------------------
+#
+# The numbers below are of two kinds and they are not equally solid.
+#
+# The `encode` block is a set of CHOICES. H.264 at CRF 20 is a defensible
+# default for social video and nothing here claims it is optimal - it claims it
+# is what every clip was made with, which is what makes two clips comparable.
+#
+# The `qc` block is a set of THRESHOLDS, and they behave like the ceilings in
+# `economic_policy.yaml`: crossing one parks the clip for a human, it does not
+# throw the clip away. QC answers "is this the file we planned", never "is this
+# a good video" - the second question needs a viewer, and the reviewer on
+# Telegram is that viewer.
+#
+# What this file must never contain is a quality score. There is no way to
+# compute "how good this clip is" from a container's metadata, and a number with
+# a plausible name attached to that question would be the most expensive kind of
+# fabrication: one that looks like it replaces the human review it cannot.
+
+policy_version: "1.0"
+
+# Recorded on every clip and on every render plan. Change it whenever the output
+# bytes change, including when an encode setting below changes: two renders that
+# disagree must not claim to be the same renderer.
+renderer_version: "ffmpeg-1.0"
+
+# =============================================================================
+# Output frame
+# =============================================================================
+#
+# Bounds on what a template may ask for. A template outside them is refused
+# rather than clamped, for the same reason the detector refuses an impossible
+# clip window: a silently resized output satisfies nobody's requirement.
+
+output:
+  min_width: 160
+  min_height: 160
+  # 4K in either orientation. Above this the render cost stops being local
+  # compute and starts being a reason the daily budget is gone.
+  max_width: 3840
+  max_height: 3840
+  min_fps: 15
+  max_fps: 60
+
+  # Applied to the clip's own duration, after the brief and the template. The
+  # detector has its own window and this is not a duplicate of it: a moment can
+  # be 60s and a template may cut it to 30, and both bounds have to hold.
+  hard_min_duration_s: 3
+  hard_max_duration_s: 180
+
+  # How much of the frame a CROP may remove before it is worth saying so. 16:9
+  # into 9:16 discards about 72% of the width, which is normal and still worth
+  # disclosing, because it is where a speaker walks out of frame.
+  crop_disclosure_ratio: "0.30"
+
+# =============================================================================
+# Encoding
+# =============================================================================
+#
+# Chosen once so that every clip is comparable, and stated here so that a clip
+# reviewed in January and one rendered in June are known to differ if they do.
+
+encode:
+  video_codec: "h264"
+  # Constant-quality rather than constant-bitrate: a 30s talking head and a 30s
+  # of fast motion need different bitrates for the same visible quality.
+  crf: 20
+  preset: "medium"
+  # 4:2:0 is what every platform and every phone decodes. Anything else risks a
+  # clip that plays in review and not in the feed.
+  pixel_format: "yuv420p"
+  audio_codec: "aac"
+  audio_bitrate_kbps: 128
+  audio_sample_rate_hz: 48000
+  # Every major platform normalises to roughly this on ingest. Matching it means
+  # the file that was reviewed is the file whose levels were checked.
+  loudness_target_lufs: "-14.0"
+
+# =============================================================================
+# Captions
+# =============================================================================
+#
+# Bounds a template's caption block must satisfy. Font sizes are fractions of
+# the output height, so a template renders the same at 1080x1920 and 720x1280.
+
+captions:
+  min_font_size_ratio: "0.025"
+  max_font_size_ratio: "0.090"
+  max_chars_per_line: 42
+  max_lines: 2
+
+# =============================================================================
+# QC
+# =============================================================================
+#
+# What "the renderer produced what was planned" means, measured on the file.
+# Every one of these is checkable against the container; none of them is an
+# opinion about the content.
+
+qc:
+  # Encoders land on keyframe boundaries and containers round timestamps. A
+  # quarter of a second either way is the encoder being an encoder; a second is
+  # the wrong span.
+  duration_tolerance_s: "0.250"
+  # Geometry is exact or it is wrong: the renderer was told the pixel size.
+  # (No tolerance key here on purpose.)
+  min_output_bytes: 16384
+  max_output_bytes: 209715200
+  # A clip whose audio track is missing entirely. Silence is not detectable from
+  # the container and is not claimed to be - QC checks that a track exists, and
+  # the human checks that anything is in it.
+  require_audio: true

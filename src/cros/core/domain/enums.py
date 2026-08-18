@@ -210,6 +210,57 @@ class Verdict(StrEnum):
         return max(verdicts, key=lambda v: v.rank, default=Verdict.APPROVE)
 
 
+class Remedy(StrEnum):
+    """What would make an ineligible campaign runnable (SPEC 17).
+
+    A verdict says whether we may run a campaign today. This says what the
+    operator would have to change for the answer to become yes - and it is a
+    closed set, because a remedy that cannot be named is a remedy nobody can
+    act on. "No eligible accounts" is a true sentence that leaves the operator
+    with nothing to do; "create a channel on TikTok in the fitness niche" is
+    the same fact with the next step attached.
+
+    The distinction that matters is between the two actionable values and the
+    two that are not:
+
+    * :attr:`NEW_CHANNEL` and :attr:`RESOLVE_UNKNOWNS` are bounded jobs. Make
+      one account, or fill in one number. Both are finishable this afternoon,
+      so a campaign waiting on either is *parked*, not rejected.
+    * :attr:`ESTABLISHED_CHANNEL` is not a job, it is a wait. A brief demanding
+      50,000 followers is not answered by anything the operator can do before
+      the window closes, and pretending otherwise would put a button on a card
+      that leads nowhere.
+    * :attr:`NONE` is the honest absence: nothing we can name would help.
+    """
+
+    #: A channel created today would satisfy the brief. The requirements that
+    #: rejected every existing account are all choosable at creation - the
+    #: platform, the niche, the language - and the brief asks for no history
+    #: that a new account could not have.
+    NEW_CHANNEL = "NEW_CHANNEL"
+    #: The brief demands history: followers, account age, an engagement rate.
+    #: No new channel qualifies, however it is set up.
+    ESTABLISHED_CHANNEL = "ESTABLISHED_CHANNEL"
+    #: An account may already qualify and CROS cannot tell, because a metric
+    #: the brief tests is not established. Refresh the account before creating
+    #: another one.
+    RESOLVE_UNKNOWNS = "RESOLVE_UNKNOWNS"
+    #: Nothing nameable would change the answer.
+    NONE = "NONE"
+
+    @property
+    def is_actionable(self) -> bool:
+        """Whether a human has a bounded job that would change the outcome.
+
+        Load-bearing: this is what decides whether an ineligible campaign is
+        parked at ``REVIEW_REQUIRED`` or closed at the terminal
+        ``NOT_ELIGIBLE``. Terminal states are for conclusions that no operator
+        action reverses, and "you do not own the right channel yet" is not one
+        of them.
+        """
+        return self in (Remedy.NEW_CHANNEL, Remedy.RESOLVE_UNKNOWNS)
+
+
 class RiskLevel(StrEnum):
     """Ordinal risk, never a probability (SPEC 7.2 / assessment A.6).
 

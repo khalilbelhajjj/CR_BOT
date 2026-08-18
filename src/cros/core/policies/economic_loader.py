@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import hashlib
 from collections import Counter
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Final
@@ -29,6 +29,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from cros.core.domain.enums import ContentType, CostCategory
 from cros.core.errors import ConfigurationError
+from cros.core.policies.scalars import exact_decimal
 
 DEFAULT_ECONOMIC_POLICY_PATH: Final[Path] = Path(__file__).with_name("economic_policy.yaml")
 
@@ -38,25 +39,10 @@ DEFAULT_ECONOMIC_POLICY_PATH: Final[Path] = Path(__file__).with_name("economic_p
 _COMPUTED_FIELDS: Final[frozenset[str]] = frozenset({"content_digest", "source_path"})
 
 
-def _decimal(value: object, *, field: str) -> Decimal:
-    """Parse a YAML scalar into an exact ``Decimal``.
-
-    ``float`` is refused outright rather than converted. A price written as
-    ``0.004`` instead of ``"0.004"`` arrives as a binary float that is not
-    exactly four thousandths, and a cost model built on inexact money is the
-    thing this whole project spells ``Decimal`` to avoid.
-    """
-    if isinstance(value, float):
-        raise ValueError(
-            f"{field} must be quoted so it parses exactly (got the float {value!r}); "
-            f'write "{value}" instead'
-        )
-    if isinstance(value, bool) or not isinstance(value, str | int | Decimal):
-        raise ValueError(f"{field} must be a quoted decimal string or an integer, got {value!r}")
-    try:
-        return Decimal(value)
-    except InvalidOperation as exc:
-        raise ValueError(f"{field} is not a valid decimal: {value!r}") from exc
+#: A price written as ``0.004`` instead of ``"0.004"`` arrives as a binary float
+#: that is not exactly four thousandths, and a cost model built on inexact money
+#: is the thing this whole project spells ``Decimal`` to avoid.
+_decimal = exact_decimal
 
 
 class UnitPrice(BaseModel):

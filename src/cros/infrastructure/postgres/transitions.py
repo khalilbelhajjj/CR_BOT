@@ -27,6 +27,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from cros.core.clock import Clock, SystemClock
+from cros.core.domain.enums import Remedy
 from cros.core.domain.events import Actor, EntityType, EventType
 from cros.core.domain.state_machine import StateMachine, get_machine
 from cros.core.errors import ActionStateMismatchError, CrosError
@@ -67,8 +68,19 @@ class TransitionService:
         event_type: EventType = EventType.STATE_TRANSITIONED,
         policy_version: str | None = None,
         output: dict[str, Any] | None = None,
+        remedy: Remedy | None = None,
     ) -> str:
         """Move one entity to ``to_state``. Returns the previous state.
+
+        ``remedy`` names what a human would have to change for a parked
+        campaign to move (SPEC 17). It is written here, with the state, rather
+        than by the caller afterwards - and it defaults to ``None``, which
+        means every transition that does not set one *clears* it. That is the
+        whole reason it lives in this method: a remedy is a property of why an
+        entity is where it is, so it has to die with the state it explains.
+        The alternative - a column somebody remembers to clear - produces a
+        campaign parked for an unquantified payout still offering the button
+        for a channel it needed last week.
 
         Raises:
             IllegalTransitionError / TerminalStateError: the move is not legal.
@@ -128,6 +140,17 @@ class TransitionService:
         row.state = to_state
         row.state_reason = reason
         row.state_changed_at = now
+        if isinstance(row, Campaign):
+            # Only campaigns carry one. Guarded by type rather than by
+            # hasattr: a silent no-op on an entity that was meant to have the
+            # column would hide the bug, and mypy checks this branch.
+            row.review_remedy = None if remedy is None else remedy.value
+        elif remedy is not None:
+            raise CrosError(
+                "Only campaigns carry a review remedy",
+                entity_type=entity_type,
+                remedy=remedy.value,
+            )
 
         self._audit.record(
             session,

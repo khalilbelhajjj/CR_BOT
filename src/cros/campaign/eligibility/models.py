@@ -9,10 +9,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
-from cros.core.domain.enums import AccountHealth, Verdict
+from cros.core.domain.enums import AccountHealth, Remedy, Verdict
+
+if TYPE_CHECKING:  # pragma: no cover - import cycle: remedy.py reads these models
+    from cros.campaign.eligibility.remedy import RemedyAssessment
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,6 +67,10 @@ class EligibilityResult:
     reason: str
     eligible: tuple[AccountKPI, ...] = ()
     rejections: tuple[AccountRejection, ...] = ()
+    #: What the operator would have to change. ``None`` on the approving path,
+    #: where there is nothing to fix. See
+    #: :mod:`cros.campaign.eligibility.remedy`.
+    remedy: RemedyAssessment | None = None
 
     @property
     def approved(self) -> bool:
@@ -72,6 +79,16 @@ class EligibilityResult:
     @property
     def eligible_ids(self) -> tuple[UUID, ...]:
         return tuple(a.account_id for a in self.eligible)
+
+    @property
+    def remedy_code(self) -> Remedy | None:
+        """The remedy as the single value stored on the campaign row.
+
+        The full assessment goes to the audit event; this is the part the
+        control plane reads back to decide which buttons a parked campaign
+        gets, so it has to survive as one queryable column.
+        """
+        return None if self.remedy is None else self.remedy.remedy
 
     def payload(self) -> dict[str, Any]:
         """Shape written to the ``ELIGIBILITY_CHECKED`` audit event.
@@ -85,4 +102,5 @@ class EligibilityResult:
             "eligible_count": len(self.eligible),
             "eligible": [str(a.account_id) for a in self.eligible],
             "rejections": [r.payload() for r in self.rejections],
+            "remedy": None if self.remedy is None else self.remedy.payload(),
         }

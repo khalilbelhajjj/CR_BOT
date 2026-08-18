@@ -6,5 +6,14 @@ from cros.campaign.eligibility.models import (
     AccountRejection,
     EligibilityResult,
 )
+from cros.campaign.eligibility.remedy import ChannelSpec, RemedyAssessment, assess
 
-__all__ = ["AccountKPI", "AccountRejection", "EligibilityResult", "check"]
+__all__ = [
+    "AccountKPI",
+    "AccountRejection",
+    "ChannelSpec",
+    "EligibilityResult",
+    "RemedyAssessment",
+    "assess",
+    "check",
+]

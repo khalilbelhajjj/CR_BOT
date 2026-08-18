@@ -60,6 +60,7 @@ from cros.core.domain.enums import (
     PayoutState,
     PostState,
     PublishMode,
+    Remedy,
     SaturationLevel,
     ScoreVerdict,
     SubmissionState,
@@ -103,6 +104,13 @@ class Campaign(Base):
     state: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     state_reason: Mapped[str | None] = mapped_column(Text)
     state_changed_at: Mapped[datetime | None] = timestamp_column()
+    #: What a human would have to change for this campaign to move, when the
+    #: gate that parked it knew (SPEC 17). ``state_reason`` says it in prose;
+    #: this says it in one queryable value, which is what lets the control
+    #: plane offer the RE-EVALUATE button to the campaigns it means something
+    #: for and to no others. Written by ``TransitionService`` on every
+    #: transition, so it cannot outlive the state it explains.
+    review_remedy: Mapped[str | None] = mapped_column(String(32))
 
     discovered_at: Mapped[datetime] = mapped_column(nullable=False)
     starts_at: Mapped[datetime | None] = timestamp_column()
@@ -120,6 +128,9 @@ class Campaign(Base):
         # two workers discovering the same brief concurrently cannot both win.
         UniqueConstraint("content_hash", name="uq_campaigns_content_hash"),
         enum_check("state", CampaignState),
+        # NULL passes: a campaign that is not waiting on anything nameable has
+        # no remedy, and CHECK only fails on FALSE.
+        enum_check("review_remedy", Remedy),
         Index("ix_campaigns_state_created_at", "state", "created_at"),
     )
 
@@ -146,6 +157,13 @@ class CampaignRules(Base):
     #: V7 #3: evidence that the advertiser grants usage rights. NULL means no
     #: evidence, which blocks TYPE A / TYPE D at the LegalGate.
     rights_grant: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+
+    #: What the LegalGate cleared against *this* spec, as ``ContentType``
+    #: values. NULL means the gate has not run on it and readers fall back to
+    #: the brief's own list; ``[]`` means the gate ran and cleared nothing,
+    #: which is a refusal rather than an absence of one. Written by
+    #: ``legal_review_campaign``; read by scoring and by the risk gate.
+    cleared_content_types: Mapped[list[str] | None] = mapped_column(JSONB)
 
     is_current: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("true"))
     created_at: Mapped[datetime] = created_at_column()
@@ -420,11 +438,21 @@ class Clip(Base):
     duration_s: Mapped[float | None] = mapped_column(Float)
     width: Mapped[int | None] = mapped_column(Integer)
     height: Mapped[int | None] = mapped_column(Integer)
+    size_bytes: Mapped[int | None] = mapped_column(BigInteger)
 
     state: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     state_reason: Mapped[str | None] = mapped_column(Text)
     state_changed_at: Mapped[datetime | None] = timestamp_column()
     qc_report: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    #: The whole planning result - the executed plan, the policy it was planned
+    #: under, and every adjustment and disclosure behind it. On the row rather
+    #: than only in the audit event, because those are conclusions the system
+    #: needs to query (M1's ``cleared_types`` was the counter-example, until it
+    #: became ``campaign_rules.cleared_content_types``).
+    render_plan: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    #: A plan means whatever the renderer that executed it does with it, so two
+    #: clips from one plan under different renderers are not the same clip.
+    renderer_version: Mapped[str | None] = mapped_column(String(32))
 
     created_at: Mapped[datetime] = created_at_column()
     updated_at: Mapped[datetime] = updated_at_column()

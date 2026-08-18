@@ -15,6 +15,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime
 
+from cros.core.domain.enums import Remedy
 from cros.core.economics import CampaignScore
 from cros.core.services.kill_switch import KillSwitchState
 
@@ -35,6 +36,10 @@ class CampaignView:
     #: campaign parked before it reached the economic engine.
     score: CampaignScore | None = None
     ends_at: datetime | None = None
+    #: What a human would have to change for this campaign to move, when the
+    #: gate that parked it knew (SPEC 17). Drives both a headline on the card
+    #: and which buttons the card gets.
+    remedy: Remedy | None = None
 
     def days_left(self, now: datetime) -> int | None:
         """Whole days until the campaign window closes, floor zero.

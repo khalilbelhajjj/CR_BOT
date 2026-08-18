@@ -1,0 +1,641 @@
+"""The FFmpeg renderer, tested without FFmpeg (SPEC 24).
+
+The binary is not on every machine that runs this suite, and a test that needed
+it would be a test nobody runs. What is covered here is everything between the
+plan and the process: the argument vector, the filter chain, the caption file,
+and the reading of ffprobe's answer. What is not covered is whether libx264
+encodes correctly, which is not ours.
+
+The stub runner is the whole trick. It answers as ``ffmpeg`` or as ``ffprobe``
+depending on which binary was invoked, writes the output file the real one would
+write, and records every argument vector - so a test can assert on the command
+that *would* have run.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import subprocess
+import sys
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from cros.core.domain.enums import ContentType
+from cros.core.errors import ProviderError, ProviderUnavailableError
+from cros.core.policies import RenderPolicy, load_render_policy
+from cros.core.ports.video import RenderRequest
+from cros.core.render.models import (
+    BurnCaptions,
+    CaptionCue,
+    DrawText,
+    FitMode,
+    NormaliseAudio,
+    Overlay,
+    Position,
+    Reframe,
+    RenderOp,
+    RenderPlan,
+    Trim,
+)
+from cros.infrastructure.fakes import InMemoryStorage
+from cros.infrastructure.video import FfmpegRenderer
+
+pytestmark = pytest.mark.unit
+
+SOURCE_KEY = "assets/1/source.mp4"
+OUTPUT_KEY = "clips/1/clip.mp4"
+
+PROBE_JSON = {
+    "format": {"duration": "30.000"},
+    "streams": [
+        {
+            "codec_type": "video",
+            "codec_name": "h264",
+            "width": 1080,
+            "height": 1920,
+            "avg_frame_rate": "30000/1001",
+        },
+        {"codec_type": "audio", "codec_name": "aac"},
+    ],
+}
+
+
+class StubRunner:
+    """Answers as whichever binary was invoked, and remembers every call."""
+
+    def __init__(self, *, probe: dict[str, Any] | None = None, returncode: int = 0) -> None:
+        self._probe = PROBE_JSON if probe is None else probe
+        self._returncode = returncode
+        self.calls: list[list[str]] = []
+        self.workspace: Path | None = None
+        #: The caption script as it was handed to FFmpeg. Captured while the
+        #: workspace still exists - it is a temp directory and is gone by the
+        #: time an assertion could look.
+        self.captions: str | None = None
+
+    def __call__(
+        self, argv: list[str], timeout_s: int, cwd: str | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        self.calls.append(list(argv))
+        if cwd is not None:
+            # Whatever the filtergraph named without a path has to be here, or
+            # the real FFmpeg would not find it either.
+            self.workspace = Path(cwd)
+            script = self.workspace / "captions.ass"
+            if script.exists():
+                self.captions = script.read_text(encoding="utf-8")
+        if "-show_streams" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0, stdout=json.dumps(self._probe), stderr=""
+            )
+        if self._returncode == 0:
+            # The real one writes the file; a renderer that did not check would
+            # otherwise pass this suite and fail on the first real render.
+            Path(argv[-1]).write_bytes(b"\x00\x00\x00 ftypisom" + b"encoded" * 512)
+        return subprocess.CompletedProcess(
+            argv, self._returncode, stdout="", stderr="x264 [error]: something\n"
+        )
+
+    @property
+    def render_argv(self) -> list[str]:
+        return next(argv for argv in self.calls if "-show_streams" not in argv)
+
+    def chain(self, flag: str = "-vf") -> str:
+        argv = self.render_argv
+        return argv[argv.index(flag) + 1]
+
+
+@pytest.fixture(scope="module")
+def policy() -> RenderPolicy:
+    return load_render_policy()
+
+
+#: The binary check only asks whether the path exists, and this one does on
+#: every machine that can run the suite. The stub answers instead of running it.
+_EXISTING_BINARY = sys.executable
+
+
+@pytest.fixture
+def storage() -> InMemoryStorage:
+    store = InMemoryStorage()
+    store.put(SOURCE_KEY, io.BytesIO(b"source bytes" * 100), content_type="video/mp4")
+    store.put("brand/mark.png", io.BytesIO(b"\x89PNG" + b"mark"), content_type="image/png")
+    return store
+
+
+def _plan(*ops: RenderOp, fps: int | None = None) -> RenderPlan:
+    operations: tuple[RenderOp, ...] = ops or (
+        Trim(start_s=Decimal("10.000"), end_s=Decimal("40.000")),
+        Reframe(width=1080, height=1920, fit=FitMode.CROP, background="#000000"),
+    )
+    return RenderPlan(
+        source_storage_key=SOURCE_KEY,
+        content_type=ContentType.CREATIVE_CLIP,
+        start_s=Decimal("10.000"),
+        end_s=Decimal("40.000"),
+        width=1080,
+        height=1920,
+        fps=fps,
+        ops=operations,
+        template_name="vertical",
+        template_version=1,
+        renderer_version="ffmpeg-1.0",
+    )
+
+
+def _renderer(
+    storage: InMemoryStorage,
+    policy: RenderPolicy,
+    runner: StubRunner,
+    **kwargs: Any,
+) -> FfmpegRenderer:
+    return FfmpegRenderer(
+        storage=storage,
+        policy=policy,
+        ffmpeg_path=_EXISTING_BINARY,
+        ffprobe_path=_EXISTING_BINARY,
+        runner=runner,
+        **kwargs,
+    )
+
+
+def _render(
+    storage: InMemoryStorage,
+    policy: RenderPolicy,
+    runner: StubRunner,
+    *,
+    plan: RenderPlan | None = None,
+    captions: tuple[CaptionCue, ...] = (),
+    **kwargs: Any,
+) -> Any:
+    renderer = _renderer(storage, policy, runner, **kwargs)
+    return renderer.render(
+        RenderRequest(plan=plan or _plan(), output_key=OUTPUT_KEY, captions=captions)
+    )
+
+
+# =============================================================================
+# The command
+# =============================================================================
+
+
+def test_the_span_is_seeked_before_the_input(
+    storage: InMemoryStorage, policy: RenderPolicy
+) -> None:
+    """``-ss`` before ``-i`` is the fast seek, and it resets the output's
+    timestamps to zero - which is what makes the caption times line up."""
+    runner = StubRunner()
+
+    _render(storage, policy, runner)
+
+    argv = runner.render_argv
+    assert argv[argv.index("-ss") + 1] == "10.000"
+    assert argv[argv.index("-t") + 1] == "30.000"
+    assert argv.index("-ss") < argv.index("-i")
+
+
+def test_the_encode_settings_come_from_the_policy(
+    storage: InMemoryStorage, policy: RenderPolicy
+) -> None:
+    runner = StubRunner()
+
+    _render(storage, policy, runner)
+
+    argv = runner.render_argv
+    assert argv[argv.index("-c:v") + 1] == "libx264"
+    assert argv[argv.index("-crf") + 1] == str(policy.encode.crf)
+    assert argv[argv.index("-pix_fmt") + 1] == policy.encode.pixel_format
+    assert argv[argv.index("-ar") + 1] == str(policy.encode.audio_sample_rate_hz)
+
+
+def test_renders_are_bit_exact_so_the_same_plan_gives_the_same_bytes(
+    storage: InMemoryStorage, policy: RenderPolicy
+) -> None:
+    """Without this the muxer writes an encoding date, and two identical renders
+    differ - which would make a checksum useless for spotting a re-render."""
+    runner = StubRunner()
+
+    _render(storage, policy, runner)
+
+    assert "+bitexact" in runner.render_argv
+
+
+def test_a_forced_frame_rate_reaches_the_command(
+    storage: InMemoryStorage, policy: RenderPolicy
+) -> None:
+    runner = StubRunner()
+
+    _render(storage, policy, runner, plan=_plan(fps=30))
+
+    argv = runner.render_argv
+    assert argv[argv.index("-r") + 1] == "30"
+
+
+# =============================================================================
+# The filter chain
+# =============================================================================
+
+
+def test_a_crop_scales_up_then_crops(storage: InMemoryStorage, policy: RenderPolicy) -> None:
+    runner = StubRunner()
+
+    _render(storage, policy, runner)
+
+    chain = runner.chain()
+    assert "force_original_aspect_ratio=increase" in chain
+    assert "crop=1080:1920" in chain
+
+
+def test_a_pad_scales_down_then_pads_in_the_templates_colour(
+    storage: InMemoryStorage, policy: RenderPolicy
+) -> None:
+    runner = StubRunner()
+    plan = _plan(
+        Trim(start_s=Decimal("10.000"), end_s=Decimal("40.000")),
+        Reframe(width=1080, height=1920, fit=FitMode.PAD, background="#101820"),
+    )
+
+    _render(storage, policy, runner, plan=plan)
+
+    chain = runner.chain()
+    assert "force_original_aspect_ratio=decrease" in chain
+    assert "color=0x101820" in chain
+
+
+def test_the_chain_follows_the_plans_order(
+    storage: InMemoryStorage, policy: RenderPolicy
+) -> None:
+    """A watermark sized against the output frame has to come after the reframe,
+    and the plan already says so - this module does not re-decide it."""
+    runner = StubRunner()
+    plan = _plan(
+        Trim(start_s=Decimal("10.000"), end_s=Decimal("40.000")),
+        Reframe(width=1080, height=1920, fit=FitMode.CROP, background="#000000"),
+        BurnCaptions(
+            position=Position.BOTTOM,
+            font_size_ratio=Decimal("0.045"),
+            max_chars_per_line=42,
+            max_lines=2,
+            box_colour="#000000",
+            text_colour="#FFFFFF",
+        ),
+    )
+
+    _render(
+        storage,
+        policy,
+        runner,
+        plan=plan,
+        captions=(CaptionCue(Decimal("10.0"), Decimal("12.0"), "Hello."),),
+    )
+
+    chain = runner.chain()
+    assert chain.index("scale=") < chain.index("ass=")
+
+
+def test_audio_normalisation_uses_the_policy_target(
+    storage: InMemoryStorage, policy: RenderPolicy
+) -> None:
+    runner = StubRunner()
+    plan = _plan(
+        Trim(start_s=Decimal("10.000"), end_s=Decimal("40.000")),
+        NormaliseAudio(target_lufs=policy.encode.loudness_target_lufs),
+    )
+
+    _render(storage, policy, runner, plan=plan)
+
+    assert f"loudnorm=I={policy.encode.loudness_target_lufs}" in runner.chain("-af")
+
+
+def test_a_watermark_becomes_a_second_input_and_an_overlay(
+    storage: InMemoryStorage, policy: RenderPolicy
+) -> None:
+    runner = StubRunner()
+    plan = _plan(
+        Trim(start_s=Decimal("10.000"), end_s=Decimal("40.000")),
+        Reframe(width=1080, height=1920, fit=FitMode.CROP, background="#000000"),
+        Overlay(
+            storage_key="brand/mark.png",
+            position=Position.TOP,
+            scale_ratio=Decimal("0.180"),
+            opacity=Decimal("0.850"),
+        ),
+    )
+
+    _render(storage, policy, runner, plan=plan)
+
+    argv = runner.render_argv
+    assert argv.count("-i") == 2
+    graph = runner.chain("-filter_complex")
+    assert "overlay=" in graph and "colorchannelmixer=aa=0.850" in graph
+    assert argv[argv.index("-map") + 1] == "[out]"
+
+
+# =============================================================================
+# Captions
+# =============================================================================
+
+
+def _captions_plan(ratio: str = "0.045") -> RenderPlan:
+    return _plan(
+        Trim(start_s=Decimal("10.000"), end_s=Decimal("40.000")),
+        BurnCaptions(
+            position=Position.BOTTOM,
+            font_size_ratio=Decimal(ratio),
+            max_chars_per_line=42,
+            max_lines=2,
+            box_colour="#000000",
+            text_colour="#FFFFFF",
+        ),
+    )
+
+
+def test_caption_times_are_rebased_onto_the_clip(
+    storage: InMemoryStorage, policy: RenderPolicy
+) -> None:
+    """The transcript's times are the source's. A caption file with source
+    timestamps puts every line on screen minutes after the words were said."""
+    runner = StubRunner()
+
+    _render(
+        storage,
+        policy,
+        runner,
+        plan=_captions_plan(),
+        captions=(
+            CaptionCue(Decimal("10.500"), Decimal("13.000"), "Most people think focus."),
+            CaptionCue(Decimal("13.000"), Decimal("16.000"), "It is not about willpower."),
+        ),
+    )
+
+    assert runner.captions is not None
+    assert "Dialogue: 0,0:00:00.50,0:00:03.00," in runner.captions
+    assert "Dialogue: 0,0:00:03.00,0:00:06.00," in runner.captions
+
+
+def test_the_caption_font_is_a_fraction_of_the_frame_height(
+    storage: InMemoryStorage, policy: RenderPolicy
+) -> None:
+    """So a template renders the same at 1080x1920 and at 720x1280."""
+    runner = StubRunner()
+
+    _render(
+        storage,
+        policy,
+        runner,
+        plan=_captions_plan("0.050"),
+        captions=(CaptionCue(Decimal("10.0"), Decimal("12.0"), "Hello."),),
+    )
+
+    assert runner.captions is not None
+    assert "Style: Default,Arial,96," in runner.captions  # 0.050 * 1920
+
+
+def test_the_caption_script_declares_the_frame_it_was_written_for(
+    storage: InMemoryStorage, policy: RenderPolicy
+) -> None:
+    """libass scales the font against the script's own resolution, and defaults
+    to 288 when nothing declares one - which turned 4.5% of the height into 30%
+    of it on the first real render."""
+    runner = StubRunner()
+
+    _render(
+        storage,
+        policy,
+        runner,
+        plan=_captions_plan(),
+        captions=(CaptionCue(Decimal("10.0"), Decimal("12.0"), "Hello."),),
+    )
+
+    assert runner.captions is not None
+    assert "PlayResX: 1080" in runner.captions
+    assert "PlayResY: 1920" in runner.captions
+
+
+def test_a_long_caption_is_wrapped_to_what_fits_the_frame(
+    storage: InMemoryStorage, policy: RenderPolicy
+) -> None:
+    """The template's 42 characters is written without knowing the frame. At
+    4.5% of a 1920 height in a 1080-wide clip it overflows, so the renderer
+    takes the smaller of the two."""
+    runner = StubRunner()
+
+    _render(
+        storage,
+        policy,
+        runner,
+        plan=_captions_plan(),
+        captions=(
+            CaptionCue(
+                Decimal("10.0"),
+                Decimal("14.0"),
+                "Most people think focus is about willpower but it is not",
+            ),
+        ),
+    )
+
+    assert runner.captions is not None
+    dialogue = runner.captions.rsplit(",,", 1)[-1].strip()
+    assert "\\N" in dialogue, "it was wrapped"
+    assert all(len(line) <= 42 for line in dialogue.split("\\N"))
+
+
+def test_braces_in_a_transcript_cannot_become_style_overrides(
+    storage: InMemoryStorage, policy: RenderPolicy
+) -> None:
+    """``{...}`` is an override block in this format: text from a transcript
+    could otherwise reposition, recolour or hide itself."""
+    runner = StubRunner()
+
+    _render(
+        storage,
+        policy,
+        runner,
+        plan=_captions_plan(),
+        captions=(CaptionCue(Decimal("10.0"), Decimal("12.0"), "{\\an8}hidden"),),
+    )
+
+    assert runner.captions is not None
+    dialogue = runner.captions.rsplit(",,", 1)[-1]
+    assert "{" not in dialogue and "}" not in dialogue
+
+
+def test_burning_captions_with_no_cues_is_refused(
+    storage: InMemoryStorage, policy: RenderPolicy
+) -> None:
+    runner = StubRunner()
+    plan = _plan(
+        Trim(start_s=Decimal("10.000"), end_s=Decimal("40.000")),
+        BurnCaptions(
+            position=Position.BOTTOM,
+            font_size_ratio=Decimal("0.045"),
+            max_chars_per_line=42,
+            max_lines=2,
+            box_colour="#000000",
+            text_colour="#FFFFFF",
+        ),
+    )
+
+    with pytest.raises(ProviderError, match="no cues"):
+        _render(storage, policy, runner, plan=plan)
+
+
+# =============================================================================
+# Fixed text
+# =============================================================================
+
+
+def test_fixed_text_without_a_font_is_refused_rather_than_dropped(
+    storage: InMemoryStorage, policy: RenderPolicy
+) -> None:
+    """A missing overlay is exactly what QC cannot see, so it must not be a
+    silent outcome."""
+    runner = StubRunner()
+    plan = _plan(
+        Trim(start_s=Decimal("10.000"), end_s=Decimal("40.000")),
+        DrawText(
+            text="#ad",
+            position=Position.TOP,
+            font_size_ratio=Decimal("0.035"),
+            text_colour="#FFFFFF",
+        ),
+    )
+
+    with pytest.raises(ProviderUnavailableError, match="font"):
+        _render(storage, policy, runner, plan=plan)
+
+
+def test_fixed_text_with_a_font_reaches_drawtext(
+    storage: InMemoryStorage, policy: RenderPolicy, tmp_path: Path
+) -> None:
+    font = tmp_path / "font.ttf"
+    font.write_bytes(b"not really a font")
+    runner = StubRunner()
+    plan = _plan(
+        Trim(start_s=Decimal("10.000"), end_s=Decimal("40.000")),
+        DrawText(
+            text="Paid partnership",
+            position=Position.TOP,
+            font_size_ratio=Decimal("0.035"),
+            text_colour="#FFCC00",
+        ),
+    )
+
+    _render(storage, policy, runner, plan=plan, font_path=str(font))
+
+    chain = runner.chain()
+    assert "drawtext=" in chain
+    assert "fontcolor=0xFFCC00" in chain
+    assert "text='Paid partnership'" in chain
+    # Named without a path: the font is copied into the workspace FFmpeg runs
+    # in, because a path in a filtergraph is unescaped more than once.
+    assert "fontfile=font.ttf" in chain
+
+
+# =============================================================================
+# Results and failures
+# =============================================================================
+
+
+def test_the_clip_is_stored_and_measured(
+    storage: InMemoryStorage, policy: RenderPolicy
+) -> None:
+    """What comes back is ffprobe's reading of the file, not the plan repeated:
+    otherwise QC would be comparing a number with itself."""
+    runner = StubRunner()
+
+    call = _render(storage, policy, runner)
+
+    assert storage.exists(OUTPUT_KEY)
+    assert call.result.storage_key == OUTPUT_KEY
+    assert call.result.probe.width == 1080
+    assert call.result.probe.duration_s == Decimal("30.000")
+    assert call.result.probe.fps == Decimal("29.970")
+    assert call.result.probe.has_audio is True
+    assert call.result.checksum_sha256
+
+
+def test_the_render_is_accounted_for_at_zero(
+    storage: InMemoryStorage, policy: RenderPolicy
+) -> None:
+    call = _render(storage, policy, StubRunner())
+
+    assert call.usage.cost.is_zero
+    assert call.usage.units["clip_seconds"] == Decimal("30.000")
+
+
+def test_a_failing_ffmpeg_reports_the_end_of_its_own_output(
+    storage: InMemoryStorage, policy: RenderPolicy
+) -> None:
+    """Which is where FFmpeg puts the reason."""
+    with pytest.raises(ProviderError, match="refused"):
+        _render(storage, policy, StubRunner(returncode=1))
+
+
+def test_a_missing_binary_is_unavailability_not_a_failed_clip(
+    storage: InMemoryStorage, policy: RenderPolicy
+) -> None:
+    renderer = FfmpegRenderer(
+        storage=storage,
+        policy=policy,
+        ffmpeg_path="ffmpeg-that-is-not-installed",
+        runner=StubRunner(),
+    )
+
+    with pytest.raises(ProviderUnavailableError, match="not on this machine"):
+        renderer.render(RenderRequest(plan=_plan(), output_key=OUTPUT_KEY))
+
+
+def test_a_file_with_no_video_stream_is_refused(
+    storage: InMemoryStorage, policy: RenderPolicy
+) -> None:
+    runner = StubRunner(
+        probe={"format": {"duration": "30.0"}, "streams": [{"codec_type": "audio"}]}
+    )
+
+    with pytest.raises(ProviderError, match="no video stream"):
+        _render(storage, policy, runner)
+
+
+def test_a_probe_without_a_duration_is_refused_rather_than_reported_as_zero(
+    storage: InMemoryStorage, policy: RenderPolicy
+) -> None:
+    runner = StubRunner(
+        probe={
+            "format": {},
+            "streams": [
+                {"codec_type": "video", "codec_name": "h264", "width": 1080, "height": 1920}
+            ],
+        }
+    )
+
+    with pytest.raises(ProviderError, match="no duration"):
+        _render(storage, policy, runner)
+
+
+def test_an_unreported_frame_rate_is_none_not_zero(
+    storage: InMemoryStorage, policy: RenderPolicy
+) -> None:
+    runner = StubRunner(
+        probe={
+            "format": {"duration": "30.0"},
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "codec_name": "h264",
+                    "width": 1080,
+                    "height": 1920,
+                    "avg_frame_rate": "0/0",
+                }
+            ],
+        }
+    )
+
+    call = _render(storage, policy, runner)
+
+    assert call.result.probe.fps is None
+    assert call.result.probe.has_audio is False

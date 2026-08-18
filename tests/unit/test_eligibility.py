@@ -101,9 +101,14 @@ class TestStatedRequirements:
     def test_a_stated_requirement_against_an_unknown_value_fails(
         self, requirement: dict[str, object], field: str, expected_code: str
     ) -> None:
-        """We do not guess a metric in order to clear a threshold."""
+        """We do not guess a metric in order to clear a threshold.
+
+        The account does not pass, which is the subject here. Whether that
+        lands the *campaign* at NOT_ELIGIBLE or parks it for a human is a
+        separate question, and ``TestRemedyRouting`` is where it is asked.
+        """
         result = check(_spec(**requirement), [_account(**{field: None})])
-        assert result.verdict is Verdict.REJECT
+        assert not result.approved
         assert result.rejections[0].code == expected_code
 
     def test_country_matching_ignores_case(self) -> None:

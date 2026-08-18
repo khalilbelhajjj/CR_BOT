@@ -27,6 +27,21 @@ straight to ``MANUAL_JOIN_REQUIRED``: the approval is the human's, the request
 to go and join is the system's answer to it, and they are separate facts in the
 audit log. They are applied in one transaction, so a campaign can never be left
 approved-but-unrequested by a crash between them.
+
+``requires_remedy`` and ``supersedes`` exist for the other case: two buttons
+that make the same move and mean different things to the person pressing them.
+``REVIEW_REQUIRED`` is one state holding campaigns parked for unrelated reasons,
+and "Re-run gates" is the right words for a campaign parked on an unpriceable
+payout and the wrong ones for a campaign waiting on a channel that did not exist
+an hour ago. So ``RE_EVALUATE`` is offered only when the campaign's stored
+remedy says it applies, and it *supersedes* ``RERUN_GATES`` when it appears -
+one button, not two, for one decision.
+
+The safety property that makes this cheap: a superseding action must declare the
+same entity, the same expected state and the same target as the action it
+replaces. A unit test asserts it. Presentation may therefore vary with the
+remedy; the transition never can, so a wrong remedy on a row is a card with
+clumsy wording rather than a campaign moved somewhere it should not go.
 """
 
 from __future__ import annotations
@@ -36,7 +51,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Final
 
-from cros.core.domain.enums import CampaignState
+from cros.core.domain.enums import CampaignState, Remedy
 from cros.core.domain.events import EventType
 from cros.core.errors import CrosError
 
@@ -59,6 +74,7 @@ class ControlAction(StrEnum):
 
     # --- Campaign, at REVIEW_REQUIRED ---
     RERUN_GATES = "rerun_gates"
+    RE_EVALUATE = "re_evaluate"
     REPARSE = "reparse"
     DISCARD = "discard"
 
@@ -95,6 +111,13 @@ class ActionSpec:
     #: True when the action ends the entity's life. The renderer puts these
     #: last, and never as the first button under a thumb.
     terminal: bool = False
+    #: Offer this action only to an entity whose stored remedy is one of these.
+    #: Empty means "always offer", which is what every action written before
+    #: remedies existed wants and gets by default.
+    requires_remedy: tuple[Remedy, ...] = ()
+    #: A more general action this one stands in for when both would be offered.
+    #: The replaced action is dropped, so the operator sees one button.
+    supersedes: ControlAction | None = None
 
     @property
     def target_states(self) -> tuple[str, ...]:
@@ -102,6 +125,12 @@ class ActionSpec:
         if self.follow_up is None:
             return (self.target_state,)
         return (self.target_state, self.follow_up.target_state)
+
+    def applies_to(self, remedy: Remedy | None) -> bool:
+        """Whether this action is worth putting in front of a human now."""
+        if not self.requires_remedy:
+            return True
+        return remedy is not None and remedy in self.requires_remedy
 
 
 _CAMPAIGN: Final[str] = "campaign"
@@ -171,6 +200,34 @@ ACTION_SPECS: Final[Mapping[ControlAction, ActionSpec]] = {
             ),
         ),
         ActionSpec(
+            action=ControlAction.RE_EVALUATE,
+            entity_type=_CAMPAIGN,
+            expected_state=CampaignState.REVIEW_REQUIRED,
+            # ETHICAL_REVIEW, not ELIGIBILITY_CHECK, and this is not a
+            # convenience. Re-entering at the eligibility gate would reach
+            # SCORING without passing the ethical, legal and risk gates, which
+            # is exactly the SPEC 5.4 bypass the state machine is built to
+            # refuse - it would refuse this one too. The cost of going round
+            # again is a database read: the ethical review is cached on
+            # (content_hash, policy_version) and the brief has not changed.
+            # What changed is the account inventory, and eligibility is
+            # re-checked against it on the way past.
+            target_state=CampaignState.ETHICAL_REVIEW,
+            event_type=EventType.STATE_TRANSITIONED,
+            label="RE-EVALUATE",
+            reason=(
+                "The operator reports the missing channel is now linked; every "
+                "gate runs again and eligibility is re-checked against the "
+                "accounts currently on file."
+            ),
+            # Offered only to the campaigns it is an answer for. A campaign
+            # parked on an unpriceable payout gets "Re-run gates" instead, and
+            # a RE-EVALUATE button there would promise that linking an account
+            # fixes something it does not.
+            requires_remedy=(Remedy.NEW_CHANNEL, Remedy.RESOLVE_UNKNOWNS),
+            supersedes=ControlAction.RERUN_GATES,
+        ),
+        ActionSpec(
             action=ControlAction.REPARSE,
             entity_type=_CAMPAIGN,
             expected_state=CampaignState.REVIEW_REQUIRED,
@@ -217,17 +274,30 @@ def spec_for(action: ControlAction | str) -> ActionSpec:
         ) from exc
 
 
-def actions_for(entity_type: str, state: str) -> tuple[ActionSpec, ...]:
+def actions_for(
+    entity_type: str, state: str, *, remedy: Remedy | None = None
+) -> tuple[ActionSpec, ...]:
     """Every action offerable for an entity sitting in ``state``.
 
     Ordered: the non-terminal choices first, in declaration order, and
     anything that ends the entity's life last. Declaration order is the order
     an operator should read them in, and a destructive button should never be
     the one nearest the thumb.
+
+    ``remedy`` is the campaign's stored ``review_remedy``, and it only ever
+    *narrows* what is offered: an action that declares no ``requires_remedy``
+    is offered whatever is passed, so a caller that does not know the remedy
+    gets the same vocabulary this function has always returned. Passing one
+    can add a more specific button and drop the general button it replaces; it
+    can never add a transition that was not already legal from ``state``.
     """
     matching = [
         spec
         for spec in ACTION_SPECS.values()
-        if spec.entity_type == entity_type and spec.expected_state == state
+        if spec.entity_type == entity_type
+        and spec.expected_state == state
+        and spec.applies_to(remedy)
     ]
-    return tuple(sorted(matching, key=lambda spec: spec.terminal))
+    superseded = {spec.supersedes for spec in matching if spec.supersedes is not None}
+    offered = [spec for spec in matching if spec.action not in superseded]
+    return tuple(sorted(offered, key=lambda spec: spec.terminal))

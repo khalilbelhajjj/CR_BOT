@@ -30,7 +30,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from cros.control import ControlPlane, NullDispatcher
 from cros.core.clock import FrozenClock
 from cros.core.control import ControlAction, spec_for
-from cros.core.domain.enums import CampaignState
+from cros.core.domain.enums import CampaignState, Remedy
 from cros.core.domain.events import EventType
 from cros.core.errors import (
     ActionAlreadyConsumedError,
@@ -125,6 +125,7 @@ def _campaign(
     created: list[uuid.UUID],
     *,
     state: str = CampaignState.RECOMMENDED,
+    remedy: Remedy | None = None,
 ) -> uuid.UUID:
     session = factory()
     try:
@@ -136,6 +137,7 @@ def _campaign(
             content_hash=uuid.uuid4().hex * 2,
             state=state,
             state_reason="set up by a test",
+            review_remedy=None if remedy is None else remedy.value,
             discovered_at=NOW,
         )
         session.add(campaign)
@@ -174,6 +176,158 @@ def _events(factory: sessionmaker[Session], campaign_id: uuid.UUID) -> list[str]
 
 def _button_ids(notifier: FakeNotificationProvider) -> list[uuid.UUID]:
     return [button.action_id for button in notifier.last.buttons]
+
+
+def _remedy_of(factory: sessionmaker[Session], campaign_id: uuid.UUID) -> str | None:
+    session = factory()
+    try:
+        campaign = session.get(Campaign, campaign_id)
+        assert campaign is not None
+        return campaign.review_remedy
+    finally:
+        session.close()
+
+
+# =============================================================================
+# The remedy, end to end
+# =============================================================================
+
+
+class TestRemedyDrivenButtons:
+    """A campaign waiting on a channel that does not exist yet (SPEC 17).
+
+    The unit tests prove the vocabulary and the wording. What only Postgres
+    shows is the coupling between them: the remedy is a column, the buttons are
+    rows minted from it, and the column has to be cleared by the very
+    transition the button causes. A remedy that outlived its state would put a
+    "link a channel" button on a campaign that has moved on to something else.
+    """
+
+    def test_a_parked_campaign_is_told_what_to_create(
+        self,
+        control: ControlPlane,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        campaign_id = _campaign(
+            factory,
+            cleanup,
+            state=CampaignState.REVIEW_REQUIRED,
+            remedy=Remedy.NEW_CHANNEL,
+        )
+        control.present(campaign_id, to_user_id=OPERATOR)
+
+        labels = [button.label for button in notifier.last.buttons]
+        assert "RE-EVALUATE" in labels
+        # Superseded, not shown beside it: one decision, one button.
+        assert "Re-run gates" not in labels
+        assert "This campaign requires a new dedicated channel." in notifier.last.text
+
+    def test_an_unrelated_parking_gets_the_ordinary_buttons(
+        self,
+        control: ControlPlane,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """A campaign parked on an unpriceable payout is not waiting on an account."""
+        campaign_id = _campaign(factory, cleanup, state=CampaignState.REVIEW_REQUIRED)
+        control.present(campaign_id, to_user_id=OPERATOR)
+
+        labels = [button.label for button in notifier.last.buttons]
+        assert "Re-run gates" in labels
+        assert "RE-EVALUATE" not in labels
+        assert "channel" not in notifier.last.text
+
+    def test_re_evaluating_re_enters_at_the_first_gate(
+        self,
+        control: ControlPlane,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """SPEC 5.4: never past a gate, however specific the button's name is."""
+        campaign_id = _campaign(
+            factory,
+            cleanup,
+            state=CampaignState.REVIEW_REQUIRED,
+            remedy=Remedy.NEW_CHANNEL,
+        )
+        control.present(campaign_id, to_user_id=OPERATOR)
+        button = next(
+            b for b in notifier.last.buttons if b.label == "RE-EVALUATE"
+        )
+
+        outcome = control.press(button.action_id, by_user_id=OPERATOR)
+
+        assert outcome.applied
+        assert outcome.to_state == CampaignState.ETHICAL_REVIEW
+        assert _state_of(factory, campaign_id) == CampaignState.ETHICAL_REVIEW
+
+    def test_the_remedy_dies_with_the_state_that_carried_it(
+        self,
+        control: ControlPlane,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """The invariant the column depends on, asserted rather than assumed.
+
+        ``TransitionService`` writes ``review_remedy`` on every transition and
+        defaults it to NULL, so a move that names no remedy clears one. Without
+        that, a campaign re-entering the gates would still be carrying "needs a
+        channel" the next time anything read the row.
+        """
+        campaign_id = _campaign(
+            factory,
+            cleanup,
+            state=CampaignState.REVIEW_REQUIRED,
+            remedy=Remedy.NEW_CHANNEL,
+        )
+        assert _remedy_of(factory, campaign_id) == Remedy.NEW_CHANNEL.value
+
+        control.present(campaign_id, to_user_id=OPERATOR)
+        button = next(b for b in notifier.last.buttons if b.label == "RE-EVALUATE")
+        control.press(button.action_id, by_user_id=OPERATOR)
+
+        assert _remedy_of(factory, campaign_id) is None
+
+    def test_a_stale_re_evaluation_is_refused_like_any_other_press(
+        self,
+        control: ControlPlane,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """Remedy gating changes which button is drawn, never how it is checked.
+
+        The token still carries ``expected_state``, so a card left in
+        scrollback while the campaign moved on refuses exactly as before.
+        """
+        campaign_id = _campaign(
+            factory,
+            cleanup,
+            state=CampaignState.REVIEW_REQUIRED,
+            remedy=Remedy.NEW_CHANNEL,
+        )
+        control.present(campaign_id, to_user_id=OPERATOR)
+        button = next(b for b in notifier.last.buttons if b.label == "RE-EVALUATE")
+
+        control.press(button.action_id, by_user_id=OPERATOR)  # first press moves it
+        control.present(campaign_id, to_user_id=OPERATOR)
+        second = _campaign(
+            factory,
+            cleanup,
+            state=CampaignState.REVIEW_REQUIRED,
+            remedy=Remedy.NEW_CHANNEL,
+        )
+        control.present(second, to_user_id=OPERATOR)
+        stale = next(b for b in notifier.last.buttons if b.label == "RE-EVALUATE")
+        control.press(stale.action_id, by_user_id=OPERATOR)
+
+        with pytest.raises(ActionAlreadyConsumedError):
+            control.press(stale.action_id, by_user_id=OPERATOR)
 
 
 # =============================================================================
@@ -667,10 +821,19 @@ def test_every_action_is_offered_from_the_state_it_declares(
     ``expected_from``. If the token ever recorded something other than what the
     button was drawn against, every one of the staleness guarantees above would
     be checking the wrong thing.
+
+    Remedy-gated actions are set up with a remedy that selects them rather than
+    skipped: an action nothing can render is an action nothing checks, and the
+    point of walking the whole vocabulary is that none of it goes unwalked.
     """
     for action in ControlAction:
         spec = spec_for(action)
-        campaign_id = _campaign(factory, cleanup, state=spec.expected_state)
+        campaign_id = _campaign(
+            factory,
+            cleanup,
+            state=spec.expected_state,
+            remedy=spec.requires_remedy[0] if spec.requires_remedy else None,
+        )
         control.present(campaign_id, to_user_id=OPERATOR)
 
         session = factory()

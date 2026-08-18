@@ -17,6 +17,19 @@ was not imposed. Reading either the other way would be inventing text.
 The third case is separate and stricter: a requirement *is* stated and the
 account's value for it is unknown. That account does not pass. We do not guess
 a follower count in order to clear a threshold.
+
+**Rejecting is not the same as concluding.** When nothing qualifies, the engine
+asks :mod:`cros.campaign.eligibility.remedy` what would change the answer, and
+a campaign whose remedy is a bounded job an operator can finish - make one
+channel, refresh one number - comes back ``REVIEW_REQUIRED`` rather than
+``REJECT``. ``REJECT`` is wired to the terminal ``NOT_ELIGIBLE``, and terminal
+states belong to conclusions no operator action reverses. "You do not own the
+right channel *yet*" is a statement about this week's inventory, not about the
+brief, and burning a campaign for it loses work that one account would recover.
+
+This is the M2 rule about ceilings, applied one gate later: a number CROS can
+move parks the campaign for a human, and only arithmetic on the brief itself
+reaches a terminal state.
 """
 
 from __future__ import annotations
@@ -29,6 +42,7 @@ from cros.campaign.eligibility.models import (
     AccountRejection,
     EligibilityResult,
 )
+from cros.campaign.eligibility.remedy import RemedyAssessment, assess
 from cros.core.domain.enums import Verdict
 from cros.core.domain.rules_spec import RulesSpec
 from cros.core.logging import get_logger
@@ -42,9 +56,20 @@ def check(rules: RulesSpec, accounts: Sequence[AccountKPI]) -> EligibilityResult
         # Not NOT_ELIGIBLE: nothing was tested. Reporting "no account
         # qualifies" when no account was examined would be a false negative
         # that looks like a decision.
+        #
+        # The remedy is still computed, and this is the case it was written
+        # for. An operator running CROS for the first time has no accounts at
+        # all, and "eligibility could not be established" is a true sentence
+        # that leaves them nowhere. What the brief needs is knowable from the
+        # brief, with or without an inventory to compare it against.
+        empty = assess(rules)
         return EligibilityResult(
             verdict=Verdict.REVIEW_REQUIRED,
-            reason="No accounts were supplied, so eligibility could not be established.",
+            reason=(
+                "No accounts were supplied, so eligibility could not be established. "
+                f"{empty.explain()}"
+            ),
+            remedy=empty,
         )
 
     eligible: list[AccountKPI] = []
@@ -66,27 +91,44 @@ def check(rules: RulesSpec, accounts: Sequence[AccountKPI]) -> EligibilityResult
             )
 
     if eligible:
-        verdict, reason = (
-            Verdict.APPROVE,
-            f"{len(eligible)} of {len(accounts)} account(s) meet the brief's requirements.",
+        logger.info(
+            "eligibility.checked",
+            verdict=Verdict.APPROVE.value,
+            eligible=len(eligible),
+            rejected=len(rejections),
         )
-    else:
-        verdict, reason = (
-            Verdict.REJECT,
-            f"None of the {len(accounts)} account(s) meet the brief's requirements.",
+        return EligibilityResult(
+            verdict=Verdict.APPROVE,
+            reason=(
+                f"{len(eligible)} of {len(accounts)} account(s) meet the brief's requirements."
+            ),
+            eligible=tuple(eligible),
+            rejections=tuple(rejections),
         )
+
+    remedy: RemedyAssessment = assess(rules, rejections)
+    # An actionable remedy is the difference between parking and closing. See
+    # the module docstring: NOT_ELIGIBLE is terminal, and a campaign that one
+    # new account would qualify for has not reached a conclusion yet.
+    verdict = Verdict.REVIEW_REQUIRED if remedy.is_actionable else Verdict.REJECT
+    reason = (
+        f"None of the {len(accounts)} account(s) meet the brief's requirements. "
+        f"{remedy.explain()}"
+    )
 
     logger.info(
         "eligibility.checked",
         verdict=verdict.value,
-        eligible=len(eligible),
+        eligible=0,
         rejected=len(rejections),
+        remedy=remedy.remedy.value,
     )
     return EligibilityResult(
         verdict=verdict,
         reason=reason,
-        eligible=tuple(eligible),
+        eligible=(),
         rejections=tuple(rejections),
+        remedy=remedy,
     )
 
 

@@ -23,7 +23,12 @@ Delivery settings and why each one is what it is:
 from __future__ import annotations
 
 from celery import Celery
-from celery.signals import setup_logging, task_postrun, task_prerun
+from celery.signals import (
+    setup_logging,
+    task_postrun,
+    task_prerun,
+    worker_process_init,
+)
 
 from cros.core.config import get_settings
 from cros.core.correlation import clear_context, set_correlation_id
@@ -93,3 +98,20 @@ def _bind_task_context(task_id: str | None = None, task: object = None, **_kwarg
 def _clear_task_context(**_kwargs: object) -> None:
     """Reset context so identifiers cannot leak into the next task on this worker."""
     clear_context()
+
+
+@worker_process_init.connect
+def _configure_providers(**_kwargs: object) -> None:
+    """Attach the language model once per worker process.
+
+    ``worker_process_init`` rather than module import: with the prefork pool
+    each child needs its own client, and a client built in the parent would be
+    shared across forked processes along with its connection pool.
+
+    Not strict. A worker also renders clips and ingests assets, none of which
+    need a model, so an unconfigured machine gets a warning and a worker that
+    refuses at the gates rather than a worker that will not start.
+    """
+    from cros.infrastructure.providers.wiring import configure_providers_from_settings
+
+    configure_providers_from_settings()

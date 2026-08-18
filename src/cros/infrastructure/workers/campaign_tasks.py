@@ -487,6 +487,14 @@ def legal_review_campaign(
             )
 
         result: LegalVerdict = legal_gate.review(rules, content_types)
+
+        # The conclusion goes on the spec it was reached against, not only into
+        # the event payload. Scoring and the risk gate both need it, and an
+        # audit log is evidence rather than a query surface (M1's oldest gap).
+        campaign_rules_store.record_cleared_types(
+            session, campaign_id=campaign_id, cleared=result.cleared_types
+        )
+
         target = {
             Verdict.APPROVE: CampaignState.RISK_REVIEW,
             Verdict.REJECT: CampaignState.REJECTED_LEGAL,
@@ -581,6 +589,12 @@ def check_eligibility_campaign(
 
     ``SCORING`` is where the gates stop asking "may we?". ``score_campaign``
     picks it up from there and asks whether it is worth doing.
+
+    ``NOT_ELIGIBLE`` is terminal, so the engine reserves it for the case where
+    nothing an operator could do this week would change the answer. A campaign
+    that one new channel - or one refreshed follower count - would qualify for
+    comes back ``REVIEW_REQUIRED`` carrying the remedy, which is written to the
+    campaign row so the control plane can offer the matching button.
     """
     now = (clock or SystemClock()).now()
 
@@ -617,11 +631,13 @@ def check_eligibility_campaign(
             reason=result.reason,
             event_type=EventType.ELIGIBILITY_CHECKED,
             output=result.payload(),
+            remedy=result.remedy_code,
         )
         return {
             "campaign_id": str(campaign_id),
             "state": target.value,
             "eligible_accounts": len(result.eligible),
+            "remedy": None if result.remedy_code is None else result.remedy_code.value,
         }
 
 
@@ -658,15 +674,15 @@ def score_campaign(
     between two commits, and nothing to pay for twice. If it ever grows a paid
     call, it owes the split.
 
-    ``content_types`` empty means "every type the brief permits", which is what
-    the operator actually wants to know: worth doing as TYPE B, not as TYPE E.
+    ``content_types`` empty means "every type the legal gate cleared", which is
+    what the operator actually wants to know: worth doing as TYPE B, not as
+    TYPE E. A named list is narrowed by the clearance rather than overriding it,
+    so asking to price a type the rights do not cover returns nothing rather
+    than a price for work that cannot lawfully be done.
 
-    One honest limitation. The types considered are the ones the *brief*
-    permits, not the ones the LegalGate cleared - ``cleared_types`` is computed
-    at the legal gate and survives only in that event's payload, so it cannot be
-    queried here. Pricing is therefore over a superset, and a type the brief
-    allows but rights do not cover could win. Persisting ``cleared_types`` on
-    ``campaign_rules`` is the fix, and it belongs to whoever revisits M1.
+    Against a spec the legal gate has not run on, the clearance is unknown and
+    the brief's own permissions are the fallback - the behaviour every score
+    before this column had.
     """
     now = (clock or SystemClock()).now()
     policy = load_economic_policy()
@@ -684,6 +700,16 @@ def score_campaign(
                 reason="No current rules spec is on file; the campaign cannot be priced.",
             )
         rules_row, result = scored
+        if result is None:
+            return _park(
+                session,
+                campaign_id,
+                from_state=CampaignState.SCORING,
+                reason=(
+                    "The legal gate cleared no production type that was asked about, "
+                    "so there is nothing here that can lawfully be priced."
+                ),
+            )
 
         score_store.record(
             session,
@@ -727,8 +753,11 @@ def preview_score(
 ) -> CampaignScore | None:
     """Score a campaign without writing anything or moving it.
 
-    ``None`` when no rules spec is on file, which is the one case scoring cannot
-    proceed from at all. Exists because the pure engine makes a read-only
+    ``None`` for either of the two things scoring cannot proceed from: no rules
+    spec on file, or no production type left once the legal clearance has
+    narrowed the request. The task distinguishes them in the reason it parks
+    with; a preview has nowhere to put that, and both answers are "there is no
+    price to show you". Exists because the pure engine makes a read-only
     preview trivial, and because sanity-checking the price table against real
     campaigns should not require transitioning any of them.
     """
@@ -746,24 +775,51 @@ def _score_rules(
     content_types: tuple[ContentType, ...],
     now: datetime,
     policy: EconomicPolicy,
-) -> tuple[CampaignRules, CampaignScore] | None:
+) -> tuple[CampaignRules, CampaignScore | None] | None:
     """The whole of scoring, shared by the task and the read-only preview.
 
     Returns the rules row alongside the score because the row's content hash is
-    what pins the score to the spec it judged.
+    what pins the score to the spec it judged. Three outcomes, deliberately
+    distinct: ``None`` for no spec at all, ``(row, None)`` for a spec with
+    nothing left to price, and ``(row, score)`` for an answer.
     """
     rules_row = campaign_rules_store.current(session, campaign_id)
     if rules_row is None:
         return None
 
+    candidates = _candidate_types(rules_row, content_types)
+    if not candidates:
+        return rules_row, None
+
     rules = campaign_rules_store.spec_of(rules_row)
     result = best_of(
         rules,
-        content_types or tuple(ContentType),
+        candidates,
         policy=policy,
         context=_score_context(session, rules, now, policy),
     )
     return rules_row, result
+
+
+def _candidate_types(
+    rules_row: CampaignRules, requested: tuple[ContentType, ...]
+) -> tuple[ContentType, ...]:
+    """The production types this campaign may be priced as.
+
+    The legal clearance is a ceiling, not a suggestion. An operator naming a
+    type the rights do not cover is narrowed to nothing rather than answered
+    with a price, because a number attached to work that cannot lawfully be
+    done is worse than no number: it is the input to a decision to do it.
+
+    A spec the gate has not run on has no clearance to apply, and the request -
+    or every type, filtered by the brief inside ``best_of`` - is the fallback.
+    """
+    cleared = campaign_rules_store.cleared_types_of(rules_row)
+    if cleared is None:
+        return requested or tuple(ContentType)
+    if not requested:
+        return cleared
+    return tuple(content_type for content_type in requested if content_type in cleared)
 
 
 def _score_context(

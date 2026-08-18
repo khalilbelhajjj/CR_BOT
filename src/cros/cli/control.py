@@ -33,6 +33,7 @@ from cros.control import CeleryDispatcher, ControlPlane, Dispatcher, InlineDispa
 from cros.core.config import get_settings
 from cros.core.errors import ConfigurationError, CrosError
 from cros.core.logging import configure_logging, get_logger
+from cros.infrastructure.providers.wiring import configure_providers_from_settings
 from cros.infrastructure.telegram import (
     BotApi,
     TelegramNotificationProvider,
@@ -69,6 +70,20 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     username = identity.get("username", "unknown") if isinstance(identity, dict) else "unknown"
     print(f"Connected as @{username}. {len(allowed)} authorised user(s).")
+
+    # Said at start-up rather than discovered at the first press. With
+    # ``--inline`` this process runs the gates itself, so an unconfigured model
+    # means a button that parks the campaign instead of advancing it - worth
+    # knowing before the operator presses one, not after.
+    if configure_providers_from_settings(settings):
+        print(f"Language model: {settings.llm_model} (effort {settings.llm_effort}).")
+    else:
+        print(
+            "No language model is configured, so briefs cannot be parsed or ethically\n"
+            "reviewed and no campaign will reach you. Set CROS_ANTHROPIC_API_KEY.",
+            file=sys.stderr,
+        )
+
     if args.check:
         return 0
 

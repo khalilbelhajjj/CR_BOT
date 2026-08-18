@@ -24,7 +24,7 @@ from decimal import Decimal
 
 from cros.control.views import CampaignView, StatusView
 from cros.core.control import ActionSpec
-from cros.core.domain.enums import ConfidenceLevel, SaturationLevel
+from cros.core.domain.enums import ConfidenceLevel, Remedy, SaturationLevel
 from cros.core.economics import CampaignScore, rank_key
 from cros.core.errors import (
     ActionAlreadyConsumedError,
@@ -37,6 +37,36 @@ from cros.core.errors import (
 #: Kept short: Telegram truncates a message at 4096 characters, and a card that
 #: needs scrolling is a card whose buttons are off screen.
 _MAX_REASON = 300
+
+
+#: The instruction a parked campaign gets, one per remedy, verbatim.
+#:
+#: Constants rather than text built from the state reason, and that is the
+#: point of them. ``state_reason`` is prose assembled at the gate and clipped
+#: to fit a card; the one sentence telling an operator what to actually do must
+#: not be the sentence at risk of losing its ending. So the *instruction* is
+#: fixed here and the *detail* - which platform, which niche, whose follower
+#: count - arrives underneath it in the reason, where a clip costs nothing.
+_REMEDY_HEADLINES: dict[Remedy, str] = {
+    Remedy.NEW_CHANNEL: (
+        "This campaign requires a new dedicated channel. Please create one, link "
+        "it to the system, and press [RE-EVALUATE] to continue."
+    ),
+    Remedy.RESOLVE_UNKNOWNS: (
+        "An account you already own may qualify - CROS cannot tell, because a "
+        "figure the brief tests is missing. Refresh the account, then press "
+        "[RE-EVALUATE] to continue."
+    ),
+    Remedy.ESTABLISHED_CHANNEL: (
+        "No new channel would qualify either: this brief asks for account "
+        "history that takes time, not setup."
+    ),
+}
+
+#: How to link a channel, named on the card rather than left as an exercise.
+#: An instruction whose next step is undocumented is an instruction nobody can
+#: follow at 2am.
+_LINK_HINT = "Link one with:  python -m cros.cli.accounts --add"
 
 
 def campaign_card(view: CampaignView, now: datetime) -> str:
@@ -53,6 +83,8 @@ def campaign_card(view: CampaignView, now: datetime) -> str:
         lines.append(f"Window closes in {days} day(s).")
     else:
         lines.append("Window: no end date was parsed from the brief.")
+
+    lines.extend(remedy_lines(view.remedy))
 
     if view.score is not None:
         lines.append("")
@@ -72,6 +104,25 @@ def campaign_card(view: CampaignView, now: datetime) -> str:
     lines.append("")
     lines.append(f"id {view.campaign_id}")
     return "\n".join(lines)
+
+
+def remedy_lines(remedy: Remedy | None) -> list[str]:
+    """The one thing to do about a parked campaign, or nothing at all.
+
+    Empty for a campaign that is not waiting on anything nameable, and empty
+    for :data:`Remedy.NONE` - "nothing would help" is already in the state
+    reason and repeating it under a heading would dress an absence up as an
+    instruction.
+    """
+    if remedy is None or remedy is Remedy.NONE:
+        return []
+    headline = _REMEDY_HEADLINES.get(remedy)
+    if headline is None:  # pragma: no cover - a remedy added without its copy
+        return []
+    lines = ["", headline]
+    if remedy is Remedy.NEW_CHANNEL:
+        lines.append(_LINK_HINT)
+    return lines
 
 
 def score_lines(score: CampaignScore) -> list[str]:
@@ -254,6 +305,13 @@ def _one_line(view: CampaignView, now: datetime) -> str:
         )
     else:
         parts.append(view.state)
+
+    # In the queue the remedy is the whole reason to open this one first: a
+    # campaign needing one account created is the cheapest thing on the list.
+    if view.remedy is Remedy.NEW_CHANNEL:
+        parts.append("needs a new channel")
+    elif view.remedy is Remedy.RESOLVE_UNKNOWNS:
+        parts.append("needs an account refreshed")
 
     days = view.days_left(now)
     if days is not None:

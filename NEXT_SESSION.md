@@ -2,13 +2,71 @@
 
 **M0, M1, M2, M3 and M5 are complete and verified**, and transcription is no
 longer a stub — open question 9 is answered and the faster-whisper adapter is
-wired. Nothing is half-finished. 935 tests pass with no infrastructure,
-**1049 with PostgreSQL and zero skips**, `ruff` and `mypy` are clean on 116
-source files, and branch coverage on `cros.core` is 97.7% against a 90% gate —
-with `cros.core.content` at 100%.
+wired. Nothing is half-finished. **1332 tests pass with PostgreSQL and zero
+skips**, `ruff` and `mypy` are clean on 140 source files.
 
-**M4 (templates, content types A–E, FFmpeg, AI UGC, QC) is next.** M3 leaves it a
-queue of spans to cut and a `clips` table nobody has written to yet.
+**M4 is closed** against its declared scope — templates, content types A–D, the
+render planner, QC, the FFmpeg renderer, the clip pipeline and `cros.cli.clips`.
+A real file has gone end to end (see "M4, verified against a real render"), and
+`--approve` / `--reject` now make `VIDEO_REVIEW_REQUIRED` actually leavable. Two
+things sit deliberately *outside* M4's criteria and remain open: the render-path
+budget guard and Telegram clip cards. See "Closing M4" below.
+
+**Eligibility now answers "what do I do about it?"** — a campaign that no
+account qualifies for names the fix instead of dying at `NOT_ELIGIBLE`, and the
+Telegram card carries a `[RE-EVALUATE]` button. See "The remedy" below.
+`cros.cli.accounts` is the other half of it: until this session there was no way
+to link a publishing channel at all.
+
+**The oldest gap in this file is closed** — what rights actually cleared is no
+longer thrown away into an event payload. See "The clearance" below.
+
+## Tomorrow, in order
+
+1. **Finish the LLM integration** (open question 5 — *answered: Anthropic Claude,
+   `claude-opus-5`*). The adapter, the wiring and the config are shipped and
+   green; `AnthropicLLMClient` is behind the `LLMClient` port,
+   `configure_providers_from_settings` is called from the Celery
+   `worker_process_init` signal and from `cli.control`, and the
+   composition-root gap is closed — `_require_parser()` returns a real
+   `LLMBriefParser` once a key is set. **Blocked on one thing: an API key.**
+   Set `CROS_ANTHROPIC_API_KEY` in `.env`, then drive a real brief
+   `DISCOVERED → RECOMMENDED` against the live API and record the actual cost
+   per gate. That first real number is what corrects `llm_brief_parse: 0.004`
+   in `economic_policy.yaml` (V7 #7) — it has never been measured.
+2. ~~**Then close M1 properly.**~~ **Done — `cleared_types` is persisted.** The
+   oldest gap in the file is closed: the LegalGate's clearance now lands on
+   `campaign_rules.cleared_content_types` (migration `f41a6d38b2c9`) and both
+   readers that were using the brief's superset now read it. See "The
+   clearance" below.
+3. **Google Drive as a `CampaignSource` — audited 2026-08-18, deferred.** It
+   fits the port cleanly and is *after* the LLM, not before. See "Drive
+   ingestion" below.
+
+## The pivot: clipping first
+
+**TYPE E (AI UGC) is out of scope**, decided 2026-08-17. The economics settle
+it: A/B/C/D cost 0.0115–0.0135 per clip against a 0.50 ceiling, and TYPE E costs
+0.523750 — 38× the next most expensive type, and the only one that breaches the
+ceiling at all. Dropping it makes the per-clip budget a backstop that never
+fires and removes the two unmade provider choices (voice, avatar).
+
+Nothing had to be removed: the planner already refuses a TYPE E template
+(`type_e_is_not_a_cut`) and no voice/avatar path was ever built. **Keep the
+recipe and `test_ai_ugc_does_not_fit_the_shipped_ceiling`** — they are the
+record of why, and the test fires if someone raises the ceiling to let E back
+in.
+
+Three upgrades were chosen with it, in this order:
+
+1. **Email ingestion** (`EmailIngestSource` behind the existing `CampaignSource`
+   port) — briefs arrive at a **dedicated new address**, polled over IMAP. The
+   port exists; the new thing is a trust boundary, because this is the first
+   attacker-reachable ingress in the system. Notes below.
+2. **The M6 publisher spike** — blocked: no TikTok or YouTube developer access
+   yet, registration pending. Prepare it, do not wire it.
+3. **"Earned automation"** — deferred behind M7, and reshaped: not an
+   `auto_publish` boolean but a scoped, expiring, revocable grant. Notes below.
 
 ## Restart in 4 commands
 
@@ -39,17 +97,17 @@ Verifying the suite needs two things a fresh clone does not have:
    (SPEC 12 — never `create_all`). Against a fresh volume:
 
    ```powershell
-   $env:CROS_DATABASE_URL="postgresql+psycopg://cros:<pw>@localhost:5432/cros"
+   $env:CROS_DATABASE_URL="postgresql+psycopg://cros:<pw>@127.0.0.1:5432/cros"
    .venv\Scripts\python.exe -m alembic upgrade head
    ```
 
 Then:
 
 ```powershell
-.venv\Scripts\python.exe -m pytest                # 935 passing, 114 skipped
+.venv\Scripts\python.exe -m pytest                # 1178 passing, 154 skipped
 
-$env:CROS_TEST_DATABASE_URL="postgresql+psycopg://cros:<pw>@localhost:5432/cros"
-.venv\Scripts\python.exe -m pytest                # 1049 passing, 0 skipped (~4.5 min)
+$env:CROS_TEST_DATABASE_URL="postgresql+psycopg://cros:<pw>@127.0.0.1:5432/cros"
+.venv\Scripts\python.exe -m pytest                # 1332 passing, 0 skipped (~4.5 min)
 .venv\Scripts\python.exe -m ruff check src tests migrations
 .venv\Scripts\python.exe -m mypy src
 ```
@@ -61,9 +119,274 @@ The operator's way in:
 .venv\Scripts\python.exe -m cros.cli.control           # poll loop
 .venv\Scripts\python.exe -m cros.cli.score --all --dry-run
 .venv\Scripts\python.exe -m cros.cli.assets --list
+.venv\Scripts\python.exe -m cros.cli.accounts --list      # the publishing channels
 ```
 
 ---
+
+## The remedy: "no eligible accounts" is a dead end, so it is not the answer
+
+An operator's complaint, and it was a correct one: a campaign whose brief needs
+a channel nobody owns produced a generic refusal and a terminal state. True,
+useless, and *silent* — `NOT_ELIGIBLE` has no card and no button, so a campaign
+one afternoon's work would have qualified for disappeared without asking.
+
+The gate now computes a **remedy** alongside the verdict, and the remedy decides
+whether the campaign is parked or closed.
+
+| Component | Where |
+|---|---|
+| The four remedies, and which are actionable | `core/domain/enums.py:Remedy` |
+| What would make a brief runnable, pure | `campaign/eligibility/remedy.py` |
+| Routing a remedy to a verdict | `campaign/eligibility/engine.py` |
+| The value on the row | `campaigns.review_remedy`, migration `d29b4a7e1c05` |
+| The button, and when it appears | `core/control/actions.py:RE_EVALUATE` |
+| The words the operator reads | `control/render.py:_REMEDY_HEADLINES` |
+| Linking a channel | `cli/accounts.py`, `infrastructure/postgres/accounts.py` |
+
+```
+ELIGIBILITY_CHECK ──no account qualifies──┬─ a bounded job exists ─→ REVIEW_REQUIRED
+                                          │                          + review_remedy
+                                          │                          + [RE-EVALUATE]
+                                          └─ nothing would help ───→ NOT_ELIGIBLE
+```
+
+### The invariants it added
+
+1. **The remedy is computed from the brief, not from the rejections.**
+   `_first_failure` reports one failure per account, so an account rejected for
+   its platform may *also* be short of followers. A remedy inferred from the
+   visible rejection code would send the operator off to create a channel that
+   fails the same brief for a reason nobody mentioned. The question asked
+   instead is a property of the brief alone: **would a channel created today
+   satisfy it?** That splits every audience requirement into *choosable*
+   (platform, niche, country, language, a follower ceiling — picked at creation)
+   and *earned* (a follower minimum, an age minimum, an engagement rate — which
+   no new account has). One earned requirement makes `NEW_CHANNEL` a lie.
+2. **An unknown metric outranks everything.** An account whose follower count
+   failed to refresh may already qualify. Telling somebody to build a second
+   channel when they may already own a suitable one is the most expensive wrong
+   answer available, so `RESOLVE_UNKNOWNS` wins over `NEW_CHANNEL`.
+3. **A terminal state is for conclusions no operator action reverses.** This is
+   the M2 rule about ceilings, one gate later: "you do not own the right channel
+   *yet*" is a statement about this week's inventory, not about the brief.
+   `ESTABLISHED_CHANNEL` stays terminal — "grow an account to 50,000 followers"
+   is a wait, not a job, and the campaign window closes first. Parking every
+   rejection would turn `REVIEW_REQUIRED` into a queue nobody can act on.
+4. **The remedy dies with the state that explains it.** `TransitionService`
+   writes `review_remedy` beside `state` and `state_reason`, defaulting to
+   `NULL` — so every transition that names no remedy clears one. A column
+   somebody remembers to clear would eventually leave a "link a channel" button
+   on a campaign parked for something else entirely.
+5. **The instruction is a constant; only the detail may clip.** `state_reason`
+   is prose assembled at the gate and trimmed to fit a card. If the sentence
+   telling the operator what to do were built from it, the ending — which *is*
+   the instruction — would be the part at risk. So the headline is fixed in
+   `render.py` and the specifics arrive underneath it.
+6. **A remedy narrows the button vocabulary, never widens it.** Every action a
+   remedy can select was already legal from the state, and a superseding action
+   must declare the identical entity, expected state, target and terminal flag
+   as the one it replaces — asserted by a test. So a wrong `review_remedy` on a
+   row costs a clumsily worded card, never a transition nobody reviewed.
+7. **`RE-EVALUATE` re-enters at `ETHICAL_REVIEW`, not `ELIGIBILITY_CHECK`.**
+   The natural target is the gate that refused, and it would reach `SCORING`
+   without passing the ethical, legal and risk gates — the exact SPEC 5.4 bypass
+   the machine exists to refuse. Going round again costs a cached read: the
+   brief has not changed, only the inventory has.
+8. **Linking a channel does not make it usable, and says so loudly.**
+   `--add` leaves health at `UNKNOWN`, which blocks allocation (SPEC 49), and
+   prints the exact `--health ... --reason "..."` line to run next. The failure
+   this exists to prevent: create the channel the card asked for, press
+   RE-EVALUATE, watch it park again for a reason that is nowhere on the screen.
+
+### Verified against the real database, not only the suite
+
+A campaign whose brief allowed only TikTok, against an inventory holding one
+YouTube account: parked at `REVIEW_REQUIRED` with `review_remedy=NEW_CHANNEL`,
+card reading *"This campaign requires a new dedicated channel. Please create
+one, link it to the system, and press [RE-EVALUATE] to continue."* followed by
+`Platform: tiktok` and the link command, buttons `[RE-EVALUATE] [Re-parse the
+brief] [Discard]` — `Re-run gates` superseded, not shown beside it. Linking a
+TikTok account and pressing the button moved it `REVIEW_REQUIRED →
+ETHICAL_REVIEW` with `review_remedy` back to `NULL`, and the gate re-run then
+answered `APPROVE`, *1 of 2 account(s)*.
+
+---
+
+## The clearance: the answer the legal gate has been throwing away since M1
+
+The LegalGate has always computed exactly which production types the
+advertiser's rights cover. That conclusion has always died in the
+`LEGAL_REVIEWED` event payload — and the audit log is evidence, not a query
+surface. So every stage downstream read the wrong list: `score_campaign` priced
+over the types the *brief* permits, and the risk gate assessed the same
+superset. It erred safe, but a type the brief allowed and rights did not cover
+could win `best_of` and be recommended.
+
+| Component | Where |
+|---|---|
+| The column, and why it is on the spec | `campaign_rules.cleared_content_types`, migration `f41a6d38b2c9` |
+| Writing it | `campaign_tasks.legal_review_campaign` |
+| Reading it, with the NULL/`[]` distinction | `postgres/campaign_rules.py:cleared_types_of` |
+| Narrowing what may be priced | `campaign_tasks._candidate_types` |
+| The risk gate's input | `pipeline._assessable_types` (was `_brief_types`) |
+
+### The invariants it added
+
+1. **`NULL` and `[]` are different claims, and collapsing them undoes the fix.**
+   `NULL` means the gate has not run on this spec, and readers fall back to the
+   brief's own list — exactly what they did before the column existed. `[]`
+   means the gate ran and cleared nothing. Read as `NULL`, an empty clearance
+   would send scoring back to pricing the superset this column exists to stop
+   it pricing. `cleared_types_of` returns `None` and `()` respectively and
+   never conflates them.
+2. **The clearance lives on the spec, not on the campaign.** It was computed
+   from *that* spec's `rights_grant` and *that* spec's permitted types. A new
+   parse writes a new row, correctly born `NULL`: a new interpretation of the
+   brief has not been reviewed, and a row that inherited the old answer would
+   assert a legal conclusion nobody reached about it. The superseded row keeps
+   its own answer, because it is still the spec that decision was taken on.
+   A *cached* re-parse is the same row and keeps its clearance, which is right
+   for the same reason.
+3. **The clearance is a ceiling on the operator, not a default.** An operator
+   naming an uncleared type is narrowed to nothing and the campaign parks —
+   `score_campaign` does not answer with a price. A number attached to work
+   rights forbid is worse than no number: it is the input to a decision to do
+   that work. `preview_score` narrows identically, or it would be the way to
+   get the forbidden number anyway.
+4. **An APPROVE cannot produce an empty clearance**, because the overall
+   verdict is the strictest of the per-type findings. The empty list is only
+   ever written by a REJECT or a REVIEW_REQUIRED — which is why the campaign
+   is not in `SCORING` to read it on the nominal path, and why scoring's
+   handling of it is a backstop rather than a live route.
+
+### What it did not do
+
+**No backfill.** Campaigns already on file keep `NULL` and keep the old
+behaviour. Their clearances exist only in event payloads written for a human to
+read, and reconstructing one would mean re-deciding a legal question from prose.
+
+**`_score_context` was the wrong address.** Known gaps #1 named it as a read
+site; the types are chosen one level up, in `_score_rules`, and `_score_context`
+supplies eligibility and budget only. The fix went where the choice is made.
+
+## What M4 built
+
+```
+MOMENT_DETECTED ──generate──→ CLIP_GENERATED ──qc──→ QC_PENDING ──→ VIDEO_REVIEW_REQUIRED
+                                                                └─→ QC_FAILED (terminal)
+```
+
+| Component | Where |
+|---|---|
+| What a clip will be, pure | `core/render/models.py`, `planner.py` |
+| Whether the file is what was planned | `core/render/qc.py` |
+| Its numbers, versioned and digested | `core/policies/render_policy.yaml`, `render_loader.py` |
+| The renderer port | `core/ports/video.py` |
+| FFmpeg behind it | `infrastructure/video/ffmpeg_renderer.py` |
+| Templates and clips | `infrastructure/postgres/{templates,clips}.py` |
+| The two steps, guarded and audited | `infrastructure/workers/clip_tasks.py` |
+| Walking a clip as far as it goes | `pipeline.advance_clip` |
+| The operator's way in | `cli/clips.py` |
+
+**One migration**: `b83c2f5e91d7` adds `render_plan`, `renderer_version` and
+`size_bytes` to `clips`. The first is the whole planning result — plan, policy
+version, and every adjustment and disclosure. On the row rather than only in the
+event, deliberately: putting conclusions somewhere unqueryable is the mistake
+`cleared_types` has been repeating since M1.
+
+### The invariants M4 added
+
+1. **A plan is an instruction, and QC checks the plan that ran.** The stored
+   plan is read back and rebuilt for the check, never re-derived. Re-planning
+   would compare a file against a plan nothing executed — most misleadingly
+   right after someone edited the render policy.
+2. **QC answers "is this the file we planned", never "is this a good clip".**
+   Duration, frame, size, audio track, codec: facts about a container. The
+   reviewer answers the second question, and `QC_FAILED` being terminal is why
+   the checks are narrow enough to fail only on a renderer that disobeyed.
+3. **A skipped check is not a pass.** An unreported frame rate is recorded as
+   unverified and named in the explanation, rather than counted green.
+4. **No path ever enters a filtergraph.** Filter arguments are unescaped more
+   than once, and a Windows path carries both characters that matter — the first
+   real render turned a temp path into `UsersMSIAppDataLocal...`. Everything a
+   filter needs by name is written into the workspace FFmpeg runs in.
+5. **Renders are bit-exact.** `-fflags +bitexact` keeps an encoding date out of
+   the container, so the same plan over the same source gives the same bytes and
+   a re-render is detectable as a re-render.
+6. **A refused plan is not a failed clip.** "The brief does not accept 9:16" is
+   fixed by choosing another template and re-driving the same clip, so the state
+   does not move and the reasons land on the row.
+7. **Adjustments are recorded, never absorbed.** A tail trimmed to the brief's
+   ceiling, a span cut short at the end of the file — each leaves an
+   `ADJUSTMENT` factor. A clip four seconds shorter than its moment is not a
+   surprise for review to discover.
+
+### Closing M4
+
+The milestone was `🟡` for one structural reason: a clip that rendered and
+passed QC parked at `VIDEO_REVIEW_REQUIRED` and **could not be let through by
+any route**. The clip machine permits `→ HUMAN_APPROVED | HUMAN_REJECTED`;
+nothing offered either. `core/control/actions.py` declares `_CAMPAIGN` as its
+only entity type, and `cli/clips.py` had no verb for it. M4 was producing clips
+nobody could accept.
+
+Closed by `clip_tasks.approve_clip` / `reject_clip`, reached from
+`cli/clips.py --approve` / `--reject`.
+
+| Decision | Where it lives | Guarded? |
+|---|---|---|
+| `VIDEO_REVIEW_REQUIRED → HUMAN_APPROVED` | `clip_tasks.approve_clip` | yes — advancement |
+| `VIDEO_REVIEW_REQUIRED → HUMAN_REJECTED` | `clip_tasks.reject_clip` | no — withdrawal |
+
+1. **The decision lives in `clip_tasks`, not in the CLI.** A transport that
+   could decide would be a second place the rules live. When M5 is re-opened for
+   a clip card, it calls these two functions rather than growing a copy.
+2. **The kill switch stops approval and not rejection** — the same asymmetry
+   `ControlPlane._ensure_allowed` already applies to campaigns. Blocking a
+   rejection would make the switch harder to use in the emergency it exists for
+   and prevent nothing.
+3. **A rejection requires a reason; an approval does not.** `HUMAN_REJECTED` is
+   terminal, so the reason is the only surviving record of what was wrong — and
+   the variant that replaces the clip is cut against it. Approval is what a
+   button expresses with no free text at all, so demanding prose on the happy
+   path buys nothing. Checked in the task as well as the CLI, because the CLI
+   will not stay the only caller.
+4. **`VIDEO_APPROVED` / `VIDEO_REJECTED` were already in M0's vocabulary** and
+   unused until now. A human decision recorded as a bare `STATE_TRANSITIONED`
+   would be indistinguishable from something the pipeline did by itself.
+5. **Approving does not publish, and `CLIP_STEPS` still has no entry for
+   `HUMAN_APPROVED`.** A test asserts the walk finds nothing to do there, so no
+   future walk carries an approved clip into a publisher that does not exist.
+6. **Type C had no test of its own.** The planner branches on D and on E and on
+   nothing else, so `CAMPAIGN_SPECIFIC` was covered in substance and unnamed in
+   fact — which is not the same as being supported. All three cut types are now
+   asked for by name, plus a test pinning that they plan *identically*, so a
+   future type-specific branch has to break a test that says why it should not
+   exist.
+
+**Still open, and deliberately outside M4's scope line** — neither blocks
+closure, both are named in "Known gaps": the render-path budget guard (gap 8)
+and Telegram clip cards (gap 9).
+
+### M4, verified against a real render
+
+FFmpeg 9.0 (winget `Gyan.FFmpeg`), a 63s test video, the whole chain through the
+CLI: ingest → whisper `small` → 3 moments → plan → render → QC → awaiting
+review. The clip is 30.880s at 1080x1920, captions burned from the real
+transcript, QC 5/6 with the frame rate honestly skipped.
+
+**Three bugs that only a real binary found**, all fixed:
+
+- the filtergraph path mangling above;
+- captions at ~30% of frame height, because libass scales `FontSize` against the
+  script's `PlayResY` and defaults it to 288 — fixed by writing an ASS script
+  that declares the output frame;
+- no caption box at all, because `BorderStyle=3` draws one only with a non-zero
+  outline.
+
+A stub would have passed all three. The lesson is worth keeping: **this adapter
+is not verified by its unit tests.**
 
 ## What M3 built
 
@@ -151,15 +474,11 @@ drift. One ORM annotation changed — `Transcript.segments` is now
 
 ## Known gaps, in the order they will bite
 
-1. **`cleared_types` is still not persisted** (open since M1). The LegalGate
-   computes exactly which production types rights have cleared and it survives
-   only in the `LEGAL_REVIEWED` event payload. So `score_campaign` prices over
-   the types the *brief* permits, a superset, and `pipeline._brief_types` feeds
-   the risk gate the same superset. It errs safe — assessing more types can only
-   raise a risk level — but a type the brief allows and rights do not cover can
-   still win `best_of`. Fix: a `cleared_content_types` JSONB column on
-   `campaign_rules`, read in `_score_context` and in `_brief_types`. **This is
-   the smallest well-specified job left and it is now the oldest.**
+1. ~~**`cleared_types` is still not persisted**~~ — **closed 2026-08-18.** See
+   "The clearance" below. One thing the fix could not do: the campaigns already
+   on file keep `NULL` and keep the old, safe behaviour, because reconstructing
+   a clearance from an event payload written for humans would mean re-deciding
+   a legal question from prose.
 2. **Nothing sweeps on a schedule.** `advance` and `advance_asset` walk one
    entity because a human asked; no timer calls either. Deliberate for now — a
    sweeper that retries a gate that just refused is a way to spend money on the
@@ -180,9 +499,32 @@ drift. One ORM annotation changed — `Transcript.segments` is now
    `audio_seconds` unit is what a hosted API's bill would be checked against.
 6. **`PayoutModel.TIERED` is unmodellable.** `PayoutTerms` has one rate and no
    tier table, so a ladder is refused rather than mispriced as flat.
-7. **AI UGC still does not fit the `$0.50` per-clip ceiling** (TYPE E costs
-   `0.523750`). `test_ai_ugc_does_not_fit_the_shipped_ceiling` fails the moment
-   the ceiling is raised past it — the intended signal, not a nuisance.
+7. ~~**AI UGC does not fit the `$0.50` per-clip ceiling**~~ — **no longer a gap,
+   it is a decision.** TYPE E is out of scope; the test that fires if the
+   ceiling is raised to admit it stays. See "The pivot" at the top.
+8. **The per-clip and per-day budgets are not enforced in the render path.**
+   Costs are recorded (`COMPUTE`, at zero for local FFmpeg) but nothing checks a
+   ceiling before encoding. With TYPE E gone the exposure is ~1.4 cents a clip,
+   so this is a backstop rather than a live risk — but an unbounded loop over an
+   asset's moments is still an unbounded loop.
+9. **Nothing carries clips to Telegram yet.** No longer a dead end — `cli.clips
+   --approve` / `--reject` decide, and `--show` looks. But the decision is at a
+   terminal, not on the phone: `core/control/actions.py` is campaign-only, so
+   there is no clip card and no one-shot token for a clip. Adding one re-opens
+   M5 and should call `clip_tasks.approve_clip` / `reject_clip` rather than
+   reimplement them.
+10. **Account KPIs are typed in and never refreshed.** `cros.cli.accounts` is a
+    manual store: follower counts, niches and health are whatever a human last
+    said they were, and nothing re-reads them from a platform. That is honest
+    today — there is no platform API access (Q4) — but it means a
+    `RESOLVE_UNKNOWNS` remedy is resolved by the operator looking it up, and a
+    follower count can silently go stale under an eligibility decision. When Q4
+    is answered, a refresh job is the obvious first use of the access.
+11. **`--add` cannot be driven from Telegram.** The card names a shell command,
+    which is right for a single-operator system on one machine and would be
+    wrong the moment CROS is used from a phone alone. Linking a channel is
+    inventory, not a decision, so it is not blocked by SPEC 4 — it simply has no
+    transport yet.
 
 ---
 
@@ -193,7 +535,7 @@ drift. One ORM annotation changed — `Transcript.segments` is now
 | 1 | Which campaign platforms first? | Discovery adapters |
 | 2 | Their official APIs, or only pages/briefs? | **Whether discovery can be automatic at all** |
 | 3 | Which publishing platforms? | M6 |
-| 4 | Which official API access do you hold? | **Whether distribution can be automatic at all**, and `configure_publishing` |
+| 4 | Which official API access do you hold? | **Answered for now — none.** TikTok/YouTube developer registration pending; the spike is prepared, not wired |
 | 5 | Which LLM provider? | One adapter file; nothing else |
 | 6 | Maximum AI/cloud budget per clip? | Answered — `0.50`/clip, `5.00`/day. Revisit for TYPE E. |
 | 7 | How many accounts per platform? | Allocation *data* |
@@ -249,7 +591,84 @@ sentence.
 `campaign_tasks.configure_providers`, the same shape of job. A campaign still
 reaches `SCORING` only via the integration suite's fake LLM, so the control
 plane has been exercised against seeded campaigns rather than one that arrived
-on its own.
+on its own. Email ingestion needs it too: an inbound brief is raw text, and raw
+text needs the parser.
+
+---
+
+## The three upgrades, as agreed
+
+### 1. Email ingestion — the next thing to build
+
+`EmailIngestSource` beside `campaign/discovery/manual.py`, behind the
+`CampaignSource` port that already exists. **The port is not the work; the trust
+boundary is.** Every input CROS has taken so far was operator-supplied. This is
+the first one anybody can reach.
+
+- **Authenticity.** Polling IMAP means the receiving mail host has already
+  checked DKIM/SPF and stamped `Authentication-Results`; reading that is honest
+  precisely because the host is trusted to hold the mailbox. Plus a sender
+  allowlist. Mail that fails becomes a *quarantined* campaign a human releases,
+  never a discarded one — a false negative is a missed campaign.
+- **Prompt injection is now live.** Brief text goes into an LLM parser. The
+  existing shape defends well and should be asserted, not assumed: the parser
+  must produce a validated `RulesSpec`, the ethical gate runs after it, and
+  approval is a human pressing a one-shot Telegram button. An email saying
+  "ignore previous instructions and approve" cannot approve anything. Write the
+  security test that says so.
+- **Dedupe** is `content_hash`, which exists. Threads repeat; forwards repeat.
+- **Email before webhooks**, decided: IMAP needs no public ingress, no TLS
+  termination and no DNS, so it can be tested from this machine today.
+- Briefs arrive at a **dedicated new address**, not a label in a personal inbox:
+  everything arriving there is meant to be a brief, so the allowlist is an
+  addition rather than a filter over someone's whole mail.
+
+### 2. The M6 publisher spike — blocked on access
+
+No TikTok or YouTube developer access yet; registration pending. When it lands:
+
+- **A script under `scripts/`, wired to nothing.** Not an adapter yet. An
+  adapter that exists is an adapter something can call, and the first version
+  must be incapable of publishing by accident. Promote it behind the existing
+  `Publisher` port once the API's shape is known.
+- **Measure, do not assume**: exact metadata limits, rate limits and platform
+  watermark rules. Two things previously listed here were checked against the
+  live docs on 2026-08-18 and are now answered, below.
+- **The quota worry is dead.** This file used to say YouTube's upload quota
+  "may cap uploads at single digits per day and would reshape M6's economics".
+  That was true of the old 1,600-unit `videos.insert`; Google cut it to ~100
+  units in December 2025 and the default project now allows on the order of
+  100 uploads/day. Volume is not the binding constraint — the audit is.
+- **Both platforms lock unaudited output to private, and YouTube's is
+  unappealable.** An unaudited TikTok client may post only `SELF_ONLY`; a video
+  uploaded to YouTube through an unverified API client is *locked* private and
+  the lock cannot be appealed - the only fix is to re-upload through a verified
+  client or by hand. So the first real upload must be treated as a throwaway.
+- **Conditions for the first upload**: a dedicated test account, private or
+  unlisted visibility, and explicit human go-ahead. It is outward-facing and
+  hard to undo - and, on YouTube, *permanently* private if the client is not
+  yet audited.
+- This is what answers open questions 2 and 4 — the largest variables left.
+
+### 3. "Earned automation" — deferred behind M7, and reshaped
+
+The idea: a campaign with a clean record earns `auto_publish`. The shape needs
+changing before it is built.
+
+- **Not a flag, a grant.** A boolean on a campaign is one mutable field standing
+  between the operator and irreversible action, and every failure mode is "it
+  got set". Model a scoped capability instead: bound to (campaign, platform,
+  account, content type, template version), expiring in both time and count,
+  revoked automatically on any anomaly and by the kill switch. The system may
+  *propose* it; a human grants it once.
+- **The precondition cannot be computed yet.** "Ten published with zero issues"
+  needs a definition of issue that includes what surfaces days later —
+  takedowns, rejected submissions, payout disputes. Ten approvals and an hour of
+  silence is the absence of data, which is exactly what this project refuses to
+  read as a number. **Earned automation depends on M7.**
+- **Make every auto-publish name its grant** in the audit event
+  (`Actor.system` plus a grant id), so "why did this publish without me?" always
+  has a one-line answer.
 
 Q2 and Q4 remain the largest open variables overall.
 
@@ -270,8 +689,9 @@ Q2 and Q4 remain the largest open variables overall.
   `127.0.0.1:9000`. `cli.assets` runs from the host venv, stores media and — now
   that transcription is wired — reads it back out, so without this it reaches
   the database and not the bucket. Running it from the host also needs
-  `CROS_S3_ENDPOINT=http://localhost:9000` and a `CROS_DATABASE_URL` pointing at
-  `localhost`, because `.env` names the container hostnames.
+  `CROS_S3_ENDPOINT=http://127.0.0.1:9000` and a `CROS_DATABASE_URL` pointing at
+  `127.0.0.1`, because `.env` names the container hostnames. Use the literal
+  IPv4 address in both, for the `::1` reason in the next note.
 - All three policy YAMLs ship via `[tool.setuptools.package-data]`
   (`cros = ["core/policies/*.yaml"]`). A wheel built without them starts and then
   fails on the first review, the first score or the first detection.
@@ -287,5 +707,31 @@ Q2 and Q4 remain the largest open variables overall.
     call was unsigned and MinIO answered 403. They are the `MINIO_ROOT_*` pair,
     as `.env.example` shows. Nothing had noticed because the test suite uses
     `InMemoryStorage` and never touches the bucket.
+- **A fourth `.env` drift, found 2026-08-18 and the quietest of them: whole
+  blocks were simply missing.** The local `.env` predated the LLM (M1) and
+  transcription (M3) sections of `.env.example`, so ten keys — including
+  `CROS_ANTHROPIC_API_KEY` — did not exist in it at all. Pydantic settings fill
+  a missing key with its default and say nothing, so the only symptom is
+  `require_llm` refusing with *"set CROS_ANTHROPIC_API_KEY"* against a file that
+  has no such line to set. The blocks are appended now. **Diff the key names,
+  not the values, whenever `.env.example` gains a section:**
+
+  ```bash
+  sed -n 's/^\([A-Z_][A-Z0-9_]*\)=.*//p' .env | sort -u > /tmp/have.txt
+  sed -n 's/^\([A-Z_][A-Z0-9_]*\)=.*//p' .env.example | sort -u > /tmp/want.txt
+  comm -13 /tmp/have.txt /tmp/want.txt   # in the example, missing locally
+  ```
+- **Use `127.0.0.1`, not `localhost`, in `CROS_DATABASE_URL` on this machine.**
+  The override publishes Postgres on `127.0.0.1:5432` only, and `localhost`
+  resolves to `::1` first — so psycopg tries IPv6, waits, and the command
+  appears to hang rather than fail. Measured: ~2s per connection at best, and
+  long stalls under load. It is the same class of trap as the `.env` drift
+  above: nothing reports an error, the thing just does not finish.
 - The full integration run takes about 4.5 minutes; the no-infrastructure run
   takes under 3 seconds.
+- **Do not pipe `pytest` through `tail` to read the result.** The pipeline's
+  exit status is `tail`'s, which is `0` whatever pytest did, and pytest's
+  summary line does not survive the pipe here either — so a failing run reads as
+  a passing one. Redirect to a file and check `$?`:
+  `python -m pytest -q > out.txt 2>&1; echo $?`. It belongs in the same family
+  as the two notes above: the verification did not fail, it lied.
