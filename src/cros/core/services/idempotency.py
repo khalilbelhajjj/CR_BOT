@@ -85,6 +85,18 @@ def submission_key(campaign_id: Any, post_id: Any) -> str:
     return derive_key("submit_post", campaign=campaign_id, post=post_id)
 
 
+def expected_payout_key(submission_id: Any) -> str:
+    """An *expectation* is identified by what it is owed for.
+
+    Deliberately not :func:`payout_key`: at the moment CROS works out that a
+    campaign owes something, no payer reference exists yet, and a key derived
+    from a reference that arrives later would let the same expectation be
+    written twice - once before the money and once after. One accepted
+    submission, one expectation, whatever order the facts turn up in.
+    """
+    return derive_key("expect_payout", submission=submission_id)
+
+
 def payout_key(source: str, external_id: str) -> str:
     """Payouts are identified by the payer's own reference.
 

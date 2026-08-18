@@ -27,7 +27,7 @@
 # arithmetic on a price and a rate - and reports expected value as UNKNOWN until
 # real observations exist.
 
-policy_version: "1.0"
+policy_version: "1.1"
 
 # Every amount in this file is in this currency. A campaign whose brief pays in
 # another one is refused rather than converted: an invented FX rate is an
@@ -175,6 +175,17 @@ thresholds:
   # saturation - the pool has been draining for the whole campaign and we are
   # arriving at the end of it.
   saturation_deadline_days: 3
+
+  # How long a post must have been live before its view count is allowed to
+  # count as evidence of what a post gets (M7). Views arrive front-loaded and
+  # then keep trickling; a clip measured the same evening is not a smaller
+  # result, it is an unfinished one, and letting it into the median would drag
+  # every expected value down by an amount nobody could see.
+  #
+  # Seven days is a stated expectation like the recipe quantities, not a
+  # measurement - CROS has never measured its own view curves. It is the first
+  # number in this file that M7's own data can correct.
+  observation_maturity_days: 7
 
   # The smallest net margin per unit worth producing a clip for. Every other
   # number in this file is a price or a count; this one is a preference, and it

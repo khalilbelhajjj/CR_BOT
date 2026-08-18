@@ -132,6 +132,13 @@ class Thresholds(BaseModel):
     break_even_views_ceiling: int = Field(gt=0)
     saturation_min_paid_creators: int = Field(gt=0)
     saturation_deadline_days: int = Field(gt=0)
+    #: How old a post must be before its view count counts as evidence (M7).
+    #: A clip measured two hours after publication has not finished being
+    #: watched, and averaging it with mature posts understates every one of
+    #: them - so the median that feeds expected value is taken over posts
+    #: published at least this long ago. Required, not defaulted: it decides
+    #: which numbers are allowed to become a forecast.
+    observation_maturity_days: int = Field(gt=0)
     #: The second floor, alongside ``break_even_views_ceiling``. Without it a
     #: margin of one millionth of a dollar reads as viable, because it is
     #: arithmetically positive.

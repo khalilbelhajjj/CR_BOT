@@ -32,14 +32,28 @@ from cros.core.domain.events import Actor, EntityType, EventType
 from cros.core.domain.state_machine import StateMachine, get_machine
 from cros.core.errors import ActionStateMismatchError, CrosError
 from cros.infrastructure.postgres.audit import AuditLog, audit_log
-from cros.infrastructure.postgres.models import Asset, Campaign, Clip, Post
+from cros.infrastructure.postgres.models import (
+    Asset,
+    Campaign,
+    Clip,
+    Payout,
+    Post,
+    Submission,
+)
 
 #: Entity type -> ORM model. Only entities with a registered state machine.
-ENTITY_MODELS: Final[dict[str, type[Campaign] | type[Clip] | type[Post] | type[Asset]]] = {
+ENTITY_MODELS: Final[
+    dict[
+        str,
+        type[Campaign] | type[Clip] | type[Post] | type[Asset] | type[Submission] | type[Payout],
+    ]
+] = {
     "campaign": Campaign,
     "clip": Clip,
     "post": Post,
     "asset": Asset,
+    "submission": Submission,
+    "payout": Payout,
 }
 
 ENTITY_TYPES: Final[dict[str, EntityType]] = {
@@ -47,6 +61,8 @@ ENTITY_TYPES: Final[dict[str, EntityType]] = {
     "clip": EntityType.CLIP,
     "post": EntityType.POST,
     "asset": EntityType.ASSET,
+    "submission": EntityType.SUBMISSION,
+    "payout": EntityType.PAYOUT,
 }
 
 

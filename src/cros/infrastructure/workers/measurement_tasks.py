@@ -1,0 +1,716 @@
+"""What happened after publication (SPEC 27, SPEC 28, SPEC 34, M7).
+
+M6 recorded that a clip went live. This records everything that comes back:
+what the post got, what the campaign credited, what it accepted, what it paid,
+and where those disagree.
+
+    LIVE post --observe----------> a metric row (append-only, never updated)
+              --submit-----------> submission SUBMITTED
+              --accept/reject----> submission ACCEPTED (and a payout EXPECTED)
+              --paid-------------> payout RECEIVED or PARTIAL
+              --dispute----------> payout and submission DISPUTED
+              --removed----------> post REMOVED, and the account quarantined
+
+**Every number here comes from a human today**, because no platform API access
+exists (open questions 2 and 4). That is why ``evidence_source`` is mandatory
+on every observation and every payout: a number typed off a dashboard and a
+number pulled from an API are different claims, and the dispute file has to say
+which one it is (V7 correction #6).
+
+**Nothing in this module estimates.** There is no "assume the post got roughly
+what the last one got", no filling of a missing credited-views figure from the
+observed one, and no reading of an unanswered submission as a rejection. The
+whole point of M7 is to replace the guesses the earlier milestones refused to
+make; a measurement layer that guesses would be worse than the silence it
+replaces, because it would look like data.
+
+**The kill switch does not stop any of this.** The same asymmetry publication
+carries, and for a stronger reason: every fact here has *already happened* out
+in the world. Refusing to write down a payment that arrived, or a takedown, or
+a rejection, would not undo it - it would only make CROS's picture wrong in the
+direction where a human stops being able to act on it.
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, datetime
+from decimal import Decimal
+from typing import Any
+
+from sqlalchemy.orm import Session
+
+from cros.core.clock import Clock, SystemClock
+from cros.core.domain.enums import (
+    AccountHealth,
+    EvidenceSource,
+    PayoutState,
+    PostState,
+    SubmissionState,
+)
+from cros.core.domain.events import Actor, EntityType, EventType
+from cros.core.domain.rules_spec import RulesSpec
+from cros.core.economics.payouts import ExpectedPayout, expected_for_post
+from cros.core.errors import CrosError
+from cros.core.logging import get_logger
+from cros.core.measurement.reconciliation import (
+    DEFAULT_TOLERANCE,
+    PostOutcome,
+    Reconciliation,
+    reconcile,
+)
+from cros.core.ports.measurement import MetricSnapshot
+from cros.core.ports.usage import Money
+from cros.core.services.idempotency import expected_payout_key, submission_key
+from cros.infrastructure.postgres.accounts import account_store
+from cros.infrastructure.postgres.audit import audit_log
+from cros.infrastructure.postgres.campaign_rules import campaign_rules_store
+from cros.infrastructure.postgres.metrics import metric_store
+from cros.infrastructure.postgres.models import Payout, Post, Submission
+from cros.infrastructure.postgres.payouts import payout_store
+from cros.infrastructure.postgres.posts import post_store
+from cros.infrastructure.postgres.session import session_scope
+from cros.infrastructure.postgres.submissions import submission_store
+from cros.infrastructure.postgres.transitions import transition_service
+
+logger = get_logger(__name__)
+
+_clock: Clock = SystemClock()
+
+
+# =============================================================================
+# 1. Observations
+# =============================================================================
+
+
+def record_observation(
+    post_id: uuid.UUID,
+    *,
+    actor: Actor,
+    evidence_source: EvidenceSource,
+    observed_at: datetime | None = None,
+    views: int | None = None,
+    likes: int | None = None,
+    comments: int | None = None,
+    shares: int | None = None,
+    saves: int | None = None,
+    credited_views: int | None = None,
+) -> dict[str, Any]:
+    """Write down what a post shows right now.
+
+    At least one counter is required. An observation with nothing in it is not
+    a measurement of a quiet post - it is a person having opened the app and
+    typed nothing, and recording it would put a row into the history that
+    lowers every median computed from it.
+    """
+    if all(
+        value is None
+        for value in (views, likes, comments, shares, saves, credited_views)
+    ):
+        raise CrosError(
+            "an observation needs at least one number; an empty one is not a "
+            "measurement of a quiet post",
+            entity_type="post",
+            entity_id=str(post_id),
+        )
+
+    at = observed_at or _clock.now()
+
+    with session_scope() as session:
+        post = post_store.get(session, post_id)
+        _require_live(post)
+        if post.published_at is not None and at < post.published_at:
+            raise CrosError(
+                "an observation cannot predate the post it observes",
+                entity_type="post",
+                entity_id=str(post_id),
+                observed_at=at.isoformat(),
+                published_at=post.published_at.isoformat(),
+            )
+
+        row = metric_store.record(
+            session,
+            MetricSnapshot(
+                post_id=post_id,
+                observed_at=at,
+                evidence_source=evidence_source,
+                views=views,
+                likes=likes,
+                comments=comments,
+                shares=shares,
+                saves=saves,
+                credited_views=credited_views,
+            ),
+        )
+        audit_log.record(
+            session,
+            event_type=EventType.METRIC_RECORDED,
+            entity_type=EntityType.METRIC,
+            entity_id=row.id,
+            actor=actor,
+            reason=f"Observed on {post.platform} from {evidence_source.value}.",
+            input_={"post_id": str(post_id)},
+            output=metric_store.snapshot(row),
+        )
+        snapshot = metric_store.snapshot(row)
+
+    logger.info("measurement.observed", post_id=str(post_id), views=views)
+    return snapshot
+
+
+def record_removal(post_id: uuid.UUID, *, reason: str, actor: Actor) -> dict[str, Any]:
+    """The platform took it down - and the channel is no longer above suspicion.
+
+    Quarantining the account is automatic and is the one place this module
+    decides something. A takedown is the platform acting on this channel, which
+    is exactly the evidence ``AccountHealth.QUARANTINE`` exists to represent;
+    leaving the account HEALTHY until a human gets round to it would keep
+    allocating work to a channel that is already in trouble. It is reversible
+    by hand (``cli.accounts --health``), which is the right asymmetry: the
+    system may stop trusting a channel on its own, and only a person may start
+    again.
+    """
+    if not reason.strip():
+        raise CrosError(
+            "a takedown needs a reason; it is what the quarantine will be read against",
+            entity_type="post",
+            entity_id=str(post_id),
+        )
+
+    with session_scope() as session:
+        post = post_store.get(session, post_id)
+        _require_live(post)
+
+        transition_service.transition(
+            session,
+            entity_type="post",
+            entity_id=post_id,
+            to_state=PostState.REMOVED,
+            expected_from=PostState.LIVE,
+            actor=actor,
+            reason=reason,
+            event_type=EventType.STATE_TRANSITIONED,
+            output=post_store.snapshot(post),
+        )
+        account_store.set_health(
+            session,
+            post.account_id,
+            health=AccountHealth.QUARANTINE,
+            reason=f"A post was removed from {post.platform}: {reason}",
+            actor=Actor.system("measurement"),
+        )
+        audit_log.record(
+            session,
+            event_type=EventType.ACCOUNT_QUARANTINED,
+            entity_type=EntityType.ACCOUNT,
+            entity_id=post.account_id,
+            actor=Actor.system("measurement"),
+            reason=f"Automatic: a post on this channel was removed. {reason}",
+            input_={"post_id": str(post_id)},
+        )
+        account_id = post.account_id
+
+    logger.info("measurement.removed", post_id=str(post_id), account_id=str(account_id))
+    return {
+        "post_id": str(post_id),
+        "account_id": str(account_id),
+        "state": PostState.REMOVED.value,
+        "account_health": AccountHealth.QUARANTINE.value,
+    }
+
+
+# =============================================================================
+# 2. Submissions
+# =============================================================================
+
+
+def submit_post(
+    post_id: uuid.UUID,
+    *,
+    actor: Actor,
+    submitted_views: int | None = None,
+    external_id: str | None = None,
+) -> dict[str, Any]:
+    """Record that this post was claimed to the campaign for payment.
+
+    Idempotent on (campaign, post): submitting twice is how a creator annoys a
+    campaign, and a retried task must not do it. ``submitted_views`` is stored
+    as claimed and never refreshed - the post keeps growing, and a dispute
+    argues about the number that was on the claim form.
+    """
+    with session_scope() as session:
+        post = post_store.get(session, post_id)
+        _require_live(post)
+        if post.campaign_id is None:
+            raise CrosError(
+                "this post belongs to no campaign, so there is nobody to submit it to",
+                entity_type="post",
+                entity_id=str(post_id),
+                remediation="a clip cut from your own asset is published, not submitted",
+            )
+
+        key = submission_key(post.campaign_id, post_id)
+        existing = submission_store.find_by_key(session, key)
+        if existing is not None:
+            logger.info(
+                "measurement.already_submitted",
+                post_id=str(post_id),
+                submission_id=str(existing.id),
+            )
+            return submission_store.snapshot(existing)
+
+        row, _created = submission_store.create(
+            session,
+            campaign_id=post.campaign_id,
+            post_id=post_id,
+            submitted_views=submitted_views,
+            external_id=external_id,
+            idempotency_key=key,
+            reason="Claimed to the campaign by the operator.",
+        )
+        submission_store.mark_submitted(session, row, external_id=external_id)
+        transition_service.transition(
+            session,
+            entity_type="submission",
+            entity_id=row.id,
+            to_state=SubmissionState.SUBMITTED,
+            expected_from=SubmissionState.PENDING,
+            actor=actor,
+            reason=(
+                "Submitted to the campaign"
+                + (f" claiming {submitted_views} views." if submitted_views else ".")
+            ),
+            event_type=EventType.SUBMISSION_RECORDED,
+            output=submission_store.snapshot(row),
+        )
+        snapshot = submission_store.snapshot(row)
+
+    logger.info(
+        "measurement.submitted",
+        post_id=str(post_id),
+        submission_id=snapshot["submission_id"],
+    )
+    return snapshot
+
+
+def record_submission_outcome(
+    submission_id: uuid.UUID,
+    *,
+    accepted: bool,
+    reason: str,
+    actor: Actor,
+    credited_views: int | None = None,
+) -> dict[str, Any]:
+    """What the campaign said back, and - if it accepted - what it now owes.
+
+    The expectation is computed here rather than when the money arrives,
+    because it has to exist *before* the money to be able to say the money
+    never came. A brief CROS cannot price produces no expectation and says why;
+    reconciliation reports that as unverifiable rather than as a shortfall.
+    """
+    if not reason.strip():
+        raise CrosError(
+            "an outcome needs a reason; a bare ACCEPTED or REJECTED records nothing "
+            "about why the campaign said it",
+            entity_type="submission",
+            entity_id=str(submission_id),
+        )
+
+    with session_scope() as session:
+        submission = submission_store.get(session, submission_id)
+        target = SubmissionState.ACCEPTED if accepted else SubmissionState.REJECTED
+        transition_service.transition(
+            session,
+            entity_type="submission",
+            entity_id=submission_id,
+            to_state=target,
+            expected_from=SubmissionState(submission.state),
+            actor=actor,
+            reason=reason,
+            event_type=EventType.SUBMISSION_RECORDED,
+            output=submission_store.snapshot(submission),
+        )
+
+        payout_id: str | None = None
+        expected_note: str | None = None
+        if accepted:
+            expected = _expected_for(session, submission, credited_views)
+            if expected.is_quantified and expected.amount is not None:
+                row, _created = payout_store.create_expected(
+                    session,
+                    campaign_id=submission.campaign_id,
+                    submission_id=submission.id,
+                    expected=expected.amount,
+                    evidence_source=EvidenceSource.HUMAN_ENTRY,
+                    idempotency_key=expected_payout_key(submission.id),
+                )
+                payout_id = str(row.id)
+                audit_log.record(
+                    session,
+                    event_type=EventType.PAYOUT_RECORDED,
+                    entity_type=EntityType.PAYOUT,
+                    entity_id=row.id,
+                    actor=Actor.system("measurement"),
+                    reason=(
+                        f"The brief's own terms price this submission at "
+                        f"{expected.amount.display()}."
+                    ),
+                    input_={"credited_views": credited_views},
+                    output=payout_store.snapshot(row),
+                )
+            else:
+                expected_note = expected.reason
+
+        result = {
+            "submission_id": str(submission_id),
+            "state": target.value,
+            "payout_id": payout_id,
+            "unpriceable_because": expected_note,
+        }
+
+    logger.info(
+        "measurement.submission_outcome",
+        submission_id=str(submission_id),
+        state=target.value,
+        payout_id=payout_id,
+    )
+    return result
+
+
+# =============================================================================
+# 3. Money
+# =============================================================================
+
+
+def record_payment(
+    payout_id: uuid.UUID,
+    *,
+    amount: Money,
+    actor: Actor,
+    evidence_source: EvidenceSource = EvidenceSource.HUMAN_ENTRY,
+    external_id: str | None = None,
+    tolerance: Decimal = DEFAULT_TOLERANCE,
+) -> dict[str, Any]:
+    """Money arrived. Whether it is all of it is arithmetic, not a judgement.
+
+    ``PARTIAL`` rather than ``RECEIVED`` whenever the amount falls short of the
+    expectation by more than a rounding tolerance - and the row keeps both
+    numbers, so the gap survives for the dispute rather than being resolved
+    into a state name.
+    """
+    if amount.amount < 0:
+        raise CrosError(
+            "a payment cannot be negative; a reversal is a dispute, not a payout",
+            entity_type="payout",
+            entity_id=str(payout_id),
+        )
+
+    with session_scope() as session:
+        row = payout_store.get(session, payout_id)
+        _require_payout_state(row, {PayoutState.EXPECTED, PayoutState.PARTIAL, PayoutState.MISSING})
+
+        expected = payout_store.expected_of(row)
+        payout_store.record_receipt(
+            session,
+            row,
+            amount=amount,
+            evidence_source=evidence_source,
+            external_id=external_id,
+        )
+
+        short = (
+            expected is not None and (expected.amount - amount.amount) > tolerance
+        )
+        target = PayoutState.PARTIAL if short else PayoutState.RECEIVED
+        transition_service.transition(
+            session,
+            entity_type="payout",
+            entity_id=payout_id,
+            to_state=target,
+            expected_from=PayoutState(row.state),
+            actor=actor,
+            reason=(
+                f"Received {amount.display()}"
+                + (f" against {expected.display()} expected." if expected else ".")
+            ),
+            event_type=EventType.PAYOUT_RECORDED,
+            output=payout_store.snapshot(row),
+        )
+        snapshot = payout_store.snapshot(row)
+        snapshot["state"] = target.value
+
+    logger.info("measurement.paid", payout_id=str(payout_id), state=target.value)
+    return snapshot
+
+
+def record_missing_payment(
+    payout_id: uuid.UUID, *, reason: str, actor: Actor
+) -> dict[str, Any]:
+    """The wait is over and nothing came.
+
+    A separate verb from a zero payment on purpose: "they paid 0.00" and "the
+    payment window closed with nothing in it" are different claims, and only the
+    second one is grounds for anything.
+    """
+    if not reason.strip():
+        raise CrosError(
+            "say why it is considered missing - the brief's payment window, a "
+            "statement that skipped it - because that sentence is the dispute",
+            entity_type="payout",
+            entity_id=str(payout_id),
+        )
+
+    with session_scope() as session:
+        row = payout_store.get(session, payout_id)
+        _require_payout_state(row, {PayoutState.EXPECTED})
+        transition_service.transition(
+            session,
+            entity_type="payout",
+            entity_id=payout_id,
+            to_state=PayoutState.MISSING,
+            expected_from=PayoutState.EXPECTED,
+            actor=actor,
+            reason=reason,
+            event_type=EventType.PAYOUT_RECORDED,
+            output=payout_store.snapshot(row),
+        )
+        snapshot = payout_store.snapshot(row)
+        snapshot["state"] = PayoutState.MISSING.value
+
+    logger.info("measurement.payment_missing", payout_id=str(payout_id))
+    return snapshot
+
+
+def open_dispute(payout_id: uuid.UUID, *, reason: str, actor: Actor) -> dict[str, Any]:
+    """Contest what was paid, and mark the submission it belongs to as contested.
+
+    Both rows move, because a dispute that lived only on the payout would leave
+    the submission reading ACCEPTED - which is what the campaign said, and no
+    longer what CROS accepts.
+    """
+    if not reason.strip():
+        raise CrosError(
+            "a dispute needs its argument written down; it is the whole artefact",
+            entity_type="payout",
+            entity_id=str(payout_id),
+        )
+
+    with session_scope() as session:
+        row = payout_store.get(session, payout_id)
+        transition_service.transition(
+            session,
+            entity_type="payout",
+            entity_id=payout_id,
+            to_state=PayoutState.DISPUTED,
+            expected_from=PayoutState(row.state),
+            actor=actor,
+            reason=reason,
+            event_type=EventType.DISPUTE_CREATED,
+            output=payout_store.snapshot(row),
+        )
+
+        submission_id: str | None = None
+        if row.submission_id is not None:
+            submission = submission_store.get(session, row.submission_id)
+            if submission.state != SubmissionState.DISPUTED.value:
+                transition_service.transition(
+                    session,
+                    entity_type="submission",
+                    entity_id=submission.id,
+                    to_state=SubmissionState.DISPUTED,
+                    expected_from=SubmissionState(submission.state),
+                    actor=actor,
+                    reason=f"The payout for it is disputed: {reason}",
+                    event_type=EventType.DISPUTE_CREATED,
+                )
+            submission_id = str(submission.id)
+
+    logger.info("measurement.disputed", payout_id=str(payout_id))
+    return {
+        "payout_id": str(payout_id),
+        "submission_id": submission_id,
+        "state": PayoutState.DISPUTED.value,
+    }
+
+
+# =============================================================================
+# 4. Reconciliation - reads everything, changes nothing
+# =============================================================================
+
+
+def reconcile_campaign(campaign_id: uuid.UUID, *, now: datetime | None = None) -> Reconciliation:
+    """Compare what was owed with what arrived, for every post of a campaign.
+
+    Read-only by design. It opens no dispute and chases nobody: a report that
+    acted on its own findings would be a system deciding to accuse a
+    counterparty, and that is a person's decision made from the evidence this
+    assembles.
+    """
+    at = now or _clock.now()
+
+    with session_scope() as session:
+        rules = _rules_for(session, campaign_id)
+        outcomes: list[PostOutcome] = []
+
+        for post in _posts_of(session, campaign_id):
+            submission = submission_store.for_post(session, post.id)
+            latest = metric_store.latest_for(session, post.id)
+            credited = metric_store.latest_credited_views(session, post.id)
+            paid: Money | None = None
+            expected: ExpectedPayout
+
+            if submission is not None:
+                payout = payout_store.for_submission(session, submission.id)
+                if payout is not None and payout.received_at is not None:
+                    paid = payout_store.money_of(payout)
+
+            if rules is None:
+                expected = ExpectedPayout(
+                    None, "no parsed brief is on file for this campaign"
+                )
+            else:
+                expected = expected_for_post(
+                    rules.payout,
+                    credited_views=credited,
+                    accepted=None
+                    if submission is None
+                    else submission.state == SubmissionState.ACCEPTED.value,
+                )
+
+            outcomes.append(
+                PostOutcome(
+                    post_id=post.id,
+                    platform=post.platform,
+                    published_at=post.published_at,
+                    expected=expected,
+                    observed_views=None if latest is None else latest.views,
+                    credited_views=credited,
+                    submission_state=None
+                    if submission is None
+                    else SubmissionState(submission.state),
+                    submitted_views=None if submission is None else submission.submitted_views,
+                    paid=paid,
+                    payment_delay_days=None if rules is None else rules.payout.payment_delay_days,
+                )
+            )
+
+        currency = "USD" if rules is None else rules.payout.currency
+        result = reconcile(campaign_id, tuple(outcomes), now=at, currency=currency)
+
+        audit_log.record(
+            session,
+            event_type=EventType.RECONCILIATION_RUN,
+            entity_type=EntityType.CAMPAIGN,
+            entity_id=campaign_id,
+            actor=Actor.system("measurement"),
+            reason=(
+                f"Reconciled {len(outcomes)} post(s): {result.expected_total.display()} "
+                f"expected, {result.paid_total.display()} received."
+            ),
+            decision={
+                "actions": len(result.actions),
+                "unverifiable_posts": result.unverifiable_posts,
+            },
+            output={
+                "expected_total": str(result.expected_total.amount),
+                "paid_total": str(result.paid_total.amount),
+                "findings": [f.code for f in result.findings],
+            },
+        )
+
+    logger.info(
+        "measurement.reconciled",
+        campaign_id=str(campaign_id),
+        expected=str(result.expected_total.amount),
+        paid=str(result.paid_total.amount),
+        actions=len(result.actions),
+    )
+    return result
+
+
+# =============================================================================
+# Helpers
+# =============================================================================
+
+
+def _posts_of(session: Session, campaign_id: uuid.UUID) -> list[Post]:
+    from sqlalchemy import select
+
+    return list(
+        session.execute(
+            select(Post)
+            .where(Post.campaign_id == campaign_id, Post.published_at.is_not(None))
+            .order_by(Post.published_at)
+        )
+        .scalars()
+        .all()
+    )
+
+
+def _rules_for(session: Session, campaign_id: uuid.UUID) -> RulesSpec | None:
+    row = campaign_rules_store.current(session, campaign_id)
+    if row is None:
+        return None
+    return campaign_rules_store.spec_of(row)
+
+
+def _expected_for(
+    session: Session, submission: Submission, credited_views: int | None
+) -> ExpectedPayout:
+    """Price one accepted submission from the brief that governs it.
+
+    Credited views are taken from the argument first and from the recorded
+    observations second: the operator reading a dashboard *now* knows something
+    the table does not yet, and the table is the fallback rather than the
+    authority.
+    """
+    rules = _rules_for(session, submission.campaign_id)
+    if rules is None:
+        return ExpectedPayout(None, "no parsed brief is on file for this campaign")
+
+    views = credited_views
+    if views is None:
+        views = metric_store.latest_credited_views(session, submission.post_id)
+
+    return expected_for_post(rules.payout, credited_views=views, accepted=True)
+
+
+def _require_live(post: Post) -> None:
+    if post.state != PostState.LIVE.value:
+        raise CrosError(
+            "this post is not live, so there is nothing to measure yet",
+            entity_type="post",
+            entity_id=str(post.id),
+            expected=PostState.LIVE.value,
+            actual=post.state,
+            remediation="confirm the publication first: cros.cli.publish --confirm",
+        )
+
+
+def _require_payout_state(row: Payout, allowed: set[PayoutState]) -> None:
+    if PayoutState(row.state) not in allowed:
+        raise CrosError(
+            "the payout is not in a state where that can be recorded",
+            entity_type="payout",
+            entity_id=str(row.id),
+            expected=sorted(state.value for state in allowed),
+            actual=row.state,
+        )
+
+
+def utc_now() -> datetime:
+    """Exposed for the CLI, which stamps observations the operator does not date."""
+    return datetime.now(UTC)
+
+
+__all__ = [
+    "open_dispute",
+    "reconcile_campaign",
+    "record_missing_payment",
+    "record_observation",
+    "record_payment",
+    "record_removal",
+    "record_submission_outcome",
+    "submit_post",
+    "utc_now",
+]

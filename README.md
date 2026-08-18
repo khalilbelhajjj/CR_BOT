@@ -38,7 +38,7 @@ Profit never justifies a forbidden or dangerous action.
 
 ---
 
-## Status: M6 (assisted publication) — the half that needs no platform API
+## Status: M7 (measurement) — the loop closes, by hand
 
 | Milestone | Scope | Status |
 |---|---|---|
@@ -49,7 +49,7 @@ Profit never justifies a forbidden or dangerous action.
 | **M3** | Asset ingestion, SSRF-pinned fetcher, local faster-whisper transcription, moment detection, indexing, asset CLI | ✅ **done** |
 | **M4** | Templates, content types A–D, render planner, FFmpeg, QC, clip CLI | ✅ **done** |
 | **M6** | Publisher adapters, assisted mode, idempotent publication | 🟡 **assisted mode done**; adapters blocked on platform access |
-| M7 | Metrics, submissions, payouts, reconciliation, disputes, quarantine | ⬜ |
+| **M7** | Metrics, submissions, payouts, reconciliation, disputes, quarantine | ✅ **done** — every number is entered by a person; automatic collectors need the same platform access M6's adapters do |
 | M8 | Prediction tracking, calibration, exploration, allocation optimisation | ⬜ |
 
 **M5 ran before M3/M4** because a campaign reached `RECOMMENDED` and stopped
@@ -66,13 +66,20 @@ is, and they are not the same sentence:
 > views and the money that come back are recorded and reconciled against what
 > CROS predicted — with no number anywhere in the system that CROS invented.
 
-Every clause of that is built **except the last one**. The decision layers, the
-operator interface, the content pipeline and the publication hand-off are
-complete and consistent. Nothing measures the outcome, so the loop does not
-close: `observation_count` is 0 for every campaign, which is why every score
-still reports expected value as `UNKNOWN` with `NO_DATA` confidence. **M7 is
-what finishes the sentence.** M8 is the optional tail — calibration is only
-worth anything once M7 has months of history to calibrate against.
+**Every clause of that is now built.** M7 closed the last one: what a post got,
+what the campaign credited, what it accepted and what it paid are recorded, and
+reconciliation compares them against what the brief's own terms owe. Expected
+value stops being `UNKNOWN` as soon as there are mature observations to compute
+it from — not because the engine changed, but because the input it has refused
+to invent since M2 finally exists.
+
+What that leaves is not a missing capability but a missing *history*: the
+median it computes is only as good as the posts behind it, and today there are
+none. The system is finished; the record it reasons from starts the day you
+publish the first clip.
+
+M8 is the optional tail — calibration has nothing to calibrate until M7 has
+months of history.
 
 ### What is left, and who it is waiting on
 
@@ -88,19 +95,19 @@ they look like they do:
 
 Everything else needs nothing from outside:
 
-1. **M7, in the same assisted spirit as M6.** Metrics, submissions, payouts,
-   reconciliation, disputes, quarantine. It does *not* need platform APIs: the
+1. ~~**M7**~~ — **done.** Metrics, submissions, payouts, reconciliation,
+   disputes and quarantine all ship, and none of it needed a platform API: the
    operator records the views and the payout the same way they paste the post
-   URL, and reconciliation is arithmetic over what was recorded. This is what
-   turns `UNKNOWN` into a number, and it is the precondition for "earned
-   automation" ever being computable.
-2. **A publish card on Telegram.** Every other decision has moved to the phone;
-   this one has not, because `--confirm` needs a URL and a button carries no
-   free text.
+   URL, and reconciliation is arithmetic over what was recorded. See step 9.
+2. **A publish card on Telegram**, and a measurement card beside it. Every other
+   decision has moved to the phone; these have not, because `--confirm` needs a
+   URL and `--observe` needs a number, and a button carries no free text.
 3. **Per-campaign risk context.** The gate reads one process-wide `RiskContext`,
    so a real quarantine on a target platform is a factor it never raises.
 4. Account allocation, a scheduled sweeper (deliberately unbuilt), and Google
    Drive as a second `CampaignSource` (audited, deferred).
+5. **M8**, once there is history: calibration, exploration, allocation
+   optimisation. Nothing to do until the median has posts behind it.
 
 Two things are decided and not open: **TYPE E is out of scope**, and **earned
 automation is deferred behind M7** and reshaped from a boolean into a scoped,
@@ -592,6 +599,51 @@ already call, and the commands do not change. Both platforms lock unaudited API
 output to private — YouTube's unappealably — so the first real upload will be a
 throwaway on a test account.
 
+### 9. Measure what it did — and get paid
+
+```bash
+python -m cros.cli.measure --live                                  # what to measure
+python -m cros.cli.measure --observe <post-id> --views 12000 --credited 9000
+python -m cros.cli.measure --submit <post-id> --claim 12000        # claim it
+python -m cros.cli.measure --accepted <submission-id> --reason "..."
+python -m cros.cli.measure --paid <payout-id> --amount 20.00
+python -m cros.cli.measure --reconcile <campaign-id>               # owed vs received
+```
+
+Every number here is typed in by a person, and that is not a workaround: an
+operator who can paste a post URL can read the view count beside it, and a
+number a human read off a dashboard is a better fact than a number nobody has.
+`evidence_source` is recorded on every observation and every payment, because a
+figure typed off a dashboard and a figure pulled from an API are different
+claims and a dispute has to say which.
+
+**Observed views and credited views are never the same field.** What a post
+shows publicly is evidence; what the campaign's own dashboard credits is what
+the money is priced from, and it is usually smaller. A payout expectation is
+computed from the credited number only — never from the observed one, and never
+from a rate CROS guessed at.
+
+`--reconcile` compares what the brief owes against what arrived and prints
+where they disagree: short payments, accepted-and-never-paid, posts that went
+live and were never claimed, and posts nobody can price. It changes nothing —
+opening a dispute is a separate verb, because accusing a counterparty is a
+decision a person makes.
+
+**Nothing here estimates.** A post nobody measured stays unmeasured; a
+submission with no answer is not a rejection; a missing payment is not a
+payment of zero. That is also why `--observe` refuses an empty observation: a
+person who opened the app and typed nothing has not measured a quiet post.
+
+`--removed` records a takedown, and it is the one place the system decides
+something on its own: the account is quarantined immediately, because a takedown
+*is* the platform acting on that channel. Only a human can release it again.
+
+**This is what makes expected value computable.** The engine has carried an EV
+path since M2 that refused to run without observations. It now reads the median
+views of comparable posts — same platform, published at least
+`observation_maturity_days` ago, one number per post — and reports the sample
+size beside every score so weak evidence reads as weak.
+
 ---
 
 ## Architecture
@@ -600,8 +652,10 @@ throwaway on a test account.
 cros/
 ├── core/                    ← pure domain. No I/O, no SQLAlchemy, no vendors.
 │   ├── domain/              ← states, transitions, events, RulesSpec
-│   ├── economics/           ← cost, break-even, saturation, capacity, ranking
+│   ├── economics/           ← cost, break-even, saturation, capacity, ranking,
+│   │                          and what a brief owes for a published post
 │   ├── content/             ← moment detection: which span is worth cutting
+│   ├── measurement/         ← view history and reconciliation, both pure
 │   ├── render/              ← what a clip will be, and whether the file matches
 │   ├── control/             ← what a human may do, declared as data
 │   ├── policies/            ← ethical, economic and content policy YAML + loaders
@@ -624,14 +678,17 @@ cros/
 │   │                          the Anthropic client, and the wiring that
 │   │                          attaches both plus the publishers
 │   ├── publishing/          ← assisted publication: CROS prepares, a human posts
+│   ├── measurement/         ← manual metric and payout collectors
 │   ├── video/               ← the FFmpeg renderer: plan in, measured file out
 │   ├── storage/             ← S3/MinIO adapter
 │   ├── security/            ← SSRF guard, credential encryption
 │   ├── workers/             ← Celery app, execution guards, campaign tasks,
-│   │                          asset, clip and publish tasks, and the walk
+│   │                          asset, clip, publish and measurement tasks,
+│   │                          and the walk
 │   └── fakes/               ← in-memory implementation of every port
 ├── cli/                     ← `python -m cros.cli.control`, `.score`, `.assets`,
-│                              `.clips`, `.inbox`, `.accounts`, `.publish`
+│                              `.clips`, `.inbox`, `.accounts`, `.publish`,
+│                              `.measure`
 └── api/                     ← health, readiness, status
 ```
 

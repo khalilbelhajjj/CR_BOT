@@ -62,6 +62,7 @@ budgets:
   max_daily_infrastructure_cost: "5.00"
 thresholds:
   break_even_views_ceiling: 50000
+  observation_maturity_days: 7
   saturation_min_paid_creators: 10
   saturation_deadline_days: 3
   min_margin_per_unit: "0.25"
@@ -357,6 +358,7 @@ class TestImmutability:
                 ),
                 thresholds={  # type: ignore[arg-type]
                     "break_even_views_ceiling": 1,
+                    "observation_maturity_days": 7,
                     "saturation_min_paid_creators": 1,
                     "saturation_deadline_days": 1,
                     "min_margin_per_unit": "0.01",

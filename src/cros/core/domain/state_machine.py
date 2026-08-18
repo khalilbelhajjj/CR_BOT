@@ -16,7 +16,14 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Final
 
-from cros.core.domain.enums import AssetState, CampaignState, ClipState, PostState
+from cros.core.domain.enums import (
+    AssetState,
+    CampaignState,
+    ClipState,
+    PayoutState,
+    PostState,
+    SubmissionState,
+)
 from cros.core.errors import IllegalTransitionError, TerminalStateError, UnknownStateError
 
 
@@ -311,9 +318,76 @@ ASSET_MACHINE: Final[StateMachine] = StateMachine(
 )
 
 
+# =============================================================================
+# Submission (one post offered to a campaign platform for payment)
+# =============================================================================
+
+_S = SubmissionState
+
+#: **Nothing here is terminal, and that is the point.** Every other machine in
+#: this module describes something CROS does; this one describes what a
+#: counterparty says about work already done, and a counterparty can change its
+#: mind. An acceptance that is later paid short becomes a dispute; a rejection
+#: can be contested and overturned. Closing either outcome would mean the
+#: system's picture of a campaign could not be corrected by the truth.
+SUBMISSION_MACHINE: Final[StateMachine] = StateMachine(
+    entity_type="submission",
+    initial=_S.PENDING,
+    transitions=_table(
+        [
+            # PENDING is "we intend to submit this". It cannot be accepted or
+            # rejected from here: nobody has been asked yet.
+            (_S.PENDING, [_S.SUBMITTED]),
+            (_S.SUBMITTED, [_S.ACCEPTED, _S.REJECTED, _S.DISPUTED]),
+            (_S.ACCEPTED, [_S.DISPUTED]),
+            (_S.REJECTED, [_S.DISPUTED]),
+            (_S.DISPUTED, [_S.ACCEPTED, _S.REJECTED]),
+        ]
+    ),
+    terminal=frozenset(),
+)
+
+
+# =============================================================================
+# Payout (money expected, and then money that did or did not arrive)
+# =============================================================================
+
+_Y = PayoutState
+
+#: ``EXPECTED`` is a CROS-computed claim about what the brief owes; every other
+#: state is a fact about money. The claim is written first so that "they paid
+#: nothing" is recordable at all - a table that only ever held receipts could
+#: not represent the most important case in a payout dispute.
+#:
+#: Not terminal either, for the same reason as submissions plus one more:
+#: money moves backwards. A reversal after a full payment is a real event, and
+#: ``RECEIVED -> DISPUTED`` is how it gets written down.
+PAYOUT_MACHINE: Final[StateMachine] = StateMachine(
+    entity_type="payout",
+    initial=_Y.EXPECTED,
+    transitions=_table(
+        [
+            (_Y.EXPECTED, [_Y.RECEIVED, _Y.PARTIAL, _Y.MISSING, _Y.DISPUTED]),
+            (_Y.PARTIAL, [_Y.RECEIVED, _Y.DISPUTED]),
+            (_Y.MISSING, [_Y.RECEIVED, _Y.PARTIAL, _Y.DISPUTED]),
+            (_Y.RECEIVED, [_Y.DISPUTED]),
+            (_Y.DISPUTED, [_Y.RECEIVED, _Y.PARTIAL, _Y.MISSING]),
+        ]
+    ),
+    terminal=frozenset(),
+)
+
+
 MACHINES: Final[Mapping[str, StateMachine]] = {
     machine.entity_type: machine
-    for machine in (CAMPAIGN_MACHINE, CLIP_MACHINE, POST_MACHINE, ASSET_MACHINE)
+    for machine in (
+        CAMPAIGN_MACHINE,
+        CLIP_MACHINE,
+        POST_MACHINE,
+        ASSET_MACHINE,
+        SUBMISSION_MACHINE,
+        PAYOUT_MACHINE,
+    )
 }
 
 

@@ -87,6 +87,7 @@ POLICY = EconomicPolicy(
         break_even_views_ceiling=50_000,
         saturation_min_paid_creators=10,
         saturation_deadline_days=3,
+        observation_maturity_days=7,
         min_margin_per_unit="0.25",
     ),
     content_digest="0" * 64,

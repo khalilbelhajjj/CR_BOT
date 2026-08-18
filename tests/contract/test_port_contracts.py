@@ -37,6 +37,7 @@ from cros.core.errors import (
 )
 from cros.core.ports.campaign_source import RawCampaign
 from cros.core.ports.llm import LLMClient, LLMMessage, LLMRequest
+from cros.core.ports.measurement import MetricsProvider, PayoutProvider
 from cros.core.ports.media_fetch import FetchRequest
 from cros.core.ports.media_generation import AvatarRequest, VoiceRequest
 from cros.core.ports.notification import ActionButton, OutboundMessage
@@ -67,6 +68,7 @@ from cros.infrastructure.fakes import (
     FakeVoiceClient,
     InMemoryStorage,
 )
+from cros.infrastructure.measurement import ManualMetricsProvider, ManualPayoutProvider
 from cros.infrastructure.media import HttpMediaFetcher
 from cros.infrastructure.providers import WhisperTranscriber
 from cros.infrastructure.publishing import AssistedPublisher
@@ -681,6 +683,43 @@ class TestMetricsContract:
                 evidence_source=EvidenceSource.OFFICIAL_API,
                 views=-1,
             )
+
+
+# =============================================================================
+# The shipped measurement adapters
+#
+# Both are manual, and both exist to make that fact loud. The contract they
+# have to satisfy is the one an automatic collector will also have to: declare
+# the capability honestly, and *raise* where it cannot deliver rather than
+# returning an empty snapshot that reads like a post nobody watched.
+# =============================================================================
+
+
+class TestRealMeasurementProviders:
+    def test_metrics_declare_themselves_manual(self) -> None:
+        provider = ManualMetricsProvider("tiktok")
+
+        assert isinstance(provider, MetricsProvider)
+        assert not provider.supports_automatic_collection()
+
+    def test_fetching_metrics_raises_rather_than_returning_nothing(self) -> None:
+        """An empty snapshot is indistinguishable from a post nobody watched,
+        and the difference is the whole of M7."""
+        with pytest.raises(UnsupportedCapabilityError) as caught:
+            ManualMetricsProvider("tiktok").fetch(uuid.uuid4(), "ext-1")
+
+        assert "cli.measure" in str(caught.value.context.get("remediation", ""))
+
+    def test_payouts_declare_themselves_manual(self) -> None:
+        provider = ManualPayoutProvider("whop")
+
+        assert isinstance(provider, PayoutProvider)
+        assert not provider.supports_automatic_collection()
+
+    def test_fetching_payouts_raises_rather_than_returning_an_empty_statement(self) -> None:
+        """An empty list would read as "no money came", which is a claim."""
+        with pytest.raises(UnsupportedCapabilityError):
+            ManualPayoutProvider("whop").fetch_payouts()
 
 
 # =============================================================================

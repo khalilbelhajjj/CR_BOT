@@ -2,8 +2,8 @@
 
 **M0, M1, M2, M3 and M5 are complete and verified**, and transcription is no
 longer a stub — open question 9 is answered and the faster-whisper adapter is
-wired. Nothing is half-finished. **1473 tests pass with PostgreSQL and zero
-skips**, `ruff` and `mypy` are clean on 147 source files.
+wired. Nothing is half-finished. **1544 tests pass with PostgreSQL and zero
+skips**, `ruff` and `mypy` are clean on 158 source files.
 
 **M4 is closed** against its declared scope — templates, content types A–D, the
 render planner, QC, the FFmpeg renderer, the clip pipeline and `cros.cli.clips`.
@@ -12,6 +12,12 @@ A real file has gone end to end (see "M4, verified against a real render"), and
 things sat deliberately *outside* M4's criteria and both are now done: the
 render-path budget guard (Known gaps #8) and Telegram clip cards (Known gaps
 #9). See "Closing M4" below.
+
+**M7 is done, and with it the last clause of what "finished" means.** What a
+post got, what the campaign credited, what it accepted and what it paid are
+recorded; reconciliation compares them with what the brief's own terms owe;
+and expected value - refused since M2 for want of observations - now computes
+as soon as there are mature ones. See "Measurement" below.
 
 **M6's assisted half is shipped.** A rendered, approved clip can now be
 prepared for publication, handed to a human as a package, and recorded as live
@@ -38,11 +44,13 @@ The milestone table says when the code is done. This says when the system is:
 > views and the money that come back are recorded and reconciled against what
 > CROS predicted - with **no number anywhere in the system that CROS invented**.
 
-Every clause is built except the last. Nothing measures an outcome, so the loop
-does not close: `observation_count` is 0 everywhere, every score reports EV as
-`UNKNOWN`, and the two "stated, not measured" gaps (#4, #5) cannot be closed by
-anything else. **M7 finishes the sentence.** M8 is the optional tail - there is
-nothing to calibrate until M7 has history.
+**Every clause is now built.** M7 closed the last one. What remains is not a
+missing capability but a missing *history*: the median CROS reasons from is only
+as good as the posts behind it, and today there are none. The system is
+finished; the record it reasons from starts with the first clip you publish.
+
+M8 is the optional tail - there is nothing to calibrate until that history
+exists.
 
 ### Waiting on the operator, not on code
 
@@ -55,14 +63,12 @@ nothing to calibrate until M7 has history.
 
 ### Buildable now, in the order that pays
 
-1. **M7, assisted-style** - and the blocker everyone assumed is gone. It was
-   always "M7 needs real posts"; posts exist now. It does **not** need platform
-   APIs: the operator records views and payouts the same way they paste the post
-   URL, and reconciliation is arithmetic over what was recorded. This is the
-   only remaining work that changes what CROS can *tell* you rather than what it
-   can do.
-2. **A publish card on Telegram** (Known gaps #13). Needs a reply-to-message
-   flow: a URL cannot be a button.
+1. ~~**M7, assisted-style**~~ - **done.** It never needed platform APIs: the
+   operator records views and payouts the same way they paste the post URL, and
+   reconciliation is arithmetic over what was recorded. See "Measurement" below.
+2. **A publish card on Telegram, and a measurement card beside it** (Known
+   gaps #13). Both need the same missing mechanism - a reply-to-message flow.
+   A URL cannot be a button, and neither can a view count.
 3. **Per-campaign `RiskContext`** (Known gaps #12).
 4. **Finish the LLM measurement** once the key exists: drive one real brief
    `DISCOVERED -> RECOMMENDED` and record the cost per gate. The adapter, the
@@ -140,10 +146,10 @@ Verifying the suite needs two things a fresh clone does not have:
 Then:
 
 ```powershell
-.venv\Scripts\python.exe -m pytest                # 1280 passing, 193 skipped
+.venv\Scripts\python.exe -m pytest                # 1338 passing, 206 skipped
 
 $env:CROS_TEST_DATABASE_URL="postgresql+psycopg://cros:<pw>@127.0.0.1:5432/cros"
-.venv\Scripts\python.exe -m pytest                # 1473 passing, 0 skipped (~4.5 min)
+.venv\Scripts\python.exe -m pytest                # 1544 passing, 0 skipped (~5 min)
 .venv\Scripts\python.exe -m ruff check src tests migrations
 .venv\Scripts\python.exe -m mypy src
 ```
@@ -159,7 +165,113 @@ The operator's way in:
                                                           # (or /accounts on Telegram)
 .venv\Scripts\python.exe -m cros.cli.clips --list        # and /clips on the phone
 .venv\Scripts\python.exe -m cros.cli.publish --pending   # prepared, waiting for you
+.venv\Scripts\python.exe -m cros.cli.measure --live      # live, waiting to be measured
 ```
+
+---
+
+## Measurement: the numbers that were never allowed to be invented
+
+M7's scope line is "metrics, submissions, payouts, reconciliation, disputes,
+quarantine". All six ship. **None of it needed the platform access M6's
+adapters are blocked on** - the operator who pastes a post URL can read the view
+count beside it, and a number a human read off a dashboard is a better fact than
+a number nobody has.
+
+| Component | Where |
+|---|---|
+| What a history is allowed to say | `core/measurement/history.py` |
+| What the brief owes for one post | `core/economics/payouts.py` |
+| Owed against arrived, pure | `core/measurement/reconciliation.py` |
+| The tasks that write it down | `infrastructure/workers/measurement_tasks.py` |
+| The three stores | `infrastructure/postgres/{metrics,submissions,payouts}.py` |
+| Manual collectors behind the ports | `infrastructure/measurement/manual.py` |
+| The operator's way in | `cros.cli.measure` |
+
+```
+LIVE post --observe----------> a metric row (append-only, never updated)
+          --submit-----------> submission SUBMITTED
+          --accepted---------> submission ACCEPTED, and a payout EXPECTED
+          --paid-------------> payout RECEIVED, or PARTIAL if it fell short
+          --dispute----------> payout and submission DISPUTED
+          --removed----------> post REMOVED, and the account quarantined
+```
+
+### The invariants it added
+
+1. **Four numbers, never conflated.** Observed views are evidence; *credited*
+   views are what the money is priced from and are usually smaller (V7 #6);
+   submitted views are what was claimed and age immediately; paid is money that
+   arrived. A payout expectation is computed from the credited number only -
+   falling back to the observed one would price a post against a figure the
+   campaign never agreed to pay for.
+2. **Silence is never zero.** A post nobody measured stays unmeasured, a
+   submission with no answer is not a rejection, and a missing payment is not a
+   payment of zero (it has its own verb, `--unpaid`). An empty observation is
+   refused outright: a person who opened the app and typed nothing has not
+   measured a quiet post, and the row would drag every median down.
+3. **Metrics are append-only.** One timestamped observation per reading, never
+   a mutable "current value". The shape of the curve before a number changed is
+   the only evidence a dispute has.
+4. **An unpriceable brief produces no expectation and says why.** No rate, no
+   payout model, or a ladder that does not say how it is read - each yields
+   ``ExpectedPayout(None, reason)``, and reconciliation reports the post as
+   *unverifiable*, outside the totals. "They underpaid you" computed from a rate
+   CROS invented is an accusation with no evidence behind it.
+5. **Reconciliation changes nothing.** It reports; a person disputes. A report
+   that opened its own disputes would be a system deciding to accuse a
+   counterparty.
+6. **A takedown quarantines the channel automatically** - the one decision this
+   layer makes on its own, because a takedown *is* the platform acting on that
+   channel. Only a human releases it again (`cli.accounts --health`).
+7. **The kill switch does not stop any of it.** Stronger than the publication
+   asymmetry: every fact here has already happened out in the world, and
+   refusing to write it down would only make CROS's picture wrong where a human
+   can no longer act on it.
+
+### Expected value, finally computable
+
+The engine has carried an EV path since M2 that refused to run without
+observations. `_score_context` now feeds it a real one:
+
+- **Comparable means same platform, published long enough ago.** The platforms
+  come from the campaign's own eligible accounts, falling back to the ones the
+  brief permits.
+- **Long enough ago is policy**, not schema: `observation_maturity_days: 7` in
+  `economic_policy.yaml` (which is why `policy_version` went to 1.1). A clip
+  measured the same evening is not a smaller result, it is an unfinished one.
+- **The median, not the mean**, and **one number per post, not per
+  observation** - otherwise one viral post sets the expectation, or diligence
+  starts looking like evidence.
+- Zero observations still returns `NO_HISTORY` and still reports `UNKNOWN`. The
+  answer has not changed; the reason it is given now can.
+
+### What it needed that did not exist
+
+- **Two state machines.** `submission` and `payout` had states in M0's enums
+  and no transition tables, so nothing could legally move one. Neither declares
+  a terminal state, deliberately: every other machine describes something CROS
+  did to its own work, and these describe what a counterparty said about work
+  already done - an acceptance later paid short becomes a dispute, a rejection
+  can be overturned, and money can even move backwards.
+- **One migration, `a7c31e0b94f2`.** `TransitionService` writes state, reason
+  and changed-at; `submissions` had no `state_changed_at` and `payouts` had
+  neither. Nullable, no backfill: both tables are empty on every machine this
+  has run on, and a default timestamp would claim a transition happened at a
+  moment nobody observed.
+
+### What it did not do
+
+- **No automatic collection.** `ManualMetricsProvider` and `ManualPayoutProvider`
+  sit behind the M0 ports and *raise* rather than returning an empty snapshot -
+  which would be indistinguishable from a post nobody watched. An automatic
+  collector joins them when platform access lands, and nothing that calls them
+  changes.
+- **No Telegram card.** Same missing mechanism as publishing: a view count
+  cannot be a button.
+- **No sweeper.** Nothing reminds you to measure anything; `--live` lists what
+  is waiting when you ask.
+- **No calibration.** That is M8, and it needs a history that starts now.
 
 ---
 
@@ -889,15 +1001,17 @@ drift. One ORM annotation changed — `Transcript.segments` is now
    the last segment. A transcript produced by a provider that reports no
    duration would still fall back to the old behaviour, and `record_duration`
    still does not overwrite a value already there.
-4. **`observation_count` is always 0**, so every score reports EV as
-   `UNKNOWN`. Half of the reason is gone: `posts` rows now exist, because
-   assisted publication writes them. What is still missing is the other half
-   - nothing *measures* a live post, which is M7. The EV code path is built
-   and tested anyway.
-5. **The recipe quantities and the signal weights are stated, not measured.**
-   Both shift every result in the same direction, invisibly. `costs.amount_estimated`
-   vs `amount_actual` corrects the first (V7 #7); M7's measurement of published
-   clips corrects the second. M3 now produces real `costs` rows for
+4. ~~**`observation_count` is always 0**~~ - **closed 2026-08-18.** M7 records
+   observations and `_score_context` reads them: same platform, published at
+   least `observation_maturity_days` ago, one number per post, median not mean.
+   What is left is not a gap but an empty table - the first score with a
+   computable EV is the first one taken after seven days of published posts.
+5. **The recipe quantities and the signal weights are stated, not measured** -
+   and now, for the first time, correctable. `costs.amount_estimated` vs
+   `amount_actual` corrects the first (V7 #7); the `metrics` table M7 fills
+   corrects the second. `observation_maturity_days: 7` joins them as a third
+   stated number that its own data can eventually correct. Nothing is corrected
+   *yet*: correction needs history, and history starts with the next post. M3 now produces real `costs` rows for
    transcription — at zero, which is honest for a local model, and the
    `audio_seconds` unit is what a hosted API's bill would be checked against.
 6. ~~**`PayoutModel.TIERED` is unmodellable.**~~ — **closed 2026-08-18.** See
@@ -947,12 +1061,12 @@ drift. One ORM annotation changed — `Transcript.segments` is now
     quarantine on a target platform, are two MEDIUM/HIGH factors the gate
     will not raise. The fix is `_risk_step` building the context per
     campaign from the accounts table, which is a read it does not do today.
-13. **Publishing has no card.** Every other decision has moved to the
-    phone; this one is still `cros.cli.publish` in a terminal, because
-    `--confirm` needs a URL and a button carries no free text. The four
-    canned rejection buttons worked because a rejection has categories; a
-    link has none. It needs a reply-to-message flow the control plane does
-    not have.
+13. **Publishing and measuring have no cards.** Every other decision has moved
+    to the phone; these two are still terminal commands, because `--confirm`
+    needs a URL and `--observe` needs a view count, and a button carries no free
+    text. The four canned rejection buttons worked because a rejection has
+    categories; a link and a number have none. Both need the same missing
+    mechanism: a reply-to-message flow the control plane does not have.
 
 ---
 

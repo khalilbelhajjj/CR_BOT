@@ -665,6 +665,7 @@ class Submission(Base):
     submitted_views: Mapped[int | None] = mapped_column(BigInteger)
     state: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     state_reason: Mapped[str | None] = mapped_column(Text)
+    state_changed_at: Mapped[datetime | None] = timestamp_column()
     submitted_at: Mapped[datetime | None] = timestamp_column()
     idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
     created_at: Mapped[datetime] = created_at_column()
@@ -692,6 +693,11 @@ class Payout(Base):
     external_id: Mapped[str | None] = mapped_column(String(256))
     evidence_source: Mapped[str] = mapped_column(String(32), nullable=False)
     state: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    #: Written by ``TransitionService`` like every other transitionable entity.
+    #: On these two tables the reason carries more than usual: it is what a
+    #: counterparty said, and a bare REJECTED is a dispute nobody can argue.
+    state_reason: Mapped[str | None] = mapped_column(Text)
+    state_changed_at: Mapped[datetime | None] = timestamp_column()
     received_at: Mapped[datetime | None] = timestamp_column()
     idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
     created_at: Mapped[datetime] = created_at_column()

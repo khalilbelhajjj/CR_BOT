@@ -34,7 +34,8 @@ first; the provider is called with no database locks held.
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from collections.abc import Sequence
+from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import select
@@ -59,6 +60,7 @@ from cros.core.errors import CrosError, ProviderError
 from cros.core.ethical import EthicalGate, EthicalVerdict
 from cros.core.legal import LegalVerdict, legal_gate
 from cros.core.logging import get_logger
+from cros.core.measurement import ViewHistory
 from cros.core.policies import EconomicPolicy, load_economic_policy
 from cros.core.ports.brief_parser import BriefParser, ParseResult
 from cros.core.ports.campaign_source import RawCampaign
@@ -71,6 +73,7 @@ from cros.infrastructure.postgres.audit import audit_log
 from cros.infrastructure.postgres.campaign_rules import campaign_rules_store
 from cros.infrastructure.postgres.costs import cost_store
 from cros.infrastructure.postgres.ethical_reviews import ethical_review_store
+from cros.infrastructure.postgres.metrics import metric_store
 from cros.infrastructure.postgres.models import Account, Campaign, CampaignRules
 from cros.infrastructure.postgres.scores import score_store
 from cros.infrastructure.postgres.session import session_scope
@@ -834,6 +837,7 @@ def _score_context(
     """
     accounts = [_account_kpi(row, now) for row in session.execute(select(Account)).scalars().all()]
     eligible = check_accounts(rules, accounts).eligible
+    history = _view_history(session, rules, eligible, now, policy)
 
     return ScoreContext(
         now=now,
@@ -846,9 +850,43 @@ def _score_context(
             for kpi in eligible
         ),
         remaining_daily_budget=_remaining_budget(session, now, policy),
-        # Both stay at their defaults until M6/M7 record real posts, which is
-        # why every score CROS produces today reports EV as UNKNOWN.
+        observation_count=history.count,
+        median_views_per_post=history.median_views,
     )
+
+
+def _view_history(
+    session: Session,
+    rules: RulesSpec,
+    eligible: Sequence[AccountKPI],
+    now: datetime,
+    policy: EconomicPolicy,
+) -> ViewHistory:
+    """What comparable posts actually got - the input EV waited on since M2.
+
+    Two judgements, and both are deliberately coarse, because a finer one would
+    be a claim about what drives views that CROS has never measured:
+
+    * **Comparable means "same platform, published long enough ago".** The
+      platforms are the ones this campaign's own eligible accounts post on,
+      falling back to the platforms the brief permits. A campaign with neither
+      gets the whole history rather than none of it: an unrestricted median over
+      a handful of posts is weak evidence, and the score reports the sample size
+      beside it so it can be read as weak.
+    * **Long enough ago is policy**, not schema. ``observation_maturity_days``
+      lives in ``economic_policy.yaml`` where a number that can be moved
+      belongs.
+
+    Zero observations returns ``NO_HISTORY``, which is what makes the engine
+    report expected value as UNKNOWN - the same answer it gave for every score
+    before M7 existed, now for a reason that can change.
+    """
+    platforms = sorted({kpi.platform for kpi in eligible})
+    if not platforms:
+        platforms = sorted(rules.publication.allowed_platforms)
+
+    cutoff = now - timedelta(days=policy.thresholds.observation_maturity_days)
+    return metric_store.view_history(session, platforms=platforms, published_before=cutoff)
 
 
 def _remaining_budget(session: Session, now: datetime, policy: EconomicPolicy) -> Money:

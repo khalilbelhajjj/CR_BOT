@@ -21,7 +21,9 @@ from cros.core.domain.state_machine import (
     CAMPAIGN_MACHINE,
     CLIP_MACHINE,
     MACHINES,
+    PAYOUT_MACHINE,
     POST_MACHINE,
+    SUBMISSION_MACHINE,
     StateMachine,
     get_machine,
 )
@@ -31,7 +33,14 @@ from cros.core.errors import (
     UnknownStateError,
 )
 
-ALL_MACHINES = [CAMPAIGN_MACHINE, CLIP_MACHINE, POST_MACHINE, ASSET_MACHINE]
+ALL_MACHINES = [
+    CAMPAIGN_MACHINE,
+    CLIP_MACHINE,
+    POST_MACHINE,
+    ASSET_MACHINE,
+    SUBMISSION_MACHINE,
+    PAYOUT_MACHINE,
+]
 
 pytestmark = pytest.mark.unit
 
