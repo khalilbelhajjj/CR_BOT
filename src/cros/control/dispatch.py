@@ -24,6 +24,9 @@ from __future__ import annotations
 import uuid
 from typing import Protocol, runtime_checkable
 
+from cros.core.domain.events import Actor
+from cros.core.errors import CrosError
+
 
 @runtime_checkable
 class Dispatcher(Protocol):
@@ -63,3 +66,60 @@ class CeleryDispatcher:
 
         advance_campaign_task.delay(str(campaign_id))
         return "queued for the worker"
+
+
+@runtime_checkable
+class ClipDecider(Protocol):
+    """How a pressed clip button reaches the code that owns clip decisions."""
+
+    def approve(self, clip_id: uuid.UUID, *, actor: Actor) -> None:
+        """VIDEO_REVIEW_REQUIRED -> HUMAN_APPROVED."""
+        ...
+
+    def reject(self, clip_id: uuid.UUID, *, reason: str, actor: Actor) -> None:
+        """VIDEO_REVIEW_REQUIRED -> HUMAN_REJECTED. Terminal (SPEC 25)."""
+        ...
+
+
+class TaskClipDecider:
+    """The real one: ``clip_tasks``, which already owns both decisions.
+
+    Deliberately a thin forward rather than two transitions written out here.
+    ``approve_clip`` and ``reject_clip`` carry things a re-implementation would
+    quietly drop: the state check, the refusal of an empty rejection reason,
+    the audit event types, and the kill-switch asymmetry - approving is guarded
+    because it advances a clip toward publication, rejecting is not because an
+    operator who has just thrown the switch is the one person who should still
+    be able to clear a queue. A second implementation of that would be a second
+    thing to keep right.
+
+    Imported inside the methods: ``clip_tasks`` pulls in the Celery app and the
+    whole worker package, and the control plane is imported by the CLI too.
+    """
+
+    def approve(self, clip_id: uuid.UUID, *, actor: Actor) -> None:
+        from cros.infrastructure.workers.clip_tasks import approve_clip_guarded
+
+        approve_clip_guarded(clip_id, actor=actor)
+
+    def reject(self, clip_id: uuid.UUID, *, reason: str, actor: Actor) -> None:
+        from cros.infrastructure.workers.clip_tasks import reject_clip
+
+        reject_clip(clip_id, reason=reason, actor=actor)
+
+
+class RefusingClipDecider:
+    """Decides nothing, and says so. The default, for the same reason
+    :class:`NullDispatcher` is: a control plane assembled without this wiring
+    should be inert rather than surprisingly able to approve video."""
+
+    def approve(self, clip_id: uuid.UUID, *, actor: Actor) -> None:
+        raise CrosError(
+            "No clip decider is configured, so this button cannot be honoured",
+            remediation="construct ControlPlane(clip_decider=TaskClipDecider())",
+            entity_type="clip",
+            entity_id=str(clip_id),
+        )
+
+    def reject(self, clip_id: uuid.UUID, *, reason: str, actor: Actor) -> None:
+        self.approve(clip_id, actor=actor)

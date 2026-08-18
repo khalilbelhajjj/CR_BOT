@@ -51,7 +51,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Final
 
-from cros.core.domain.enums import CampaignState, Remedy
+from cros.core.domain.enums import CampaignState, ClipState, Remedy
 from cros.core.domain.events import EventType
 from cros.core.errors import CrosError
 
@@ -77,6 +77,13 @@ class ControlAction(StrEnum):
     RE_EVALUATE = "re_evaluate"
     REPARSE = "reparse"
     DISCARD = "discard"
+
+    # --- Clip, at VIDEO_REVIEW_REQUIRED ---
+    APPROVE_CLIP = "approve_clip"
+    REJECT_CLIP_CUT = "reject_clip_cut"
+    REJECT_CLIP_MOMENT = "reject_clip_moment"
+    REJECT_CLIP_CAPTION = "reject_clip_caption"
+    REJECT_CLIP_QUALITY = "reject_clip_quality"
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,7 +140,52 @@ class ActionSpec:
         return remedy is not None and remedy in self.requires_remedy
 
 
-_CAMPAIGN: Final[str] = "campaign"
+#: The entity kinds the vocabulary covers. Public because the control plane
+#: branches on them - a press is applied differently for each - and a string
+#: literal repeated in two modules is a typo waiting to route a clip button
+#: through the campaign path.
+CAMPAIGN_ENTITY: Final[str] = "campaign"
+CLIP_ENTITY: Final[str] = "clip"
+
+#: The reason recorded when a clip is rejected from a card.
+#:
+#: ``reject_clip`` refuses an empty reason, and it is right to: the rejection is
+#: terminal, making another attempt means creating a *new* clip, and this
+#: sentence is the only record of what was wrong with the one being replaced.
+#: A button carries no free text, so a single "Reject" would have to invent a
+#: reason - and "rejected from the card" is the empty record the CLI refuses.
+#:
+#: So the reason is chosen by *which* button is pressed. Each is an ordinary
+#: action with a fixed reason, which is how the campaign vocabulary has always
+#: worked; nothing new is needed to make it safe, and the closed-vocabulary
+#: tests cover these the moment they exist.
+#:
+#: Four, and not more: they are the categories a person watching a clip
+#: actually sorts it into, and a list long enough to need reading is a list
+#: nobody reads at 2am. A rejection that fits none of them is one to make from
+#: `cros.cli.clips --reject`, where prose is possible.
+_CLIP_REJECTIONS: Final[tuple[tuple[ControlAction, str, str], ...]] = (
+    (
+        ControlAction.REJECT_CLIP_CUT,
+        "✗ Bad cut",
+        "Rejected after watching: the cut is wrong - it starts or ends in the wrong place.",
+    ),
+    (
+        ControlAction.REJECT_CLIP_MOMENT,
+        "✗ Wrong moment",
+        "Rejected after watching: the wrong moment was chosen - this is not the interesting part.",
+    ),
+    (
+        ControlAction.REJECT_CLIP_CAPTION,
+        "✗ Caption",
+        "Rejected after watching: the captions are wrong - mistimed, misspelled or unreadable.",
+    ),
+    (
+        ControlAction.REJECT_CLIP_QUALITY,
+        "✗ Quality",
+        "Rejected after watching: the picture or the sound is not good enough to publish.",
+    ),
+)
 
 
 ACTION_SPECS: Final[Mapping[ControlAction, ActionSpec]] = {
@@ -141,7 +193,7 @@ ACTION_SPECS: Final[Mapping[ControlAction, ActionSpec]] = {
     for spec in (
         ActionSpec(
             action=ControlAction.APPROVE,
-            entity_type=_CAMPAIGN,
+            entity_type=CAMPAIGN_ENTITY,
             expected_state=CampaignState.RECOMMENDED,
             target_state=CampaignState.HUMAN_APPROVED,
             event_type=EventType.CAMPAIGN_APPROVED,
@@ -157,7 +209,7 @@ ACTION_SPECS: Final[Mapping[ControlAction, ActionSpec]] = {
         ),
         ActionSpec(
             action=ControlAction.REJECT,
-            entity_type=_CAMPAIGN,
+            entity_type=CAMPAIGN_ENTITY,
             expected_state=CampaignState.RECOMMENDED,
             target_state=CampaignState.HUMAN_REJECTED,
             event_type=EventType.CAMPAIGN_REJECTED,
@@ -167,7 +219,7 @@ ACTION_SPECS: Final[Mapping[ControlAction, ActionSpec]] = {
         ),
         ActionSpec(
             action=ControlAction.JOINED,
-            entity_type=_CAMPAIGN,
+            entity_type=CAMPAIGN_ENTITY,
             expected_state=CampaignState.MANUAL_JOIN_REQUIRED,
             target_state=CampaignState.ACTIVE,
             event_type=EventType.CAMPAIGN_ACTIVATED,
@@ -176,7 +228,7 @@ ACTION_SPECS: Final[Mapping[ControlAction, ActionSpec]] = {
         ),
         ActionSpec(
             action=ControlAction.NOT_JOINED,
-            entity_type=_CAMPAIGN,
+            entity_type=CAMPAIGN_ENTITY,
             expected_state=CampaignState.MANUAL_JOIN_REQUIRED,
             target_state=CampaignState.ABANDONED,
             # Recorded as a rejection rather than a bare transition: the human
@@ -189,7 +241,7 @@ ACTION_SPECS: Final[Mapping[ControlAction, ActionSpec]] = {
         ),
         ActionSpec(
             action=ControlAction.RERUN_GATES,
-            entity_type=_CAMPAIGN,
+            entity_type=CAMPAIGN_ENTITY,
             expected_state=CampaignState.REVIEW_REQUIRED,
             target_state=CampaignState.ETHICAL_REVIEW,
             event_type=EventType.STATE_TRANSITIONED,
@@ -201,7 +253,7 @@ ACTION_SPECS: Final[Mapping[ControlAction, ActionSpec]] = {
         ),
         ActionSpec(
             action=ControlAction.RE_EVALUATE,
-            entity_type=_CAMPAIGN,
+            entity_type=CAMPAIGN_ENTITY,
             expected_state=CampaignState.REVIEW_REQUIRED,
             # ETHICAL_REVIEW, not ELIGIBILITY_CHECK, and this is not a
             # convenience. Re-entering at the eligibility gate would reach
@@ -229,7 +281,7 @@ ACTION_SPECS: Final[Mapping[ControlAction, ActionSpec]] = {
         ),
         ActionSpec(
             action=ControlAction.REPARSE,
-            entity_type=_CAMPAIGN,
+            entity_type=CAMPAIGN_ENTITY,
             expected_state=CampaignState.REVIEW_REQUIRED,
             # Back to before the parser, not to the first gate. The parse is
             # cached on (parser_version, content_hash), so a campaign parked
@@ -246,13 +298,42 @@ ACTION_SPECS: Final[Mapping[ControlAction, ActionSpec]] = {
         ),
         ActionSpec(
             action=ControlAction.DISCARD,
-            entity_type=_CAMPAIGN,
+            entity_type=CAMPAIGN_ENTITY,
             expected_state=CampaignState.REVIEW_REQUIRED,
             target_state=CampaignState.ABANDONED,
             event_type=EventType.CAMPAIGN_REJECTED,
             label="Discard",
             reason="Discarded by the operator without resolving the review.",
             terminal=True,
+        ),
+        ActionSpec(
+            action=ControlAction.APPROVE_CLIP,
+            entity_type=CLIP_ENTITY,
+            expected_state=ClipState.VIDEO_REVIEW_REQUIRED,
+            target_state=ClipState.HUMAN_APPROVED,
+            event_type=EventType.VIDEO_APPROVED,
+            label="Approve",
+            reason="Approved by the operator after watching it.",
+            # No follow-up. Approving a campaign asks a human to go and join it;
+            # approving a clip asks for nothing, because publishing is M6's and
+            # does not exist. A follow-up to PUBLISH_PENDING here would park
+            # clips in a state with nothing behind it.
+        ),
+        *(
+            ActionSpec(
+                action=action,
+                entity_type=CLIP_ENTITY,
+                expected_state=ClipState.VIDEO_REVIEW_REQUIRED,
+                target_state=ClipState.HUMAN_REJECTED,
+                event_type=EventType.VIDEO_REJECTED,
+                label=label,
+                reason=reason,
+                # Structurally terminal (SPEC 25): HUMAN_REJECTED has no
+                # outgoing transitions, so no retry or race walks this clip
+                # into PUBLISHED. Another attempt is a new clip, with --parent.
+                terminal=True,
+            )
+            for action, label, reason in _CLIP_REJECTIONS
         ),
     )
 }

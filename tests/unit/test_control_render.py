@@ -18,14 +18,17 @@ import pytest
 
 from cros.control.render import (
     campaign_card,
+    clip_card,
+    clip_queue_summary,
     expected_value_line,
     queue_summary,
     refusal_line,
     status_card,
 )
-from cros.control.views import CampaignView, StatusView
+from cros.control.views import CampaignView, ClipView, StatusView
 from cros.core.domain.enums import (
     CampaignState,
+    ClipState,
     ConfidenceLevel,
     ContentType,
     Remedy,
@@ -381,3 +384,111 @@ def test_an_inactive_switch_still_says_which_way_it_is() -> None:
 )
 def test_each_refusal_tells_the_operator_what_to_do_next(error: CrosError, expected: str) -> None:
     assert expected in refusal_line(error)
+
+
+# =============================================================================
+# Clip cards
+# =============================================================================
+
+
+def _clip_view(**overrides: object) -> ClipView:
+    fields: dict[str, object] = {
+        "clip_id": uuid.UUID("4f2a1b3c-0000-4000-8000-000000000001"),
+        "state": ClipState.VIDEO_REVIEW_REQUIRED.value,
+        "content_type": ContentType.CREATIVE_CLIP.value,
+        "template": "vertical-a1b2 v1",
+        "duration_s": 29.5,
+        "width": 1080,
+        "height": 1920,
+        "size_bytes": 2_516_582,
+        "has_video": True,
+    }
+    fields.update(overrides)
+    return ClipView(**fields)  # type: ignore[arg-type]
+
+
+def test_a_clip_card_shows_what_was_measured_not_what_was_planned() -> None:
+    """QC has already compared the file with the plan by the time a clip is
+    reviewable, so the numbers on the card are the file's. A card quoting the
+    plan beside a video that does not match it would be worse than no numbers.
+    """
+    card = clip_card(_clip_view())
+
+    assert "29.5s" in card
+    assert "1080x1920" in card
+    assert "2.4 MB" in card
+
+
+def test_a_card_without_a_video_says_so_and_says_where_to_watch() -> None:
+    """The failure this exists to prevent: a card that quietly drops the video
+    is a card asking somebody to approve a clip they were never shown, and
+    approving a clip is precisely the claim that a person watched it."""
+    card = clip_card(_clip_view(has_video=False))
+
+    assert "No video is attached" in card
+    assert "cros.cli.clips --show" in card
+
+
+def test_a_card_with_a_video_does_not_explain_its_absence() -> None:
+    card = clip_card(_clip_view(has_video=True))
+
+    assert "No video is attached" not in card
+    assert "--show" not in card
+
+
+def test_an_unmeasured_file_says_nothing_was_measured() -> None:
+    """Rather than printing a line of blanks and dashes. A clip with no
+    measurements is unusual enough that the card should name the fact."""
+    card = clip_card(
+        _clip_view(duration_s=None, width=None, height=None, size_bytes=None)
+    )
+
+    assert "File: nothing was measured." in card
+
+
+def test_half_a_frame_size_is_not_a_frame_size() -> None:
+    """One dimension without the other invites the reader to supply the rest."""
+    view = _clip_view(width=1080, height=None)
+
+    assert view.frame is None
+    assert "1080" not in clip_card(view).split("File:")[1].split("\n")[0]
+
+
+def test_a_zero_byte_clip_is_reported_rather_than_hidden() -> None:
+    """A rendered clip of zero bytes is a fact worth putting in front of
+    somebody, and a falsy-check would swallow it."""
+    assert "0.0 MB" in clip_card(_clip_view(size_bytes=0))
+
+
+def test_the_full_clip_id_is_on_the_card() -> None:
+    """The heading carries a short id to recognise the card by; the full one
+    is what /clip takes, so it has to be present and complete."""
+    view = _clip_view()
+
+    card = clip_card(view)
+
+    assert f"id {view.clip_id}" in card
+    assert "Clip 4f2a1b3c" in card
+
+
+def test_an_empty_clip_queue_says_so() -> None:
+    assert clip_queue_summary([]) == "No clips are waiting for a decision."
+
+
+def test_the_clip_queue_counts_what_is_waiting() -> None:
+    summary = clip_queue_summary([_clip_view(), _clip_view()])
+
+    assert summary.startswith("2 clip(s) waiting")
+
+
+def test_a_clip_refusal_names_the_clip_and_the_clip_command() -> None:
+    """The refusal used to call every entity a campaign and send the operator
+    to /queue, which has no clip cards in it."""
+    line = refusal_line(
+        ActionStateMismatchError(
+            "moved on", entity_type="clip", actual=ClipState.HUMAN_REJECTED.value
+        )
+    )
+
+    assert "the clip has moved on" in line
+    assert "campaign" not in line

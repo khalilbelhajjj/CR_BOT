@@ -9,8 +9,14 @@ from __future__ import annotations
 
 import pytest
 
-from cros.core.control import ACTION_SPECS, ControlAction, actions_for, spec_for
-from cros.core.domain.enums import CampaignState, Remedy
+from cros.core.control import (
+    ACTION_SPECS,
+    CLIP_ENTITY,
+    ControlAction,
+    actions_for,
+    spec_for,
+)
+from cros.core.domain.enums import CampaignState, ClipState, Remedy
 from cros.core.domain.state_machine import get_machine
 from cros.core.errors import CrosError
 
@@ -223,4 +229,67 @@ def test_action_values_are_stable_strings() -> None:
         "re_evaluate",
         "reparse",
         "discard",
+        "approve_clip",
+        "reject_clip_cut",
+        "reject_clip_moment",
+        "reject_clip_caption",
+        "reject_clip_quality",
     }
+
+
+def test_a_clip_at_review_offers_one_approval_and_four_refusals() -> None:
+    """The four rejections exist because a button carries no free text.
+
+    ``reject_clip`` refuses an empty reason - the rejection is terminal and
+    nothing else records what was wrong - so the reason has to come from
+    *which* button was pressed rather than from prose nobody can type into a
+    keyboard that has none.
+    """
+    offered = actions_for(CLIP_ENTITY, ClipState.VIDEO_REVIEW_REQUIRED)
+
+    assert [spec.action for spec in offered] == [
+        ControlAction.APPROVE_CLIP,
+        ControlAction.REJECT_CLIP_CUT,
+        ControlAction.REJECT_CLIP_MOMENT,
+        ControlAction.REJECT_CLIP_CAPTION,
+        ControlAction.REJECT_CLIP_QUALITY,
+    ]
+    # Approval first, every terminal refusal after it - the same rule that
+    # keeps a campaign's Discard button away from the thumb.
+    assert offered[0].terminal is False
+    assert all(spec.terminal for spec in offered[1:])
+
+
+def test_every_clip_rejection_records_a_distinct_reason() -> None:
+    """The whole point of having four of them.
+
+    Four buttons recording one sentence would be one button wearing four hats,
+    and the audit log would say nothing about what was wrong with the clip -
+    which is the only thing it is there to say, since the rejection is
+    terminal and the next attempt is a different clip.
+    """
+    reasons = [
+        spec.reason
+        for spec in actions_for(CLIP_ENTITY, ClipState.VIDEO_REVIEW_REQUIRED)
+        if spec.terminal
+    ]
+
+    assert len(reasons) == 4
+    assert len(set(reasons)) == 4
+    assert all(reason.strip() for reason in reasons)
+
+
+def test_no_clip_action_leads_anywhere_but_a_decision() -> None:
+    """SPEC 25 stated over the vocabulary.
+
+    Approving a campaign carries a follow-up, because a joined campaign needs a
+    human to go and join it. Approving a clip carries none: a follow-up to
+    PUBLISH_PENDING would park clips in a state with no publisher behind it,
+    and M6 does not exist yet.
+    """
+    for spec in actions_for(CLIP_ENTITY, ClipState.VIDEO_REVIEW_REQUIRED):
+        assert spec.follow_up is None
+        assert spec.target_state in (
+            ClipState.HUMAN_APPROVED,
+            ClipState.HUMAN_REJECTED,
+        )

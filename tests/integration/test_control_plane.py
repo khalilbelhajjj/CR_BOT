@@ -28,10 +28,11 @@ from sqlalchemy import Engine, delete, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from cros.control import ControlPlane, NullDispatcher
+from cros.control.dispatch import TaskClipDecider
 from cros.core.clock import FrozenClock
-from cros.core.control import ControlAction, spec_for
-from cros.core.domain.enums import CampaignState, Remedy
-from cros.core.domain.events import EventType
+from cros.core.control import CLIP_ENTITY, ControlAction, spec_for
+from cros.core.domain.enums import CampaignState, ClipState, Remedy
+from cros.core.domain.events import Actor, EventType
 from cros.core.errors import (
     ActionAlreadyConsumedError,
     ActionExpiredError,
@@ -43,7 +44,7 @@ from cros.infrastructure.fakes import FakeNotificationProvider
 from cros.infrastructure.postgres import session as session_module
 from cros.infrastructure.postgres.actions import ActionStore
 from cros.infrastructure.postgres.kill_switch import PostgresKillSwitch
-from cros.infrastructure.postgres.models import Campaign, Event, TelegramAction
+from cros.infrastructure.postgres.models import Campaign, Clip, Event, TelegramAction
 from cros.infrastructure.postgres.transitions import TransitionService
 from cros.infrastructure.workers import guards
 
@@ -90,6 +91,7 @@ def cleanup(factory: sessionmaker[Session]) -> Iterator[list[uuid.UUID]]:
     try:
         if created:
             session.execute(delete(TelegramAction).where(TelegramAction.entity_id.in_(created)))
+            session.execute(delete(Clip).where(Clip.id.in_(created)))
             session.execute(delete(Campaign).where(Campaign.id.in_(created)))
         session.commit()
     finally:
@@ -120,6 +122,24 @@ def control(wired: None, clock: FrozenClock, notifier: FakeNotificationProvider)
     )
 
 
+@pytest.fixture
+def clip_control(
+    wired: None, clock: FrozenClock, notifier: FakeNotificationProvider
+) -> ControlPlane:
+    """The plane with the clip decisions wired to the code that owns them."""
+    return ControlPlane(
+        notifier,
+        allowed_user_ids=frozenset({OPERATOR}),
+        action_ttl=timedelta(hours=1),
+        clock=clock,
+        actions=ActionStore(clock=clock),
+        transitions=TransitionService(clock=clock),
+        kill_switch=PostgresKillSwitch(clock=clock),
+        dispatcher=NullDispatcher(),
+        clip_decider=TaskClipDecider(),
+    )
+
+
 def _campaign(
     factory: sessionmaker[Session],
     created: list[uuid.UUID],
@@ -144,6 +164,37 @@ def _campaign(
         session.commit()
         created.append(campaign.id)
         return campaign.id
+    finally:
+        session.close()
+
+
+def _clip_row(
+    factory: sessionmaker[Session],
+    created: list[uuid.UUID],
+    *,
+    state: str = ClipState.VIDEO_REVIEW_REQUIRED,
+) -> uuid.UUID:
+    """A clip standing where a card would find it.
+
+    Attached to no campaign and no asset on purpose: a clip cut from an asset
+    that belongs to no campaign is legitimate, and a card that only worked for
+    the fully-populated case would be a card that fails on the first real one.
+    """
+    session = factory()
+    try:
+        clip = Clip(
+            content_type="B_CREATIVE_CLIP",
+            state=state,
+            state_reason="set up by a test",
+            duration_s=29.5,
+            width=1080,
+            height=1920,
+            size_bytes=2_516_582,
+        )
+        session.add(clip)
+        session.commit()
+        created.append(clip.id)
+        return clip.id
     finally:
         session.close()
 
@@ -186,6 +237,247 @@ def _remedy_of(factory: sessionmaker[Session], campaign_id: uuid.UUID) -> str | 
         return campaign.review_remedy
     finally:
         session.close()
+
+
+def _clip_state(factory: sessionmaker[Session], clip_id: uuid.UUID) -> str:
+    session = factory()
+    try:
+        clip = session.get(Clip, clip_id)
+        assert clip is not None
+        return str(clip.state)
+    finally:
+        session.close()
+
+
+def _clip_reason(factory: sessionmaker[Session], clip_id: uuid.UUID) -> str:
+    session = factory()
+    try:
+        row = session.execute(
+            select(Event)
+            .where(Event.entity_id == clip_id)
+            .order_by(Event.occurred_at.desc())
+        ).scalars().first()
+        assert row is not None
+        return str(row.reason)
+    finally:
+        session.close()
+
+
+# =============================================================================
+# Clip cards: the decision on the phone rather than at a terminal
+# =============================================================================
+
+
+class TestClipCards:
+    """Gap 9, closed. ``cli.clips --approve`` already decided; what was missing
+    was any way to decide from the place the operator actually is."""
+
+    def test_a_clip_card_carries_an_approval_and_four_refusals(
+        self,
+        clip_control: ControlPlane,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        clip_id = _clip_row(factory, cleanup)
+
+        clip_control.present_clip(clip_id, to_user_id=OPERATOR)
+
+        labels = [button.label for button in notifier.last.buttons]
+        assert labels[0] == "Approve"
+        assert len(labels) == 5
+        assert str(clip_id) in notifier.last.text
+
+    def test_a_card_with_no_reachable_store_says_so_rather_than_implying_a_video(
+        self,
+        clip_control: ControlPlane,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """Approving a clip is a claim that a person watched it.
+
+        With no storage wired there is no presigned URL to hand Telegram, so
+        the card carries no video - and it has to say that, or it is asking
+        somebody to approve a video it never showed them.
+        """
+        clip_id = _clip_row(factory, cleanup)
+
+        clip_control.present_clip(clip_id, to_user_id=OPERATOR)
+
+        assert notifier.last.media_key is None
+        assert "No video is attached" in notifier.last.text
+        assert "cros.cli.clips --show" in notifier.last.text
+
+    def test_pressing_approve_decides_the_clip(
+        self,
+        clip_control: ControlPlane,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        clip_id = _clip_row(factory, cleanup)
+        clip_control.present_clip(clip_id, to_user_id=OPERATOR)
+        approve = _button_ids(notifier)[0]
+
+        outcome = clip_control.press(approve, by_user_id=OPERATOR)
+
+        assert outcome.applied
+        assert outcome.entity_type == CLIP_ENTITY
+        assert outcome.entity_id == clip_id
+        assert _clip_state(factory, clip_id) == ClipState.HUMAN_APPROVED.value
+
+    def test_each_rejection_button_records_its_own_reason(
+        self,
+        clip_control: ControlPlane,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """The reason the four buttons exist, asserted where it lands.
+
+        ``reject_clip`` refuses an empty reason because the rejection is
+        terminal and the audit event is the only record of what was wrong. A
+        card that pressed all four through one generic sentence would satisfy
+        the check and defeat it.
+        """
+        seen: set[str] = set()
+        for index in (1, 2, 3, 4):
+            clip_id = _clip_row(factory, cleanup)
+            clip_control.present_clip(clip_id, to_user_id=OPERATOR)
+
+            clip_control.press(_button_ids(notifier)[index], by_user_id=OPERATOR)
+
+            assert _clip_state(factory, clip_id) == ClipState.HUMAN_REJECTED.value
+            reason = _clip_reason(factory, clip_id)
+            assert reason.strip()
+            seen.add(reason)
+
+        assert len(seen) == 4, "four buttons recorded fewer than four reasons"
+
+    def test_the_other_buttons_on_a_pressed_card_are_dead(
+        self,
+        clip_control: ControlPlane,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """One card, one decision. Pressing Approve voids its four siblings.
+
+        Not the same guarantee as the one below: this one holds even if the
+        clip had somehow stayed put, because the token itself is gone.
+        """
+        clip_id = _clip_row(factory, cleanup)
+        clip_control.present_clip(clip_id, to_user_id=OPERATOR)
+        buttons = _button_ids(notifier)
+        clip_control.press(buttons[0], by_user_id=OPERATOR)
+
+        with pytest.raises((ActionExpiredError, ActionAlreadyConsumedError)):
+            clip_control.press(buttons[1], by_user_id=OPERATOR)
+
+        assert _clip_state(factory, clip_id) == ClipState.HUMAN_APPROVED.value
+
+    def test_a_card_pressed_after_the_clip_moved_on_is_refused_in_words(
+        self,
+        clip_control: ControlPlane,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """Scrollback is not a live keyboard, for clips as for campaigns.
+
+        A card from this morning, a clip decided at the terminal since, and a
+        press now. ``clip_tasks`` refuses a wrong-state clip with a plain
+        error, which is right for a CLI and wrong for a button - so the plane
+        checks the state itself and answers with a sentence.
+        """
+        from cros.infrastructure.workers import clip_tasks
+
+        clip_id = _clip_row(factory, cleanup)
+        clip_control.present_clip(clip_id, to_user_id=OPERATOR)
+        approve = _button_ids(notifier)[0]
+        # Decided elsewhere - at the terminal, by the same operator.
+        clip_tasks.reject_clip(
+            clip_id, reason="rejected at the terminal", actor=Actor.human("operator")
+        )
+
+        outcome = clip_control.press(approve, by_user_id=OPERATOR)
+
+        assert not outcome.applied
+        assert "moved on" in outcome.message
+        assert "clip" in outcome.message
+        # The decision taken elsewhere stands; the press changed nothing.
+        assert _clip_state(factory, clip_id) == ClipState.HUMAN_REJECTED.value
+
+    def test_the_kill_switch_stops_approval_but_not_rejection(
+        self,
+        clip_control: ControlPlane,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """The asymmetry ``clip_tasks`` already declares, reaching the card.
+
+        Approving advances a clip toward publication and is halted. Rejecting
+        reduces what the system will do, and an operator who has just thrown
+        the switch is the one person who should still be able to clear a queue.
+        """
+        approved_clip = _clip_row(factory, cleanup)
+        clip_control.present_clip(approved_clip, to_user_id=OPERATOR)
+        approve = _button_ids(notifier)[0]
+
+        rejected_clip = _clip_row(factory, cleanup)
+        clip_control.present_clip(rejected_clip, to_user_id=OPERATOR)
+        reject = _button_ids(notifier)[1]
+
+        clip_control.kill(reason="testing the switch", by_user_id=OPERATOR)
+
+        with pytest.raises(KillSwitchActiveError):
+            clip_control.press(approve, by_user_id=OPERATOR)
+        assert _clip_state(factory, approved_clip) == ClipState.VIDEO_REVIEW_REQUIRED.value
+
+        clip_control.press(reject, by_user_id=OPERATOR)
+        assert _clip_state(factory, rejected_clip) == ClipState.HUMAN_REJECTED.value
+
+    def test_a_plane_without_a_decider_refuses_rather_than_deciding(
+        self,
+        control: ControlPlane,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """The default is inert, like ``NullDispatcher``.
+
+        A control plane assembled without this wiring should refuse the press
+        rather than turn out to be surprisingly able to approve video.
+        """
+        clip_id = _clip_row(factory, cleanup)
+        control.present_clip(clip_id, to_user_id=OPERATOR)
+
+        with pytest.raises(CrosError, match="No clip decider"):
+            control.press(_button_ids(notifier)[0], by_user_id=OPERATOR)
+
+        assert _clip_state(factory, clip_id) == ClipState.VIDEO_REVIEW_REQUIRED.value
+
+    def test_the_clip_queue_lists_only_what_is_waiting_to_be_watched(
+        self,
+        clip_control: ControlPlane,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        waiting = _clip_row(factory, cleanup)
+        published = _clip_row(factory, cleanup, state=ClipState.PUBLISHED)
+
+        queued = clip_control.clip_queue(limit=50)
+
+        assert queued, "a clip is waiting and the queue is empty"
+        assert all(view.state == ClipState.VIDEO_REVIEW_REQUIRED.value for view in queued)
+        assert published not in [view.clip_id for view in queued]
+        # Presence is asserted through the single-clip read rather than the
+        # queue: ``in_state`` is oldest-first under a limit, so on a database
+        # with a backlog the clip made a moment ago is legitimately past the
+        # end of the first page.
+        assert clip_control.clip(waiting).state == ClipState.VIDEO_REVIEW_REQUIRED.value
 
 
 # =============================================================================
@@ -828,20 +1120,24 @@ def test_every_action_is_offered_from_the_state_it_declares(
     """
     for action in ControlAction:
         spec = spec_for(action)
-        campaign_id = _campaign(
-            factory,
-            cleanup,
-            state=spec.expected_state,
-            remedy=spec.requires_remedy[0] if spec.requires_remedy else None,
-        )
-        control.present(campaign_id, to_user_id=OPERATOR)
+        if spec.entity_type == CLIP_ENTITY:
+            entity_id = _clip_row(factory, cleanup, state=spec.expected_state)
+            control.present_clip(entity_id, to_user_id=OPERATOR)
+        else:
+            entity_id = _campaign(
+                factory,
+                cleanup,
+                state=spec.expected_state,
+                remedy=spec.requires_remedy[0] if spec.requires_remedy else None,
+            )
+            control.present(entity_id, to_user_id=OPERATOR)
 
         session = factory()
         try:
             stored = (
                 session.execute(
                     select(TelegramAction).where(
-                        TelegramAction.entity_id == campaign_id,
+                        TelegramAction.entity_id == entity_id,
                         TelegramAction.action == action.value,
                     )
                 )

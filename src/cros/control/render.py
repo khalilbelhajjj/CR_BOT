@@ -19,11 +19,12 @@ the distinction would undo that carefulness at the only point a human reads it.
 
 from __future__ import annotations
 
+import uuid
 from datetime import datetime
 from decimal import Decimal
 
-from cros.control.views import CampaignView, StatusView
-from cros.core.control import ActionSpec
+from cros.control.views import CampaignView, ClipView, StatusView
+from cros.core.control import CLIP_ENTITY, ActionSpec
 from cros.core.domain.enums import ConfidenceLevel, Remedy, SaturationLevel
 from cros.core.economics import CampaignScore, rank_key
 from cros.core.errors import (
@@ -68,6 +69,17 @@ _REMEDY_HEADLINES: dict[Remedy, str] = {
 #: follow at 2am.
 _LINK_HINT = "Link one with:  python -m cros.cli.accounts --add"
 
+#: Said when the card has no video attached to it.
+#:
+#: The bucket is private (SPEC 39) and the video travels as a short-lived
+#: presigned URL, which Telegram fetches from its own servers. On a machine
+#: where the object store is bound to 127.0.0.1 there is no such URL to give -
+#: Telegram cannot reach it - and the honest answer is a card that says so.
+#: The alternative, making the bucket reachable to suit the transport, is the
+#: one thing the provider refuses to do.
+_NO_VIDEO = "No video is attached: the store is not reachable from Telegram."
+_WATCH_HINT = "Watch it with:  python -m cros.cli.clips --show"
+
 
 def campaign_card(view: CampaignView, now: datetime) -> str:
     """One campaign, everything needed to approve or reject it."""
@@ -103,6 +115,64 @@ def campaign_card(view: CampaignView, now: datetime) -> str:
 
     lines.append("")
     lines.append(f"id {view.campaign_id}")
+    return "\n".join(lines)
+
+
+def clip_card(view: ClipView) -> str:
+    """One clip, everything needed to approve or reject it.
+
+    No ``now``: a clip has no window that closes. The urgency on a campaign
+    card comes from a deadline in the brief, and inventing a clock for a clip
+    would add a number that means nothing.
+
+    The line that matters most is the one about the video. Approving a clip is
+    a claim that a person watched it, so a card that carries no video has to
+    say so plainly and name the way to watch it - otherwise it invites exactly
+    the decision the state exists to prevent.
+    """
+    lines = [f"Clip {_short(view.clip_id)}", f"State: {view.state}"]
+
+    if view.campaign_title:
+        lines.append(f"Campaign: {view.campaign_title}")
+
+    made_of = [view.content_type]
+    if view.template:
+        made_of.append(view.template)
+    lines.append(f"Made as: {' - '.join(made_of)}")
+
+    measured = [
+        f"{view.duration_s:.1f}s" if view.duration_s is not None else None,
+        view.frame,
+        _size(view.size_bytes),
+    ]
+    shown = [part for part in measured if part]
+    lines.append(f"File: {' - '.join(shown)}" if shown else "File: nothing was measured.")
+
+    if not view.has_video:
+        lines.append("")
+        lines.append(_NO_VIDEO)
+        lines.append(f"{_WATCH_HINT} {view.clip_id}")
+
+    if view.state_reason:
+        lines.append("")
+        lines.append(_clip(view.state_reason))
+
+    lines.append("")
+    lines.append(f"id {view.clip_id}")
+    return "\n".join(lines)
+
+
+def clip_queue_summary(views: list[ClipView]) -> str:
+    """What is waiting to be watched, before the cards arrive."""
+    if not views:
+        return "No clips are waiting for a decision."
+
+    lines = [f"{len(views)} clip(s) waiting to be watched:"]
+    lines.extend(
+        f"- {_short(view.clip_id)}  {view.content_type}"
+        f"{'' if view.campaign_title is None else '  ' + view.campaign_title}"
+        for view in views
+    )
     return "\n".join(lines)
 
 
@@ -251,9 +321,14 @@ def status_card(status: StatusView) -> str:
     return "\n".join(lines)
 
 
-def applied_line(spec: ActionSpec, view: CampaignView, from_state: str, to_state: str) -> str:
-    """Confirmation of an action that landed."""
-    return f"{spec.label}: {view.title}\n{from_state} -> {to_state}"
+def applied_line(spec: ActionSpec, title: str, from_state: str, to_state: str) -> str:
+    """Confirmation of an action that landed.
+
+    Takes the title rather than a view: campaigns and clips are both pressed
+    through this, and the only thing it ever wanted from a ``CampaignView`` was
+    one string.
+    """
+    return f"{spec.label}: {title}\n{from_state} -> {to_state}"
 
 
 def refusal_line(error: CrosError) -> str:
@@ -263,13 +338,14 @@ def refusal_line(error: CrosError) -> str:
     difference between them is what they should do next: press the other
     button, ask for a fresh card, or release the kill switch.
     """
+    noun, command = _entity_words(error)
     if isinstance(error, ActionAlreadyConsumedError):
-        return "That button has already been used. Ask for a fresh card with /queue."
+        return f"That button has already been used. Ask for a fresh card with {command}."
     if isinstance(error, ActionExpiredError):
-        return "That button has expired. Ask for a fresh card with /queue."
+        return f"That button has expired. Ask for a fresh card with {command}."
     if isinstance(error, ActionStateMismatchError):
         actual = error.context.get("actual", "another state")
-        return f"Too late - the campaign has moved on and is now in {actual}. Nothing was changed."
+        return f"Too late - the {noun} has moved on and is now in {actual}. Nothing was changed."
     if isinstance(error, KillSwitchActiveError):
         return (
             "The kill switch is active, so nothing may advance. "
@@ -281,6 +357,18 @@ def refusal_line(error: CrosError) -> str:
 # =============================================================================
 # Helpers
 # =============================================================================
+
+
+def _entity_words(error: CrosError) -> tuple[str, str]:
+    """What to call the thing, and where to get another card for it.
+
+    Defaults to the campaign wording, which is what every refusal said before
+    clips had cards: an error carrying no entity type is one raised on the path
+    that only ever handled campaigns.
+    """
+    if error.context.get("entity_type") == CLIP_ENTITY:
+        return "clip", "/clips"
+    return "campaign", "/queue"
 
 
 def _queue_key(view: CampaignView) -> tuple[object, ...]:
@@ -337,3 +425,25 @@ def _clip(text: str, limit: int = _MAX_REASON) -> str:
     if len(collapsed) <= limit:
         return collapsed
     return collapsed[: limit - 1].rstrip() + "…"
+
+
+def _short(entity_id: uuid.UUID) -> str:
+    """The first block of a UUID, for a heading.
+
+    Only ever beside the full id, which is on the card's last line. A shortened
+    id is for a human to recognise a card by; it is never what anything is
+    looked up with, and nothing is offered a way to type one.
+    """
+    return str(entity_id).split("-", 1)[0]
+
+
+def _size(size_bytes: int | None) -> str | None:
+    """Megabytes to one decimal, or ``None`` for an unmeasured file.
+
+    Powers of 1024, matching what the operating system on the other end of a
+    download will say. Zero bytes is reported rather than hidden: a rendered
+    clip of zero bytes is a fact worth putting in front of somebody.
+    """
+    if size_bytes is None:
+        return None
+    return f"{size_bytes / (1024 * 1024):.1f} MB"

@@ -30,10 +30,13 @@ from datetime import timedelta
 from types import FrameType
 
 from cros.control import CeleryDispatcher, ControlPlane, Dispatcher, InlineDispatcher
+from cros.control.dispatch import TaskClipDecider
 from cros.core.config import get_settings
 from cros.core.errors import ConfigurationError, CrosError
 from cros.core.logging import configure_logging, get_logger
+from cros.core.ports.storage import StorageProvider
 from cros.infrastructure.providers.wiring import configure_providers_from_settings
+from cros.infrastructure.storage.s3_storage import S3Storage
 from cros.infrastructure.telegram import (
     BotApi,
     TelegramNotificationProvider,
@@ -90,6 +93,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     dispatcher: Dispatcher = InlineDispatcher() if args.inline else CeleryDispatcher()
     ttl = timedelta(seconds=settings.telegram_action_ttl_seconds)
 
+    # Said at start-up, for the same reason the model is. A clip card carries
+    # its video as a short-lived presigned URL that *Telegram* fetches, so the
+    # object store has to be reachable from the internet - which it is not on a
+    # laptop with MinIO bound to 127.0.0.1. The cards still work and still say
+    # so on their face; knowing before the first /clips is better than
+    # wondering why the video is missing.
+    storage: StorageProvider | None
+    try:
+        storage = S3Storage(settings)
+    except Exception as exc:  # pragma: no cover - a misconfigured bucket
+        storage = None
+        print(f"No object store: clip cards will carry no video ({exc}).", file=sys.stderr)
+
     def control_for(chat_id: int) -> ControlPlane:
         """One control plane per chat, sharing everything but the destination.
 
@@ -102,6 +118,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             allowed_user_ids=allowed,
             action_ttl=ttl,
             dispatcher=dispatcher,
+            clip_decider=TaskClipDecider(),
+            storage=storage,
         )
 
     updates = TelegramUpdates(

@@ -53,6 +53,47 @@ class CampaignView:
 
 
 @dataclass(frozen=True, slots=True)
+class ClipView:
+    """One clip, as much of it as an operator needs to approve or reject.
+
+    Everything here is measured rather than planned. QC has already compared
+    the file against the plan by the time a clip reaches review, so the frame
+    and the duration on this view are the *file's* - what the operator is about
+    to watch, not what was asked for. A card showing the plan's numbers beside
+    a video that does not match them would be worse than showing none.
+    """
+
+    clip_id: uuid.UUID
+    state: str
+    content_type: str
+    #: ``name vN``, or ``None`` when the template row has since been deleted.
+    template: str | None = None
+    duration_s: float | None = None
+    width: int | None = None
+    height: int | None = None
+    size_bytes: int | None = None
+    #: The campaign this clip is for, for context. A clip cut from an asset
+    #: that belongs to no campaign is legitimate, and shows nothing here.
+    campaign_title: str | None = None
+    #: Why the clip is where it is - for a clip at review, what QC concluded.
+    state_reason: str | None = None
+    #: True when a fetchable URL for the file was produced. False means the
+    #: card carries no video, and says so rather than implying one is above it.
+    has_video: bool = False
+
+    @property
+    def frame(self) -> str | None:
+        """``1080x1920``, or ``None`` when either dimension is unmeasured.
+
+        Both or neither: half a frame size is not a frame size, and printing
+        ``1080x?`` invites the reader to supply the other half themselves.
+        """
+        if self.width is None or self.height is None:
+            return None
+        return f"{self.width}x{self.height}"
+
+
+@dataclass(frozen=True, slots=True)
 class StatusView:
     """The system at a glance."""
 

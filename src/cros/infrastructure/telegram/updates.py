@@ -32,7 +32,7 @@ from collections.abc import Callable
 from typing import Any, Final, Protocol
 
 from cros.control import ControlPlane
-from cros.control.render import queue_summary, refusal_line, status_card
+from cros.control.render import clip_queue_summary, queue_summary, refusal_line, status_card
 from cros.core.errors import CrosError, ProviderError, ProviderUnavailableError, UnauthorisedError
 from cros.core.logging import get_logger
 from cros.infrastructure.telegram.client import BotApi
@@ -53,6 +53,8 @@ HELP = """CROS control plane.
 
 /queue     - campaigns waiting on a decision, best first
 /campaign <id> - one campaign in full, with its buttons
+/clips     - clips waiting to be watched, oldest first
+/clip <id> - one clip in full, with its buttons
 /status    - kill switch, and what is where
 /kill <reason>   - stop all critical work. Requires a reason.
 /resume <reason> - release the kill switch. Always a human act.
@@ -183,6 +185,10 @@ class TelegramUpdates:
             self._send_queue(control)
         elif command == "/campaign":
             self._send_campaign(control, argument, user_id=user_id)
+        elif command == "/clips":
+            self._send_clip_queue(control)
+        elif command == "/clip":
+            self._send_clip(control, argument, user_id=user_id)
         elif command == "/status":
             control.send(status_card(control.status()))
         elif command == "/kill":
@@ -204,6 +210,26 @@ class TelegramUpdates:
         control.send(queue_summary(views, control.now()))
         for view in views:
             control.present(view.campaign_id)
+
+    def _send_clip_queue(self, control: ControlPlane) -> None:
+        """The summary, then a card per clip - the campaign queue's shape.
+
+        Capped by the same ``queue_limit``. A card carrying video is far
+        heavier than a campaign card, so an uncapped clip queue is a way to
+        send a hundred videos to a phone on a train.
+        """
+        views = control.clip_queue(limit=self._queue_limit)
+        control.send(clip_queue_summary(views))
+        for view in views:
+            control.present_clip(view.clip_id)
+
+    def _send_clip(self, control: ControlPlane, argument: str, *, user_id: int) -> None:
+        try:
+            clip_id = uuid.UUID(argument)
+        except ValueError:
+            control.send("Usage: /clip <uuid>. The id is on the last line of each card.")
+            return
+        control.present_clip(clip_id, to_user_id=user_id)
 
     def _send_campaign(self, control: ControlPlane, argument: str, *, user_id: int) -> None:
         try:

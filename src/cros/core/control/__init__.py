@@ -6,6 +6,8 @@ state transition. Pure data: no database, no Telegram, no HTTP.
 
 from cros.core.control.actions import (
     ACTION_SPECS,
+    CAMPAIGN_ENTITY,
+    CLIP_ENTITY,
     ActionSpec,
     ControlAction,
     FollowUp,
@@ -15,6 +17,8 @@ from cros.core.control.actions import (
 
 __all__ = [
     "ACTION_SPECS",
+    "CAMPAIGN_ENTITY",
+    "CLIP_ENTITY",
     "ActionSpec",
     "ControlAction",
     "FollowUp",

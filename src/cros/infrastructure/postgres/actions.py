@@ -258,6 +258,10 @@ class ActionStore:
                 "This button has already been used",
                 action_id=str(action_id),
                 action=row.action,
+                # So the operator is told where to get a fresh card. A clip
+                # card comes from /clips and a campaign card from /queue, and
+                # naming the wrong one sends them somewhere with no answer.
+                entity_type=row.entity_type,
                 consumed_at=row.consumed_at.isoformat(),
             )
 
@@ -274,6 +278,7 @@ class ActionStore:
             "This button has expired",
             action_id=str(action_id),
             action=row.action,
+            entity_type=row.entity_type,
             expires_at=row.expires_at.isoformat(),
         )
 

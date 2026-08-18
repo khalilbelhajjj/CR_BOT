@@ -2,16 +2,16 @@
 
 **M0, M1, M2, M3 and M5 are complete and verified**, and transcription is no
 longer a stub — open question 9 is answered and the faster-whisper adapter is
-wired. Nothing is half-finished. **1346 tests pass with PostgreSQL and zero
+wired. Nothing is half-finished. **1379 tests pass with PostgreSQL and zero
 skips**, `ruff` and `mypy` are clean on 141 source files.
 
 **M4 is closed** against its declared scope — templates, content types A–D, the
 render planner, QC, the FFmpeg renderer, the clip pipeline and `cros.cli.clips`.
 A real file has gone end to end (see "M4, verified against a real render"), and
 `--approve` / `--reject` now make `VIDEO_REVIEW_REQUIRED` actually leavable. Two
-things sat deliberately *outside* M4's criteria; the render-path budget guard is
-now done (Known gaps #8), and **Telegram clip cards are the one that remains**.
-See "Closing M4" below.
+things sat deliberately *outside* M4's criteria and both are now done: the
+render-path budget guard (Known gaps #8) and Telegram clip cards (Known gaps
+#9). See "Closing M4" below.
 
 **Eligibility now answers "what do I do about it?"** — a campaign that no
 account qualifies for names the fix instead of dying at `NOT_ELIGIBLE`, and the
@@ -105,10 +105,10 @@ Verifying the suite needs two things a fresh clone does not have:
 Then:
 
 ```powershell
-.venv\Scripts\python.exe -m pytest                # 1190 passing, 156 skipped
+.venv\Scripts\python.exe -m pytest                # 1214 passing, 165 skipped
 
 $env:CROS_TEST_DATABASE_URL="postgresql+psycopg://cros:<pw>@127.0.0.1:5432/cros"
-.venv\Scripts\python.exe -m pytest                # 1346 passing, 0 skipped (~4.5 min)
+.venv\Scripts\python.exe -m pytest                # 1379 passing, 0 skipped (~4.5 min)
 .venv\Scripts\python.exe -m ruff check src tests migrations
 .venv\Scripts\python.exe -m mypy src
 ```
@@ -121,6 +121,7 @@ The operator's way in:
 .venv\Scripts\python.exe -m cros.cli.score --all --dry-run
 .venv\Scripts\python.exe -m cros.cli.assets --list
 .venv\Scripts\python.exe -m cros.cli.accounts --list      # the publishing channels
+.venv\Scripts\python.exe -m cros.cli.clips --list        # and /clips on the phone
 ```
 
 ---
@@ -271,6 +272,96 @@ read, and reconstructing one would mean re-deciding a legal question from prose.
 site; the types are chosen one level up, in `_score_rules`, and `_score_context`
 supplies eligibility and budget only. The fix went where the choice is made.
 
+## Clip cards: the decision moved to where the operator is
+
+`cli.clips --approve` / `--reject` have been able to decide a clip since M4.
+What was missing was any way to decide from a phone: `core/control/actions.py`
+was campaign-only, so there was no clip card and no one-shot token for a clip,
+and a finished clip waited at a terminal for somebody to sit down at it.
+
+| Component | Where |
+|---|---|
+| The five clip actions | `core/control/actions.py`, `CLIP_ENTITY` |
+| The card, and the line about the video | `control/render.py:clip_card` |
+| What a card is built from | `control/views.py:ClipView` |
+| Presenting, listing, pressing | `control/service.py:present_clip`, `clip_queue`, `_apply_clip` |
+| Reaching the decision code | `control/dispatch.py:TaskClipDecider` |
+| The commands | `/clips`, `/clip <id>` in `telegram/updates.py` |
+
+### The four rejection buttons, and why there are four
+
+`reject_clip` refuses an empty reason: the rejection is terminal, another
+attempt means a *new* clip with `--parent`, and the recorded sentence is the
+only account of what was wrong with the one being replaced. A button carries no
+free text, so a single "Reject" would have to invent one — and "rejected from
+the card" is exactly the empty record the CLI refuses.
+
+So the reason comes from *which* button was pressed: **bad cut**, **wrong
+moment**, **caption**, **quality**, each an ordinary `ActionSpec` with a fixed
+reason. That needed no new mechanism at all — it is how the campaign vocabulary
+has always worked — and the closed-vocabulary tests covered the new actions the
+moment they existed. A rejection fitting none of the four is one to make from
+`cli.clips --reject`, where prose is possible.
+
+### The invariants it added
+
+1. **A card that carries no video says so.** The clip travels as a short-lived
+   presigned URL that *Telegram's servers* fetch, so the bucket stays private
+   (SPEC 39) and nothing is ever made public to suit the transport. On this
+   machine MinIO is bound to `127.0.0.1` and there is no such URL to give — so
+   the card goes without it, says the store is not reachable, and names
+   `cli.clips --show`. Approving a clip is the claim that a person watched it;
+   a card that silently dropped the video would be asking for that claim from
+   somebody who was shown nothing.
+2. **The control plane does not re-implement the decision.** `_apply_clip`
+   forwards to `clip_tasks.approve_clip` / `reject_clip` through
+   `TaskClipDecider`. Those already carry the state check, the audit event
+   types, the empty-reason refusal and the kill-switch asymmetry — approving is
+   guarded because it advances a clip toward publication, rejecting is not
+   because an operator who has just thrown the switch is the one person who
+   should still be able to clear a queue. A second copy would be a second thing
+   to keep in step with SPEC 25.
+3. **A stale clip button is answered in words, not by an exception.**
+   `_require_clip_state` raises a plain `CrosError`, which is right for a CLI
+   and wrong for a button: a card sitting in scrollback is pressed after the
+   clip moved on all the time. So the plane checks the state itself before
+   calling the decider and returns the same kind of refusal a campaign gets.
+4. **Refusals stopped calling every entity a campaign.** `refusal_line` used to
+   say "the campaign has moved on" and send the operator to `/queue`, which has
+   no clip cards in it. The dead-button errors now carry `entity_type` so the
+   sentence names the right thing and the right command.
+5. **Approving a clip queues nothing.** A campaign approval carries a follow-up
+   because a joined campaign needs a human to go and join it. A clip approval
+   carries none: a follow-up to `PUBLISH_PENDING` would park clips in a state
+   with no publisher behind it, and M6 does not exist. `_dispatch` returns
+   early for anything that is not a campaign.
+
+### Found while smoke-testing it: the bot token was being logged
+
+`.env.example` says the Telegram token "is never logged: it lives in the request
+URL, so no HTTP exception is ever re-raised with its message intact". The care
+was real and it bought nothing, because **`httpx` logs every request at INFO as
+the full URL** — and `cros.cli.control --check` duly printed
+`api.telegram.org/bot<token>/getMe` to stdout. In the poll loop that is several
+times a minute, for ever, into whatever collects stdout.
+
+`httpx` and `httpcore` are now pinned to WARNING in `core/logging.py` alongside
+the genuinely noisy third parties, with a comment saying this one is a secrecy
+fix rather than a noise fix, and `test_the_http_client_never_logs_at_info` holds
+it there. **Rotate the token with @BotFather** if any log from before this is
+still lying around.
+
+### What it did not do
+
+**`PressOutcome.campaign_id` is now `entity_id` plus `entity_type`.** A field
+named after one of two callers is a field that lies half the time. Nothing
+outside `control/service.py` read it.
+
+**`/clips` shows the oldest few, not all of them.** `clip_store.in_state` is
+oldest-first under a limit and the queue is capped by the same `queue_limit` as
+campaigns. A clip card carrying video is far heavier than a campaign card, and
+an uncapped clip queue is a way to send a hundred videos to a phone on a train.
+
 ## What M4 built
 
 ```
@@ -366,9 +457,9 @@ Closed by `clip_tasks.approve_clip` / `reject_clip`, reached from
    future type-specific branch has to break a test that says why it should not
    exist.
 
-**Still open, and deliberately outside M4's scope line** — neither blocks
-closure, both are named in "Known gaps": the render-path budget guard (gap 8)
-and Telegram clip cards (gap 9).
+**Both things that were deliberately outside M4's scope line are now done** —
+the render-path budget guard (gap 8) and Telegram clip cards (gap 9). Neither
+blocked closure; both are closed anyway.
 
 ### M4, verified against a real render
 
@@ -514,12 +605,11 @@ drift. One ORM annotation changed — `Transcript.segments` is now
    *unpriceable* content type rather than waving it through (no recipe means the
    cost is unknown, not zero), and it reports the per-clip breach before the
    daily one, because only the second is fixed by waiting.
-9. **Nothing carries clips to Telegram yet.** No longer a dead end — `cli.clips
-   --approve` / `--reject` decide, and `--show` looks. But the decision is at a
-   terminal, not on the phone: `core/control/actions.py` is campaign-only, so
-   there is no clip card and no one-shot token for a clip. Adding one re-opens
-   M5 and should call `clip_tasks.approve_clip` / `reject_clip` rather than
-   reimplement them.
+9. ~~**Nothing carries clips to Telegram yet.**~~ — **closed 2026-08-18.**
+   `/clips` lists what is waiting and `/clip <id>` shows one, both with buttons.
+   See "Clip cards" below. What it did *not* do: the video only travels where
+   the object store is reachable from Telegram's servers, which on this machine
+   it is not — the card says so on its face and names `cli.clips --show`.
 10. **Account KPIs are typed in and never refreshed.** `cros.cli.accounts` is a
     manual store: follower counts, niches and health are whatever a human last
     said they were, and nothing re-reads them from a platform. That is honest

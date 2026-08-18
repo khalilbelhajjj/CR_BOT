@@ -149,3 +149,23 @@ class TestUnauthorisedPollingSource:
         assert not source.supports_polling()
         with pytest.raises(UnsupportedCapabilityError, match="manual ingestion"):
             source.fetch()
+
+
+def test_the_http_client_never_logs_at_info(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The Telegram bot token lives in the request URL.
+
+    ``httpx`` logs every request at INFO as that whole URL, so leaving it at
+    INFO writes the credential controlling the entire control plane to stdout
+    several times a minute, for ever. ``.env.example`` promises the token is
+    never logged; this is the mechanism that keeps the promise, and it is one
+    forgotten import away from being untrue again.
+    """
+    import logging as stdlib_logging
+
+    from cros.core import logging as cros_logging
+
+    monkeypatch.setattr(cros_logging, "_configured", False)
+    cros_logging.configure_logging()
+
+    for name in ("httpx", "httpcore"):
+        assert stdlib_logging.getLogger(name).level >= stdlib_logging.WARNING, name

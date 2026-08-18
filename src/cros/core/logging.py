@@ -95,7 +95,22 @@ def configure_logging(settings: Settings | None = None, *, force: bool = False) 
     root.setLevel(settings.log_level)
 
     # Third-party noise that is never actionable for an operator.
-    for noisy in ("botocore", "boto3", "urllib3", "s3transfer", "asyncio"):
+    #
+    # ``httpx`` is not on this list for noise. It logs every request at INFO as
+    # the full URL, and the Telegram bot token lives *in the URL* - so at INFO
+    # the credential that controls the whole control plane is written to stdout
+    # on every poll, which is several times a minute, for ever. The care taken
+    # elsewhere to keep the token out of exception messages buys nothing while
+    # this is unset. ``httpcore`` is its transport and logs the same thing.
+    for noisy in (
+        "botocore",
+        "boto3",
+        "urllib3",
+        "s3transfer",
+        "asyncio",
+        "httpx",
+        "httpcore",
+    ):
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
     _configured = True

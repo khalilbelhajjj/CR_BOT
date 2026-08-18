@@ -18,7 +18,7 @@ from typing import Any
 import pytest
 
 from cros.control.service import PressOutcome
-from cros.core.control import ControlAction
+from cros.core.control import CAMPAIGN_ENTITY, ControlAction
 from cros.core.errors import (
     ActionAlreadyConsumedError,
     CrosError,
@@ -83,7 +83,8 @@ class StubControl:
         self.pressed.append(action_id)
         return PressOutcome(
             action=ControlAction.APPROVE,
-            campaign_id=uuid.uuid4(),
+            entity_type=CAMPAIGN_ENTITY,
+            entity_id=uuid.uuid4(),
             applied=True,
             from_state="RECOMMENDED",
             to_state="MANUAL_JOIN_REQUIRED",

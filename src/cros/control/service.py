@@ -38,12 +38,24 @@ from datetime import datetime, timedelta
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from cros.control.dispatch import Dispatcher, NullDispatcher
-from cros.control.render import applied_line, campaign_card, refusal_line
-from cros.control.views import CampaignView, StatusView
+from cros.control.dispatch import (
+    ClipDecider,
+    Dispatcher,
+    NullDispatcher,
+    RefusingClipDecider,
+)
+from cros.control.render import applied_line, campaign_card, clip_card, refusal_line
+from cros.control.views import CampaignView, ClipView, StatusView
 from cros.core.clock import Clock, SystemClock, ensure_utc
-from cros.core.control import ActionSpec, ControlAction, actions_for, spec_for
-from cros.core.domain.enums import CampaignState, Remedy
+from cros.core.control import (
+    CAMPAIGN_ENTITY,
+    CLIP_ENTITY,
+    ActionSpec,
+    ControlAction,
+    actions_for,
+    spec_for,
+)
+from cros.core.domain.enums import CampaignState, ClipState, Remedy
 from cros.core.domain.events import Actor, EntityType, EventType
 from cros.core.errors import (
     ActionStateMismatchError,
@@ -58,12 +70,14 @@ from cros.core.ports.notification import (
     NotificationProvider,
     OutboundMessage,
 )
+from cros.core.ports.storage import StorageProvider
 from cros.core.services.kill_switch import KillSwitchState
 from cros.infrastructure.postgres.actions import ActionStore, ConsumedAction, action_store
 from cros.infrastructure.postgres.audit import AuditLog, audit_log
 from cros.infrastructure.postgres.campaign_rules import campaign_rules_store
+from cros.infrastructure.postgres.clips import clip_store
 from cros.infrastructure.postgres.kill_switch import PostgresKillSwitch
-from cros.infrastructure.postgres.models import Campaign
+from cros.infrastructure.postgres.models import Campaign, Clip, Template
 from cros.infrastructure.postgres.scores import score_store
 from cros.infrastructure.postgres.session import session_scope
 from cros.infrastructure.postgres.transitions import TransitionService, transition_service
@@ -92,7 +106,11 @@ class PressOutcome:
     """
 
     action: ControlAction
-    campaign_id: uuid.UUID
+    #: What was pressed. ``entity_type`` rather than a second field per kind:
+    #: campaigns and clips are both decided through this, and a field named
+    #: after one of two callers is a field that lies half the time.
+    entity_type: str
+    entity_id: uuid.UUID
     applied: bool
     from_state: str
     to_state: str | None
@@ -116,6 +134,8 @@ class ControlPlane:
         transitions: TransitionService | None = None,
         kill_switch: PostgresKillSwitch | None = None,
         dispatcher: Dispatcher | None = None,
+        clip_decider: ClipDecider | None = None,
+        storage: StorageProvider | None = None,
         audit: AuditLog | None = None,
     ) -> None:
         self._notifier = notifier
@@ -126,6 +146,10 @@ class ControlPlane:
         self._transitions = transitions or transition_service
         self._kill_switch = kill_switch or PostgresKillSwitch(clock=self._clock)
         self._dispatcher = dispatcher or NullDispatcher()
+        self._clips = clip_decider or RefusingClipDecider()
+        #: Optional, and its absence is a normal configuration rather than a
+        #: fault: without it a clip card carries no video and says so.
+        self._storage = storage
         self._audit = audit or audit_log
 
     # =========================================================================
@@ -216,6 +240,23 @@ class ControlPlane:
             generated_at=self._clock.now(),
         )
 
+    def clip_queue(self, *, limit: int = 10) -> list[ClipView]:
+        """Clips waiting to be watched, oldest first.
+
+        Oldest first, unlike the campaign queue, which ranks by what is worth
+        doing. Nothing ranks clips: they are all equally finished, and a clip
+        that has been waiting since Tuesday is the one to look at.
+        """
+        with session_scope() as session:
+            rows = clip_store.in_state(
+                session, ClipState.VIDEO_REVIEW_REQUIRED, limit=limit
+            )
+            return [self._clip_view(session, row) for row in rows]
+
+    def clip(self, clip_id: uuid.UUID) -> ClipView:
+        with session_scope() as session:
+            return self._clip_view(session, clip_store.get(session, clip_id))
+
     # =========================================================================
     # Presenting a decision
     # =========================================================================
@@ -251,6 +292,54 @@ class ControlPlane:
             buttons=buttons,
         )
         delivered = self._notifier.send(message)
+
+        if buttons:
+            with session_scope() as session:
+                for button in buttons:
+                    self._actions.attach_message(session, button.action_id, delivered)
+        return delivered
+
+    def present_clip(
+        self, clip_id: uuid.UUID, *, to_user_id: int | None = None
+    ) -> DeliveredMessage:
+        """Send one clip, with the video where the video can be sent.
+
+        Same order as :meth:`present`, for the same reason: tokens are minted
+        and committed before the message goes out, so a keyboard never points
+        at rows a failed commit did not create.
+
+        The video travels as a short-lived presigned URL (SPEC 39) - Telegram
+        fetches it from its own servers, so the bucket stays private and no
+        object is ever made public to suit the transport. Where no such URL can
+        be produced, the card goes without it and says so; a card that silently
+        dropped the video would be asking somebody to approve a video they were
+        never shown.
+        """
+        view = self.clip(clip_id)
+        specs = actions_for("clip", view.state)
+
+        with session_scope() as session:
+            buttons = tuple(
+                self._actions.issue(
+                    session,
+                    spec=spec,
+                    entity_id=clip_id,
+                    issued_to_user_id=to_user_id,
+                    ttl=self._ttl,
+                )
+                for spec in specs
+            )
+
+        text = clip_card(view)
+        media = self._video_url(clip_id) if view.has_video else None
+        delivered = self._notifier.send(
+            OutboundMessage(
+                text=text,
+                buttons=buttons,
+                media_key=media,
+                media_caption=text if media else None,
+            )
+        )
 
         if buttons:
             with session_scope() as session:
@@ -318,6 +407,12 @@ class ControlPlane:
         """
         if spec.terminal:
             return
+        if spec.entity_type == CLIP_ENTITY:
+            # Guarded, but not here. ``approve_clip_guarded`` owns the check for
+            # clips and records it under its own name; doing it twice would put
+            # two blocks in the audit log for one press, the first of them
+            # filed under a campaign operation this was not.
+            return
         ensure_operations_allowed("advance_campaign_gate")
 
     def _apply(
@@ -329,6 +424,9 @@ class ControlPlane:
         by_user_id: int,
     ) -> PressOutcome:
         actor = Actor.human(str(by_user_id))
+        if spec.entity_type == CLIP_ENTITY:
+            return self._apply_clip(session, consumed, spec, actor=actor)
+
         view = self._view(session, self._campaign_row(session, consumed.entity_id))
 
         try:
@@ -356,7 +454,8 @@ class ControlPlane:
             )
             return PressOutcome(
                 action=spec.action,
-                campaign_id=consumed.entity_id,
+                entity_type=spec.entity_type,
+                entity_id=consumed.entity_id,
                 applied=False,
                 from_state=view.state,
                 to_state=None,
@@ -391,11 +490,117 @@ class ControlPlane:
 
         return PressOutcome(
             action=spec.action,
-            campaign_id=consumed.entity_id,
+            entity_type=spec.entity_type,
+            entity_id=consumed.entity_id,
             applied=True,
             from_state=from_state,
             to_state=final_state,
-            message=applied_line(spec, view, from_state, final_state),
+            message=applied_line(spec, view.title, from_state, final_state),
+            delivered=consumed.delivered,
+        )
+
+    def _apply_clip(
+        self,
+        session: Session,
+        consumed: ConsumedAction,
+        spec: ActionSpec,
+        *,
+        actor: Actor,
+    ) -> PressOutcome:
+        """Hand the decision to the code that owns it.
+
+        Not a transition written out here. ``clip_tasks`` already carries the
+        state check, the audit event, the refusal of an empty rejection reason
+        and the kill-switch asymmetry; a second copy of that in the control
+        plane would be a second thing to keep in step with SPEC 25.
+
+        The consequence worth knowing: the decision commits in the decider's own
+        transaction, so the token bookkeeping below is a separate commit. A
+        crash between them leaves a decided clip whose button was never marked
+        spent - which the ``expected_from`` on that button turns into a refusal
+        the next time it is pressed, not a second decision.
+        """
+        view = self._clip_view(session, clip_store.get(session, consumed.entity_id))
+
+        if view.state != spec.expected_state:
+            # Checked here rather than left to the decider. ``clip_tasks``
+            # refuses a clip in the wrong state with a plain ``CrosError``,
+            # which is right for a CLI and wrong for a button: a card sitting
+            # in scrollback is pressed after the clip moved on all the time,
+            # and that is an ordinary event owed a sentence, not an exception.
+            return self._refused_clip(
+                consumed,
+                spec,
+                ActionStateMismatchError(
+                    "clip is no longer in the state the button was drawn for",
+                    entity_type=CLIP_ENTITY,
+                    entity_id=str(consumed.entity_id),
+                    expected=spec.expected_state,
+                    actual=view.state,
+                ),
+                from_state=view.state,
+            )
+
+        try:
+            if spec.target_state == ClipState.HUMAN_APPROVED:
+                self._clips.approve(consumed.entity_id, actor=actor)
+            else:
+                self._clips.reject(consumed.entity_id, reason=spec.reason, actor=actor)
+        except (ActionStateMismatchError, StateMachineError) as exc:
+            return self._refused_clip(consumed, spec, exc, from_state=view.state)
+
+        voided = self._actions.void_siblings(session, consumed)
+        self._actions.record_consumption(
+            session,
+            consumed,
+            outcome={
+                "from_state": view.state,
+                "to_state": spec.target_state,
+                "siblings_voided": voided,
+            },
+        )
+
+        return PressOutcome(
+            action=spec.action,
+            entity_type=spec.entity_type,
+            entity_id=consumed.entity_id,
+            applied=True,
+            from_state=view.state,
+            to_state=spec.target_state,
+            message=applied_line(
+                spec, f"clip {view.clip_id}", view.state, spec.target_state
+            ),
+            delivered=consumed.delivered,
+        )
+
+    def _refused_clip(
+        self,
+        consumed: ConsumedAction,
+        spec: ActionSpec,
+        error: CrosError,
+        *,
+        from_state: str,
+    ) -> PressOutcome:
+        """A clip press that changed nothing, explained.
+
+        The token stays consumed, exactly as on the campaign path: a button
+        that arrived too late is spent, not re-armed, or the same stale press
+        could be retried for ever.
+        """
+        logger.info(
+            "control.press_refused",
+            action=spec.action.value,
+            clip_id=str(consumed.entity_id),
+            code=error.code,
+        )
+        return PressOutcome(
+            action=spec.action,
+            entity_type=spec.entity_type,
+            entity_id=consumed.entity_id,
+            applied=False,
+            from_state=from_state,
+            to_state=None,
+            message=refusal_line(error),
             delivered=consumed.delivered,
         )
 
@@ -416,7 +621,8 @@ class ControlPlane:
         except Exception as exc:
             logger.warning(
                 "control.strip_keyboard_failed",
-                campaign_id=str(outcome.campaign_id),
+                entity_type=outcome.entity_type,
+                entity_id=str(outcome.entity_id),
                 error=str(exc),
             )
 
@@ -428,18 +634,23 @@ class ControlPlane:
         join it, and nothing should be queued for that - the next step is the
         operator's, not the system's.
         """
+        if outcome.entity_type != CAMPAIGN_ENTITY:
+            # Nothing follows a decided clip. Approving one hands it to M6,
+            # which does not exist; queueing a walk for it would be queueing
+            # work for a publisher nobody has written.
+            return
         if outcome.to_state not in (CampaignState.DEDUPED, CampaignState.ETHICAL_REVIEW):
             return
         try:
-            note = self._dispatcher.advance(outcome.campaign_id)
+            note = self._dispatcher.advance(outcome.entity_id)
         except Exception as exc:
             logger.error(
                 "control.dispatch_failed",
-                campaign_id=str(outcome.campaign_id),
+                campaign_id=str(outcome.entity_id),
                 error=str(exc),
             )
             return
-        logger.info("control.dispatched", campaign_id=str(outcome.campaign_id), note=note)
+        logger.info("control.dispatched", campaign_id=str(outcome.entity_id), note=note)
 
     # =========================================================================
     # The switch
@@ -465,6 +676,63 @@ class ControlPlane:
     # =========================================================================
     # Helpers
     # =========================================================================
+
+    def _clip_view(self, session: Session, row: Clip) -> ClipView:
+        """Flatten a clip row into the value the renderer works from.
+
+        The template name is looked up rather than stored on the clip, and a
+        template that has since been deleted shows nothing instead of failing:
+        a card is not the place to discover a foreign key problem.
+        """
+        template = None
+        if row.template_id is not None:
+            found = session.get(Template, row.template_id)
+            if found is not None:
+                template = f"{found.name} v{found.version}"
+
+        campaign_title = None
+        if row.campaign_id is not None:
+            campaign = session.get(Campaign, row.campaign_id)
+            if campaign is not None:
+                campaign_title = campaign.title
+
+        return ClipView(
+            clip_id=row.id,
+            state=row.state,
+            content_type=row.content_type,
+            template=template,
+            duration_s=row.duration_s,
+            width=row.width,
+            height=row.height,
+            size_bytes=row.size_bytes,
+            campaign_title=campaign_title,
+            state_reason=row.state_reason,
+            has_video=self._video_url(row.id, storage_key=row.storage_key) is not None,
+        )
+
+    def _video_url(self, clip_id: uuid.UUID, *, storage_key: str | None = None) -> str | None:
+        """A short-lived URL for the clip's file, or ``None``.
+
+        ``None`` for three ordinary reasons - no storage provider is wired, the
+        clip has no file yet, or the provider could not sign one - and the card
+        treats all three the same way, because the operator's situation is the
+        same in all three: there is no video to watch here.
+        """
+        if self._storage is None:
+            return None
+        if storage_key is None:
+            with session_scope() as session:
+                row = session.get(Clip, clip_id)
+                storage_key = None if row is None else row.storage_key
+        if storage_key is None:
+            return None
+        try:
+            return self._storage.presigned_url(storage_key)
+        except Exception as exc:
+            logger.warning(
+                "control.presign_failed", clip_id=str(clip_id), error=str(exc)
+            )
+            return None
 
     @staticmethod
     def _campaign_row(session: Session, campaign_id: uuid.UUID) -> Campaign:
