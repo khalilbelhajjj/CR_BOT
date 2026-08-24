@@ -46,6 +46,7 @@ from cros.core.domain.enums import (
     Remedy,
 )
 from cros.core.domain.events import Actor, EventType
+from cros.core.domain.rules_spec import AudienceRequirements, RulesSpec
 from cros.core.errors import (
     ActionAlreadyConsumedError,
     ActionExpiredError,
@@ -53,9 +54,11 @@ from cros.core.errors import (
     KillSwitchActiveError,
     UnauthorisedError,
 )
+from cros.core.ports.brief_parser import ParseResult
 from cros.infrastructure.fakes import FakeNotificationProvider, InMemoryStorage
 from cros.infrastructure.postgres import session as session_module
 from cros.infrastructure.postgres.actions import ActionStore
+from cros.infrastructure.postgres.campaign_rules import campaign_rules_store
 from cros.infrastructure.postgres.kill_switch import PostgresKillSwitch
 from cros.infrastructure.postgres.models import (
     Account,
@@ -211,11 +214,47 @@ def post_control(
     )
 
 
+def _demanding_campaign(
+    factory: sessionmaker[Session],
+    created: list[uuid.UUID],
+    audience: AudienceRequirements,
+) -> uuid.UUID:
+    """A campaign whose current spec asks something of the channel."""
+    campaign_id = _campaign(factory, created, state=CampaignState.ACTIVE)
+    session = factory()
+    try:
+        campaign_rules_store.save(
+            session,
+            campaign_id=campaign_id,
+            result=ParseResult(
+                rules=RulesSpec(advertiser="Acme", summary="x", audience=audience),
+                parser_version="test-parser",
+                model_id=None,
+                content_hash=uuid.uuid4().hex,
+            ),
+        )
+        session.commit()
+    finally:
+        session.close()
+    return campaign_id
+
+
+def _handle_of(factory: sessionmaker[Session], account_id: uuid.UUID) -> str:
+    session = factory()
+    try:
+        row = session.get(Account, account_id)
+        assert row is not None
+        return str(row.handle)
+    finally:
+        session.close()
+
+
 def _account_row(
     factory: sessionmaker[Session],
     created: list[uuid.UUID],
     *,
     health: AccountHealth = AccountHealth.HEALTHY,
+    niche: str | None = None,
 ) -> uuid.UUID:
     session = factory()
     try:
@@ -224,6 +263,7 @@ def _account_row(
             handle=f"@ctl-{uuid.uuid4().hex[:8]}",
             health=health.value,
             health_changed_at=NOW,
+            niche=niche,
         )
         session.add(account)
         session.commit()
@@ -328,6 +368,7 @@ def _clip_row(
     created: list[uuid.UUID],
     *,
     state: str = ClipState.VIDEO_REVIEW_REQUIRED,
+    campaign_id: uuid.UUID | None = None,
 ) -> uuid.UUID:
     """A clip standing where a card would find it.
 
@@ -341,6 +382,7 @@ def _clip_row(
             content_type="B_CREATIVE_CLIP",
             state=state,
             state_reason="set up by a test",
+            campaign_id=campaign_id,
             duration_s=29.5,
             width=1080,
             height=1920,
@@ -1951,6 +1993,140 @@ class TestChoosingAChannel:
         finally:
             session.rollback()
             session.close()
+
+
+@pytest.mark.usefixtures("wired")
+class TestTheBriefNarrowsTheChoice:
+    """The half of allocation that is worth having, on the card.
+
+    Nothing in CROS chooses a channel. What the card can do is stop offering the
+    ones the advertiser will not pay for - and name them, so one button where
+    four were expected reads as an answer rather than as a bug.
+    """
+
+    def test_a_channel_the_brief_rejects_gets_no_button(
+        self,
+        post_control: ControlPlane,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        campaign_id = _demanding_campaign(
+            factory, cleanup, AudienceRequirements(niches=("cooking",))
+        )
+        clip_id = _clip_row(
+            factory, cleanup, state=ClipState.HUMAN_APPROVED, campaign_id=campaign_id
+        )
+        _attach_media(factory, clip_id)
+        _account_row(factory, cleanup, niche="fitness")
+        fits = _account_row(factory, cleanup, niche="cooking")
+
+        post_control.present_publish_choice(clip_id, to_user_id=OPERATOR)
+
+        assert len(notifier.last.buttons) == 1
+        assert _handle_of(factory, fits) in notifier.last.buttons[0].label
+
+    def test_the_refused_channels_are_named_with_the_reason(
+        self,
+        post_control: ControlPlane,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """Named rather than dropped.
+
+        A card that silently showed one button where the operator expected two
+        looks broken. Naming the other tells them whether to fix a follower
+        count or pick a different channel.
+        """
+        campaign_id = _demanding_campaign(
+            factory, cleanup, AudienceRequirements(niches=("cooking",))
+        )
+        clip_id = _clip_row(
+            factory, cleanup, state=ClipState.HUMAN_APPROVED, campaign_id=campaign_id
+        )
+        _attach_media(factory, clip_id)
+        _account_row(factory, cleanup, niche="fitness")
+        _account_row(factory, cleanup, niche="cooking")
+
+        post_control.present_publish_choice(clip_id, to_user_id=OPERATOR)
+
+        assert "Not offered for this campaign:" in notifier.last.text
+        assert "fitness" in notifier.last.text
+
+    def test_no_channel_meeting_the_brief_says_that_and_not_something_else(
+        self,
+        post_control: ControlPlane,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """Two dead ends that need different words.
+
+        "No channel may be published as" sends the operator to /healthy, which
+        would change nothing here: the channel is perfectly healthy and simply
+        is not what this advertiser asked for.
+        """
+        campaign_id = _demanding_campaign(
+            factory, cleanup, AudienceRequirements(niches=("cooking",))
+        )
+        clip_id = _clip_row(
+            factory, cleanup, state=ClipState.HUMAN_APPROVED, campaign_id=campaign_id
+        )
+        _attach_media(factory, clip_id)
+        _account_row(factory, cleanup, niche="fitness")
+
+        post_control.present_publish_choice(clip_id, to_user_id=OPERATOR)
+
+        assert notifier.last.buttons == ()
+        assert "meets this campaign's requirements" in notifier.last.text
+        assert "/healthy" not in notifier.last.text
+
+    def test_a_clip_with_no_campaign_offers_every_publishable_channel(
+        self,
+        post_control: ControlPlane,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """No brief, no requirement, nothing to fail."""
+        clip_id = _clip_row(factory, cleanup, state=ClipState.HUMAN_APPROVED)
+        _attach_media(factory, clip_id)
+        _account_row(factory, cleanup, niche="fitness")
+        _account_row(factory, cleanup, niche=None)
+
+        post_control.present_publish_choice(clip_id, to_user_id=OPERATOR)
+
+        assert len(notifier.last.buttons) == 2
+        assert "Not offered" not in notifier.last.text
+
+    def test_an_unhealthy_channel_is_not_reported_as_wrong_for_the_brief(
+        self,
+        post_control: ControlPlane,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """Two questions, kept apart.
+
+        A channel at UNKNOWN is not publishable at all, whatever the brief says.
+        Listing it under "not offered for this campaign" would point the operator
+        at a follower count when what it needs is /healthy.
+        """
+        campaign_id = _demanding_campaign(
+            factory, cleanup, AudienceRequirements(niches=("cooking",))
+        )
+        clip_id = _clip_row(
+            factory, cleanup, state=ClipState.HUMAN_APPROVED, campaign_id=campaign_id
+        )
+        _attach_media(factory, clip_id)
+        _account_row(factory, cleanup, health=AccountHealth.UNKNOWN, niche="cooking")
+
+        post_control.present_publish_choice(clip_id, to_user_id=OPERATOR)
+
+        assert notifier.last.buttons == ()
+        assert "Not offered for this campaign:" not in notifier.last.text
+        assert "/healthy" in notifier.last.text
 
 
 @pytest.mark.usefixtures("wired")

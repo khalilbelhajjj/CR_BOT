@@ -1,6 +1,6 @@
 """Eligibility: which accounts may run a campaign, and why not (SPEC 17)."""
 
-from cros.campaign.eligibility.engine import check
+from cros.campaign.eligibility.engine import check, fails_brief
 from cros.campaign.eligibility.models import (
     AccountKPI,
     AccountRejection,
@@ -16,4 +16,5 @@ __all__ = [
     "RemedyAssessment",
     "assess",
     "check",
+    "fails_brief",
 ]

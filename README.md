@@ -651,6 +651,34 @@ Only a channel declared fit to publish may be posted as (`HEALTHY` or `WATCH`).
 A new channel starts at `UNKNOWN` and is refused here, naming the command that
 changes it — see step 4.
 
+**And only a channel the brief accepts.** A post from a channel outside the
+advertiser's stated audience is unpayable, and the campaign refusing to credit
+it is the only thing that would ever have said so — after the work was done.
+CROS knew at the eligibility gate and used to throw the answer away into an
+audit payload; `--prepare` now asks it again and refuses. `/publish` asks the
+same question and only renders buttons for the channels that pass, naming the
+others with the reason rather than dropping them.
+
+Two details that took the care:
+
+- **It is recomputed, never read back.** The gate ran against the inventory on
+  the day the campaign was scored. What matters at publication is whether *this*
+  channel meets the brief *now*, and both the account row and the parsed spec
+  can have moved since. A stored verdict would be a fact about a Tuesday.
+- **Health is not part of the question.** Allocation wants `HEALTHY` alone;
+  publication accepts `WATCH` too. Asking the whole eligibility gate here would
+  have withdrawn every `WATCH` channel from service as a side effect, so the
+  brief half is asked on its own — which is the M2 rule one gate further on: a
+  policy number can be moved, **a brief cannot**.
+
+An unknown metric is refused, not assumed. A channel whose niche nobody typed in
+fails a brief that requires one, exactly as a wrong niche does — the message says
+which, so the operator knows whether to fix a figure or pick another channel.
+
+**Nothing chooses the channel.** That is still the operator's, and deliberately:
+a clip that fits three channels is a scheduling question, and nothing tracks
+posts-per-day usage to answer it with.
+
 The kill switch stops `--prepare` and not `--confirm`. The asymmetry is the same
 one the clip decisions carry: preparing is work the system does and is halted,
 but a clip a human already posted is *already public*, and refusing to write
@@ -974,7 +1002,7 @@ export CROS_TEST_DATABASE_URL="$CROS_DATABASE_URL"
 pytest -m integration
 ```
 
-Current state: **1404 tests without infrastructure, 1636 with PostgreSQL, all
+Current state: **1409 tests without infrastructure, 1652 with PostgreSQL, all
 passing; 97% branch coverage on `cros.core` against a 90% gate.**
 
 | Marker | What it proves |

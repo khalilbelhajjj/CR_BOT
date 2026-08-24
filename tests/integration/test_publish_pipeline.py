@@ -32,7 +32,11 @@ from cros.core.domain.enums import (
     PublishMode,
 )
 from cros.core.domain.events import Actor
-from cros.core.domain.rules_spec import ContentConstraints, RulesSpec
+from cros.core.domain.rules_spec import (
+    AudienceRequirements,
+    ContentConstraints,
+    RulesSpec,
+)
 from cros.core.errors import CrosError, KillSwitchActiveError
 from cros.core.ports.brief_parser import ParseResult
 from cros.infrastructure.fakes import InMemoryStorage
@@ -159,11 +163,48 @@ def _approved_clip(
         session.close()
 
 
+def _campaign_with_audience(
+    factory: sessionmaker[Session],
+    created: list[uuid.UUID],
+    audience: AudienceRequirements,
+) -> uuid.UUID:
+    """A campaign whose current spec asks something of the channel."""
+    session = factory()
+    try:
+        campaign = Campaign(
+            source="test-source",
+            external_id=f"ext-{uuid.uuid4().hex[:12]}",
+            title="Audience test campaign",
+            raw_brief=f"brief {uuid.uuid4().hex}",
+            content_hash=uuid.uuid4().hex * 2,
+            state=CampaignState.ACTIVE.value,
+            discovered_at=NOW,
+        )
+        session.add(campaign)
+        session.flush()
+        campaign_rules_store.save(
+            session,
+            campaign_id=campaign.id,
+            result=ParseResult(
+                rules=RulesSpec(advertiser="Acme", summary="x", audience=audience),
+                parser_version="test-parser",
+                model_id=None,
+                content_hash=uuid.uuid4().hex,
+            ),
+        )
+        session.commit()
+        created.append(campaign.id)
+        return campaign.id
+    finally:
+        session.close()
+
+
 def _account(
     factory: sessionmaker[Session],
     created: list[uuid.UUID],
     *,
     health: AccountHealth = AccountHealth.HEALTHY,
+    niche: str | None = "cooking",
 ) -> uuid.UUID:
     session = factory()
     try:
@@ -172,6 +213,8 @@ def _account(
             handle=f"@pub-{uuid.uuid4().hex[:8]}",
             health=health.value,
             health_changed_at=NOW,
+            niche=niche,
+            followers=10_000,
         )
         session.add(account)
         session.commit()
@@ -189,6 +232,126 @@ def _state(factory: sessionmaker[Session], model: type, entity_id: uuid.UUID) ->
         return str(row.state)
     finally:
         session.close()
+
+
+@pytest.mark.usefixtures("wired")
+class TestTheBriefsOwnRequirements:
+    """The half of allocation worth having (SPEC 17).
+
+    Nothing in CROS *chooses* a channel for a clip. What it can do is stop the
+    operator choosing one the advertiser will not pay for - the eligibility gate
+    computed that answer at scoring time and, until this, threw it away into an
+    audit payload.
+    """
+
+    def test_a_channel_the_brief_rejects_cannot_be_prepared(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        """A post from the wrong channel is unpayable, and only the campaign
+        would ever have said so - after the work was done."""
+        campaign_id = _campaign_with_audience(
+            factory, cleanup, AudienceRequirements(niches=("cooking",))
+        )
+        clip_id = _approved_clip(factory, cleanup, campaign_id=campaign_id)
+        account_id = _account(factory, cleanup, niche="fitness")
+
+        with pytest.raises(CrosError) as raised:
+            publish_tasks.prepare_publication(clip_id, account_id)
+
+        assert "requirements" in str(raised.value)
+        assert _state(factory, Clip, clip_id) == ClipState.HUMAN_APPROVED.value
+
+    def test_nothing_is_recorded_when_it_refuses(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        """Preparation never began, so there is no post row claiming an attempt.
+
+        The same property ``_require_publishable`` has: the clip keeps its state
+        and the table keeps its silence.
+        """
+        campaign_id = _campaign_with_audience(
+            factory, cleanup, AudienceRequirements(min_followers=1_000_000)
+        )
+        clip_id = _approved_clip(factory, cleanup, campaign_id=campaign_id)
+        account_id = _account(factory, cleanup)
+
+        with pytest.raises(CrosError):
+            publish_tasks.prepare_publication(clip_id, account_id)
+
+        session = factory()
+        try:
+            assert post_store.for_clip(session, clip_id) == []
+        finally:
+            session.close()
+
+    def test_an_unestablished_metric_is_refused_rather_than_assumed(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        """Unknown is not a pass, at the moment it would cost a real post.
+
+        The account's niche was never typed in. The brief requires one. Letting
+        it through would be CROS deciding the channel probably qualifies.
+        """
+        campaign_id = _campaign_with_audience(
+            factory, cleanup, AudienceRequirements(niches=("cooking",))
+        )
+        clip_id = _approved_clip(factory, cleanup, campaign_id=campaign_id)
+        account_id = _account(factory, cleanup, niche=None)
+
+        with pytest.raises(CrosError) as raised:
+            publish_tasks.prepare_publication(clip_id, account_id)
+
+        assert "not established" in str(raised.value)
+
+    def test_a_channel_that_meets_the_brief_is_prepared_as_before(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        campaign_id = _campaign_with_audience(
+            factory, cleanup, AudienceRequirements(niches=("cooking",))
+        )
+        clip_id = _approved_clip(factory, cleanup, campaign_id=campaign_id)
+        account_id = _account(factory, cleanup, niche="cooking")
+
+        result = publish_tasks.prepare_publication(clip_id, account_id)
+
+        assert _state(factory, Post, uuid.UUID(result["post_id"])) == PostState.PENDING.value
+
+    def test_a_clip_belonging_to_no_campaign_is_refused_nothing(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        """Legitimate, and the reason this is a check and not a filter.
+
+        A clip cut from an asset that belongs to no campaign is the operator
+        publishing something of their own. There is no brief, so there is no
+        requirement, so there is nothing to fail.
+        """
+        clip_id = _approved_clip(factory, cleanup)
+        account_id = _account(factory, cleanup, niche="anything at all")
+
+        result = publish_tasks.prepare_publication(clip_id, account_id)
+
+        assert result["post_id"]
+
+    def test_a_watch_channel_still_publishes(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        """The regression this check was written carefully to avoid.
+
+        WATCH may be published as and may not be *allocated*, so asking the
+        whole eligibility gate here would have quietly withdrawn every WATCH
+        channel from service.
+        """
+        campaign_id = _campaign_with_audience(
+            factory, cleanup, AudienceRequirements(niches=("cooking",))
+        )
+        clip_id = _approved_clip(factory, cleanup, campaign_id=campaign_id)
+        account_id = _account(
+            factory, cleanup, health=AccountHealth.WATCH, niche="cooking"
+        )
+
+        result = publish_tasks.prepare_publication(clip_id, account_id)
+
+        assert result["post_id"]
 
 
 @pytest.mark.usefixtures("wired")

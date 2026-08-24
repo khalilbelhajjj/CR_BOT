@@ -2,8 +2,12 @@
 
 **M0, M1, M2, M3 and M5 are complete and verified**, and transcription is no
 longer a stub — open question 9 is answered and the faster-whisper adapter is
-wired. Nothing is half-finished. **1636 tests pass with PostgreSQL and zero
+wired. Nothing is half-finished. **1652 tests pass with PostgreSQL and zero
 skips**, `ruff` and `mypy` are clean on 159 source files.
+
+**Everything buildable without an API key, a platform grant or real published
+history is now built** (2026-08-24). The last three were Known gaps #12 and #13
+and the payable half of account allocation.
 
 **Every decision in CROS can now be made from a phone.** The last two could not
 be buttons - a post's URL and a view count - and are asked as questions answered
@@ -79,13 +83,25 @@ exists.
    **done.** The reply-to-message flow they both needed exists; see below.
 3. ~~**Per-campaign `RiskContext`**~~ - **done.** See "The risk gate reads the
    accounts table" below.
-4. **Finish the LLM measurement** once the key exists: drive one real brief
+4. ~~**Account allocation**~~ - **the half worth having is done.** The brief now
+   narrows which channels are offered and which may be prepared; see "The brief
+   narrows the channel" below. *Choosing* one stays unbuilt on purpose - it is a
+   scheduling question and nothing tracks posts-per-day usage to answer it with.
+5. **Finish the LLM measurement** once the key exists: drive one real brief
    `DISCOVERED -> RECOMMENDED` and record the cost per gate. The adapter, the
    wiring and the config are shipped and green; a ready-to-run harness sits at
    the scratchpad's `live_brief_run.py`.
-5. Account allocation, the scheduled sweeper (Known gaps #2, deliberate), and
-   Google Drive as a second `CampaignSource` (audited 2026-08-18, deferred - it
+6. Google Drive as a second `CampaignSource` (audited 2026-08-18, deferred - it
    fits the port cleanly and is *after* the LLM, not before).
+
+**Nothing else in this file is buildable without something from outside it.**
+After #4, every remaining item waits on one of: the API key, real published
+history, platform developer access, or a decision the operator has already taken
+and recorded below. The scheduled sweeper (Known gaps #2) is the one that is
+*only* a decision - and it is a decision about the system's character, since
+"nothing moves except because a human asked" is currently a property of CROS
+rather than an accident. Reopening it is worth an explicit conversation, not a
+quiet commit.
 
 ### Closed, do not relitigate
 
@@ -155,10 +171,10 @@ Verifying the suite needs two things a fresh clone does not have:
 Then:
 
 ```powershell
-.venv\Scripts\python.exe -m pytest                # 1404 passing, 232 skipped
+.venv\Scripts\python.exe -m pytest                # 1409 passing, 243 skipped
 
 $env:CROS_TEST_DATABASE_URL="postgresql+psycopg://cros:<pw>@127.0.0.1:5432/cros"
-.venv\Scripts\python.exe -m pytest                # 1636 passing, 0 skipped
+.venv\Scripts\python.exe -m pytest                # 1652 passing, 0 skipped
 .venv\Scripts\python.exe -m ruff check src tests migrations
 .venv\Scripts\python.exe -m mypy src
 ```
@@ -308,6 +324,90 @@ One thing that probe corrected: a 65-character `input_field_placeholder` is
 **not** refused today, though 64 is the documented ceiling. The truncation stays
 - an undocumented tolerance is not a promise - and the comment claiming Telegram
 rejects it was corrected to say what is actually true.
+
+---
+
+## The brief narrows the channel, even though nothing chooses it
+
+Shipped 2026-08-24. The half of "account allocation" that is worth having, and
+the last item on "Buildable now" that was not blocked on something outside the
+repo.
+
+The dead end: `/publish` offered a button per channel *fit to publish*, and
+`--prepare` accepted whichever it was told. A post from a channel outside the
+advertiser's stated audience is unpayable, and the campaign refusing to credit it
+is the only thing that would ever have said so - after the render, the review and
+the upload. **CROS knew.** The eligibility gate computes exactly this at scoring
+time and writes it into an audit payload, which nothing reads back. It is the
+same shape as M1's `cleared_types` gap, one layer further on.
+
+### What was built
+
+| Where | What |
+|---|---|
+| `campaign/eligibility/engine.py` | `fails_brief` - `_first_failure` without the health branch |
+| `postgres/accounts.py` | `account_kpi`, moved out of `campaign_tasks` now three callers need it |
+| `publish_tasks.py` | `_require_brief_fit`, asked in `prepare_publication` beside `_require_publishable` |
+| `control/service.py` | `_channel_choices`; the card buttons only what passes |
+| `control/views.py` | `ChannelChoice` - an account and the reason it is not offered |
+
+### The two decisions that took the care
+
+**Health is not part of the question.** This is why `fails_brief` exists at all
+rather than a call to `check`. The health thresholds differ by purpose:
+`HEALTHY` alone may be *allocated* (SPEC 49), `HEALTHY` or `WATCH` may be
+*published as* - a channel worth watching is not one withdrawn from service. A
+publisher that asked the whole gate would have refused every `WATCH` channel as a
+side effect of asking about the brief, which is a regression nobody would have
+noticed until a channel was put on watch. `_require_publishable` owns health and
+has already answered it by the time the brief is read.
+
+The principle underneath is M2's, one gate further on: **a policy number can be
+moved, a brief cannot.** Whether a channel is fit to publish is a call about the
+channel and belongs to whoever makes that call. Whether it meets the audience the
+advertiser wrote down is not negotiable by anybody, so it is enforced rather than
+warned about.
+
+**It is recomputed, never read back.** Persisting the gate's per-account answer
+was the obvious implementation and is the wrong one: the gate ran against the
+inventory as it was on the day the campaign was scored, and a row saying "this
+channel qualified" is a fact about a Tuesday. Both the account and the parsed
+spec can have moved since. The engine is pure and the inputs are two rows, so
+asking again costs nothing and cannot be stale.
+
+### The invariants it added
+
+- **An unknown metric is refused, not assumed.** A channel whose niche nobody
+  typed in fails a brief that requires one, exactly as a wrong niche does. The
+  eligibility engine's own rule, applied at the moment it costs a real post: a
+  stated requirement is not cleared by guessing a value that would clear it.
+- **No campaign, or no spec on file, refuses nothing.** A clip cut from an asset
+  belonging to no campaign is the operator publishing something of their own.
+  Unknown requirements are not failed requirements.
+- **Refused channels are named, not dropped.** A card that silently showed one
+  button where the operator expected four looks broken. The reason tells them
+  whether to fix a follower count or pick a different channel.
+- **Two dead ends, two sentences.** "No channel may be published as" points at
+  `/healthy`; "no channel meets this campaign's requirements" points at `/link`
+  and `accounts --set`. Saying the first when the second is true sends the
+  operator to a command that would change nothing.
+- **Nothing was recorded when it refuses.** Preparation never begins, so no post
+  row claims an attempt that was not made - the property `_require_publishable`
+  already had.
+
+### What it did not do
+
+**Nothing chooses the channel.** This is the half of allocation that stays
+unbuilt, and deliberately: a clip that fits three channels is a scheduling
+question, `max_posts_per_day` is on the account but nothing tracks posts-per-day
+usage, and a chooser without that would be picking whichever channel the query
+returned first. Narrowing the offer to what is payable is the part that has an
+answer today.
+
+There is also **no Telegram verb for correcting a linked channel's figures** -
+`/link` creates one and `/healthy` asserts health, but a stale follower count is
+fixed at a terminal. The card names the command rather than leaving it as an
+exercise.
 
 ---
 
@@ -587,11 +687,16 @@ integration suite, against a database, where the row is deleted afterwards.
 - ~~**No Telegram card.**~~ - **built 2026-08-24.** `--confirm` still needs a
   URL and a button still carries no free text; the card asks a *question*
   instead. See "The two decisions a button could not carry" above.
-- **No account allocation.** `--prepare` is *told* which channel to post as, and
-  so is the card - it renders one button per publishable channel and the
-  operator picks. The eligibility gate knows which accounts qualify for a
-  campaign but does not persist the answer, so choosing for them would mean
-  re-deriving a decision from the brief at publication time.
+- **No account allocation** - *half closed 2026-08-24.* `--prepare` is still
+  *told* which channel to post as, and so is the card. What changed is that both
+  now refuse a channel the brief rejects, and the card offers buttons only for
+  the ones that pass. The objection recorded here - that choosing would mean
+  re-deriving a decision from the brief at publication time - turned out to be
+  the *answer* rather than the problem: re-deriving is right, because the gate's
+  verdict was a fact about the day the campaign was scored. See "The brief
+  narrows the channel" above. *Choosing* one of several qualifying channels
+  stays unbuilt: it is a scheduling question and nothing tracks posts-per-day
+  usage.
 - ~~**The risk gate's context is still a constant.**~~ - **closed 2026-08-24.**
   See "The risk gate reads the accounts table" above.
 

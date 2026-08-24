@@ -39,6 +39,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from cros.campaign.eligibility import fails_brief
 from cros.control.dispatch import (
     ClipDecider,
     Dispatcher,
@@ -58,7 +59,14 @@ from cros.control.render import (
     refusal_line,
     rejected_answer_line,
 )
-from cros.control.views import AccountView, CampaignView, ClipView, PostView, StatusView
+from cros.control.views import (
+    AccountView,
+    CampaignView,
+    ChannelChoice,
+    ClipView,
+    PostView,
+    StatusView,
+)
 from cros.core.clock import Clock, SystemClock, ensure_utc
 from cros.core.control import (
     CAMPAIGN_ENTITY,
@@ -96,7 +104,11 @@ from cros.core.ports.notification import (
 )
 from cros.core.ports.storage import StorageProvider
 from cros.core.services.kill_switch import KillSwitchState
-from cros.infrastructure.postgres.accounts import TESTABLE_FIELDS, account_store
+from cros.infrastructure.postgres.accounts import (
+    TESTABLE_FIELDS,
+    account_kpi,
+    account_store,
+)
 from cros.infrastructure.postgres.actions import (
     ActionStore,
     ConsumedAction,
@@ -532,25 +544,24 @@ class ControlPlane:
         """An approved clip, and one button per channel it could go out as.
 
         The buttons are minted from the accounts table - one per channel that
-        may actually be published as - and the account travels in the token's
-        payload rather than in anything the phone sends back. The operator picks
-        from a closed set CROS assembled; there is no message they can send that
-        names a channel, which is the property the rest of the vocabulary has.
+        may actually be published as **and that this campaign's brief accepts** -
+        and the account travels in the token's payload rather than in anything
+        the phone sends back. The operator picks from a closed set CROS
+        assembled; there is no message they can send that names a channel, which
+        is the property the rest of the vocabulary has.
 
-        ``AccountHealth.allows_publication`` is asked here as well as inside
-        ``prepare_publication``. Not a rule kept in two places: the task is what
-        enforces it, and this is what stops the card offering a button the task
-        would refuse. An offer nobody can accept is worse than no offer.
+        Both filters are asked here *and* inside ``prepare_publication``. Not a
+        rule kept in two places: the task is what enforces them, and this is what
+        stops the card offering a button the task would refuse. An offer nobody
+        can accept is worse than no offer - and the refused channels are named on
+        the card rather than dropped, so one button where four were expected
+        reads as an answer instead of a bug.
         """
         view = self.clip(clip_id)
         spec = spec_for(ControlAction.PREPARE_PUBLICATION)
 
         with session_scope() as session:
-            accounts = [
-                self._account_view(row)
-                for row in account_store.all(session)
-                if AccountHealth(row.health).allows_publication
-            ]
+            choices = self._channel_choices(session, clip_id)
             buttons = tuple(
                 self._actions.issue(
                     session,
@@ -558,20 +569,57 @@ class ControlPlane:
                     entity_id=clip_id,
                     issued_to_user_id=to_user_id,
                     ttl=self._ttl,
-                    payload={"account_id": str(account.account_id)},
-                    label=f"Post as {account.label}",
+                    payload={"account_id": str(choice.account.account_id)},
+                    label=f"Post as {choice.account.label}",
                 )
-                for account in accounts
+                for choice in choices
+                if choice.offered
             )
 
         delivered = self._notifier.send(
-            OutboundMessage(text=publish_choice_card(view, accounts), buttons=buttons)
+            OutboundMessage(text=publish_choice_card(view, choices), buttons=buttons)
         )
         if buttons:
             with session_scope() as session:
                 for button in buttons:
                     self._actions.attach_message(session, button.action_id, delivered)
         return delivered
+
+    def _channel_choices(
+        self, session: Session, clip_id: uuid.UUID
+    ) -> list[ChannelChoice]:
+        """Every publishable channel, and what this campaign's brief says about it.
+
+        The brief's requirements are recomputed here rather than read back from
+        the eligibility gate, for the reason ``publish_tasks`` recomputes them:
+        the gate ran against the inventory as it was on the day the campaign was
+        scored, and what the card needs is whether this channel meets the brief
+        *now*. Both the account row and the parsed spec can have moved since.
+
+        Health is filtered before the brief is consulted, and the two questions
+        stay apart. A channel at ``UNKNOWN`` is not listed as "wrong for this
+        campaign" - it is not publishable at all, whatever the brief says, and
+        pointing the operator at a follower count would be pointing them at the
+        wrong thing.
+        """
+        clip = clip_store.get(session, clip_id)
+        rules = None
+        if clip.campaign_id is not None:
+            spec_row = campaign_rules_store.current(session, clip.campaign_id)
+            if spec_row is not None:
+                rules = campaign_rules_store.spec_of(spec_row)
+
+        now = self._clock.now()
+        choices: list[ChannelChoice] = []
+        for account in account_store.all(session):
+            if not AccountHealth(account.health).allows_publication:
+                continue
+            refusal: str | None = None
+            if rules is not None:
+                rejection = fails_brief(rules, account_kpi(account, now))
+                refusal = None if rejection is None else rejection.detail
+            choices.append(ChannelChoice(account=self._account_view(account), refusal=refusal))
+        return choices
 
     def present_post(
         self, post_id: uuid.UUID, *, to_user_id: int | None = None

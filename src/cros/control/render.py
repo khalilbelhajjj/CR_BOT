@@ -23,7 +23,14 @@ import uuid
 from datetime import datetime
 from decimal import Decimal
 
-from cros.control.views import AccountView, CampaignView, ClipView, PostView, StatusView
+from cros.control.views import (
+    AccountView,
+    CampaignView,
+    ChannelChoice,
+    ClipView,
+    PostView,
+    StatusView,
+)
 from cros.core.control import CLIP_ENTITY, POST_ENTITY, ActionSpec, PromptSpec
 from cros.core.domain.enums import ConfidenceLevel, PostState, Remedy, SaturationLevel
 from cros.core.domain.rules_spec import PayoutModel
@@ -98,6 +105,14 @@ _PENDING_INSTRUCTION = (
 #: from its own servers, and the object store is not reachable from them on this
 #: machine - so the terminal that can is named instead of left as an exercise.
 _PACKAGE_HINT = "The file and the caption:  python -m cros.cli.publish --package"
+
+#: What to do when every channel is fit to publish and none fits the brief.
+#: There is no Telegram verb for editing a linked channel's figures - /link
+#: creates one - so the terminal is named rather than left as an exercise.
+_FIT_HINT = (
+    "Link a channel that fits with /link, or correct one's figures at a terminal:\n"
+    "  python -m cros.cli.accounts --set <account-id> --niche ... --followers ..."
+)
 
 #: Said when an approved clip has nowhere to go. Every channel is born at
 #: UNKNOWN health and UNKNOWN may not be published as (SPEC 29, SPEC 49), so
@@ -401,14 +416,23 @@ def live_queue_summary(views: list[PostView], now: datetime) -> str:
     return "\n".join(lines)
 
 
-def publish_choice_card(clip: ClipView, accounts: list[AccountView]) -> str:
+def publish_choice_card(clip: ClipView, choices: list[ChannelChoice]) -> str:
     """An approved clip, and the question of which channel it goes out as.
 
     Written as a question rather than a summary, because that is the whole of
-    what the card asks. Nothing in CROS allocates a channel to a clip, so this
+    what the card asks. Nothing in CROS *chooses* a channel for a clip, so this
     is a decision only the operator can make - and a card that hid it behind a
     single "Publish" button would be making it for them.
+
+    What the card does do is stop offering the wrong ones. A channel the brief
+    rejects is listed with the reason rather than dropped, because a card that
+    silently showed one button where the operator expected four is a card that
+    looks broken; naming the three tells them whether to fix a follower count or
+    pick a different channel.
     """
+    offered = [choice for choice in choices if choice.offered]
+    refused = [choice for choice in choices if not choice.offered]
+
     lines = [f"Clip {_short(clip.clip_id)} is approved and ready to go out."]
     if clip.campaign_title:
         lines.append(f"Campaign: {clip.campaign_title}")
@@ -418,14 +442,33 @@ def publish_choice_card(clip: ClipView, accounts: list[AccountView]) -> str:
     lines.append(f"Made as: {' - '.join(made_of)}")
 
     lines.append("")
-    if accounts:
+    if offered:
         lines.append("Which channel should it be posted as?")
+    elif refused:
+        # A different dead end from the one below, and it needs different words:
+        # channels exist and are fit to publish, but none of them is what this
+        # advertiser asked for. Saying "no channel may be published as" here
+        # would send the operator to /healthy, which would change nothing.
+        lines.append(
+            "No linked channel meets this campaign's requirements, so there is "
+            "nothing to post it as."
+        )
+        # Named because half of these are a data gap rather than a real
+        # mismatch: a niche or a follower count nobody typed in fails a stated
+        # requirement exactly as a wrong one does, and the operator cannot tell
+        # which from the sentence alone without being told where to look.
+        lines.append(_FIT_HINT)
     else:
-        # The dead end this branch exists for is real and otherwise silent:
-        # every channel starts at UNKNOWN health and UNKNOWN may not be
+        # Every channel starts at UNKNOWN health and UNKNOWN may not be
         # published as (SPEC 29, SPEC 49), so a card with no buttons and no
         # explanation would read as a bug rather than as the answer it is.
         lines.append(_NO_PUBLISHABLE_ACCOUNT)
+
+    if refused:
+        lines.append("")
+        lines.append("Not offered for this campaign:")
+        for choice in refused:
+            lines.append(f"  {choice.account.label} - {_clip(str(choice.refusal))}")
 
     lines.append("")
     lines.append(f"id {clip.clip_id}")

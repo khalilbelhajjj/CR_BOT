@@ -46,7 +46,6 @@ from cros.campaign.eligibility import check as check_accounts
 from cros.campaign.parsing import LLMBriefParser
 from cros.core.clock import Clock, SystemClock
 from cros.core.domain.enums import (
-    AccountHealth,
     CampaignState,
     ContentType,
     RiskLevel,
@@ -69,6 +68,7 @@ from cros.core.ports.usage import Money
 from cros.core.risk import RiskAssessment, RiskContext
 from cros.core.risk import assess as assess_risk
 from cros.core.services.idempotency import content_hash as hash_brief
+from cros.infrastructure.postgres.accounts import account_kpi
 from cros.infrastructure.postgres.audit import audit_log
 from cros.infrastructure.postgres.campaign_rules import campaign_rules_store
 from cros.infrastructure.postgres.costs import cost_store
@@ -615,7 +615,7 @@ def check_eligibility_campaign(
             )
 
         accounts = [
-            _account_kpi(row, now) for row in session.execute(select(Account)).scalars().all()
+            account_kpi(row, now) for row in session.execute(select(Account)).scalars().all()
         ]
         result: EligibilityResult = check_accounts(rules, accounts)
         target = {
@@ -835,7 +835,7 @@ def _score_context(
     function over rows we already hold is cheaper than coupling the engine to a
     payload shape that only exists for humans to read.
     """
-    accounts = [_account_kpi(row, now) for row in session.execute(select(Account)).scalars().all()]
+    accounts = [account_kpi(row, now) for row in session.execute(select(Account)).scalars().all()]
     eligible = check_accounts(rules, accounts).eligible
     history = _view_history(session, rules, eligible, now, policy)
 
@@ -979,24 +979,6 @@ def _unparsed_spec(raw: RawCampaign, error: ProviderError) -> RulesSpec:
         summary=None,
         unparsed_clauses=(raw.raw_brief,),
         parser_warnings=(f"The parser could not produce a valid spec: {error.message}",),
-    )
-
-
-def _account_kpi(row: Account, now: datetime) -> AccountKPI:
-    age_days: int | None = None
-    if row.platform_created_at is not None:
-        age_days = max((now - row.platform_created_at).days, 0)
-    return AccountKPI(
-        account_id=row.id,
-        platform=row.platform,
-        health=AccountHealth(row.health),
-        followers=row.followers,
-        niche=row.niche,
-        country=row.primary_country,
-        language=row.primary_language,
-        account_age_days=age_days,
-        max_posts_per_day=row.max_posts_per_day,
-        handle=row.handle,
     )
 
 

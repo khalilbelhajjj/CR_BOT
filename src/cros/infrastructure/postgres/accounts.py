@@ -28,6 +28,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from cros.campaign.eligibility import AccountKPI
 from cros.core.clock import Clock, SystemClock
 from cros.core.domain.enums import AccountHealth
 from cros.core.domain.events import Actor, EntityType, EventType
@@ -246,6 +247,37 @@ class AccountStore:
 
 def _jsonable(value: Any) -> Any:
     return value.isoformat() if isinstance(value, datetime) else value
+
+
+def account_kpi(row: Account, now: datetime) -> AccountKPI:
+    """One account row as the pure projection every gate reads it through.
+
+    Here rather than beside any one caller, because there are now three and they
+    are in different layers: the eligibility gate, the scorer's capacity view,
+    and the publisher asking whether a channel meets the brief it is about to
+    post against. A second copy of this would be a second place for
+    ``primary_country`` to be mapped onto ``country`` slightly differently.
+
+    ``account_age_days`` is derived rather than stored, so it is right on the
+    day it is read instead of on the day it was written - and it is ``None``
+    when the platform creation date was never established, which the gate reads
+    as unknown rather than as new.
+    """
+    age_days: int | None = None
+    if row.platform_created_at is not None:
+        age_days = max((now - row.platform_created_at).days, 0)
+    return AccountKPI(
+        account_id=row.id,
+        platform=row.platform,
+        health=AccountHealth(row.health),
+        followers=row.followers,
+        niche=row.niche,
+        country=row.primary_country,
+        language=row.primary_language,
+        account_age_days=age_days,
+        max_posts_per_day=row.max_posts_per_day,
+        handle=row.handle,
+    )
 
 
 account_store = AccountStore()

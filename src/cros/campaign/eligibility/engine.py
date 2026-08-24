@@ -132,19 +132,57 @@ def check(rules: RulesSpec, accounts: Sequence[AccountKPI]) -> EligibilityResult
     )
 
 
+def fails_brief(rules: RulesSpec, account: AccountKPI) -> AccountRejection | None:
+    """Which of the **brief's own** requirements this account fails, if any.
+
+    The health rule is deliberately not asked here, and the split is the whole
+    reason this is public. Health is a judgement CROS makes about a channel and
+    it has two different thresholds for two different questions: ``HEALTHY``
+    alone may be *allocated* (SPEC 49), while ``HEALTHY`` or ``WATCH`` may be
+    *published as* - a channel worth watching is not a channel withdrawn from
+    service. A publication path that asked :func:`check` would therefore refuse
+    every ``WATCH`` channel as a side effect of asking about the brief.
+
+    So this is the half that is arithmetic on the brief, and it is the half the
+    publisher enforces. It is the M2 rule one gate further on: **a policy number
+    can be moved, a brief cannot.** Whether a channel is fit to publish is a
+    call about the channel and belongs to whoever makes that call; whether it
+    meets the audience the advertiser wrote down is not negotiable by anybody.
+
+    An unknown metric fails, exactly as it does inside :func:`check`. The
+    engine's own docstring says why: a stated requirement whose value nobody has
+    established is not cleared by guessing a number that would clear it.
+    """
+    failure = _brief_failure(rules, account)
+    if failure is None:
+        return None
+    code, detail = failure
+    return AccountRejection(
+        account_id=account.account_id, label=account.label(), code=code, detail=detail
+    )
+
+
 def _first_failure(rules: RulesSpec, account: AccountKPI) -> tuple[str, str] | None:
     """The first requirement this account fails, or ``None``.
 
     First rather than all: the rejection reason should name the thing to fix,
     and an account that fails on health is not usefully described by also
     listing every audience threshold it happens to miss.
+
+    Health first, then the brief. The order is the reason the two are separable:
+    an unhealthy account is refused before any of the brief's numbers are read,
+    so the brief half stands alone and :func:`fails_brief` is exactly it.
     """
     if not account.health.allows_allocation:
         return (
             "account_health",
             f"Health is {account.health.value}; only HEALTHY accounts may be allocated.",
         )
+    return _brief_failure(rules, account)
 
+
+def _brief_failure(rules: RulesSpec, account: AccountKPI) -> tuple[str, str] | None:
+    """Everything the brief itself asks of a channel, in the order it is read."""
     allowed_platforms = rules.publication.allowed_platforms
     if allowed_platforms and account.platform not in allowed_platforms:
         return (

@@ -30,10 +30,13 @@ or taken down.
 from __future__ import annotations
 
 import uuid
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy.orm import Session
 
+from cros.campaign.eligibility import fails_brief
+from cros.core.clock import SystemClock
 from cros.core.domain.enums import AccountHealth, ClipState, PostState
 from cros.core.domain.events import Actor, EventType
 from cros.core.domain.rules_spec import ContentConstraints
@@ -41,7 +44,7 @@ from cros.core.errors import CrosError
 from cros.core.logging import get_logger
 from cros.core.ports.publisher import AssistedPackage, Publisher, PublishRequest
 from cros.core.services.idempotency import publish_key
-from cros.infrastructure.postgres.accounts import account_store
+from cros.infrastructure.postgres.accounts import account_kpi, account_store
 from cros.infrastructure.postgres.campaign_rules import campaign_rules_store
 from cros.infrastructure.postgres.clips import clip_store
 from cros.infrastructure.postgres.models import Post
@@ -54,6 +57,12 @@ from cros.infrastructure.workers.guards import critical_task
 logger = get_logger(__name__)
 
 _SYSTEM = Actor.system("publish_pipeline")
+_clock = SystemClock()
+
+
+def utc_now() -> datetime:
+    """The clock this module reads. One name, so a test can freeze it."""
+    return _clock.now()
 
 
 # =============================================================================
@@ -108,6 +117,7 @@ def prepare_publication(clip_id: uuid.UUID, account_id: uuid.UUID) -> dict[str, 
         clip = clip_store.get(session, clip_id)
         account = account_store.get(session, account_id)
         _require_publishable(account)
+        _require_brief_fit(session, clip, account)
         platform = account.platform
         publisher = _require_publisher(platform)
 
@@ -429,6 +439,64 @@ def _require_publishable(account: Any) -> None:
         entity_type="account",
         entity_id=str(account.id),
         health=health.value,
+    )
+
+
+def _require_brief_fit(session: Session, clip: Any, account: Any) -> None:
+    """The channel has to meet the audience the advertiser wrote down (SPEC 17).
+
+    This is the missing half of allocation, and it is the half worth having.
+    Nothing here *chooses* a channel - see the module note below - but a post
+    made from a channel the brief rejects is unpayable, and the campaign that
+    refuses to credit it is the only thing that would ever have said so. CROS
+    knew at the eligibility gate and, until this, threw the answer away into an
+    audit payload.
+
+    Recomputed rather than read back from that gate, deliberately. The gate ran
+    against the inventory as it was on the day the campaign was scored; what
+    matters here is whether *this* channel meets the brief *now*, and both the
+    account row and the parsed spec can have moved since. A stored verdict would
+    be a fact about a Tuesday.
+
+    Three outcomes and the middle one is the one to get right:
+
+    * **No campaign, or no spec on file.** Nothing is known to be required, so
+      nothing is refused. A clip cut from an asset that belongs to no campaign
+      is legitimate - the operator is publishing something of their own.
+    * **The brief states a requirement this channel fails**, including one whose
+      value nobody has established. Refused. An unknown metric is not a pass:
+      the eligibility engine's own rule is that a stated requirement is not
+      cleared by guessing a number that would clear it.
+    * **It fits.** Nothing is said.
+
+    Health is *not* asked here, and that is why :func:`fails_brief` exists
+    separately from ``check``: allocation wants ``HEALTHY`` alone and publication
+    accepts ``WATCH`` too, so asking the whole gate would refuse every ``WATCH``
+    channel as a side effect of asking about the brief.
+    ``_require_publishable`` above owns that question and has already answered it.
+    """
+    if clip.campaign_id is None:
+        return
+    row = campaign_rules_store.current(session, clip.campaign_id)
+    if row is None:
+        return
+
+    rules = campaign_rules_store.spec_of(row)
+    rejection = fails_brief(rules, account_kpi(account, utc_now()))
+    if rejection is None:
+        return
+
+    raise CrosError(
+        f"{rejection.label} does not meet this campaign's requirements: {rejection.detail}",
+        remediation=(
+            "publish as a channel that does, or - if this one does and CROS has "
+            "stale figures for it - refresh them with: python -m cros.cli.accounts "
+            f"--set {account.id} ..."
+        ),
+        entity_type="account",
+        entity_id=str(account.id),
+        code_detail=rejection.code,
+        campaign_id=str(clip.campaign_id),
     )
 
 

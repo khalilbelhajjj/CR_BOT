@@ -19,7 +19,7 @@ from decimal import Decimal
 
 import pytest
 
-from cros.campaign.eligibility import AccountKPI, check
+from cros.campaign.eligibility import AccountKPI, check, fails_brief
 from cros.core.domain.enums import AccountHealth, Verdict
 from cros.core.domain.rules_spec import AudienceRequirements, PublicationRules, RulesSpec
 
@@ -198,3 +198,75 @@ class TestReporting:
         account = _account()
         result = check(RulesSpec(), [account])
         assert result.eligible_ids == (account.account_id,)
+
+
+# =============================================================================
+# The brief half, on its own
+#
+# ``fails_brief`` is ``_first_failure`` without the health branch, and it exists
+# because publication and allocation ask different questions about health -
+# HEALTHY alone may be allocated, HEALTHY or WATCH may be published as - while
+# asking exactly the same question about the brief. A publisher calling the
+# whole gate would refuse every WATCH channel as a side effect.
+# =============================================================================
+
+
+class TestFailsBrief:
+    def test_a_watch_channel_that_meets_the_brief_does_not_fail_it(self) -> None:
+        """The reason this function is separate at all.
+
+        ``check`` refuses WATCH, correctly, because allocation is for HEALTHY
+        channels only (SPEC 49). Publication accepts WATCH - a channel worth
+        watching is not one withdrawn from service - so the publisher needs the
+        brief's answer without the allocation rule bundled into it.
+        """
+        rules = RulesSpec(audience=AudienceRequirements(min_followers=1_000))
+        account = AccountKPI(
+            account_id=uuid.uuid4(),
+            platform="tiktok",
+            health=AccountHealth.WATCH,
+            followers=5_000,
+        )
+
+        assert fails_brief(rules, account) is None
+        assert check(rules, [account]).eligible == ()
+
+    def test_a_requirement_the_channel_misses_is_named(self) -> None:
+        rules = RulesSpec(audience=AudienceRequirements(niches=("cooking",)))
+        account = AccountKPI(
+            account_id=uuid.uuid4(),
+            platform="tiktok",
+            health=AccountHealth.HEALTHY,
+            niche="fitness",
+        )
+
+        rejection = fails_brief(rules, account)
+
+        assert rejection is not None
+        assert rejection.code == "niche_not_allowed"
+        assert "cooking" in rejection.detail
+
+    def test_an_unestablished_metric_fails_rather_than_passes(self) -> None:
+        """The engine's own rule, and it has to hold on this path too.
+
+        A stated requirement is not cleared by guessing a number that would
+        clear it. Letting it through here would be the same fabrication, made at
+        the moment it costs a real post.
+        """
+        rules = RulesSpec(audience=AudienceRequirements(min_followers=1_000))
+        account = AccountKPI(
+            account_id=uuid.uuid4(), platform="tiktok", health=AccountHealth.HEALTHY
+        )
+
+        rejection = fails_brief(rules, account)
+
+        assert rejection is not None
+        assert "followers" in rejection.code
+
+    def test_a_brief_that_asks_for_nothing_refuses_nothing(self) -> None:
+        """An unstated requirement is no constraint - never a filter nobody wrote."""
+        account = AccountKPI(
+            account_id=uuid.uuid4(), platform="tiktok", health=AccountHealth.HEALTHY
+        )
+
+        assert fails_brief(RulesSpec(), account) is None

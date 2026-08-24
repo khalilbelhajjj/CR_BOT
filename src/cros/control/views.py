@@ -121,6 +121,27 @@ class AccountView:
 
 
 @dataclass(frozen=True, slots=True)
+class ChannelChoice:
+    """One channel, and whether this campaign's brief will accept a post from it.
+
+    Two fields rather than one filtered list, because a channel that cannot
+    serve a campaign is not the same as a channel that does not exist. The
+    operator looking at a card with one button needs to know whether the other
+    three channels are missing, unhealthy, or simply wrong for this brief - and
+    only the last of those is answered here.
+    """
+
+    account: AccountView
+    #: The brief requirement this channel fails, in the gate's own words.
+    #: ``None`` means it fits, and only a fitting channel is offered a button.
+    refusal: str | None = None
+
+    @property
+    def offered(self) -> bool:
+        return self.refusal is None
+
+
+@dataclass(frozen=True, slots=True)
 class PostView:
     """One publication attempt, as much as an operator needs on a phone.
 
