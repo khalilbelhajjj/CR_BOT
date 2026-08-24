@@ -47,7 +47,7 @@ from cros.core.domain.state_machine import CAMPAIGN_MACHINE
 from cros.core.errors import CrosError
 from cros.core.policies import load_economic_policy
 from cros.core.ports.brief_parser import ParseResult
-from cros.core.risk import RiskContext
+from cros.core.risk import RiskContext, assess
 from cros.infrastructure.fakes import FakeLLMClient
 from cros.infrastructure.postgres import session as session_module
 from cros.infrastructure.postgres.campaign_rules import campaign_rules_store
@@ -1328,6 +1328,176 @@ class TestSafety:
 # them in sequence, which proved they compose but left every caller doing it by
 # hand. ``pipeline.advance`` is what a button press drives.
 # =============================================================================
+
+
+# =============================================================================
+# The risk context, built per campaign rather than read from a constant
+#
+# ``publish_mode`` is a property of the process - which adapters are wired - and
+# stays declared once at start-up. The other two are properties of *this*
+# campaign, and until they were read from the accounts table they were defaults
+# for every one: no target platforms and no quarantine, which made two real
+# factors unraisable. Neither can talk a level down, so what this fixes is
+# silence rather than a wrong verdict - and the tests below are as much about
+# not replacing it with a wrong verdict as about ending the silence.
+# =============================================================================
+
+
+def _channel(
+    factory: sessionmaker[Session],
+    created: list[uuid.UUID],
+    *,
+    platform: str,
+    health: AccountHealth = AccountHealth.HEALTHY,
+) -> uuid.UUID:
+    session = factory()
+    try:
+        account = Account(
+            platform=platform,
+            handle=f"@risk-{uuid.uuid4().hex[:8]}",
+            health=health.value,
+        )
+        session.add(account)
+        session.commit()
+        created.append(account.id)
+        return account.id
+    finally:
+        session.close()
+
+
+@pytest.fixture
+def channels(factory: sessionmaker[Session]) -> Iterator[list[uuid.UUID]]:
+    created: list[uuid.UUID] = []
+    yield created
+    session = factory()
+    try:
+        if created:
+            session.execute(delete(Account).where(Account.id.in_(created)))
+        session.commit()
+    finally:
+        session.close()
+
+
+@pytest.mark.usefixtures("wired", "publishing")
+class TestTheRiskContext:
+    def test_the_targets_are_the_channels_the_brief_permits(
+        self,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+        channels: list[uuid.UUID],
+    ) -> None:
+        """The case that must *not* raise a factor.
+
+        A TikTok-only brief and an operator who also owns a YouTube channel: the
+        post is going to TikTok. Reporting "target platform outside the brief"
+        because of a channel nothing would have used would be a wrong verdict
+        where there used to be silence, which is a bad trade.
+        """
+        _channel(factory, channels, platform="tiktok")
+        _channel(factory, channels, platform="youtube")
+        campaign_id = _run_to_scoring_with(
+            PARSED_SPEC.model_copy(
+                update={"publication": PublicationRules(allowed_platforms=("tiktok",))}
+            ),
+            cleanup,
+            brief=f"targets brief {uuid.uuid4().hex}",
+        )
+
+        context = pipeline.risk_context_for(campaign_id)
+
+        assert context.target_platforms == ("tiktok",)
+
+    def test_a_brief_permitting_nothing_linked_names_what_is_linked(
+        self,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+        channels: list[uuid.UUID],
+    ) -> None:
+        """The factor that could never fire before.
+
+        A brief that permits only platforms nobody has a channel on is a
+        campaign that cannot be served, and the gate should say so before a
+        render is spent on it.
+        """
+        _channel(factory, channels, platform="tiktok")
+        spec = PARSED_SPEC.model_copy(
+            update={"publication": PublicationRules(allowed_platforms=("youtube",))}
+        )
+        campaign_id = _run_to_scoring_with(
+            spec, cleanup, brief=f"unservable brief {uuid.uuid4().hex}"
+        )
+
+        context = pipeline.risk_context_for(campaign_id)
+        assessment = assess(spec, (), context)
+
+        assert context.target_platforms == ("tiktok",)
+        assert any(f.code == "platform_not_permitted" for f in assessment.factors)
+
+    def test_a_channel_that_may_not_be_published_as_is_not_a_target(
+        self,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+        channels: list[uuid.UUID],
+    ) -> None:
+        """UNKNOWN health is where every channel starts and it is not a target.
+
+        Counting its platform would raise "outside the brief" about a channel
+        nothing would have posted from (SPEC 29, SPEC 49).
+        """
+        _channel(factory, channels, platform="youtube", health=AccountHealth.UNKNOWN)
+        campaign_id = _run_to_scoring_with(
+            PARSED_SPEC.model_copy(
+                update={"publication": PublicationRules(allowed_platforms=("tiktok",))}
+            ),
+            cleanup,
+            brief=f"unknown health brief {uuid.uuid4().hex}",
+        )
+
+        assert pipeline.risk_context_for(campaign_id).target_platforms == ()
+
+    def test_a_quarantine_on_a_target_platform_is_counted(
+        self,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+        channels: list[uuid.UUID],
+    ) -> None:
+        """The second factor that could never fire.
+
+        A quarantined channel is evidence the platform is acting on this niche
+        right now, which is a fact about the campaign being assessed and not
+        about the process assessing it.
+        """
+        _channel(factory, channels, platform="tiktok")
+        _channel(factory, channels, platform="tiktok", health=AccountHealth.QUARANTINE)
+        spec = PARSED_SPEC.model_copy(
+            update={"publication": PublicationRules(allowed_platforms=("tiktok",))}
+        )
+        campaign_id = _run_to_scoring_with(
+            spec, cleanup, brief=f"quarantine brief {uuid.uuid4().hex}"
+        )
+
+        context = pipeline.risk_context_for(campaign_id)
+        assessment = assess(spec, (), context)
+
+        assert context.quarantined_accounts == 1
+        assert any(f.code == "accounts_quarantined" for f in assessment.factors)
+
+    def test_the_publishing_capability_still_comes_from_the_process(
+        self,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+        channels: list[uuid.UUID],
+    ) -> None:
+        """Which adapters are wired is not a property of any brief.
+
+        It is the one field that was right as a constant, and it stays one.
+        """
+        _channel(factory, channels, platform="tiktok")
+        campaign_id = _run_to_scoring_with(
+            PARSED_SPEC, cleanup, brief=f"capability brief {uuid.uuid4().hex}"
+        )
+
+        assert pipeline.risk_context_for(campaign_id).publish_mode is PublishMode.OFFICIAL_API
 
 
 @pytest.fixture

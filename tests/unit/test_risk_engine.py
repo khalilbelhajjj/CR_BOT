@@ -35,7 +35,7 @@ from cros.core.domain.rules_spec import (
     RightsGrant,
     RulesSpec,
 )
-from cros.core.risk import RiskContext, assess
+from cros.core.risk import RiskContext, assess, resolve_targets
 
 pytestmark = pytest.mark.unit
 
@@ -273,3 +273,48 @@ class TestNoFabricatedNumbers:
         payload = assess(CLEAN, (), OK_CONTEXT).payload()
         assert "confidence" in payload
         assert "observation_count" in payload
+
+
+# =============================================================================
+# Which platforms a campaign is actually aimed at
+#
+# Not a fact anybody writes down: nothing in CROS allocates an account to a
+# campaign, so this is inferred from the inventory and the brief. Inferring it
+# wrongly is how a gate raises a factor about something that was never going to
+# happen, which is worse than the empty default it replaced - that one could
+# only ever stay silent.
+# =============================================================================
+
+
+class TestResolvingTargets:
+    def test_a_brief_that_names_no_platforms_targets_whatever_exists(self) -> None:
+        assert resolve_targets(("tiktok", "youtube"), ()) == ("tiktok", "youtube")
+
+    def test_only_the_permitted_channels_are_targets(self) -> None:
+        """The case that must not raise a factor.
+
+        A TikTok-only brief, an operator who also owns a YouTube channel: the
+        post is going to TikTok, and reporting "target platform outside the
+        brief" because of a channel nothing would have used is a wrong verdict.
+        """
+        assert resolve_targets(("tiktok", "youtube"), ("tiktok",)) == ("tiktok",)
+
+    def test_a_brief_permitting_nothing_available_names_what_there_is(self) -> None:
+        """The case the whole thing exists for.
+
+        A brief that permits only platforms nobody has a channel on is a
+        campaign that cannot be served, and it should say so before a render is
+        spent on it. Returning the available set is what makes the factor fire
+        *and* name them.
+        """
+        available = ("tiktok",)
+        assert resolve_targets(available, ("youtube",)) == available
+
+    def test_nothing_linked_is_no_target_either_way(self) -> None:
+        """Empty in, empty out.
+
+        The execution factor skips an empty target set, which is right: having
+        no channel at all is an eligibility problem with a remedy attached, not
+        a risk factor, and saying it twice in two vocabularies helps nobody.
+        """
+        assert resolve_targets((), ("tiktok",)) == ()

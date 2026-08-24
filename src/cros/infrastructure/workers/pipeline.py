@@ -34,10 +34,17 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Final
 
-from cros.core.domain.enums import AssetState, CampaignState, ClipState, ContentType
+from cros.core.domain.enums import (
+    AccountHealth,
+    AssetState,
+    CampaignState,
+    ClipState,
+    ContentType,
+)
 from cros.core.errors import CrosError
 from cros.core.logging import get_logger
-from cros.core.risk import RiskContext
+from cros.core.risk import RiskContext, resolve_targets
+from cros.infrastructure.postgres.accounts import account_store
 from cros.infrastructure.postgres.campaign_rules import campaign_rules_store
 from cros.infrastructure.postgres.models import Asset, Campaign, Clip
 from cros.infrastructure.postgres.session import session_scope
@@ -94,7 +101,16 @@ _publishing: RiskContext | None = None
 
 
 def configure_publishing(context: RiskContext) -> None:
-    """Declare what publishing paths actually exist. M6 will own this call."""
+    """Declare what publishing paths actually exist.
+
+    Only ``publish_mode`` is read from what is declared here, and that is the
+    one field of a :class:`RiskContext` that genuinely belongs to the process:
+    which publisher adapters are wired is a property of the running system, not
+    of any brief. ``target_platforms`` and ``quarantined_accounts`` are built
+    per campaign in :func:`risk_context_for` from the accounts table, because a
+    constant there is a constant answer to two questions that have different
+    answers for different campaigns.
+    """
     global _publishing
     _publishing = context
 
@@ -380,7 +396,57 @@ def _risk_step(campaign_id: uuid.UUID) -> dict[str, Any]:
             ),
             campaign_id=str(campaign_id),
         )
-    return risk_review_campaign_guarded(campaign_id, _assessable_types(campaign_id), _publishing)
+    return risk_review_campaign_guarded(
+        campaign_id, _assessable_types(campaign_id), risk_context_for(campaign_id)
+    )
+
+
+def risk_context_for(campaign_id: uuid.UUID) -> RiskContext:
+    """The declared capability, plus the two facts that belong to *this* campaign.
+
+    ``publish_mode`` stays process-wide and correctly so: which publisher
+    adapters are wired is a property of the running system, not of a brief.
+    The other two are not, and until this they were defaults for every campaign
+    - ``target_platforms`` empty and ``quarantined_accounts`` zero - so two real
+    factors could never be raised. Neither can talk a level *down*, so the old
+    failure was silence rather than a wrong verdict; this replaces the silence
+    with a read of the accounts table, which is where both answers were sitting.
+
+    Channels that may not be published as are left out of both numbers. A
+    channel at ``UNKNOWN`` health is not somewhere this campaign would be posted
+    (SPEC 29, SPEC 49), so counting its platform as a target would raise
+    "outside the brief" about a channel nothing would have used.
+    """
+    assert _publishing is not None  # the caller checked; narrowing for the type
+    with session_scope() as session:
+        rows = account_store.all(session)
+        row = campaign_rules_store.current(session, campaign_id)
+        allowed = (
+            () if row is None else campaign_rules_store.spec_of(row).publication.allowed_platforms
+        )
+
+    available = tuple(
+        dict.fromkeys(
+            row.platform for row in rows if AccountHealth(row.health).allows_publication
+        )
+    )
+    targets = resolve_targets(available, tuple(allowed))
+    quarantined = sum(
+        1
+        for row in rows
+        if row.platform in targets and AccountHealth(row.health) is AccountHealth.QUARANTINE
+    )
+
+    return RiskContext(
+        publish_mode=_publishing.publish_mode,
+        target_platforms=targets,
+        quarantined_accounts=quarantined,
+        # Deliberately not carried over from the declared context: the
+        # observation count is per campaign and per platform, and the economic
+        # engine computes it from real history (M7). A number invented here
+        # would raise confidence in an assessment nothing had observed.
+        observation_count=_publishing.observation_count,
+    )
 
 
 def _assessable_types(campaign_id: uuid.UUID) -> tuple[ContentType, ...]:

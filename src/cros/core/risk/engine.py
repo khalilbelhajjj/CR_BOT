@@ -29,16 +29,61 @@ from cros.core.risk.models import RiskAssessment, RiskFactor
 
 @dataclass(frozen=True, slots=True)
 class RiskContext:
-    """Execution facts the brief itself cannot supply."""
+    """Execution facts the brief itself cannot supply.
+
+    Every field is per campaign except ``publish_mode``, which is a property of
+    the running process - which publisher adapters are wired - and is declared
+    once at start-up. The rest are read from the accounts table for the campaign
+    being assessed; a default left in place for all of them is how two real
+    factors went unraisable for as long as they did.
+    """
 
     #: The best publishing path actually available for the target platforms.
     publish_mode: PublishMode = PublishMode.UNSUPPORTED
+    #: Where this campaign would actually be posted. Not "every channel that
+    #: exists": see :func:`resolve_targets`, which decides it, and why a wrong
+    #: answer here is worse than the empty one it replaced.
     target_platforms: tuple[str, ...] = ()
     #: Past posts under comparable conditions. Drives confidence, nothing else -
     #: it must never be used to talk a level down.
     observation_count: int = 0
     #: Accounts currently in QUARANTINE on the target platforms.
     quarantined_accounts: int = 0
+
+
+def resolve_targets(
+    available: tuple[str, ...], allowed: tuple[str, ...]
+) -> tuple[str, ...]:
+    """Which platforms this campaign would actually be posted on.
+
+    Pure, and separate from :func:`assess`, because it is the one part of the
+    risk context that has to be *decided* rather than read. Nothing in CROS
+    allocates an account to a campaign, so "the target platforms" is not a fact
+    anybody has written down; it is an inference from what channels exist and
+    what the brief permits, and inferring it wrongly is how a gate raises a
+    factor about something that was never going to happen.
+
+    Three cases, and the middle one is the reason this is not a one-line
+    intersection:
+
+    * **The brief names no platforms.** Everything available is a target. The
+      execution factor skips an empty ``allowed`` anyway, so this only ever
+      feeds the quarantine count.
+    * **Some available platform is permitted.** Only the permitted ones are
+      targets. Passing the rest would raise ``platform_not_permitted`` HIGH
+      because the operator happens to *also* own a YouTube channel, on a
+      TikTok-only brief that will be posted to TikTok - a wrong verdict where
+      the old constant produced only silence, which is a bad trade.
+    * **None is permitted.** The available ones are returned, so the factor
+      fires and names them. This is the case the whole thing exists for: a
+      brief that permits only platforms nobody has a channel on is a campaign
+      that cannot be served, and it should say so before the operator spends a
+      render on it.
+    """
+    if not allowed:
+        return available
+    permitted = tuple(platform for platform in available if platform in allowed)
+    return permitted or available
 
 
 def assess(
