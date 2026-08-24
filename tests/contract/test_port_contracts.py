@@ -861,6 +861,58 @@ class TestTelegramCallbackData:
         keyboard = provider.transport.calls[-1][1]["reply_markup"]["inline_keyboard"]
         assert [len(row) for row in keyboard] == [1, 1]
 
+    def test_a_question_aims_the_keyboard_at_itself(self) -> None:
+        """``force_reply`` is the whole routing mechanism for a typed answer.
+
+        With it, Telegram puts ``reply_to_message`` on what the operator sends
+        and the control plane finds the pending question by that message id.
+        Without it the answer arrives as a bare line of text tied to nothing,
+        and the only way back would be a conversation state kept somewhere -
+        which is the thing there is no good way to get right.
+        """
+        provider = _telegram_provider()
+        provider.send(
+            OutboundMessage(
+                text="Reply with the URL.",
+                force_reply=True,
+                input_placeholder="https://…",
+            )
+        )
+
+        markup = provider.transport.calls[-1][1]["reply_markup"]
+        assert markup["force_reply"] is True
+        assert markup["input_field_placeholder"] == "https://…"
+
+    def test_an_over_long_placeholder_is_cut_rather_than_refused(self) -> None:
+        """64 is the documented ceiling, and it is honoured whether or not it bites.
+
+        Probing the live API shows a longer one is not currently refused. That is
+        a tolerance, not a promise, and the day it tightens the failure would be
+        a 400 on the *question* - leaving a card already stripped of its buttons
+        and nothing on screen to answer.
+        """
+        provider = _telegram_provider()
+        provider.send(
+            OutboundMessage(text="?", force_reply=True, input_placeholder="x" * 200)
+        )
+
+        markup = provider.transport.calls[-1][1]["reply_markup"]
+        assert len(markup["input_field_placeholder"]) == 64
+
+    def test_a_message_cannot_both_offer_buttons_and_ask_a_question(self) -> None:
+        """One message carries one ``reply_markup``.
+
+        A message asking for both would silently lose one of them, and which
+        half survived would decide whether the operator could answer at all. So
+        the port refuses the combination rather than letting the transport pick.
+        """
+        with pytest.raises(ValueError):
+            OutboundMessage(
+                text="decide",
+                buttons=(ActionButton(action_id=uuid.uuid4(), label="Approve"),),
+                force_reply=True,
+            )
+
     def test_over_long_text_is_truncated_rather_than_refused(self) -> None:
         """Telegram rejects a message over 4096 characters.
 

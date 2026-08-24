@@ -19,6 +19,7 @@ transaction, not the HTTP.
 
 from __future__ import annotations
 
+import io
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
@@ -28,10 +29,22 @@ from sqlalchemy import Engine, delete, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from cros.control import ControlPlane, NullDispatcher
-from cros.control.dispatch import TaskClipDecider
+from cros.control.dispatch import TaskClipDecider, TaskPostRecorder
 from cros.core.clock import FrozenClock
-from cros.core.control import CLIP_ENTITY, ControlAction, spec_for
-from cros.core.domain.enums import AccountHealth, CampaignState, ClipState, Remedy
+from cros.core.control import (
+    CLIP_ENTITY,
+    ControlAction,
+    prompt_for,
+    spec_for,
+)
+from cros.core.domain.enums import (
+    AccountHealth,
+    CampaignState,
+    ClipState,
+    EvidenceSource,
+    PostState,
+    Remedy,
+)
 from cros.core.domain.events import Actor, EventType
 from cros.core.errors import (
     ActionAlreadyConsumedError,
@@ -40,7 +53,7 @@ from cros.core.errors import (
     KillSwitchActiveError,
     UnauthorisedError,
 )
-from cros.infrastructure.fakes import FakeNotificationProvider
+from cros.infrastructure.fakes import FakeNotificationProvider, InMemoryStorage
 from cros.infrastructure.postgres import session as session_module
 from cros.infrastructure.postgres.actions import ActionStore
 from cros.infrastructure.postgres.kill_switch import PostgresKillSwitch
@@ -49,14 +62,18 @@ from cros.infrastructure.postgres.models import (
     Campaign,
     Clip,
     Event,
+    Metric,
+    Post,
     TelegramAction,
 )
 from cros.infrastructure.postgres.transitions import TransitionService
-from cros.infrastructure.workers import guards
+from cros.infrastructure.publishing import AssistedPublisher
+from cros.infrastructure.workers import guards, publish_tasks
 
 pytestmark = pytest.mark.integration
 
 NOW = datetime(2026, 8, 16, 12, 0, tzinfo=UTC)
+MEDIA_KEY = "clips/control/clip.mp4"
 OPERATOR = 111
 STRANGER = 999
 
@@ -97,7 +114,19 @@ def cleanup(factory: sessionmaker[Session]) -> Iterator[list[uuid.UUID]]:
     try:
         if created:
             session.execute(delete(TelegramAction).where(TelegramAction.entity_id.in_(created)))
+            # Metrics before posts before clips and accounts: the foreign keys
+            # are RESTRICT in that direction, and a test that leaves rows behind
+            # is a test that fails the *next* run rather than this one.
+            session.execute(delete(Metric).where(Metric.post_id.in_(created)))
+            session.execute(
+                delete(Post).where(
+                    Post.id.in_(created)
+                    | Post.clip_id.in_(created)
+                    | Post.account_id.in_(created)
+                )
+            )
             session.execute(delete(Clip).where(Clip.id.in_(created)))
+            session.execute(delete(Account).where(Account.id.in_(created)))
             session.execute(delete(Campaign).where(Campaign.id.in_(created)))
         session.commit()
     finally:
@@ -144,6 +173,126 @@ def clip_control(
         dispatcher=NullDispatcher(),
         clip_decider=TaskClipDecider(),
     )
+
+
+@pytest.fixture
+def publishing(factory: sessionmaker[Session]) -> Iterator[InMemoryStorage]:
+    """The assisted publisher, wired the way the composition root wires it.
+
+    A control plane can be built without one and refuses to publish; these
+    tests are about what happens when it has one.
+    """
+    storage = InMemoryStorage()
+    storage.put(MEDIA_KEY, io.BytesIO(b"a rendered clip"), content_type="video/mp4")
+    publish_tasks.configure_publishers(AssistedPublisher("tiktok", storage=storage))
+    yield storage
+    publish_tasks.reset_publishers()
+
+
+@pytest.fixture
+def post_control(
+    wired: None,
+    publishing: InMemoryStorage,
+    clock: FrozenClock,
+    notifier: FakeNotificationProvider,
+) -> ControlPlane:
+    """The plane with publishing and measurement wired to the code that owns them."""
+    return ControlPlane(
+        notifier,
+        allowed_user_ids=frozenset({OPERATOR}),
+        action_ttl=timedelta(hours=1),
+        clock=clock,
+        actions=ActionStore(clock=clock),
+        transitions=TransitionService(clock=clock),
+        kill_switch=PostgresKillSwitch(clock=clock),
+        dispatcher=NullDispatcher(),
+        clip_decider=TaskClipDecider(),
+        post_recorder=TaskPostRecorder(),
+    )
+
+
+def _account_row(
+    factory: sessionmaker[Session],
+    created: list[uuid.UUID],
+    *,
+    health: AccountHealth = AccountHealth.HEALTHY,
+) -> uuid.UUID:
+    session = factory()
+    try:
+        account = Account(
+            platform="tiktok",
+            handle=f"@ctl-{uuid.uuid4().hex[:8]}",
+            health=health.value,
+            health_changed_at=NOW,
+        )
+        session.add(account)
+        session.commit()
+        created.append(account.id)
+        return account.id
+    finally:
+        session.close()
+
+
+def _prepared_post(
+    factory: sessionmaker[Session],
+    created: list[uuid.UUID],
+) -> uuid.UUID:
+    """A real preparation, not a hand-built row.
+
+    Through ``prepare_publication`` on purpose: the card is about to offer to
+    confirm this post, and a post assembled by a test would be one whose clip is
+    in whatever state the test felt like rather than the ``PUBLISH_PENDING`` the
+    confirmation moves out of.
+    """
+    clip_id = _clip_row(factory, created, state=ClipState.HUMAN_APPROVED)
+    _attach_media(factory, clip_id)
+    account_id = _account_row(factory, created)
+    result = publish_tasks.prepare_publication(clip_id, account_id)
+    post_id = uuid.UUID(str(result["post_id"]))
+    created.append(post_id)
+    return post_id
+
+
+def _attach_media(factory: sessionmaker[Session], clip_id: uuid.UUID) -> None:
+    session = factory()
+    try:
+        clip = session.get(Clip, clip_id)
+        assert clip is not None
+        clip.storage_key = MEDIA_KEY
+        session.commit()
+    finally:
+        session.close()
+
+
+def _live_post(
+    factory: sessionmaker[Session],
+    created: list[uuid.UUID],
+    *,
+    url: str = "https://tiktok.com/@x/video/123",
+) -> uuid.UUID:
+    post_id = _prepared_post(factory, created)
+    publish_tasks.confirm_published(post_id, url=url, actor=Actor.human("tests"))
+    return post_id
+
+
+def _post_state(factory: sessionmaker[Session], post_id: uuid.UUID) -> str:
+    session = factory()
+    try:
+        row = session.get(Post, post_id)
+        assert row is not None
+        return str(row.state)
+    finally:
+        session.close()
+
+
+def _metrics_of(factory: sessionmaker[Session], post_id: uuid.UUID) -> list[Metric]:
+    session = factory()
+    try:
+        return list(
+            session.execute(select(Metric).where(Metric.post_id == post_id)).scalars().all()
+        )
+    finally:
+        session.close()
 
 
 def _campaign(
@@ -1250,12 +1399,616 @@ class TestQueue:
 
 
 # =============================================================================
+# Publishing and measuring from the phone
+#
+# The two decisions that could not be buttons. A URL and a view count have no
+# categories to draw a keyboard from, so the card asks a question and the answer
+# arrives as a reply to it. What only Postgres shows is that an answer is
+# claimed exactly once, refused when the post has moved on, and - the one place
+# this deliberately differs from a button - *not* claimed when what arrived
+# could not be read.
+# =============================================================================
+
+
+def _question_message(factory: sessionmaker[Session], entity_id: uuid.UUID) -> int:
+    """The message id the live question was asked in.
+
+    Read from the row rather than from the fake transport, which is also the
+    assertion that :meth:`ActionStore.attach_message` ran: a prompt with no
+    message attached is unreachable, because an answer is looked up by nothing
+    else.
+    """
+    session = factory()
+    try:
+        rows = (
+            session.execute(
+                select(TelegramAction).where(
+                    TelegramAction.entity_id == entity_id,
+                    TelegramAction.consumed_at.is_(None),
+                )
+            )
+            .scalars()
+            .all()
+        )
+        prompts = [row for row in rows if row.payload.get("prompt_kind")]
+        assert len(prompts) == 1, f"expected one live question, found {len(prompts)}"
+        assert prompts[0].message_id is not None, "the question was never attached to a message"
+        return int(prompts[0].message_id)
+    finally:
+        session.close()
+
+
+def _press_question(
+    control: ControlPlane,
+    notifier: FakeNotificationProvider,
+    factory: sessionmaker[Session],
+    post_id: uuid.UUID,
+    action: ControlAction,
+) -> int:
+    """Show the post, press one of its questions, return where it was asked."""
+    control.present_post(post_id, to_user_id=OPERATOR)
+    offered = {
+        button.label: button.action_id for button in notifier.last.buttons
+    }
+    spec = prompt_for(action)
+    assert spec is not None
+    control.press(offered[spec.label], by_user_id=OPERATOR)
+    return _question_message(factory, post_id)
+
+
+@pytest.mark.usefixtures("wired")
+class TestAskingForAValue:
+    def test_a_prepared_post_offers_the_two_answers_it_can_have(
+        self,
+        post_control: ControlPlane,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """It went up, at a URL, or it did not, for a reason. Nothing else."""
+        post_id = _prepared_post(factory, cleanup)
+
+        post_control.present_post(post_id, to_user_id=OPERATOR)
+
+        assert len(notifier.last.buttons) == 2
+        assert not notifier.last.force_reply, "the card itself asks nothing"
+
+    def test_pressing_one_asks_it_with_the_keyboard_aimed_at_the_question(
+        self,
+        post_control: ControlPlane,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """``force_reply`` is the whole routing mechanism.
+
+        Without it the answer arrives as a bare line of text with nothing tying
+        it to the post it is about, and the only way back would be to remember
+        somewhere what CROS last asked this chat.
+        """
+        post_id = _prepared_post(factory, cleanup)
+
+        _press_question(post_control, notifier, factory, post_id, ControlAction.CONFIRM_PUBLISHED)
+
+        assert notifier.last.force_reply is True
+        assert notifier.last.buttons == ()
+        assert notifier.last.input_placeholder
+
+    def test_the_other_question_stops_being_offered(
+        self,
+        post_control: ControlPlane,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """One card, one decision - the rule the clip card already follows.
+
+        Pressing "it is up" voids "could not post it": they are answers to the
+        same question about the same post, and both being live would let one
+        card record two contradictory facts.
+        """
+        post_id = _prepared_post(factory, cleanup)
+        post_control.present_post(post_id, to_user_id=OPERATOR)
+        buttons = _button_ids(notifier)
+
+        post_control.press(buttons[0], by_user_id=OPERATOR)
+
+        with pytest.raises((ActionAlreadyConsumedError, ActionExpiredError)):
+            post_control.press(buttons[1], by_user_id=OPERATOR)
+
+    def test_a_question_is_not_asked_of_a_post_that_moved_on(
+        self,
+        post_control: ControlPlane,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """Checked before the question goes out, not only when it is answered.
+
+        An operator asked for the URL of a post somebody already confirmed at a
+        terminal would be answering about something that is no longer waiting
+        on them.
+        """
+        post_id = _prepared_post(factory, cleanup)
+        post_control.present_post(post_id, to_user_id=OPERATOR)
+        button = _button_ids(notifier)[0]
+        publish_tasks.confirm_published(
+            post_id, url="https://tiktok.com/@x/video/9", actor=Actor.human("someone else")
+        )
+
+        outcome = post_control.press(button, by_user_id=OPERATOR)
+
+        assert outcome.applied is False
+        assert outcome.asked is None
+        assert "moved on" in outcome.message
+
+
+@pytest.mark.usefixtures("wired")
+class TestAnsweringIt:
+    def test_a_url_makes_the_post_live_and_the_clip_published(
+        self,
+        post_control: ControlPlane,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """The clause of "finished" that had no path from a phone until now."""
+        post_id = _prepared_post(factory, cleanup)
+        asked_in = _press_question(
+            post_control, notifier, factory, post_id, ControlAction.CONFIRM_PUBLISHED
+        )
+
+        outcome = post_control.reply(
+            chat_id=notifier._chat_id,
+            message_id=asked_in,
+            text="https://www.tiktok.com/@me/video/7412345678901234567",
+            by_user_id=OPERATOR,
+        )
+
+        assert outcome is not None
+        assert outcome.applied is True
+        assert _post_state(factory, post_id) == PostState.LIVE.value
+
+    def test_a_view_count_is_recorded_as_typed_in_by_a_human(
+        self,
+        post_control: ControlPlane,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """V7 #6: a number read off a screen says so in the row it becomes.
+
+        There is no path here that records a phone-typed figure as anything
+        better, because a dispute argued from it has to say where it came from.
+        """
+        post_id = _live_post(factory, cleanup)
+        asked_in = _press_question(
+            post_control, notifier, factory, post_id, ControlAction.OBSERVE_VIEWS
+        )
+
+        post_control.reply(
+            chat_id=notifier._chat_id,
+            message_id=asked_in,
+            text="12 345",
+            by_user_id=OPERATOR,
+        )
+
+        metrics = _metrics_of(factory, post_id)
+        assert len(metrics) == 1
+        assert metrics[0].views == 12345
+        assert metrics[0].evidence_source == EvidenceSource.HUMAN_ENTRY.value
+
+    def test_a_rounded_count_is_refused_and_the_question_stays_live(
+        self,
+        post_control: ControlPlane,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """The one place this deliberately differs from a button.
+
+        ``12.3K`` is what the post shows and it is not a count - expanding it
+        would put up to fifty invented views into the table M7 exists to keep
+        honest. Refusing it must not cost the card, because mistyping is not a
+        decision: the same question is answered a second time and lands.
+        """
+        post_id = _live_post(factory, cleanup)
+        asked_in = _press_question(
+            post_control, notifier, factory, post_id, ControlAction.OBSERVE_VIEWS
+        )
+
+        refused = post_control.reply(
+            chat_id=notifier._chat_id, message_id=asked_in, text="12.3K", by_user_id=OPERATOR
+        )
+
+        assert refused is not None
+        assert refused.applied is False
+        assert refused.spent is False
+        assert _metrics_of(factory, post_id) == []
+
+        again = post_control.reply(
+            chat_id=notifier._chat_id, message_id=asked_in, text="12300", by_user_id=OPERATOR
+        )
+        assert again is not None and again.applied is True
+
+    def test_the_same_question_cannot_be_answered_twice(
+        self,
+        post_control: ControlPlane,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """An answer is one-shot, by the same claim a button is."""
+        post_id = _live_post(factory, cleanup)
+        asked_in = _press_question(
+            post_control, notifier, factory, post_id, ControlAction.OBSERVE_VIEWS
+        )
+        post_control.reply(
+            chat_id=notifier._chat_id, message_id=asked_in, text="900", by_user_id=OPERATOR
+        )
+
+        assert (
+            post_control.reply(
+                chat_id=notifier._chat_id, message_id=asked_in, text="901", by_user_id=OPERATOR
+            )
+            is None
+        ), "a consumed prompt is no longer findable, so the message answers nothing"
+        assert len(_metrics_of(factory, post_id)) == 1
+
+    def test_an_answer_to_something_else_is_not_an_answer(
+        self,
+        post_control: ControlPlane,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """Silence, not a correction.
+
+        Somebody quoting an old card to make a remark is having a conversation.
+        A bot that answered would be wrong far more often than it was right.
+        """
+        post_id = _prepared_post(factory, cleanup)
+        post_control.present_post(post_id, to_user_id=OPERATOR)
+
+        assert (
+            post_control.reply(
+                chat_id=notifier._chat_id,
+                message_id=999_999,
+                text="https://example.com/x",
+                by_user_id=OPERATOR,
+            )
+            is None
+        )
+
+    def test_a_reply_to_the_card_itself_is_not_an_answer(
+        self,
+        post_control: ControlPlane,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """``prompt_kind`` earning its keep.
+
+        The card's own buttons are live, unconsumed rows attached to the card's
+        message. Swiping to reply on the card must not be read as an answer to
+        a question that was never asked there.
+        """
+        post_id = _prepared_post(factory, cleanup)
+        post_control.present_post(post_id, to_user_id=OPERATOR)
+        card = _card_message(factory, post_id)
+
+        assert (
+            post_control.reply(
+                chat_id=notifier._chat_id,
+                message_id=card,
+                text="https://example.com/x",
+                by_user_id=OPERATOR,
+            )
+            is None
+        )
+
+    def test_an_answer_that_arrives_after_the_post_moved_on_is_refused_and_spent(
+        self,
+        post_control: ControlPlane,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """A stale answer is a used card, not a re-armed one.
+
+        The same bargain a stale press strikes. Leaving it live would let one
+        question be answered for ever, against whatever state the post reached
+        next.
+        """
+        post_id = _prepared_post(factory, cleanup)
+        asked_in = _press_question(
+            post_control, notifier, factory, post_id, ControlAction.CONFIRM_PUBLISHED
+        )
+        publish_tasks.confirm_published(
+            post_id, url="https://tiktok.com/@x/video/1", actor=Actor.human("a terminal")
+        )
+
+        outcome = post_control.reply(
+            chat_id=notifier._chat_id,
+            message_id=asked_in,
+            text="https://tiktok.com/@x/video/2",
+            by_user_id=OPERATOR,
+        )
+
+        assert outcome is not None
+        assert outcome.applied is False
+        assert outcome.spent is True
+
+    def test_a_question_left_all_day_expires(
+        self,
+        post_control: ControlPlane,
+        notifier: FakeNotificationProvider,
+        clock: FrozenClock,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """The same TTL a button has, for the same reason."""
+        post_id = _live_post(factory, cleanup)
+        asked_in = _press_question(
+            post_control, notifier, factory, post_id, ControlAction.OBSERVE_VIEWS
+        )
+        clock.advance(hours=25)
+
+        assert (
+            post_control.reply(
+                chat_id=notifier._chat_id, message_id=asked_in, text="500", by_user_id=OPERATOR
+            )
+            is None
+        )
+
+    def test_a_stranger_cannot_answer(
+        self,
+        post_control: ControlPlane,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """Authorisation is the first thing a reply meets, as for every press."""
+        post_id = _live_post(factory, cleanup)
+        asked_in = _press_question(
+            post_control, notifier, factory, post_id, ControlAction.OBSERVE_VIEWS
+        )
+
+        with pytest.raises(UnauthorisedError):
+            post_control.reply(
+                chat_id=notifier._chat_id, message_id=asked_in, text="500", by_user_id=STRANGER
+            )
+
+    def test_a_failure_is_recorded_with_the_sentence_the_operator_typed(
+        self,
+        post_control: ControlPlane,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """Prose, which is exactly what the four canned clip rejections cannot be.
+
+        A publication failure has no categories - the app crashed, the file was
+        rejected, the account was logged out - so the reason has to be typed,
+        and this is the mechanism that lets it be typed from a phone.
+        """
+        post_id = _prepared_post(factory, cleanup)
+        asked_in = _press_question(
+            post_control, notifier, factory, post_id, ControlAction.PUBLISH_FAILED
+        )
+
+        post_control.reply(
+            chat_id=notifier._chat_id,
+            message_id=asked_in,
+            text="the app rejected the file for being too long",
+            by_user_id=OPERATOR,
+        )
+
+        assert _post_state(factory, post_id) == PostState.FAILED.value
+
+
+def _card_message(factory: sessionmaker[Session], entity_id: uuid.UUID) -> int:
+    """Where the card carrying an entity's buttons was rendered."""
+    session = factory()
+    try:
+        rows = (
+            session.execute(
+                select(TelegramAction).where(TelegramAction.entity_id == entity_id)
+            )
+            .scalars()
+            .all()
+        )
+        ids = {row.message_id for row in rows if not row.payload.get("prompt_kind")}
+        assert len(ids) == 1
+        return int(ids.pop())
+    finally:
+        session.close()
+
+
+@pytest.mark.usefixtures("wired")
+class TestChoosingAChannel:
+    def test_one_button_per_channel_that_may_be_published_as(
+        self,
+        post_control: ControlPlane,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """The choice is the card, because nothing else in CROS makes it."""
+        clip_id = _clip_row(factory, cleanup, state=ClipState.HUMAN_APPROVED)
+        _attach_media(factory, clip_id)
+        _account_row(factory, cleanup)
+        _account_row(factory, cleanup)
+
+        post_control.present_publish_choice(clip_id, to_user_id=OPERATOR)
+
+        assert len(notifier.last.buttons) == 2
+        assert all("Post as tiktok:" in button.label for button in notifier.last.buttons)
+
+    def test_a_channel_that_may_not_be_published_as_gets_no_button(
+        self,
+        post_control: ControlPlane,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """UNKNOWN is where every channel starts, and it is not publishable.
+
+        Offering the button anyway would be offering something the task refuses,
+        and an offer nobody can accept is worse than no offer - so the card says
+        why instead.
+        """
+        clip_id = _clip_row(factory, cleanup, state=ClipState.HUMAN_APPROVED)
+        _attach_media(factory, clip_id)
+        _account_row(factory, cleanup, health=AccountHealth.UNKNOWN)
+
+        post_control.present_publish_choice(clip_id, to_user_id=OPERATOR)
+
+        assert notifier.last.buttons == ()
+        assert "HEALTHY" in notifier.last.text
+
+    def test_pressing_one_prepares_against_the_channel_it_named(
+        self,
+        post_control: ControlPlane,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """The account comes off the token, where the card put it.
+
+        Not from anything the phone sent and not from a lookup done now, so the
+        channel prepared for is the one whose name was on the button that was
+        read - even if the accounts table has changed underneath since.
+        """
+        clip_id = _clip_row(factory, cleanup, state=ClipState.HUMAN_APPROVED)
+        _attach_media(factory, clip_id)
+        account_id = _account_row(factory, cleanup)
+        post_control.present_publish_choice(clip_id, to_user_id=OPERATOR)
+
+        outcome = post_control.press(_button_ids(notifier)[0], by_user_id=OPERATOR)
+
+        assert outcome.applied is True
+        assert outcome.follow_with_post is not None
+        cleanup.append(outcome.follow_with_post)
+        session = factory()
+        try:
+            post = session.get(Post, outcome.follow_with_post)
+            assert post is not None
+            assert post.account_id == account_id
+        finally:
+            session.close()
+
+    def test_the_package_and_then_the_card_that_confirms_it(
+        self,
+        post_control: ControlPlane,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """A phone must not be a worse interface than the terminal.
+
+        ``--prepare`` prints the link, the caption and the steps; a card that
+        showed less would make the terminal the real interface and this a
+        shortcut to it. The post card follows on its own, so confirming does not
+        need a command to be typed.
+        """
+        clip_id = _clip_row(factory, cleanup, state=ClipState.HUMAN_APPROVED)
+        _attach_media(factory, clip_id)
+        _account_row(factory, cleanup)
+        post_control.present_publish_choice(clip_id, to_user_id=OPERATOR)
+
+        outcome = post_control.press(_button_ids(notifier)[0], by_user_id=OPERATOR)
+        assert outcome.follow_with_post is not None
+        cleanup.append(outcome.follow_with_post)
+
+        package = outcome.message
+        assert "memory://" in package, "the link the operator downloads from"
+        assert "Caption" in package
+        assert len(notifier.last.buttons) == 2, "the post card followed, with its questions"
+
+    def test_a_button_naming_no_channel_cannot_be_minted(
+        self,
+        post_control: ControlPlane,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """Refused at issue, not at press.
+
+        A token missing the account would be a live button that fails at the
+        moment it is pressed, which is the worst possible time to find out.
+        """
+        clip_id = _clip_row(factory, cleanup, state=ClipState.HUMAN_APPROVED)
+        store = ActionStore()
+
+        session = factory()
+        try:
+            with pytest.raises(CrosError):
+                store.issue(
+                    session,
+                    spec=spec_for(ControlAction.PREPARE_PUBLICATION),
+                    entity_id=clip_id,
+                )
+        finally:
+            session.rollback()
+            session.close()
+
+
+@pytest.mark.usefixtures("wired")
+class TestTheMeasurementQueue:
+    def test_a_post_nobody_has_opened_sorts_above_one_measured_today(
+        self,
+        post_control: ControlPlane,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """The ordering is the value of the list.
+
+        A second observation of an observed post adds a point to a series; the
+        first observation of a post adds the series, and nothing can be forecast
+        from a post nobody has opened.
+        """
+        measured = _live_post(factory, cleanup, url="https://tiktok.com/@x/video/aa")
+        never = _live_post(factory, cleanup, url="https://tiktok.com/@x/video/bb")
+        asked_in = _press_question(
+            post_control, notifier, factory, measured, ControlAction.OBSERVE_VIEWS
+        )
+        post_control.reply(
+            chat_id=notifier._chat_id, message_id=asked_in, text="4200", by_user_id=OPERATOR
+        )
+
+        queue = [view.post_id for view in post_control.live_posts(limit=50)]
+
+        assert queue.index(never) < queue.index(measured)
+
+    def test_an_unmeasured_post_reports_nothing_rather_than_zero(
+        self,
+        post_control: ControlPlane,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """Silence is not zero (M7).
+
+        A card printing "0 views" would be CROS asserting a number it does not
+        have, and every median computed from it afterwards would be dragged down
+        by a row that says a post did badly when nobody has looked.
+        """
+        post_id = _live_post(factory, cleanup)
+
+        view = post_control.post(post_id)
+
+        assert view.last_views is None
+        assert view.observations == 0
+
+
+# =============================================================================
 # The vocabulary, checked against the rows it writes
 # =============================================================================
 
 
 def test_every_action_is_offered_from_the_state_it_declares(
     control: ControlPlane,
+    post_control: ControlPlane,
     notifier: FakeNotificationProvider,
     factory: sessionmaker[Session],
     cleanup: list[uuid.UUID],
@@ -1272,8 +2025,27 @@ def test_every_action_is_offered_from_the_state_it_declares(
     point of walking the whole vocabulary is that none of it goes unwalked.
     """
     for action in ControlAction:
+        prompt = prompt_for(action)
+        if prompt is not None:
+            # A question, and the only card that offers one is the post card.
+            entity_id = (
+                _prepared_post(factory, cleanup)
+                if prompt.expected_state == PostState.PENDING
+                else _live_post(factory, cleanup)
+            )
+            post_control.present_post(entity_id, to_user_id=OPERATOR)
+            _assert_offered_once(factory, entity_id, action, prompt.expected_state)
+            continue
+
         spec = spec_for(action)
-        if spec.entity_type == CLIP_ENTITY:
+        if spec.requires_payload:
+            # Not offerable from a state, so it is minted by the card that
+            # holds the missing fact. Walked here anyway: the point of going
+            # through the whole vocabulary is that none of it goes unwalked.
+            entity_id = _clip_row(factory, cleanup, state=spec.expected_state)
+            _account_row(factory, cleanup)
+            post_control.present_publish_choice(entity_id, to_user_id=OPERATOR)
+        elif spec.entity_type == CLIP_ENTITY:
             entity_id = _clip_row(factory, cleanup, state=spec.expected_state)
             control.present_clip(entity_id, to_user_id=OPERATOR)
         else:
@@ -1285,19 +2057,28 @@ def test_every_action_is_offered_from_the_state_it_declares(
             )
             control.present(entity_id, to_user_id=OPERATOR)
 
-        session = factory()
-        try:
-            stored = (
-                session.execute(
-                    select(TelegramAction).where(
-                        TelegramAction.entity_id == entity_id,
-                        TelegramAction.action == action.value,
-                    )
+        _assert_offered_once(factory, entity_id, action, spec.expected_state)
+
+
+def _assert_offered_once(
+    factory: sessionmaker[Session],
+    entity_id: uuid.UUID,
+    action: ControlAction,
+    expected_state: str,
+) -> None:
+    session = factory()
+    try:
+        stored = (
+            session.execute(
+                select(TelegramAction).where(
+                    TelegramAction.entity_id == entity_id,
+                    TelegramAction.action == action.value,
                 )
-                .scalars()
-                .all()
             )
-            assert len(stored) == 1, f"{action} was not offered from {spec.expected_state}"
-            assert stored[0].expected_state == spec.expected_state
-        finally:
-            session.close()
+            .scalars()
+            .all()
+        )
+        assert len(stored) == 1, f"{action} was not offered from {expected_state}"
+        assert stored[0].expected_state == expected_state
+    finally:
+        session.close()

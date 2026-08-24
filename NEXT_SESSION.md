@@ -2,8 +2,15 @@
 
 **M0, M1, M2, M3 and M5 are complete and verified**, and transcription is no
 longer a stub — open question 9 is answered and the faster-whisper adapter is
-wired. Nothing is half-finished. **1544 tests pass with PostgreSQL and zero
-skips**, `ruff` and `mypy` are clean on 158 source files.
+wired. Nothing is half-finished. **1636 tests pass with PostgreSQL and zero
+skips**, `ruff` and `mypy` are clean on 159 source files.
+
+**Every decision in CROS can now be made from a phone.** The last two could not
+be buttons - a post's URL and a view count - and are asked as questions answered
+by reply. `/publish` and `/posts` are the new commands. See "The two decisions a
+button could not carry" below. Known gaps #12 and #13 are closed with it, which
+leaves nothing in that list that is merely unbuilt: what remains is blocked or
+deliberate.
 
 **M4 is closed** against its declared scope — templates, content types A–D, the
 render planner, QC, the FFmpeg renderer, the clip pipeline and `cros.cli.clips`.
@@ -44,7 +51,9 @@ The milestone table says when the code is done. This says when the system is:
 > views and the money that come back are recorded and reconciled against what
 > CROS predicted - with **no number anywhere in the system that CROS invented**.
 
-**Every clause is now built.** M7 closed the last one. What remains is not a
+**Every clause is now built.** M7 closed the last one, and since 2026-08-24
+every one of them is also reachable from a phone - the two values a keyboard
+cannot carry are asked as questions and answered by reply. What remains is not a
 missing capability but a missing *history*: the median CROS reasons from is only
 as good as the posts behind it, and today there are none. The system is
 finished; the record it reasons from starts with the first clip you publish.
@@ -66,10 +75,10 @@ exists.
 1. ~~**M7, assisted-style**~~ - **done.** It never needed platform APIs: the
    operator records views and payouts the same way they paste the post URL, and
    reconciliation is arithmetic over what was recorded. See "Measurement" below.
-2. **A publish card on Telegram, and a measurement card beside it** (Known
-   gaps #13). Both need the same missing mechanism - a reply-to-message flow.
-   A URL cannot be a button, and neither can a view count.
-3. **Per-campaign `RiskContext`** (Known gaps #12).
+2. ~~**A publish card on Telegram, and a measurement card beside it**~~ -
+   **done.** The reply-to-message flow they both needed exists; see below.
+3. ~~**Per-campaign `RiskContext`**~~ - **done.** See "The risk gate reads the
+   accounts table" below.
 4. **Finish the LLM measurement** once the key exists: drive one real brief
    `DISCOVERED -> RECOMMENDED` and record the cost per gate. The adapter, the
    wiring and the config are shipped and green; a ready-to-run harness sits at
@@ -146,10 +155,10 @@ Verifying the suite needs two things a fresh clone does not have:
 Then:
 
 ```powershell
-.venv\Scripts\python.exe -m pytest                # 1338 passing, 206 skipped
+.venv\Scripts\python.exe -m pytest                # 1404 passing, 232 skipped
 
 $env:CROS_TEST_DATABASE_URL="postgresql+psycopg://cros:<pw>@127.0.0.1:5432/cros"
-.venv\Scripts\python.exe -m pytest                # 1544 passing, 0 skipped (~5 min)
+.venv\Scripts\python.exe -m pytest                # 1636 passing, 0 skipped
 .venv\Scripts\python.exe -m ruff check src tests migrations
 .venv\Scripts\python.exe -m mypy src
 ```
@@ -165,8 +174,173 @@ The operator's way in:
                                                           # (or /accounts on Telegram)
 .venv\Scripts\python.exe -m cros.cli.clips --list        # and /clips on the phone
 .venv\Scripts\python.exe -m cros.cli.publish --pending   # prepared, waiting for you
+.venv\Scripts\python.exe -m cros.cli.publish --package <post-id>  # a fresh link
 .venv\Scripts\python.exe -m cros.cli.measure --live      # live, waiting to be measured
+                                                          # (or /publish and /posts)
 ```
+
+---
+
+## The two decisions a button could not carry
+
+Shipped 2026-08-24. Known gaps #13, and with it the last thing in CROS that
+still needed a terminal.
+
+Every other decision moved to the phone by being a button. Two could not:
+`confirm_published` needs the URL a post went live at, and `record_observation`
+needs a view count. **A button carries no free text.** The four canned clip
+rejections worked because a rejection has *categories* - bad cut, wrong moment,
+caption, quality - and one of them can be the whole payload. A link and a number
+have no categories, so no keyboard can be drawn for either.
+
+So a card can now **ask** instead of offering. Pressing `[✓ It is up - I have the
+link]` sends the question as its own message with Telegram's `force_reply`, which
+aims the operator's keyboard at *that* message. Their answer comes back carrying
+`reply_to_message`, and the pending question is found by the message id it was
+asked in.
+
+**That last sentence is the whole reason this design and not another.** Nothing
+has to remember what the chat was last talking about. A conversation state -
+"CROS asked user 111 for a URL at 14:02" - is a thing to get wrong when two
+questions are open, when the process restarts, or when somebody answers
+yesterday's; the message id is a fact Telegram supplies and neither side can
+lose.
+
+### What was built
+
+| Where | What |
+|---|---|
+| `core/control/prompts.py` | The vocabulary: `PromptSpec`, `ReplyKind`, `parse_reply`. Pure. |
+| `core/control/actions.py` | `POST_ENTITY`, four new `ControlAction` members, and `requires_payload` |
+| `postgres/actions.py` | `offer_prompt` / `issue_prompt` / `find_prompt`, over the same table |
+| `ports/notification.py` | `force_reply` and `input_placeholder`, mutually exclusive with buttons |
+| `control/service.py` | `press` learns to ask; `reply` is new; `publish_queue`, `live_posts`, `post` |
+| `control/dispatch.py` | `PostRecorder` / `TaskPostRecorder`, the shape `ClipDecider` already had |
+| `telegram/updates.py` | `/publish`, `/publish <clip>`, `/posts`, `/post <id>`, and reply routing |
+| `cli/publish.py` | `--package <post-id>`, because a presigned link expires |
+
+**No migration.** A prompt is an ordinary `telegram_actions` row: same expiry,
+same `UPDATE … WHERE consumed_at IS NULL` claim, same audit events. Only the way
+*in* differs - a button arrives carrying its own id, an answer arrives carrying
+the id of the message it replies to.
+
+### The invariants it added
+
+- **The reply is a value, never a decision.** The token names the action, the
+  entity and the state; the message supplies one field of one declared kind.
+  There is no text an operator can send that names a target state, which is the
+  property `callback_data` has had since M5 and this had to keep.
+- **A typo is not an answer.** The value is parsed *before* the token is claimed,
+  so a mistyped number costs a sentence and the question stays live. This is the
+  one place the reply flow deliberately differs from a button, and the reason is
+  that pressing the wrong button is a decision while mistyping is not. It is
+  visible on `ReplyOutcome.spent`: false for an unreadable value, true for a
+  stale one.
+- **Two rows for one answer.** `offer_prompt` mints the button on the card;
+  pressing it mints the prompt against the *question's* message. Asking at card
+  time instead would leave a live prompt under every post in scrollback, each
+  still catching replies a day later.
+- **`payload["prompt_kind"]` is the discriminator, and it earns its keep.** The
+  card's own buttons are live, unconsumed rows attached to the card's message.
+  An operator can swipe to reply on anything in the chat, including a card, and
+  this is what stops that being read as an answer to a question nobody asked.
+- **A reply that answers nothing falls through to the command dispatch**, and if
+  it is not a command either, nothing is said. Somebody quoting a card to make a
+  remark is having a conversation; a bot that corrected them would be wrong far
+  more often than right.
+- **The state is checked twice** - before the question goes out and again when it
+  lands. The interesting window is the one between them, and it is exactly when
+  somebody confirms the same post at a terminal.
+
+### `12.3K` is refused, and that is the point
+
+```
+12.3K is the rounded figure the post shows, not a count.
+Open the analytics view for the exact number. CROS will not round it back up -
+a guessed view count is a number nobody measured.
+```
+
+Every platform shows a rounded count on the post itself. Expanding it would put
+up to fifty views nobody measured into the exact table M7 exists to keep honest,
+and the median every later forecast is computed from would inherit them.
+
+The same reasoning kills a subtler one: **`12.5` is not 125.** A `.` or `,` is
+read as grouping *only where it groups in threes*, so `12,345` and `12.345` are
+12345 and a decimal point is refused. Silently dropping it would write down a
+number nobody typed - the rounded case wearing different clothes.
+
+Zero, on the other hand, is accepted. A post an operator opened and found at zero
+views *has* been measured, and refusing that would be the same conflation of
+silence with a value in the other direction.
+
+### What it did not do
+
+- **The download link is still a loopback address on this machine.** The card
+  shows it exactly as signed. Rewriting a finished presigned URL yields a link
+  the store refuses (SigV4 signs the host), which is why `CROS_S3_PUBLIC_ENDPOINT`
+  exists and why the honest failure is a link that plainly does not work.
+- **No account allocation.** `/publish` asks which channel, one button per
+  channel that may actually be published as. That is a choice from a closed set
+  in the database, so it is a button and not a question - but it is still the
+  operator's choice, because nothing in CROS makes it.
+- **`--observe`'s other counters** - likes, comments, shares, saves, credited
+  views - are terminal-only. The card asks for views, which is the number a
+  forecast is computed from; five more questions in a row is a form, and nobody
+  fills in a form on a train.
+
+### Verified against the real API, without sending anybody a message
+
+The M4 and M6 lesson says an adapter over an external system is not verified by
+its unit tests. The risk here was the `reply_markup` shape: a malformed one is a
+400 on the *question*, leaving a card already stripped of its buttons and nothing
+on screen to answer.
+
+So the payload was put to the live Bot API with an **invalid `chat_id`**.
+Telegram validates `reply_markup` on the way in, so the *kind* of refusal is the
+answer and no phone buzzes:
+
+```
+ours              -> Bad Request: chat not found          # markup accepted
+deliberately bad  -> Bad Request: field "force_reply" must be of type Boolean
+```
+
+One thing that probe corrected: a 65-character `input_field_placeholder` is
+**not** refused today, though 64 is the documented ceiling. The truncation stays
+- an undocumented tolerance is not a promise - and the comment claiming Telegram
+rejects it was corrected to say what is actually true.
+
+---
+
+## The risk gate reads the accounts table
+
+Shipped 2026-08-24. Known gaps #12.
+
+`RiskContext` carries execution facts a brief cannot supply, and it was one
+constant for the whole process. That was right for exactly one of its fields:
+which publisher adapters are wired is a property of the running system. The other
+two are properties of a campaign, and as defaults they made two factors
+unraisable - `platform_not_permitted` and `accounts_quarantined`.
+
+`pipeline.risk_context_for(campaign_id)` now reads them from the accounts table.
+Channels that may not be published as are left out of both numbers: a channel at
+`UNKNOWN` health is not somewhere this campaign would post (SPEC 29, SPEC 49).
+
+**The part that took the thinking is `core/risk/engine.py:resolve_targets`.**
+Nothing in CROS allocates an account to a campaign, so "the target platforms" is
+not a fact anybody wrote down - it is an inference, and the obvious inference is
+wrong:
+
+- Passing *every* publishable platform raises `platform_not_permitted` HIGH
+  because the operator happens to also own a YouTube channel, on a TikTok-only
+  brief that will be posted to TikTok. That replaces silence with a **wrong
+  verdict**, which is a strictly worse trade than the gap being fixed.
+- Passing only the permitted ones means the factor can never fire.
+
+So: the permitted ones where any are permitted, and the available ones where none
+are. The factor then fires on exactly the case worth hearing about - a brief that
+permits only platforms nobody has a channel on is a campaign that cannot be
+served, said before a render is spent on it - and stays quiet on a mixed
+inventory. `resolve_targets` is pure and has its own tests for all four cases.
 
 ---
 
@@ -410,17 +584,16 @@ integration suite, against a database, where the row is deleted afterwards.
 - **No automatic adapter.** Not started, deliberately. See "The M6 publisher
   spike" below for the conditions the first real upload has to meet - both
   platforms lock unaudited API output to private, and YouTube's is unappealable.
-- **No Telegram card.** `--confirm` needs a URL and a button carries no free
-  text. Item 4 of "Tomorrow".
-- **No account allocation.** `--prepare` is *told* which channel to post as. The
-  eligibility gate knows which accounts qualify for a campaign but does not
-  persist the answer, so choosing for the operator would mean re-deriving a
-  decision from the brief at publication time.
-- **The risk gate's context is still a constant.** `configure_publishing` takes
-  one `RiskContext` for every campaign, so `target_platforms` is empty and
-  `quarantined_accounts` is 0 always. Neither can talk a level *down* - both
-  only add factors - but a real quarantine on a target platform is a MEDIUM
-  factor the gate will not raise. Known gaps #12.
+- ~~**No Telegram card.**~~ - **built 2026-08-24.** `--confirm` still needs a
+  URL and a button still carries no free text; the card asks a *question*
+  instead. See "The two decisions a button could not carry" above.
+- **No account allocation.** `--prepare` is *told* which channel to post as, and
+  so is the card - it renders one button per publishable channel and the
+  operator picks. The eligibility gate knows which accounts qualify for a
+  campaign but does not persist the answer, so choosing for them would mean
+  re-deriving a decision from the brief at publication time.
+- ~~**The risk gate's context is still a constant.**~~ - **closed 2026-08-24.**
+  See "The risk gate reads the accounts table" above.
 
 ---
 
@@ -1051,22 +1224,20 @@ drift. One ORM annotation changed — `Transcript.segments` is now
     assertion that a channel is fit to publish keeps its own command and its own
     mandatory reason. See "Linking a channel from the phone" below.
 
-12. **The risk gate reads a constant, not a campaign.**
-    `pipeline.configure_publishing` takes one `RiskContext` for the whole
-    process, so `publish_mode` is now true and the other two fields are
-    defaults for every campaign: `target_platforms` empty and
-    `quarantined_accounts` 0. Neither can talk a level down - both only add
-    factors - so the failure is silence rather than a wrong verdict: a
-    brief that permits only platforms nobody has an account on, and a real
-    quarantine on a target platform, are two MEDIUM/HIGH factors the gate
-    will not raise. The fix is `_risk_step` building the context per
-    campaign from the accounts table, which is a read it does not do today.
-13. **Publishing and measuring have no cards.** Every other decision has moved
-    to the phone; these two are still terminal commands, because `--confirm`
-    needs a URL and `--observe` needs a view count, and a button carries no free
-    text. The four canned rejection buttons worked because a rejection has
-    categories; a link and a number have none. Both need the same missing
-    mechanism: a reply-to-message flow the control plane does not have.
+12. ~~**The risk gate reads a constant, not a campaign.**~~ - **closed
+    2026-08-24.** `pipeline.risk_context_for` builds it per campaign from the
+    accounts table; only `publish_mode` stays process-wide, which is correct -
+    which adapters are wired is a property of the running system. See "The risk
+    gate reads the accounts table" below for the part that took the thinking:
+    the targets are the *permitted* channels wherever any exist, because the
+    obvious implementation replaces silence with a wrong verdict.
+13. ~~**Publishing and measuring have no cards.**~~ - **closed 2026-08-24.**
+    `/publish` and `/posts`, and the reply-to-message flow they both needed.
+    See "The two decisions a button could not carry" below. What it did *not*
+    do: the package's download link still points wherever
+    `CROS_S3_PUBLIC_ENDPOINT` says, which on this machine is a loopback address
+    a phone cannot open - the card shows it exactly as signed rather than
+    rewriting it into something the object store would refuse.
 
 ---
 

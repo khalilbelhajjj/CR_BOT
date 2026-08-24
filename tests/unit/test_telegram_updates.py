@@ -17,8 +17,8 @@ from typing import Any
 
 import pytest
 
-from cros.control.service import PressOutcome
-from cros.core.control import CAMPAIGN_ENTITY, ControlAction
+from cros.control.service import PressOutcome, ReplyOutcome
+from cros.core.control import CAMPAIGN_ENTITY, POST_ENTITY, ControlAction
 from cros.core.errors import (
     ActionAlreadyConsumedError,
     CrosError,
@@ -38,13 +38,22 @@ NOW = datetime(2026, 8, 16, 12, 0, tzinfo=UTC)
 class StubControl:
     """Records what the dispatcher asked for and answers plausibly."""
 
-    def __init__(self, *, press_error: CrosError | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        press_error: CrosError | None = None,
+        answers: bool = True,
+        reply_error: CrosError | None = None,
+    ) -> None:
         self.sent: list[str] = []
         self.presented: list[uuid.UUID] = []
         self.killed: list[str] = []
         self.resumed: list[str] = []
         self.pressed: list[uuid.UUID] = []
+        self.replies: list[tuple[int, str]] = []
         self._press_error = press_error
+        self._answers = answers
+        self._reply_error = reply_error
 
     # --- what the dispatcher calls ---
     def authorise(self, user_id: int) -> None:
@@ -92,6 +101,25 @@ class StubControl:
         )
 
 
+    def reply(
+        self, *, chat_id: int, message_id: int, text: str, by_user_id: int
+    ) -> ReplyOutcome | None:
+        self.authorise(by_user_id)
+        if self._reply_error is not None:
+            raise self._reply_error
+        self.replies.append((message_id, text))
+        if not self._answers:
+            return None
+        return ReplyOutcome(
+            action=ControlAction.OBSERVE_VIEWS,
+            entity_type=POST_ENTITY,
+            entity_id=uuid.uuid4(),
+            applied=True,
+            spent=True,
+            message="Record views: recorded 12,345",
+        )
+
+
 class StubApi:
     """Answers getUpdates from a script and records everything else."""
 
@@ -117,6 +145,21 @@ def _message(text: str, *, user_id: int = OPERATOR, update_id: int = 1) -> dict[
     return {
         "update_id": update_id,
         "message": {"from": {"id": user_id}, "chat": {"id": 42}, "text": text},
+    }
+
+
+def _answer(
+    text: str, *, replying_to: int = 500, user_id: int = OPERATOR, update_id: int = 1
+) -> dict[str, Any]:
+    """A message sent as a reply to another - what ``force_reply`` produces."""
+    return {
+        "update_id": update_id,
+        "message": {
+            "from": {"id": user_id},
+            "chat": {"id": 42},
+            "text": text,
+            "reply_to_message": {"message_id": replying_to, "chat": {"id": 42}},
+        },
     }
 
 
@@ -352,3 +395,90 @@ def test_no_optional_fields_is_not_an_error() -> None:
     nothing else known about it is a legitimate thing to link, and the card
     says which metrics are still missing."""
     assert _link_fields([]) == {}
+
+
+# =============================================================================
+# Answering a question
+# =============================================================================
+
+
+def test_a_reply_reaches_the_control_plane_with_the_message_it_answers() -> None:
+    """The whole routing rule.
+
+    Telegram says which message was replied to; the control plane knows which
+    question was asked in it. Nothing here remembers what the chat was last
+    talking about, which is the state there is no good way to keep right.
+    """
+    control = StubControl()
+    api = StubApi([_answer("12345", replying_to=777)])
+
+    _updates(api, control).poll_once()
+
+    assert control.replies == [(777, "12345")]
+    assert control.sent == ["Record views: recorded 12,345"]
+
+
+def test_a_message_that_is_not_a_reply_and_not_a_command_is_ignored() -> None:
+    """Unchanged by any of this: plain conversation gets no answer."""
+    control = StubControl()
+    api = StubApi([_message("just thinking out loud")])
+
+    _updates(api, control).poll_once()
+
+    assert control.replies == []
+    assert control.sent == []
+
+
+def test_a_reply_that_answers_nothing_falls_through_to_the_command() -> None:
+    """Quoting an old card and typing /help means /help.
+
+    A reply that matches no live question is not swallowed. Swallowing it would
+    make an operator's command silently do nothing, which is the failure mode
+    that teaches people to stop trusting a tool.
+    """
+    control = StubControl(answers=False)
+    api = StubApi([_answer("/help", replying_to=500)])
+
+    _updates(api, control).poll_once()
+
+    assert control.replies == [(500, "/help")]
+    assert control.sent and control.sent[0].startswith("CROS control plane.")
+
+
+def test_a_reply_that_answers_nothing_and_is_not_a_command_says_nothing() -> None:
+    """Silence, not a correction.
+
+    Somebody replying to a card to make a remark is having a conversation. A bot
+    that answered would be wrong far more often than it was right.
+    """
+    control = StubControl(answers=False)
+    api = StubApi([_answer("nice one", replying_to=500)])
+
+    _updates(api, control).poll_once()
+
+    assert control.sent == []
+
+
+def test_a_stranger_replying_gets_no_answer_at_all() -> None:
+    """The same silence a stranger's command gets, and for the same reason."""
+    control = StubControl()
+    api = StubApi([_answer("12345", user_id=STRANGER)])
+
+    _updates(api, control).poll_once()
+
+    assert control.replies == []
+    assert control.sent == []
+
+
+def test_a_refused_answer_is_explained_rather_than_raised() -> None:
+    """A refusal is an ordinary event on this path.
+
+    The post moved on, or the question expired; either way the operator is owed
+    a sentence, and the poll loop is owed no exception.
+    """
+    control = StubControl(reply_error=ActionAlreadyConsumedError("already used"))
+    api = StubApi([_answer("12345")])
+
+    _updates(api, control).poll_once()
+
+    assert control.sent and "already been used" in control.sent[0]

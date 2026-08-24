@@ -28,6 +28,13 @@ to go and join is the system's answer to it, and they are separate facts in the
 audit log. They are applied in one transaction, so a campaign can never be left
 approved-but-unrequested by a crash between them.
 
+**Not every button makes a move.** Two decisions need a value a keyboard cannot
+carry - the URL a post went live at, and a view count - and those are declared
+in :mod:`cros.core.control.prompts` instead: same :class:`ControlAction` enum,
+because the enum is "what a button may name" and the value is persisted, but a
+different table, because a question is not a transition. ``ACTION_SPECS`` and
+``PROMPT_SPECS`` partition the enum, and a test asserts they do.
+
 ``requires_remedy`` and ``supersedes`` exist for the other case: two buttons
 that make the same move and mean different things to the person pressing them.
 ``REVIEW_REQUIRED`` is one state holding campaigns parked for unrelated reasons,
@@ -85,6 +92,17 @@ class ControlAction(StrEnum):
     REJECT_CLIP_CAPTION = "reject_clip_caption"
     REJECT_CLIP_QUALITY = "reject_clip_quality"
 
+    # --- Clip, at HUMAN_APPROVED. Needs an account, so it is never offered by
+    # state alone; see ``requires_payload``.
+    PREPARE_PUBLICATION = "prepare_publication"
+
+    # --- Post. These ask a question rather than making a move, and their
+    # specs live in ``cros.core.control.prompts`` - one enum for everything a
+    # button may name, two tables for the two things a button may do.
+    CONFIRM_PUBLISHED = "confirm_published"
+    PUBLISH_FAILED = "publish_failed"
+    OBSERVE_VIEWS = "observe_views"
+
 
 @dataclass(frozen=True, slots=True)
 class FollowUp:
@@ -125,6 +143,12 @@ class ActionSpec:
     #: A more general action this one stands in for when both would be offered.
     #: The replaced action is dropped, so the operator sees one button.
     supersedes: ControlAction | None = None
+    #: Payload keys without which this action means nothing - the account to
+    #: publish as being the only one today. An action that declares any is
+    #: **not** offered by :func:`actions_for`: it cannot be described from a
+    #: state alone, so the card that knows the missing fact issues it directly
+    #: and :meth:`ActionStore.issue` refuses to mint it without them.
+    requires_payload: tuple[str, ...] = ()
 
     @property
     def target_states(self) -> tuple[str, ...]:
@@ -146,6 +170,7 @@ class ActionSpec:
 #: through the campaign path.
 CAMPAIGN_ENTITY: Final[str] = "campaign"
 CLIP_ENTITY: Final[str] = "clip"
+POST_ENTITY: Final[str] = "post"
 
 #: The reason recorded when a clip is rejected from a card.
 #:
@@ -336,6 +361,24 @@ ACTION_SPECS: Final[Mapping[ControlAction, ActionSpec]] = {
             )
             for action, label, reason in _CLIP_REJECTIONS
         ),
+        ActionSpec(
+            action=ControlAction.PREPARE_PUBLICATION,
+            entity_type=CLIP_ENTITY,
+            expected_state=ClipState.HUMAN_APPROVED,
+            target_state=ClipState.PUBLISH_PENDING,
+            event_type=EventType.PUBLISH_REQUESTED,
+            # A placeholder. Every button actually rendered for this action
+            # says which channel it would post as, because that is the entire
+            # decision being made - see ``requires_payload`` below and
+            # ``ActionStore.issue``'s ``label`` override.
+            label="Prepare for publication",
+            reason="Prepared for manual publication by the operator.",
+            # The account is not derivable from the clip: allocation does not
+            # exist (Known gaps, account allocation), so the operator picks,
+            # and a card that could not name the channel would be asking them
+            # to publish as whichever one CROS happened to find first.
+            requires_payload=("account_id",),
+        ),
     )
 }
 
@@ -352,7 +395,11 @@ def spec_for(action: ControlAction | str) -> ActionSpec:
     except (KeyError, ValueError) as exc:
         raise CrosError(
             f"Unknown control action {action!r}",
-            known=sorted(a.value for a in ControlAction),
+            # The actions with *transitions*, not every member of the enum.
+            # A prompt action is a perfectly good ControlAction with no
+            # ActionSpec, and listing it here would send the reader looking
+            # for a row that is deliberately in another table.
+            known=sorted(a.value for a in ACTION_SPECS),
         ) from exc
 
 
@@ -379,6 +426,10 @@ def actions_for(
         if spec.entity_type == entity_type
         and spec.expected_state == state
         and spec.applies_to(remedy)
+        # An action needing a payload is offered by the card that holds the
+        # missing fact, never by state alone. Returning it here would hand a
+        # generic presenter a button it cannot fill in.
+        and not spec.requires_payload
     ]
     superseded = {spec.supersedes for spec in matching if spec.supersedes is not None}
     offered = [spec for spec in matching if spec.action not in superseded]

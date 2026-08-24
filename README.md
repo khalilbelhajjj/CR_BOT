@@ -91,7 +91,7 @@ they look like they do:
 | `CROS_ANTHROPIC_API_KEY` | Nothing parses a brief in production today — the front of the pipeline runs only through the test suite's fake parser. It is also the last unmeasured price in `economic_policy.yaml`. |
 | One real channel, with real KPIs, declared `HEALTHY` | Eligibility and allocation are deciding against an empty table. Inventing follower counts would break the rule the whole project is built on. |
 | TikTok / YouTube developer access (Q2, Q4) | M6's automatic adapters. **Staying assisted forever is a legitimate answer** — nothing else in the system depends on the automatic path existing. |
-| Rotating the Telegram bot token | Hygiene: `httpx` was logging it at INFO before that was fixed. |
+| Rotating the Telegram bot token | Hygiene: `httpx` was logging it at INFO before that was fixed. The old token still authenticated on 2026-08-24, so it has not been rotated. |
 
 Everything else needs nothing from outside:
 
@@ -99,11 +99,14 @@ Everything else needs nothing from outside:
    disputes and quarantine all ship, and none of it needed a platform API: the
    operator records the views and the payout the same way they paste the post
    URL, and reconciliation is arithmetic over what was recorded. See step 9.
-2. **A publish card on Telegram**, and a measurement card beside it. Every other
-   decision has moved to the phone; these have not, because `--confirm` needs a
-   URL and `--observe` needs a number, and a button carries no free text.
-3. **Per-campaign risk context.** The gate reads one process-wide `RiskContext`,
-   so a real quarantine on a target platform is a factor it never raises.
+2. ~~**A publish card on Telegram, and a measurement card beside it**~~ —
+   **done.** `/publish` and `/posts`. The two values a keyboard cannot carry are
+   asked as a question and answered with a reply; see "the two decisions a
+   button cannot carry" below. **Every decision in CROS is now makeable from a
+   phone.**
+3. ~~**Per-campaign risk context**~~ — **done.** The gate now reads the accounts
+   table for the campaign in front of it, so "no channel on a permitted
+   platform" and "a quarantine where this would post" are factors it can raise.
 4. Account allocation, a scheduled sweeper (deliberately unbuilt), and Google
    Drive as a second `CampaignSource` (audited, deferred).
 5. **M8**, once there is history: calibration, exploration, allocation
@@ -218,6 +221,10 @@ A campaign that stops for a human is now something a human can actually answer:
 ```
 /queue     campaigns waiting on a decision, best first
 /campaign <id>   one campaign in full, with its buttons
+/clips     clips waiting to be watched
+/publish   approved clips with no channel yet, and posts waiting to go up
+/posts     live posts, the ones nobody has measured first
+/accounts  the publishing channels, and what each cannot yet answer
 /status    kill switch, and what is where
 /kill <reason> / /resume <reason>
 ```
@@ -276,6 +283,51 @@ re-entering at `ELIGIBILITY_CHECK` would reach the economic engine without
 passing the ethical, legal and risk gates. It is offered only to campaigns whose
 stored remedy calls for it, and it supersedes the general "Re-run gates" button
 rather than appearing beside it.
+
+**The two decisions a button cannot carry.** Every other decision in CROS moved
+to the phone by being a button. Two could not: confirming a publication needs
+the URL the post went live at, and an observation needs a view count, and a
+keyboard has no way to carry either. (The four canned clip rejections worked
+because a rejection has categories; a link and a number have none.)
+
+So a card can now ask instead of offering. Pressing `[✓ It is up - I have the
+link]` sends a question with Telegram's `force_reply`, which aims the operator's
+keyboard at that message; the answer comes back attached to it, and the pending
+question is found by the message id it was asked in. Nothing has to remember
+what the chat was last talking about — the conversation state that would be, is
+the state there is no good way to keep right.
+
+The safety properties are the button's, kept rather than re-argued:
+
+| Property | How |
+|---|---|
+| The reply is a *value*, never a decision | the stored token names the action, the entity and the state; the message supplies one field of one declared kind |
+| An answer happens at most once | the same `UPDATE … WHERE consumed_at IS NULL` claim a button uses |
+| A stale answer refuses | the state the question was *asked* against is checked when it lands |
+| **A typo is not an answer** | the value is parsed *before* the token is claimed, so a mistyped number costs a sentence and the question stays live |
+
+The last row is the one place this deliberately differs from a button: pressing
+the wrong button is a decision and spends the card; mistyping a number is not.
+
+And one refusal is worth stating on its own, because it looks like unhelpfulness
+and is not:
+
+```
+12.3K is the rounded figure the post shows, not a count.
+Open the analytics view for the exact number. CROS will not round it back up -
+a guessed view count is a number nobody measured.
+```
+
+Expanding `12.3K` to 12,300 would put up to fifty views nobody measured into the
+exact table M7 exists to keep honest, and every median computed from it
+afterwards would inherit them.
+
+**Choosing a channel is still a button**, because it is a choice from a closed
+set already in the database: `/publish` renders one button per channel that may
+actually be published as, and the account travels in the token's payload rather
+than in anything the phone sends. A channel at `UNKNOWN` health gets no button
+and the card says why, rather than offering something `prepare_publication`
+would refuse.
 
 M5 also closed the gap that made its own buttons hollow: `workers/pipeline.py`
 walks a campaign through whatever steps its state calls for and stops at the
@@ -560,9 +612,15 @@ unbuilt.
 ```bash
 python -m cros.cli.publish --prepare <clip-id> --account <account-id>  # the package
 python -m cros.cli.publish --pending                                   # what is waiting
+python -m cros.cli.publish --package <post-id>                         # a fresh link
 python -m cros.cli.publish --confirm <post-id> --url https://...       # it is up
 python -m cros.cli.publish --failed <post-id> --reason "..."           # it is not
 ```
+
+or, from the phone, `/publish` — a card per approved clip with one button per
+channel it could go out as, then the package and a card offering `[✓ It is up -
+I have the link]`. The link is a reply, not a button; see "the two decisions a
+button cannot carry" above.
 
 `--prepare` produces a short-lived download link, the caption exactly as it
 should be pasted — with the disclosure and the hashtags the brief obliges
@@ -576,6 +634,13 @@ post in `PENDING` and moves the clip to `PUBLISH_PENDING`. Only `--confirm`,
 with a URL a human pasted, reaches `PUBLISHED` — and the URL is mandatory,
 because it is the only handle CROS has on a post it did not make: M7 measures
 from it, a dispute is argued from it, and a takedown is checked against it.
+
+`--package` exists because **the link inside a package expires** (SPEC 39). An
+operator who prepared a post yesterday and is only now at their phone has a dead
+link, and until this the only way to a live one was `--prepare` again — which
+reads like a second attempt even though it is idempotent, and asking somebody to
+re-run the command that *creates* things in order to read something is how they
+eventually run it with the wrong account.
 
 Preparation is idempotent on (clip, account, platform). Preparing twice returns
 the first attempt rather than making a second post — once real adapters exist
@@ -610,6 +675,11 @@ python -m cros.cli.measure --paid <payout-id> --amount 20.00
 python -m cros.cli.measure --reconcile <campaign-id>               # owed vs received
 ```
 
+or, from the phone, `/posts` — live posts with the ones nobody has measured
+sorted first, each with a `[Record views]` button that asks for the number and
+takes it as a reply. It records `HUMAN_ENTRY`, exactly as the terminal does, and
+it refuses `12.3K`.
+
 Every number here is typed in by a person, and that is not a workaround: an
 operator who can paste a post URL can read the view count beside it, and a
 number a human read off a dashboard is a better fact than a number nobody has.
@@ -637,6 +707,11 @@ person who opened the app and typed nothing has not measured a quiet post.
 `--removed` records a takedown, and it is the one place the system decides
 something on its own: the account is quarantined immediately, because a takedown
 *is* the platform acting on that channel. Only a human can release it again.
+
+A post that is live and has never been observed shows **"never measured"**, not
+zero views, and sorts to the top of `/posts`. Those are different facts: a post
+nobody has opened has not done badly, and a row saying otherwise would drag down
+the median every later forecast is computed from.
 
 **This is what makes expected value computable.** The engine has carried an EV
 path since M2 that refused to run without observations. It now reads the median
@@ -719,6 +794,23 @@ path — you forward a link or brief, and CROS does everything from there.
 Deduplication, parsing, all four gates, scoring and ranking are unchanged. An
 automatic source is added per platform the moment a documented, sanctioned API
 key exists, and `supports_polling()` is how a source declares which kind it is.
+
+### The risk gate is asked about *this* campaign
+
+`RiskContext` carries execution facts a brief cannot supply. One of them —
+which publishing adapters are wired — genuinely belongs to the process and is
+declared once at start-up. The other two do not: which platforms a campaign
+would be posted on, and how many channels there are quarantined. Those are read
+from the accounts table per campaign.
+
+They were defaults for every campaign until this, which made two real factors
+unraisable. Neither can talk a risk level *down* — both only add factors — so
+what was wrong was silence rather than a wrong verdict, and the fix is written
+to keep it that way: the targets are the permitted channels where any exist, so
+owning a YouTube channel does not raise "outside the brief" against a TikTok-only
+brief that will be posted to TikTok. Only when *nothing* linked is permitted does
+the factor fire, which is the case worth hearing about — a campaign that cannot
+be served at all, said before a render is spent on it.
 
 ### The audit log cannot be edited
 
@@ -882,8 +974,8 @@ export CROS_TEST_DATABASE_URL="$CROS_DATABASE_URL"
 pytest -m integration
 ```
 
-Current state: **898 tests without infrastructure, 1010 with PostgreSQL, all
-passing; 97.7% branch coverage on `cros.core` against a 90% gate.**
+Current state: **1404 tests without infrastructure, 1636 with PostgreSQL, all
+passing; 97% branch coverage on `cros.core` against a 90% gate.**
 
 | Marker | What it proves |
 |---|---|

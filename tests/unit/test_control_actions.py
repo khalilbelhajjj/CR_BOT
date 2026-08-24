@@ -12,18 +12,23 @@ import pytest
 from cros.core.control import (
     ACTION_SPECS,
     CLIP_ENTITY,
+    POST_ENTITY,
+    PROMPT_SPECS,
     ControlAction,
+    ReplyKind,
     actions_for,
+    prompt_for,
     spec_for,
 )
-from cros.core.domain.enums import CampaignState, ClipState, Remedy
+from cros.core.control.prompts import _ENTITY_STATES, prompts_for
+from cros.core.domain.enums import CampaignState, ClipState, PostState, Remedy
 from cros.core.domain.state_machine import get_machine
 from cros.core.errors import CrosError
 
 pytestmark = pytest.mark.unit
 
 
-@pytest.mark.parametrize("action", list(ControlAction), ids=lambda a: a.value)
+@pytest.mark.parametrize("action", list(ACTION_SPECS), ids=lambda a: a.value)
 def test_every_action_declares_a_legal_transition(action: ControlAction) -> None:
     """The vocabulary may not contain a move the machine would refuse.
 
@@ -38,7 +43,7 @@ def test_every_action_declares_a_legal_transition(action: ControlAction) -> None
         machine.validate(spec.target_state, spec.follow_up.target_state)
 
 
-@pytest.mark.parametrize("action", list(ControlAction), ids=lambda a: a.value)
+@pytest.mark.parametrize("action", list(ACTION_SPECS), ids=lambda a: a.value)
 def test_terminal_flag_matches_the_machine(action: ControlAction) -> None:
     """``terminal`` is a claim about the machine, not a rendering hint.
 
@@ -234,6 +239,10 @@ def test_action_values_are_stable_strings() -> None:
         "reject_clip_moment",
         "reject_clip_caption",
         "reject_clip_quality",
+        "prepare_publication",
+        "confirm_published",
+        "publish_failed",
+        "observe_views",
     }
 
 
@@ -293,3 +302,87 @@ def test_no_clip_action_leads_anywhere_but_a_decision() -> None:
             ClipState.HUMAN_APPROVED,
             ClipState.HUMAN_REJECTED,
         )
+
+
+# =============================================================================
+# The two tables partition the enum
+# =============================================================================
+
+
+def test_every_action_is_either_a_transition_or_a_question() -> None:
+    """One enum, two tables, and nothing may fall between them.
+
+    ``ControlAction`` is "what a button may name" and its values are persisted.
+    An action in neither table is a token that can be minted and never honoured;
+    an action in both is a button that would make a move *and* ask a question,
+    and which of those happened would depend on lookup order.
+    """
+    transitions = set(ACTION_SPECS)
+    questions = set(PROMPT_SPECS)
+
+    assert transitions & questions == set()
+    assert transitions | questions == set(ControlAction)
+
+
+@pytest.mark.parametrize("action", list(PROMPT_SPECS), ids=lambda a: a.value)
+def test_every_prompt_expects_a_state_its_entity_can_be_in(action: ControlAction) -> None:
+    """A prompt has no transition to validate, so this is what there is to check.
+
+    ``expected_state`` is written onto the token and compared with the entity
+    when the answer lands. A prompt declaring a state its entity type can never
+    hold would be a question nobody could ever answer, and the failure would be
+    silent - a card that renders, a button that presses, and a reply that is
+    always too late.
+    """
+    spec = PROMPT_SPECS[action]
+    states = _ENTITY_STATES[spec.entity_type]
+    assert spec.expected_state in {state.value for state in states}
+
+
+def test_a_prepared_post_is_asked_the_two_things_a_button_cannot_carry() -> None:
+    """The whole reason this mechanism exists.
+
+    A post waiting to go up has exactly two honest outcomes - it went up, at a
+    URL, or it did not, for a reason - and neither is expressible as a keyboard.
+    The confirmation comes first for the reason "Approve" precedes "Reject":
+    the common answer belongs under the thumb.
+    """
+    offered = prompts_for(POST_ENTITY, PostState.PENDING)
+
+    assert [spec.action for spec in offered] == [
+        ControlAction.CONFIRM_PUBLISHED,
+        ControlAction.PUBLISH_FAILED,
+    ]
+    assert {spec.kind for spec in offered} == {ReplyKind.URL, ReplyKind.REASON}
+
+
+def test_a_live_post_is_asked_only_for_a_number() -> None:
+    offered = prompts_for(POST_ENTITY, PostState.LIVE)
+
+    assert [spec.action for spec in offered] == [ControlAction.OBSERVE_VIEWS]
+    assert offered[0].kind is ReplyKind.COUNT
+
+
+def test_preparing_a_publication_is_never_offered_by_state_alone() -> None:
+    """It needs a channel, and a state does not name one.
+
+    ``actions_for`` is what a generic presenter calls; a button it returned for
+    this action would carry no account and fail at the moment it was pressed.
+    The card that knows which channels exist issues it directly instead.
+    """
+    offered = actions_for(CLIP_ENTITY, ClipState.HUMAN_APPROVED)
+
+    assert offered == ()
+    assert spec_for(ControlAction.PREPARE_PUBLICATION).requires_payload == ("account_id",)
+
+
+def test_an_action_this_build_does_not_know_asks_no_question() -> None:
+    """``prompt_for`` answers ``None`` rather than raising.
+
+    Every pressed button is looked up there first, including tokens written by
+    a different build. Refusing belongs to ``spec_for``, which runs next and
+    says so properly; a raise here would turn "this is an ordinary transition"
+    and "this row is from another version" into the same error.
+    """
+    assert prompt_for("approve") is None
+    assert prompt_for("something_a_later_build_invented") is None

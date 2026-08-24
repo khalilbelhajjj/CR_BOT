@@ -10,9 +10,16 @@ from cros.control.dispatch import (
     Dispatcher,
     InlineDispatcher,
     NullDispatcher,
+    PostRecorder,
+    TaskPostRecorder,
 )
-from cros.control.service import AWAITING_HUMAN, ControlPlane, PressOutcome
-from cros.control.views import CampaignView, StatusView
+from cros.control.service import (
+    AWAITING_HUMAN,
+    ControlPlane,
+    PressOutcome,
+    ReplyOutcome,
+)
+from cros.control.views import CampaignView, PostView, StatusView
 
 __all__ = [
     "AWAITING_HUMAN",
@@ -22,6 +29,10 @@ __all__ = [
     "Dispatcher",
     "InlineDispatcher",
     "NullDispatcher",
+    "PostRecorder",
+    "PostView",
     "PressOutcome",
+    "ReplyOutcome",
     "StatusView",
+    "TaskPostRecorder",
 ]

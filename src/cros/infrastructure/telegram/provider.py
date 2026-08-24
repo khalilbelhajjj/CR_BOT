@@ -30,6 +30,9 @@ logger = get_logger(__name__)
 MAX_TEXT = 4096
 _TRUNCATION_NOTE = "\n[…truncated]"
 
+#: Telegram's ceiling on ``input_field_placeholder``.
+MAX_PLACEHOLDER = 64
+
 
 class TelegramNotificationProvider:
     """Delivers operator messages to one chat."""
@@ -118,6 +121,21 @@ class TelegramNotificationProvider:
         return self._delivered(result)
 
     def _optional(self, message: OutboundMessage) -> dict[str, Any]:
+        """The ``reply_markup``, of which a message may have exactly one.
+
+        Buttons or a question, never both - the port refuses the combination in
+        its own constructor, so the ``elif`` here is a consequence of that rule
+        rather than a silent preference for one over the other.
+
+        ``force_reply`` is what makes a typed answer routable. The operator's
+        keyboard opens already aimed at the question, Telegram puts
+        ``reply_to_message`` on what they send back, and the control plane looks
+        the pending prompt up by the message id it is attached to. Without it the
+        answer would arrive as a bare line of text with nothing tying it to the
+        post it is about, and the only way back would be to remember somewhere
+        what CROS last asked this chat - which is a conversation state, and a
+        conversation state is a thing to get wrong at 2am.
+        """
         payload: dict[str, Any] = {}
         if message.buttons:
             payload["reply_markup"] = {
@@ -127,6 +145,17 @@ class TelegramNotificationProvider:
                     for button in message.buttons
                 ]
             }
+        elif message.force_reply:
+            markup: dict[str, Any] = {"force_reply": True}
+            if message.input_placeholder:
+                # 64 is the documented ceiling. Probing the live API shows it is
+                # not enforced at validation time today, which is exactly why it
+                # is cut here rather than trusted: an undocumented tolerance is
+                # not a promise, and the day it tightens the failure would be a
+                # 400 on the question - a card stripped of its buttons with
+                # nothing on screen to answer.
+                markup["input_field_placeholder"] = message.input_placeholder[:MAX_PLACEHOLDER]
+            payload["reply_markup"] = markup
         if message.parse_mode:
             payload["parse_mode"] = message.parse_mode
         return payload

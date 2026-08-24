@@ -23,9 +23,9 @@ import uuid
 from datetime import datetime
 from decimal import Decimal
 
-from cros.control.views import AccountView, CampaignView, ClipView, StatusView
-from cros.core.control import CLIP_ENTITY, ActionSpec
-from cros.core.domain.enums import ConfidenceLevel, Remedy, SaturationLevel
+from cros.control.views import AccountView, CampaignView, ClipView, PostView, StatusView
+from cros.core.control import CLIP_ENTITY, POST_ENTITY, ActionSpec, PromptSpec
+from cros.core.domain.enums import ConfidenceLevel, PostState, Remedy, SaturationLevel
 from cros.core.domain.rules_spec import PayoutModel
 from cros.core.economics import CampaignScore, rank_key
 from cros.core.errors import (
@@ -85,6 +85,28 @@ _LINK_TELEGRAM_HINT = "Link one with:  /link <platform> <handle>"
 #: one thing the provider refuses to do.
 _NO_VIDEO = "No video is attached: the store is not reachable from Telegram."
 _WATCH_HINT = "Watch it with:  python -m cros.cli.clips --show"
+
+#: What a prepared post is actually asking for. Assisted publication means a
+#: person uploads the file: CROS has cut it, captioned it and written down that
+#: an attempt exists, and the one step it will not fake is the upload.
+_PENDING_INSTRUCTION = (
+    "Nothing is public yet. Download the file, post it as this channel, "
+    "then press the button and reply with the link."
+)
+
+#: Where the file itself is. The card cannot carry it - Telegram fetches media
+#: from its own servers, and the object store is not reachable from them on this
+#: machine - so the terminal that can is named instead of left as an exercise.
+_PACKAGE_HINT = "The file and the caption:  python -m cros.cli.publish --package"
+
+#: Said when an approved clip has nowhere to go. Every channel is born at
+#: UNKNOWN health and UNKNOWN may not be published as (SPEC 29, SPEC 49), so
+#: this is the normal state of a new install rather than a fault.
+_NO_PUBLISHABLE_ACCOUNT = (
+    "No channel may be published as: a channel has to be declared HEALTHY "
+    "first, and one at UNKNOWN never is by accident.\n"
+    "Declare one with:  /healthy <account-id> <reason>"
+)
 
 
 def campaign_card(view: CampaignView, now: datetime) -> str:
@@ -242,6 +264,246 @@ def linked_line(view: AccountView) -> str:
             + ". A brief testing one of those rejects this channel - unknown is not "
             "zero, and CROS does not guess a figure to clear a threshold."
         )
+    return "\n".join(lines)
+
+
+def post_card(view: PostView, now: datetime) -> str:
+    """One publication attempt, in the state it is actually in.
+
+    Two states reach a card and they ask for opposite things, so the card says
+    different things in each. A ``PENDING`` post is a job: here is the caption,
+    go and post it, then say where it landed. A ``LIVE`` post is a question: it
+    has been up this long and this is what was last seen of it.
+
+    The line this card exists for is the one about measurement. "Never
+    measured" is printed in full rather than shown as a zero, because those are
+    different facts, only one of them is true of a post nobody has opened yet,
+    and the whole of M7 rests on not confusing them.
+    """
+    lines = [f"Post {_short(view.post_id)}", f"State: {view.state}"]
+    lines.append(f"Channel: {view.account_label}")
+    if view.campaign_title:
+        lines.append(f"Campaign: {view.campaign_title}")
+    if view.url:
+        lines.append(f"Live at: {view.url}")
+
+    age = view.age_days(now)
+    if age is not None:
+        lines.append(f"Published: {age}d ago")
+
+    if view.state == PostState.PENDING:
+        lines.append("")
+        lines.append(_PENDING_INSTRUCTION)
+        if view.caption:
+            lines.append("")
+            lines.append("Caption prepared for it:")
+            lines.append(_clip(view.caption))
+        lines.append("")
+        lines.append(f"{_PACKAGE_HINT} {view.post_id}")
+    else:
+        lines.append("")
+        lines.append(_measurement_line(view, now))
+
+    if view.state_reason:
+        lines.append("")
+        lines.append(_clip(view.state_reason))
+
+    lines.append("")
+    lines.append(f"id {view.post_id}")
+    return "\n".join(lines)
+
+
+def _measurement_line(view: PostView, now: datetime) -> str:
+    """What is known about how this post has done, or that nothing is.
+
+    Never a zero for an unmeasured post. Silence is not zero (M7): a post with
+    no observations has not done badly, it has not been looked at, and the
+    median every future forecast is computed from would be dragged down by a
+    row that said otherwise.
+    """
+    if view.last_views is None:
+        return "Never measured. Nothing is known about how it has done."
+
+    ago = view.measured_days_ago(now)
+    when = "today" if ago == 0 else f"{ago}d ago"
+    return (
+        f"Last seen at {view.last_views:,} views "
+        f"({when}, {view.observations} observation(s))."
+    )
+
+
+def publish_queue_summary(clips: list[ClipView], posts: list[PostView]) -> str:
+    """What publication is waiting on, split by what it is waiting for.
+
+    Two lists and not one, because they are two different jobs: a clip needs a
+    channel chosen, and a post needs somebody to go and upload a file. Merging
+    them into a single "publishing" count would hide which of the two the
+    operator is actually being asked for.
+    """
+    if not clips and not posts:
+        return (
+            "Nothing is waiting to be published.\n"
+            "Approved clips appear here; approve one from /clips."
+        )
+
+    lines: list[str] = []
+    if clips:
+        lines.append(f"{len(clips)} approved clip(s) with no channel chosen yet:")
+        lines.extend(
+            f"- {_short(view.clip_id)}  {view.content_type}"
+            f"{'' if view.campaign_title is None else '  ' + view.campaign_title}"
+            for view in clips
+        )
+    if posts:
+        if lines:
+            lines.append("")
+        lines.append(f"{len(posts)} prepared post(s) waiting to be uploaded:")
+        lines.extend(
+            f"- {_short(view.post_id)}  {view.account_label}"
+            f"{'' if view.campaign_title is None else '  ' + view.campaign_title}"
+            for view in posts
+        )
+    return "\n".join(lines)
+
+
+def live_queue_summary(views: list[PostView], now: datetime) -> str:
+    """Live posts, longest unmeasured first - which is how they are ordered.
+
+    The count of never-measured posts is called out on its own because it is
+    the number that decides whether the system can forecast anything at all: an
+    expected value is computed from mature observations, and a post nobody has
+    opened contributes none however old it is.
+    """
+    if not views:
+        return (
+            "No posts are live.\n"
+            "A post appears here once you confirm it went up, from /publish."
+        )
+
+    never = sum(1 for view in views if view.last_views is None)
+    lines = [f"{len(views)} live post(s):"]
+    for view in views:
+        parts = [_short(view.post_id), view.account_label]
+        age = view.age_days(now)
+        if age is not None:
+            parts.append(f"{age}d old")
+        parts.append(
+            "never measured" if view.last_views is None else f"{view.last_views:,} views"
+        )
+        lines.append("- " + "  ".join(parts))
+
+    if never:
+        lines.append("")
+        lines.append(
+            f"{never} of these has never been measured. "
+            "Nothing can be forecast from a post nobody has opened."
+        )
+    return "\n".join(lines)
+
+
+def publish_choice_card(clip: ClipView, accounts: list[AccountView]) -> str:
+    """An approved clip, and the question of which channel it goes out as.
+
+    Written as a question rather than a summary, because that is the whole of
+    what the card asks. Nothing in CROS allocates a channel to a clip, so this
+    is a decision only the operator can make - and a card that hid it behind a
+    single "Publish" button would be making it for them.
+    """
+    lines = [f"Clip {_short(clip.clip_id)} is approved and ready to go out."]
+    if clip.campaign_title:
+        lines.append(f"Campaign: {clip.campaign_title}")
+    made_of = [clip.content_type]
+    if clip.template:
+        made_of.append(clip.template)
+    lines.append(f"Made as: {' - '.join(made_of)}")
+
+    lines.append("")
+    if accounts:
+        lines.append("Which channel should it be posted as?")
+    else:
+        # The dead end this branch exists for is real and otherwise silent:
+        # every channel starts at UNKNOWN health and UNKNOWN may not be
+        # published as (SPEC 29, SPEC 49), so a card with no buttons and no
+        # explanation would read as a bug rather than as the answer it is.
+        lines.append(_NO_PUBLISHABLE_ACCOUNT)
+
+    lines.append("")
+    lines.append(f"id {clip.clip_id}")
+    return "\n".join(lines)
+
+
+def prepared_lines(prepared: dict[str, object]) -> list[str]:
+    """The package a preparation produced, as a card an operator can work from.
+
+    The same three things ``cros.cli.publish --prepare`` prints, in the same
+    order, because they are the deliverable of assisted mode: where the file is,
+    what to type under it, and what to do. A phone that showed less than the
+    terminal would make the terminal the real interface and this a shortcut to
+    it.
+
+    The link is shown exactly as it was signed. It points at whatever
+    ``CROS_S3_PUBLIC_ENDPOINT`` says, which on a laptop is a loopback address
+    that a phone cannot open - and the honest failure is a link that plainly
+    does not work rather than one rewritten into something the object store
+    would refuse to sign for.
+    """
+    lines = [
+        f"Prepared as post {_short(uuid.UUID(str(prepared['post_id'])))} "
+        f"on {prepared.get('platform')}.",
+        "",
+        "Nothing is public yet. You post it:",
+    ]
+
+    media_url = prepared.get("media_url")
+    if media_url:
+        lines.extend(["", "The file:", str(media_url)])
+
+    caption = str(prepared.get("caption") or "")
+    lines.extend(["", "Caption:"])
+    lines.append(
+        caption
+        # An empty caption is a real answer and it is said out loud. It means
+        # the brief mandated no wording, not that CROS forgot to produce any -
+        # and a card that showed a blank line would look like the second.
+        if caption
+        else "(the brief mandates none - write your own)"
+    )
+
+    instructions = prepared.get("instructions") or []
+    if isinstance(instructions, list) and instructions:
+        lines.append("")
+        lines.extend(str(step) for step in instructions)
+
+    lines.append("")
+    lines.append("When it is up, press the button on the card below.")
+    return lines
+
+
+def answered_line(spec: PromptSpec, value: object, entity_id: uuid.UUID) -> str:
+    """Confirmation that a typed answer landed, echoing what was recorded.
+
+    The value is echoed back deliberately. It was typed on a phone, with a
+    thumb, and this is the one moment an operator can see what CROS actually
+    stored before it becomes a number something is forecast from.
+    """
+    shown = f"{value:,}" if isinstance(value, int) else str(value)
+    return f"{spec.label}: recorded {shown}\nfor {spec.entity_type} {_short(entity_id)}"
+
+
+def rejected_answer_line(error: CrosError) -> str:
+    """A typed answer that was not accepted, and what to send instead.
+
+    It ends by saying the question is still open, because it is. Parsing
+    happens before the token is claimed, so a mistyped number costs this
+    message and nothing else - and an operator who believes they have burnt the
+    card goes looking for a way to get another one, of which there is none.
+    """
+    lines = [f"Not recorded: {error.message}"]
+    remediation = error.context.get("remediation")
+    if remediation:
+        lines.append(str(remediation))
+    lines.append("")
+    lines.append("Reply to the same message again with the right value.")
     return "\n".join(lines)
 
 
@@ -452,8 +714,14 @@ def _entity_words(error: CrosError) -> tuple[str, str]:
     clips had cards: an error carrying no entity type is one raised on the path
     that only ever handled campaigns.
     """
-    if error.context.get("entity_type") == CLIP_ENTITY:
+    entity_type = error.context.get("entity_type")
+    if entity_type == CLIP_ENTITY:
         return "clip", "/clips"
+    if entity_type == POST_ENTITY:
+        # Two commands, because a post is reached from a different one either
+        # side of going live, and naming only one of them sends half the
+        # refusals somewhere with no answer on it.
+        return "post", "/publish or /posts"
     return "campaign", "/queue"
 
 

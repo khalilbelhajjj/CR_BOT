@@ -121,6 +121,49 @@ class AccountView:
 
 
 @dataclass(frozen=True, slots=True)
+class PostView:
+    """One publication attempt, as much as an operator needs on a phone.
+
+    Two fields carry the whole of what M7 insists on. ``last_views`` is
+    ``None`` when nothing has ever been observed, and that is **not zero** - a
+    post nobody has looked at is unmeasured, and a card that printed "0 views"
+    would be CROS asserting a number it does not have. ``published_at`` is
+    likewise ``None`` until a human confirms the post is live, because until
+    then nothing is.
+    """
+
+    post_id: uuid.UUID
+    state: str
+    platform: str
+    #: ``platform:handle`` of the channel this was prepared for.
+    account_label: str
+    clip_id: uuid.UUID
+    campaign_title: str | None = None
+    url: str | None = None
+    caption: str | None = None
+    published_at: datetime | None = None
+    state_reason: str | None = None
+    #: The most recent observation, and when it was taken. Both or neither.
+    last_views: int | None = None
+    last_observed_at: datetime | None = None
+    #: How many observations exist at all. Zero is the honest answer for a
+    #: post that has been live a week and never been looked at, and it is the
+    #: number that tells an operator this card is the job.
+    observations: int = 0
+
+    def age_days(self, now: datetime) -> int | None:
+        """Whole days since it went live, or ``None`` if it has not."""
+        if self.published_at is None:
+            return None
+        return max((now - self.published_at).days, 0)
+
+    def measured_days_ago(self, now: datetime) -> int | None:
+        if self.last_observed_at is None:
+            return None
+        return max((now - self.last_observed_at).days, 0)
+
+
+@dataclass(frozen=True, slots=True)
 class StatusView:
     """The system at a glance."""
 

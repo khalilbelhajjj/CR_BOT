@@ -36,6 +36,8 @@ from cros.control.render import (
     accounts_card,
     clip_queue_summary,
     linked_line,
+    live_queue_summary,
+    publish_queue_summary,
     queue_summary,
     refusal_line,
     status_card,
@@ -62,6 +64,10 @@ HELP = """CROS control plane.
 /campaign <id> - one campaign in full, with its buttons
 /clips     - clips waiting to be watched, oldest first
 /clip <id> - one clip in full, with its buttons
+/publish   - approved clips with no channel yet, and posts waiting to go up
+/publish <clip-id> - choose which channel one clip goes out as
+/posts     - live posts, the ones nobody has measured first
+/post <id> - one post in full, with its buttons
 /accounts  - the publishing channels, and what each cannot yet answer
 /link <platform> <handle> [k=v ...] - link a channel. k=v may be
              followers, niche, country, language, name, max_posts_per_day
@@ -73,7 +79,12 @@ HELP = """CROS control plane.
 /help      - this message
 
 Buttons are single-use. A card in old scrollback is not a live button: press it
-and CROS will tell you the campaign has moved on rather than act on it."""
+and CROS will tell you the campaign has moved on rather than act on it.
+
+Two things cannot be a button - the link a post went live at, and a view count -
+so those are asked as a question you reply to. Reply to the question itself; a
+value typed on its own line answers nothing, because nothing says what it is
+about."""
 
 
 #: ``key=value`` keys ``/link`` accepts, mapped onto the account columns.
@@ -202,11 +213,24 @@ class TelegramUpdates:
             self._on_message(update["message"])
 
     def _on_message(self, message: dict[str, Any]) -> None:
+        """A command, or an answer to a question CROS asked.
+
+        Answers are considered first, and only a message that *replies* to
+        another message is considered at all. That is the whole routing rule:
+        Telegram says which message was replied to, the control plane knows
+        which question was asked in it, and nothing has to remember what this
+        chat was last talking about.
+
+        A reply that answers no live question of ours falls through to the
+        command dispatch below rather than being swallowed. An operator quoting
+        an old card and typing ``/status`` under it means ``/status``.
+        """
         user_id = int((message.get("from") or {}).get("id", 0))
         chat_id = int((message.get("chat") or {}).get("id", 0))
         text = str(message.get("text") or "").strip()
+        answering = int((message.get("reply_to_message") or {}).get("message_id", 0))
 
-        if not text.startswith("/"):
+        if not text or (not text.startswith("/") and not answering):
             return
 
         control = self._control_for(chat_id)
@@ -214,6 +238,11 @@ class TelegramUpdates:
             control.authorise(user_id)
         except UnauthorisedError:
             # Audited inside authorise(). Nothing is sent back.
+            return
+
+        if answering and self._answer(control, chat_id, answering, text, user_id=user_id):
+            return
+        if not text.startswith("/"):
             return
 
         command, _, argument = text.partition(" ")
@@ -225,6 +254,36 @@ class TelegramUpdates:
             self._run_command(control, command, argument, user_id=user_id)
         except CrosError as exc:
             control.send(refusal_line(exc))
+
+    def _answer(
+        self,
+        control: ControlPlane,
+        chat_id: int,
+        message_id: int,
+        text: str,
+        *,
+        user_id: int,
+    ) -> bool:
+        """Try this message as an answer. Returns whether it was one.
+
+        ``False`` means no live question was asked in the message being replied
+        to, and the caller carries on as if the reply had not happened. Nothing
+        is said in that case: a person quoting an old card to make a remark is
+        having a conversation, not issuing a malformed command, and a bot that
+        corrected them would be wrong far more often than it was right.
+        """
+        try:
+            outcome = control.reply(
+                chat_id=chat_id, message_id=message_id, text=text, by_user_id=user_id
+            )
+        except CrosError as exc:
+            control.send(refusal_line(exc))
+            return True
+
+        if outcome is None:
+            return False
+        control.send(outcome.message)
+        return True
 
     def _run_command(
         self, control: ControlPlane, command: str, argument: str, *, user_id: int
@@ -239,6 +298,12 @@ class TelegramUpdates:
             self._send_clip_queue(control)
         elif command == "/clip":
             self._send_clip(control, argument, user_id=user_id)
+        elif command == "/publish":
+            self._send_publish_queue(control, argument, user_id=user_id)
+        elif command == "/posts":
+            self._send_live_posts(control)
+        elif command == "/post":
+            self._send_post(control, argument, user_id=user_id)
         elif command == "/accounts":
             control.send(accounts_card(control.accounts()))
         elif command == "/link":
@@ -278,6 +343,48 @@ class TelegramUpdates:
         control.send(clip_queue_summary(views))
         for view in views:
             control.present_clip(view.clip_id)
+
+    def _send_publish_queue(
+        self, control: ControlPlane, argument: str, *, user_id: int
+    ) -> None:
+        """What publication is waiting on, or one clip's channel choice.
+
+        With an argument it is the choice card for that clip, which is the
+        command an operator reaches for straight after approving one from
+        /clips. Without, both halves of the queue and a card for each - the
+        campaign queue's shape, for the same reason: the summary is what you
+        read to decide, and the cards are what you press.
+        """
+        if argument:
+            try:
+                clip_id = uuid.UUID(argument)
+            except ValueError:
+                control.send("Usage: /publish <clip-uuid>, or /publish on its own.")
+                return
+            control.present_publish_choice(clip_id, to_user_id=user_id)
+            return
+
+        clips, posts = control.publish_queue(limit=self._queue_limit)
+        control.send(publish_queue_summary(clips, posts))
+        for clip in clips:
+            control.present_publish_choice(clip.clip_id, to_user_id=user_id)
+        for post in posts:
+            control.present_post(post.post_id, to_user_id=user_id)
+
+    def _send_live_posts(self, control: ControlPlane) -> None:
+        """Live posts, least recently measured first."""
+        views = control.live_posts(limit=self._queue_limit)
+        control.send(live_queue_summary(views, control.now()))
+        for view in views:
+            control.present_post(view.post_id)
+
+    def _send_post(self, control: ControlPlane, argument: str, *, user_id: int) -> None:
+        try:
+            post_id = uuid.UUID(argument)
+        except ValueError:
+            control.send("Usage: /post <uuid>. The id is on the last line of each card.")
+            return
+        control.present_post(post_id, to_user_id=user_id)
 
     def _send_clip(self, control: ControlPlane, argument: str, *, user_id: int) -> None:
         try:

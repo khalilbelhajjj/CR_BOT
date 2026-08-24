@@ -168,6 +168,34 @@ def prepare_publication(clip_id: uuid.UUID, account_id: uuid.UUID) -> dict[str, 
     return _prepared(post, package)
 
 
+def publication_package(post_id: uuid.UUID) -> dict[str, Any]:
+    """The package for an attempt that has already been recorded.
+
+    Read-only, and it exists because the link inside a package **expires**. The
+    URL handed over at preparation is presigned and short-lived (SPEC 39), so an
+    operator who prepared a post yesterday and is only now at their phone has a
+    dead link and, until this, no way to get a live one that did not involve
+    preparing something again.
+
+    The obligations are re-derived rather than replayed, exactly as
+    :func:`_package` derives them at hand-off: if the brief has been re-parsed
+    since, what the caption must carry is what it must carry *now*. Publishing
+    against a stale disclosure is the failure that matters.
+    """
+    with session_scope() as session:
+        post = post_store.get(session, post_id)
+        _require_post_state(post, PostState.PENDING)
+        clip = clip_store.get(session, post.clip_id)
+        account = account_store.get(session, post.account_id)
+        # Health is checked here too, and for the reason it is checked before
+        # the idempotency lookup in ``prepare_publication``: handing somebody
+        # the file for a channel that has since been quarantined is exactly how
+        # a post goes up from a channel nobody may post from.
+        _require_publishable(account)
+        publisher = _require_publisher(post.platform)
+        return _prepared(post, _package(session, publisher, clip, account, post))
+
+
 # =============================================================================
 # 2. Confirm, or not
 # =============================================================================
@@ -448,6 +476,7 @@ __all__ = [
     "prepare_publication",
     "prepare_publication_guarded",
     "prepare_publication_task",
+    "publication_package",
     "record_failure",
     "reset_publishers",
 ]

@@ -22,7 +22,7 @@ RECOMMENDED" are different promises and should not read the same.
 from __future__ import annotations
 
 import uuid
-from typing import Protocol, runtime_checkable
+from typing import Any, NoReturn, Protocol, runtime_checkable
 
 from cros.core.domain.events import Actor
 from cros.core.errors import CrosError
@@ -123,3 +123,102 @@ class RefusingClipDecider:
 
     def reject(self, clip_id: uuid.UUID, *, reason: str, actor: Actor) -> None:
         self.approve(clip_id, actor=actor)
+
+
+@runtime_checkable
+class PostRecorder(Protocol):
+    """How a card's decision about a *post* reaches the code that owns it.
+
+    The same shape as :class:`ClipDecider` and for the same reason: publishing
+    and measuring already have modules that carry the state checks, the audit
+    events, the refusal of an empty URL and the kill-switch asymmetry, and a
+    second copy of any of that in the control plane would be a second thing to
+    keep in step.
+    """
+
+    def prepare(self, clip_id: uuid.UUID, account_id: uuid.UUID) -> dict[str, Any]:
+        """HUMAN_APPROVED -> PUBLISH_PENDING, and a package for a human."""
+        ...
+
+    def confirm(self, post_id: uuid.UUID, *, url: str, actor: Actor) -> dict[str, Any]:
+        """PENDING -> LIVE, against the URL the operator pasted back."""
+        ...
+
+    def fail(self, post_id: uuid.UUID, *, reason: str, actor: Actor) -> dict[str, Any]:
+        """PENDING -> FAILED. Terminal for this attempt."""
+        ...
+
+    def observe(self, post_id: uuid.UUID, *, views: int, actor: Actor) -> dict[str, Any]:
+        """One observation of a live post, typed in by a human."""
+        ...
+
+
+class TaskPostRecorder:
+    """The real one: ``publish_tasks`` and ``measurement_tasks``.
+
+    Imported inside the methods, exactly as :class:`TaskClipDecider` does it -
+    both modules pull in the Celery app and the whole worker package, and the
+    control plane is imported by the CLI too.
+
+    The kill-switch asymmetry is inherited rather than restated. ``prepare`` is
+    the *guarded* entry point, because handing somebody a package to post is
+    work the system does and the switch halts it. ``confirm``, ``fail`` and
+    ``observe`` are not guarded, because they write down what has already
+    happened in the world - a post that is live is live whether or not CROS is
+    allowed to make more of them, and refusing to record it would leave the
+    picture wrong in the one direction that matters.
+    """
+
+    def prepare(self, clip_id: uuid.UUID, account_id: uuid.UUID) -> dict[str, Any]:
+        from cros.infrastructure.workers.publish_tasks import prepare_publication_guarded
+
+        return prepare_publication_guarded(clip_id, account_id)
+
+    def confirm(self, post_id: uuid.UUID, *, url: str, actor: Actor) -> dict[str, Any]:
+        from cros.infrastructure.workers.publish_tasks import confirm_published
+
+        return confirm_published(post_id, url=url, actor=actor)
+
+    def fail(self, post_id: uuid.UUID, *, reason: str, actor: Actor) -> dict[str, Any]:
+        from cros.infrastructure.workers.publish_tasks import record_failure
+
+        return record_failure(post_id, reason=reason, actor=actor)
+
+    def observe(self, post_id: uuid.UUID, *, views: int, actor: Actor) -> dict[str, Any]:
+        from cros.core.domain.enums import EvidenceSource
+        from cros.infrastructure.workers.measurement_tasks import record_observation
+
+        # HUMAN_ENTRY, always, and never a better-sounding source. This number
+        # was read off a screen and typed into a phone; a dispute argued from it
+        # has to say so (V7 #6).
+        return record_observation(
+            post_id,
+            actor=actor,
+            evidence_source=EvidenceSource.HUMAN_ENTRY,
+            views=views,
+        )
+
+
+class RefusingPostRecorder:
+    """Records nothing, and says so - the default, for the same reason
+    :class:`RefusingClipDecider` is."""
+
+    def _refuse(self, entity_id: uuid.UUID) -> NoReturn:
+        raise CrosError(
+            "No post recorder is configured, so this card cannot be honoured",
+            remediation="construct ControlPlane(post_recorder=TaskPostRecorder())",
+            entity_type="post",
+            entity_id=str(entity_id),
+        )
+
+    def prepare(self, clip_id: uuid.UUID, account_id: uuid.UUID) -> dict[str, Any]:
+        self._refuse(clip_id)
+
+    def confirm(self, post_id: uuid.UUID, *, url: str, actor: Actor) -> dict[str, Any]:
+        self._refuse(post_id)
+
+    def fail(self, post_id: uuid.UUID, *, reason: str, actor: Actor) -> dict[str, Any]:
+        self._refuse(post_id)
+
+    def observe(self, post_id: uuid.UUID, *, views: int, actor: Actor) -> dict[str, Any]:
+        self._refuse(post_id)

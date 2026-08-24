@@ -33,7 +33,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import func, select
@@ -43,25 +43,43 @@ from cros.control.dispatch import (
     ClipDecider,
     Dispatcher,
     NullDispatcher,
+    PostRecorder,
     RefusingClipDecider,
+    RefusingPostRecorder,
 )
 from cros.control.render import (
+    answered_line,
     applied_line,
     campaign_card,
     clip_card,
+    post_card,
+    prepared_lines,
+    publish_choice_card,
     refusal_line,
+    rejected_answer_line,
 )
-from cros.control.views import AccountView, CampaignView, ClipView, StatusView
+from cros.control.views import AccountView, CampaignView, ClipView, PostView, StatusView
 from cros.core.clock import Clock, SystemClock, ensure_utc
 from cros.core.control import (
     CAMPAIGN_ENTITY,
     CLIP_ENTITY,
+    POST_ENTITY,
     ActionSpec,
     ControlAction,
+    PromptSpec,
     actions_for,
+    parse_reply,
+    prompt_for,
+    prompts_for,
     spec_for,
 )
-from cros.core.domain.enums import AccountHealth, CampaignState, ClipState, Remedy
+from cros.core.domain.enums import (
+    AccountHealth,
+    CampaignState,
+    ClipState,
+    PostState,
+    Remedy,
+)
 from cros.core.domain.events import Actor, EntityType, EventType
 from cros.core.errors import (
     ActionStateMismatchError,
@@ -79,12 +97,18 @@ from cros.core.ports.notification import (
 from cros.core.ports.storage import StorageProvider
 from cros.core.services.kill_switch import KillSwitchState
 from cros.infrastructure.postgres.accounts import TESTABLE_FIELDS, account_store
-from cros.infrastructure.postgres.actions import ActionStore, ConsumedAction, action_store
+from cros.infrastructure.postgres.actions import (
+    ActionStore,
+    ConsumedAction,
+    action_store,
+)
 from cros.infrastructure.postgres.audit import AuditLog, audit_log
 from cros.infrastructure.postgres.campaign_rules import campaign_rules_store
 from cros.infrastructure.postgres.clips import clip_store
 from cros.infrastructure.postgres.kill_switch import PostgresKillSwitch
-from cros.infrastructure.postgres.models import Account, Campaign, Clip, Template
+from cros.infrastructure.postgres.metrics import metric_store
+from cros.infrastructure.postgres.models import Account, Campaign, Clip, Metric, Post, Template
+from cros.infrastructure.postgres.posts import post_store
 from cros.infrastructure.postgres.scores import score_store
 from cros.infrastructure.postgres.session import session_scope
 from cros.infrastructure.postgres.transitions import TransitionService, transition_service
@@ -125,6 +149,41 @@ class PressOutcome:
     #: Where the original card was rendered, when known - so the caller can
     #: strip its keyboard.
     delivered: DeliveredMessage | None = None
+    #: The question this press asked, when it asked one instead of moving
+    #: something. Asked *after* the transaction commits, exactly as the keyboard
+    #: is stripped after it - the token must exist before the message carrying
+    #: it is sent, and no HTTP call is made with a row lock held.
+    asked: PendingQuestion | None = None
+    #: A post to show next, when the press created one. Preparing a clip ends
+    #: with a package and two things an operator can say about it, and they
+    #: should not have to type a command to get the card that offers them.
+    follow_with_post: uuid.UUID | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PendingQuestion:
+    """A prompt token that exists and has not yet been asked out loud."""
+
+    prompt_id: uuid.UUID
+    spec: PromptSpec
+
+
+@dataclass(frozen=True, slots=True)
+class ReplyOutcome:
+    """What a typed answer did.
+
+    ``applied`` false covers two different things and ``spent`` is the
+    difference: a value that could not be read leaves the question standing, and
+    a value that arrived after the entity had moved on does not. Only the second
+    costs the operator a card.
+    """
+
+    action: ControlAction
+    entity_type: str
+    entity_id: uuid.UUID
+    applied: bool
+    spent: bool
+    message: str
 
 
 class ControlPlane:
@@ -142,6 +201,7 @@ class ControlPlane:
         kill_switch: PostgresKillSwitch | None = None,
         dispatcher: Dispatcher | None = None,
         clip_decider: ClipDecider | None = None,
+        post_recorder: PostRecorder | None = None,
         storage: StorageProvider | None = None,
         audit: AuditLog | None = None,
     ) -> None:
@@ -154,6 +214,7 @@ class ControlPlane:
         self._kill_switch = kill_switch or PostgresKillSwitch(clock=self._clock)
         self._dispatcher = dispatcher or NullDispatcher()
         self._clips = clip_decider or RefusingClipDecider()
+        self._posts = post_recorder or RefusingPostRecorder()
         #: Optional, and its absence is a normal configuration rather than a
         #: fault: without it a clip card carries no video and says so.
         self._storage = storage
@@ -263,6 +324,53 @@ class ControlPlane:
     def clip(self, clip_id: uuid.UUID) -> ClipView:
         with session_scope() as session:
             return self._clip_view(session, clip_store.get(session, clip_id))
+
+    def publish_queue(self, *, limit: int = 10) -> tuple[list[ClipView], list[PostView]]:
+        """Two lists: clips with no channel chosen, and posts nobody has uploaded.
+
+        Kept apart rather than merged into one "publishing" queue, because they
+        wait on two different acts. The first needs a decision only the operator
+        can make - nothing in CROS allocates a channel to a clip - and the second
+        needs somebody to pick up their phone and post a file.
+        """
+        with session_scope() as session:
+            clips = [
+                self._clip_view(session, row)
+                for row in clip_store.in_state(session, ClipState.HUMAN_APPROVED, limit=limit)
+            ]
+            posts = [
+                self._post_view(session, row)
+                for row in post_store.in_state(session, PostState.PENDING, limit=limit)
+            ]
+        return clips, posts
+
+    def live_posts(self, *, limit: int = 10) -> list[PostView]:
+        """Posts that are up, least recently measured first.
+
+        The ordering is the value of the list. A post nobody has ever opened
+        sorts above one measured this morning, because a second observation of
+        an observed post adds a point to a series while the first observation of
+        a post adds the series.
+        """
+        with session_scope() as session:
+            rows = post_store.in_state(session, PostState.LIVE, limit=limit)
+            views = [self._post_view(session, row) for row in rows]
+
+        # Sorted here rather than in SQL: "never measured" is an absent row that
+        # has to sort *first*, and the join that made it look like a very old
+        # observation would be the same conflation of silence with a value that
+        # the rest of M7 refuses.
+        return sorted(views, key=self._measurement_key)
+
+    @staticmethod
+    def _measurement_key(view: PostView) -> tuple[bool, datetime]:
+        if view.last_observed_at is None:
+            return (False, view.published_at or datetime.min.replace(tzinfo=UTC))
+        return (True, view.last_observed_at)
+
+    def post(self, post_id: uuid.UUID) -> PostView:
+        with session_scope() as session:
+            return self._post_view(session, post_store.get(session, post_id))
 
     # =========================================================================
     # Inventory
@@ -418,6 +526,87 @@ class ControlPlane:
                     self._actions.attach_message(session, button.action_id, delivered)
         return delivered
 
+    def present_publish_choice(
+        self, clip_id: uuid.UUID, *, to_user_id: int | None = None
+    ) -> DeliveredMessage:
+        """An approved clip, and one button per channel it could go out as.
+
+        The buttons are minted from the accounts table - one per channel that
+        may actually be published as - and the account travels in the token's
+        payload rather than in anything the phone sends back. The operator picks
+        from a closed set CROS assembled; there is no message they can send that
+        names a channel, which is the property the rest of the vocabulary has.
+
+        ``AccountHealth.allows_publication`` is asked here as well as inside
+        ``prepare_publication``. Not a rule kept in two places: the task is what
+        enforces it, and this is what stops the card offering a button the task
+        would refuse. An offer nobody can accept is worse than no offer.
+        """
+        view = self.clip(clip_id)
+        spec = spec_for(ControlAction.PREPARE_PUBLICATION)
+
+        with session_scope() as session:
+            accounts = [
+                self._account_view(row)
+                for row in account_store.all(session)
+                if AccountHealth(row.health).allows_publication
+            ]
+            buttons = tuple(
+                self._actions.issue(
+                    session,
+                    spec=spec,
+                    entity_id=clip_id,
+                    issued_to_user_id=to_user_id,
+                    ttl=self._ttl,
+                    payload={"account_id": str(account.account_id)},
+                    label=f"Post as {account.label}",
+                )
+                for account in accounts
+            )
+
+        delivered = self._notifier.send(
+            OutboundMessage(text=publish_choice_card(view, accounts), buttons=buttons)
+        )
+        if buttons:
+            with session_scope() as session:
+                for button in buttons:
+                    self._actions.attach_message(session, button.action_id, delivered)
+        return delivered
+
+    def present_post(
+        self, post_id: uuid.UUID, *, to_user_id: int | None = None
+    ) -> DeliveredMessage:
+        """One post, with the questions its state allows.
+
+        Its buttons are offers to *ask* rather than transitions: pressing one
+        puts a question on the screen with the keyboard aimed at it, and the
+        answer is what moves anything. They are minted and committed before the
+        card is sent for the same reason every other card's buttons are.
+        """
+        view = self.post(post_id)
+        specs = prompts_for(POST_ENTITY, view.state)
+
+        with session_scope() as session:
+            buttons = tuple(
+                self._actions.offer_prompt(
+                    session,
+                    spec=spec,
+                    entity_id=post_id,
+                    issued_to_user_id=to_user_id,
+                    ttl=self._ttl,
+                )
+                for spec in specs
+            )
+
+        delivered = self._notifier.send(
+            OutboundMessage(text=post_card(view, self._clock.now()), buttons=buttons)
+        )
+        if buttons:
+            with session_scope() as session:
+                for button in buttons:
+                    self._actions.attach_message(session, button.action_id, delivered)
+        return delivered
+
     def send(self, text: str, buttons: Sequence[ActionButton] = ()) -> DeliveredMessage:
         """Deliver plain text - a queue summary, a status card, a refusal."""
         return self._notifier.send(OutboundMessage(text=text, buttons=tuple(buttons)))
@@ -427,20 +616,350 @@ class ControlPlane:
     # =========================================================================
 
     def press(self, action_id: uuid.UUID, *, by_user_id: int) -> PressOutcome:
-        """Consume one token and apply what it authorised."""
+        """Consume one token and do what it authorised.
+
+        Two shapes of button reach this. Most name a transition and make it.
+        A few name a *question* - the URL a post went live at, a view count -
+        and pressing one of those puts the question on the screen instead;
+        nothing moves until an answer arrives. Which kind this is is decided by
+        the vocabulary, never by anything the phone sent.
+        """
         self.authorise(by_user_id)
 
         with session_scope() as session:
             consumed = self._actions.consume(session, action_id=action_id, by_user_id=by_user_id)
-            spec = self._spec_of(consumed)
-            self._ensure_allowed(spec)
-            outcome = self._apply(session, consumed, spec, by_user_id=by_user_id)
+            prompt = prompt_for(consumed.action)
+            if prompt is not None:
+                outcome = self._ask(session, consumed, prompt)
+            else:
+                spec = self._spec_of(consumed)
+                self._ensure_allowed(spec)
+                outcome = self._apply(session, consumed, spec, by_user_id=by_user_id)
 
-        # Outside the transaction: both of these are network calls.
+        # Outside the transaction: every one of these is a network call.
         self._strip_keyboard(outcome)
+        if outcome.asked is not None:
+            self._say(outcome.asked)
+        if outcome.follow_with_post is not None:
+            self._present_quietly(outcome.follow_with_post, to_user_id=by_user_id)
         if outcome.applied:
             self._dispatch(outcome)
         return outcome
+
+    def reply(
+        self, *, chat_id: int, message_id: int, text: str, by_user_id: int
+    ) -> ReplyOutcome | None:
+        """Match a typed message to the question it answers, and record it.
+
+        ``None`` when the message answers no live question of ours, and callers
+        must treat that as ordinary: a reply to something else in the chat is a
+        person talking, not a malformed command, and the control plane says
+        nothing back to it.
+
+        The order is the whole of the design. The value is **read and parsed
+        before the token is claimed**, so a mistyped number costs a sentence and
+        leaves the question standing - unlike a button, where pressing the wrong
+        one is a decision and spends the card. Only once the answer is a value
+        of the declared kind is the token claimed, exactly once, and only then
+        is anything recorded.
+        """
+        self.authorise(by_user_id)
+
+        with session_scope() as session:
+            pending = self._actions.find_prompt(
+                session, chat_id=chat_id, message_id=message_id
+            )
+        if pending is None:
+            return None
+
+        spec = prompt_for(pending.action)
+        if spec is None:
+            # A row written by a build that knew an action this one does not.
+            # Refusing is the only safe answer, and it is worth a sentence:
+            # the operator is looking at a question nothing here can honour.
+            logger.warning("control.reply_unknown_action", action=pending.action)
+            return ReplyOutcome(
+                action=pending.action,
+                entity_type=pending.entity_type,
+                entity_id=pending.entity_id,
+                applied=False,
+                spent=False,
+                message="That question came from a different version of CROS. Ask again.",
+            )
+
+        try:
+            value = parse_reply(spec.kind, text)
+        except CrosError as exc:
+            logger.info(
+                "control.reply_unreadable",
+                action=spec.action.value,
+                kind=spec.kind.value,
+                code=exc.code,
+            )
+            return ReplyOutcome(
+                action=spec.action,
+                entity_type=spec.entity_type,
+                entity_id=pending.entity_id,
+                applied=False,
+                spent=False,
+                message=rejected_answer_line(exc),
+            )
+
+        with session_scope() as session:
+            consumed = self._actions.consume(
+                session, action_id=pending.action_id, by_user_id=by_user_id
+            )
+            return self._record(session, consumed, spec, value, by_user_id=by_user_id)
+
+    def _ask(
+        self, session: Session, consumed: ConsumedAction, prompt: PromptSpec
+    ) -> PressOutcome:
+        """Mint the question. Nothing is moved and nothing is recorded yet.
+
+        The state is checked *now*, before the question goes out, so an operator
+        is not asked for the URL of a post somebody already confirmed at a
+        terminal. It is checked again when the answer arrives, because the
+        interesting window is the one between the two.
+
+        The sibling buttons are voided first and the prompt minted after, so the
+        card's other offer - "could not post it" - stops being live while the
+        question that replaced it does not. One card, one decision, as
+        everywhere else.
+        """
+        state = self._state_of(session, prompt.entity_type, consumed.entity_id)
+        if state != prompt.expected_state:
+            return self._refused_prompt(
+                consumed,
+                prompt,
+                ActionStateMismatchError(
+                    f"{prompt.entity_type} is no longer in the state the button was drawn for",
+                    entity_type=prompt.entity_type,
+                    entity_id=str(consumed.entity_id),
+                    expected=prompt.expected_state,
+                    actual=state,
+                ),
+                from_state=state,
+            )
+
+        voided = self._actions.void_siblings(session, consumed)
+        prompt_id = self._actions.issue_prompt(
+            session,
+            spec=prompt,
+            entity_id=consumed.entity_id,
+            issued_to_user_id=consumed.consumed_by_user_id,
+            ttl=self._ttl,
+        )
+        self._actions.record_consumption(
+            session,
+            consumed,
+            outcome={
+                "asked": prompt.kind.value,
+                "prompt_id": str(prompt_id),
+                "siblings_voided": voided,
+            },
+        )
+
+        return PressOutcome(
+            action=prompt.action,
+            entity_type=prompt.entity_type,
+            entity_id=consumed.entity_id,
+            # Nothing has been applied - that is what the question is for - but
+            # the press was honoured, and reporting it as a refusal would send
+            # the operator looking for what went wrong.
+            applied=False,
+            from_state=state,
+            to_state=None,
+            message=f"{prompt.label}\nWaiting for your reply below.",
+            delivered=consumed.delivered,
+            asked=PendingQuestion(prompt_id=prompt_id, spec=prompt),
+        )
+
+    def _record(
+        self,
+        session: Session,
+        consumed: ConsumedAction,
+        spec: PromptSpec,
+        value: str | int,
+        *,
+        by_user_id: int,
+    ) -> ReplyOutcome:
+        """Hand the answered value to the code that owns what it means.
+
+        Not written out here, for the reason clip decisions are not: the
+        publishing and measurement modules carry the state checks, the audit
+        events, the refusal of an empty URL, the automatic quarantine on a
+        takedown and the kill-switch asymmetry. A second copy of any of that in
+        the control plane would be a second thing to keep right.
+        """
+        actor = Actor.human(str(by_user_id))
+        state = self._state_of(session, spec.entity_type, consumed.entity_id)
+
+        if state != spec.expected_state:
+            logger.info(
+                "control.reply_refused",
+                action=spec.action.value,
+                entity_id=str(consumed.entity_id),
+                expected=spec.expected_state,
+                actual=state,
+            )
+            return ReplyOutcome(
+                action=spec.action,
+                entity_type=spec.entity_type,
+                entity_id=consumed.entity_id,
+                applied=False,
+                # Spent, and deliberately: an answer that arrived too late is a
+                # used card, not a re-armed one, or the same stale question
+                # could be answered for ever.
+                spent=True,
+                message=refusal_line(
+                    ActionStateMismatchError(
+                        f"the {spec.entity_type} has moved on",
+                        entity_type=spec.entity_type,
+                        entity_id=str(consumed.entity_id),
+                        expected=spec.expected_state,
+                        actual=state,
+                    )
+                ),
+            )
+
+        try:
+            self._apply_answer(spec, consumed.entity_id, value, actor=actor)
+        except CrosError as exc:
+            logger.info(
+                "control.reply_rejected",
+                action=spec.action.value,
+                entity_id=str(consumed.entity_id),
+                code=exc.code,
+            )
+            return ReplyOutcome(
+                action=spec.action,
+                entity_type=spec.entity_type,
+                entity_id=consumed.entity_id,
+                applied=False,
+                spent=True,
+                message=refusal_line(exc),
+            )
+
+        self._actions.record_consumption(
+            session,
+            consumed,
+            outcome={"answered": spec.kind.value, "value": str(value)},
+        )
+        logger.info(
+            "control.reply_applied",
+            action=spec.action.value,
+            entity_id=str(consumed.entity_id),
+        )
+        return ReplyOutcome(
+            action=spec.action,
+            entity_type=spec.entity_type,
+            entity_id=consumed.entity_id,
+            applied=True,
+            spent=True,
+            message=answered_line(spec, value, consumed.entity_id),
+        )
+
+    def _apply_answer(
+        self, spec: PromptSpec, entity_id: uuid.UUID, value: str | int, *, actor: Actor
+    ) -> None:
+        """Route one answered question. The vocabulary is closed, so this is."""
+        if spec.action is ControlAction.CONFIRM_PUBLISHED:
+            self._posts.confirm(entity_id, url=str(value), actor=actor)
+        elif spec.action is ControlAction.PUBLISH_FAILED:
+            self._posts.fail(entity_id, reason=str(value), actor=actor)
+        elif spec.action is ControlAction.OBSERVE_VIEWS:
+            self._posts.observe(entity_id, views=int(value), actor=actor)
+        else:  # pragma: no cover - a spec added without a route
+            raise CrosError(
+                f"No route for answered action {spec.action.value}",
+                entity_type=spec.entity_type,
+                entity_id=str(entity_id),
+            )
+
+    def _refused_prompt(
+        self,
+        consumed: ConsumedAction,
+        prompt: PromptSpec,
+        error: CrosError,
+        *,
+        from_state: str,
+    ) -> PressOutcome:
+        """A press that asked nothing because the entity had moved on."""
+        logger.info(
+            "control.press_refused",
+            action=prompt.action.value,
+            entity_id=str(consumed.entity_id),
+            code=error.code,
+        )
+        return PressOutcome(
+            action=prompt.action,
+            entity_type=prompt.entity_type,
+            entity_id=consumed.entity_id,
+            applied=False,
+            from_state=from_state,
+            to_state=None,
+            message=refusal_line(error),
+            delivered=consumed.delivered,
+        )
+
+    def _state_of(self, session: Session, entity_type: str, entity_id: uuid.UUID) -> str:
+        """The state an entity is in right now, for a card that is about to act.
+
+        Only the kinds that carry prompts. A default branch returning something
+        plausible would turn "this build does not know that entity" into a
+        state comparison that quietly succeeds.
+        """
+        if entity_type == POST_ENTITY:
+            return post_store.get(session, entity_id).state
+        if entity_type == CLIP_ENTITY:
+            return clip_store.get(session, entity_id).state
+        raise CrosError(
+            f"No state is readable for {entity_type}",
+            entity_type=entity_type,
+            entity_id=str(entity_id),
+        )
+
+    def _say(self, question: PendingQuestion) -> None:
+        """Put the question on the screen and remember which message it is.
+
+        Best effort about *delivery* and strict about the consequence: if the
+        message does not go out, the prompt is never attached to one, and an
+        unattached prompt is unreachable - :meth:`ActionStore.find_prompt` looks
+        up by message id and there is nothing to find. So a failure here fails
+        closed, ages out on its own, and costs the operator one fresh card.
+        """
+        try:
+            delivered = self._notifier.send(
+                OutboundMessage(
+                    text=question.spec.question,
+                    force_reply=True,
+                    input_placeholder=question.spec.placeholder,
+                )
+            )
+        except Exception as exc:
+            logger.error(
+                "control.question_undelivered",
+                action=question.spec.action.value,
+                error=str(exc),
+            )
+            return
+
+        with session_scope() as session:
+            self._actions.attach_message(session, question.prompt_id, delivered)
+
+    def _present_quietly(self, post_id: uuid.UUID, *, to_user_id: int) -> None:
+        """Follow a press with a card, without letting the card break the press.
+
+        The decision has already committed by the time this runs. An exception
+        raised here would report a successful preparation as a failure, which is
+        the one reading of it that would make an operator try again.
+        """
+        try:
+            self.present_post(post_id, to_user_id=to_user_id)
+        except Exception as exc:
+            logger.warning(
+                "control.follow_card_failed", post_id=str(post_id), error=str(exc)
+            )
 
     def _spec_of(self, consumed: ConsumedAction) -> ActionSpec:
         """The action the token names, checked against the token it came from.
@@ -612,9 +1131,26 @@ class ControlPlane:
                 from_state=view.state,
             )
 
+        prepared: dict[str, Any] | None = None
         try:
-            if spec.target_state == ClipState.HUMAN_APPROVED:
+            if spec.action is ControlAction.APPROVE_CLIP:
                 self._clips.approve(consumed.entity_id, actor=actor)
+            elif spec.action is ControlAction.PREPARE_PUBLICATION:
+                try:
+                    prepared = self._prepare(consumed)
+                except CrosError as exc:
+                    # Wider than the two clip decisions, and only here. Preparing
+                    # runs a whole task - it reads the account, checks its health,
+                    # signs a link - and each of those refuses with a plain
+                    # ``CrosError``. A channel that has since been quarantined is
+                    # an ordinary thing for an operator to press and is owed a
+                    # sentence, not a traceback in the poll loop.
+                    #
+                    # Narrow on purpose: the kill switch and a missing decider
+                    # must still come *out* of press(), because the transport
+                    # answers those against the button that is spinning and the
+                    # tests that pin that behaviour are pinning a contract.
+                    return self._refused_clip(consumed, spec, exc, from_state=view.state)
             else:
                 self._clips.reject(consumed.entity_id, reason=spec.reason, actor=actor)
         except (ActionStateMismatchError, StateMachineError) as exc:
@@ -631,6 +1167,11 @@ class ControlPlane:
             },
         )
 
+        message = (
+            applied_line(spec, f"clip {view.clip_id}", view.state, spec.target_state)
+            if prepared is None
+            else "\n".join(prepared_lines(prepared))
+        )
         return PressOutcome(
             action=spec.action,
             entity_type=spec.entity_type,
@@ -638,11 +1179,31 @@ class ControlPlane:
             applied=True,
             from_state=view.state,
             to_state=spec.target_state,
-            message=applied_line(
-                spec, f"clip {view.clip_id}", view.state, spec.target_state
-            ),
+            message=message,
             delivered=consumed.delivered,
+            follow_with_post=(
+                None if prepared is None else uuid.UUID(str(prepared["post_id"]))
+            ),
         )
+
+    def _prepare(self, consumed: ConsumedAction) -> dict[str, Any]:
+        """Hand the clip to the publisher, as the account the button named.
+
+        The account comes off the *token*, which is where the card put it when
+        it was rendered - not from anything the phone sent, and not from a
+        lookup done now. So the channel prepared for is the channel whose name
+        was on the button the operator read, even if the accounts table has
+        changed underneath them since.
+        """
+        account_id = consumed.payload.get("account_id")
+        if not account_id:
+            raise CrosError(
+                "this button names no channel, so it cannot be honoured",
+                remediation="ask for a fresh card with /publish",
+                entity_type=CLIP_ENTITY,
+                entity_id=str(consumed.entity_id),
+            )
+        return self._posts.prepare(consumed.entity_id, uuid.UUID(str(account_id)))
 
     def _refused_clip(
         self,
@@ -804,6 +1365,51 @@ class ControlPlane:
                 "control.presign_failed", clip_id=str(clip_id), error=str(exc)
             )
             return None
+
+    def _post_view(self, session: Session, row: Post) -> PostView:
+        """One post as data, with its measurement history summarised.
+
+        The two measurement fields are read together and set together. A count
+        without a latest value, or a value without the count behind it, would
+        let the card imply one observation where there were nine or nine where
+        there was one - and "how often has anybody looked at this" is exactly
+        what the card is for.
+        """
+        account = session.get(Account, row.account_id)
+        campaign = (
+            session.get(Campaign, row.campaign_id) if row.campaign_id is not None else None
+        )
+        latest = metric_store.latest_for(session, row.id)
+        observations = int(
+            session.execute(
+                select(func.count()).select_from(Metric).where(Metric.post_id == row.id)
+            ).scalar_one()
+        )
+
+        return PostView(
+            post_id=row.id,
+            state=row.state,
+            platform=row.platform,
+            account_label=(
+                f"{account.platform}:{account.handle}"
+                if account is not None
+                # An account row cannot actually vanish - the foreign key is
+                # ON DELETE RESTRICT - so this is the honest reading of a row
+                # loaded outside its own transaction rather than a real state.
+                else f"{row.platform}:unknown"
+            ),
+            clip_id=row.clip_id,
+            campaign_title=campaign.title if campaign is not None else None,
+            url=row.url,
+            caption=row.caption,
+            published_at=ensure_utc(row.published_at) if row.published_at else None,
+            state_reason=row.state_reason,
+            last_views=latest.views if latest is not None else None,
+            last_observed_at=(
+                ensure_utc(latest.observed_at) if latest is not None else None
+            ),
+            observations=observations,
+        )
 
     def _account_view(self, row: Account) -> AccountView:
         """Flatten an account row, naming what eligibility still cannot test.

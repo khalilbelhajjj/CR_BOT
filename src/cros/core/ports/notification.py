@@ -39,7 +39,26 @@ class OutboundMessage:
     media_key: str | None = None
     media_caption: str | None = None
     parse_mode: str | None = None
+    #: Ask for a typed answer rather than offering choices - the two decisions
+    #: no keyboard can carry, a post's URL and a view count. The transport is
+    #: expected to aim the operator's keyboard at *this* message, so the answer
+    #: comes back attached to it and can be routed without a conversation
+    #: state anywhere.
+    force_reply: bool = False
+    #: Greyed-out hint inside the input box. Only meaningful with
+    #: ``force_reply``.
+    input_placeholder: str | None = None
     metadata: dict[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        """Buttons and a question are mutually exclusive, and that is a real
+        constraint rather than tidiness: one message carries one ``reply_markup``,
+        so a message asking for both would silently lose one of them - and the
+        half that survives decides whether the operator can answer at all."""
+        if self.force_reply and self.buttons:
+            raise ValueError(
+                "OutboundMessage cannot both offer buttons and ask for a reply"
+            )
 
 
 @dataclass(frozen=True, slots=True)

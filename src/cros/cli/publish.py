@@ -1,6 +1,7 @@
 """Publish an approved clip, with a human doing the posting (SPEC 26, M6).
 
     python -m cros.cli.publish --pending                     # what is waiting
+    python -m cros.cli.publish --package <post-id>           # a fresh link for one
     python -m cros.cli.publish --prepare <clip-id> --account <account-id>
     python -m cros.cli.publish --confirm <post-id> --url https://...
     python -m cros.cli.publish --failed <post-id> --reason "..."
@@ -40,6 +41,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.pending:
             return _pending()
+        if args.package:
+            return _package(args)
         if args.prepare:
             return _prepare(args)
         if args.confirm:
@@ -61,8 +64,39 @@ def _pending() -> int:
         print(f"{len(rows)} post(s) prepared and waiting for a human:")
         for row in rows:
             print(f"  {row.id}  {row.platform:<10} clip {row.clip_id}")
-        print("\nConfirm one with:  --confirm <post-id> --url <url>")
+        print("\nThe file and the caption:  --package <post-id>")
+        print("Confirm one with:          --confirm <post-id> --url <url>")
     return 0
+
+
+def _package(args: argparse.Namespace) -> int:
+    """A fresh link and the caption for a post already waiting to go up.
+
+    The link in a package expires. Without this, the only way back to a live one
+    was ``--prepare`` again with the clip and account ids, which reads like a
+    second attempt even though it is idempotent - and asking an operator to
+    re-run the command that creates things in order to *read* something is how
+    they eventually run it with the wrong account.
+    """
+    _wire()
+    result = publish_tasks.publication_package(uuid.UUID(args.package))
+    _print_package(result)
+    return 0
+
+
+def _print_package(result: dict[str, object]) -> None:
+    print(f"Post {result['post_id']} on {result['platform']} ({result['mode']}).\n")
+    print(f"Video:   {result['media_url']}\n")
+    print("Caption (paste exactly):")
+    print(f"  {result['caption'] or '(the brief stated none - write one)'}\n")
+    instructions = result["instructions"]
+    if isinstance(instructions, list):
+        for line in instructions:
+            print(f"  {line}")
+    print(
+        f"\nWhen it is up:\n"
+        f"  python -m cros.cli.publish --confirm {result['post_id']} --url <url>"
+    )
 
 
 def _prepare(args: argparse.Namespace) -> int:
@@ -75,17 +109,8 @@ def _prepare(args: argparse.Namespace) -> int:
         uuid.UUID(args.prepare), uuid.UUID(args.account)
     )
 
-    print(f"Post {result['post_id']} prepared on {result['platform']} "
-          f"({result['mode']}).\n")
-    print(f"Video:   {result['media_url']}\n")
-    print("Caption (paste exactly):")
-    print(f"  {result['caption'] or '(the brief stated none - write one)'}\n")
-    for line in result["instructions"]:
-        print(f"  {line}")
-    print(
-        f"\nWhen it is up:\n"
-        f"  python -m cros.cli.publish --confirm {result['post_id']} --url <url>"
-    )
+    print(f"Post {result['post_id']} prepared.")
+    _print_package(result)
     return 0
 
 
@@ -138,6 +163,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--pending", action="store_true", help="posts waiting for a human")
+    action.add_argument("--package", metavar="POST_ID", help="a fresh link for a prepared post")
     action.add_argument("--prepare", metavar="CLIP_ID", help="prepare a clip for posting")
     action.add_argument("--confirm", metavar="POST_ID", help="record that it is live")
     action.add_argument("--failed", metavar="POST_ID", help="record that it was not posted")
