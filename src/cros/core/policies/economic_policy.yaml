@@ -27,7 +27,7 @@
 # arithmetic on a price and a rate - and reports expected value as UNKNOWN until
 # real observations exist.
 
-policy_version: "1.1"
+policy_version: "1.2"
 
 # Every amount in this file is in this currency. A campaign whose brief pays in
 # another one is refused rather than converted: an invented FX rate is an
@@ -47,17 +47,36 @@ prices:
   - id: llm_brief_parse
     category: LLM
     unit: call
-    unit_price: "0.004000"
+    unit_price: "0.070000"
     note: >-
-      One brief through the parser. A 900-token completion at current
-      small-model pricing; re-check when the LLM adapter lands (open question
-      Q5).
+      One brief through the parser. MEASURED 2026-08-25 against the real API,
+      not estimated: claude-opus-5 at medium effort, a 1,539-character brief,
+      5,836 in / 1,647 out, $0.070355. The previous value here was 0.004 and
+      carried a note saying it assumed "current small-model pricing" - it was
+      18x low, because the model actually configured is an Opus and because a
+      RulesSpec schema is itself several thousand input tokens. Scales with the
+      brief; a brief twice this long costs roughly twice this.
+
+  - id: llm_ethical_review
+    category: LLM
+    unit: call
+    unit_price: "0.019000"
+    note: >-
+      One brief through the EthicalGate's model layer. MEASURED 2026-08-25:
+      2,666 in / 241 out, $0.019355. Cheaper than the parse because the answer
+      is a verdict rather than a document. Not charged at all when the
+      deterministic denylist terminates first, which is the common case for
+      anything obviously refusable.
 
   - id: llm_caption
     category: LLM
     unit: call
-    unit_price: "0.002000"
-    note: Title, description and hashtags for one clip.
+    unit_price: "0.006000"
+    note: >-
+      Tags for one clip, proposed from its own transcript. MEASURED 2026-08-25:
+      703 in / 108 out, $0.006215. The previous 0.002 predated both the adapter
+      and the tagger. Per clip, not per campaign - a campaign that yields ten
+      clips pays this ten times.
 
   - id: transcription_local
     category: TRANSCRIPTION

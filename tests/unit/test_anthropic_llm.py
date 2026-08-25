@@ -20,7 +20,12 @@ from typing import Any
 
 import pytest
 
-from cros.core.errors import ConfigurationError, ProviderError, ProviderUnavailableError
+from cros.core.errors import (
+    ConfigurationError,
+    CrosError,
+    ProviderError,
+    ProviderUnavailableError,
+)
 from cros.core.ports.llm import LLMMessage, LLMRequest
 from cros.infrastructure.providers.anthropic_llm import AnthropicLLMClient
 
@@ -316,3 +321,161 @@ class TestIdentityAndConfig:
 
         assert call.result.parsed == payload
         assert not call.result.was_truncated
+
+
+# =============================================================================
+# The schema dialect, and what happens when the API refuses it
+# =============================================================================
+#
+# Every test below exists because of a 400 from the real API, on the first call
+# the front of the pipeline ever made. The suite was green the whole time: a
+# fake client validates nothing, so none of this could be seen from here. That
+# is the M4/M6 lesson for the third time, and these tests are the part of it
+# that *can* be held down without the network.
+
+
+class _Refusal(Exception):
+    """What the SDK raises for a 400 the schema caused."""
+
+
+def _schema_refusal(message: str) -> _Refusal:
+    return _Refusal(
+        f"Error code: 400 - {{'type': 'error', 'error': "
+        f"{{'type': 'invalid_request_error', 'message': '{message}'}}}}"
+    )
+
+
+class _RefuseThenAccept:
+    """Refuses the first call, accepts the second. Records both."""
+
+    def __init__(self, error: Exception, then: Any) -> None:
+        self._error = error
+        self._then = then
+        self.calls: list[dict[str, Any]] = []
+
+    def create(self, **payload: Any) -> Any:
+        self.calls.append(payload)
+        if len(self.calls) == 1:
+            raise self._error
+        return self._then
+
+
+class _TwoShotClient:
+    def __init__(self, messages: Any) -> None:
+        self.messages = messages
+
+
+class TestTheSchemaIsReduced:
+    def test_a_lookahead_pattern_is_removed(self) -> None:
+        """Pydantic emits one for every ``Decimal``; the API's regex engine is
+        RE2-shaped and cannot compile it. Every brief carrying a payout rate
+        came back 400 until this."""
+        client = _client()
+        client.complete(
+            _request(json_schema={"type": "object", "properties": {
+                "rate": {"type": "string", "pattern": r"^(?!^[-+.]*$)[+-]?0*\d*$"}
+            }})
+        )
+        sent = client._client.messages.calls[0]["output_config"]["format"]["schema"]
+        assert "pattern" not in sent["properties"]["rate"]
+
+    def test_a_compilable_pattern_is_left_alone(self) -> None:
+        """Narrowing every schema to the dumbest common denominator would
+        quietly weaken constraints that work."""
+        client = _client()
+        client.complete(
+            _request(json_schema={"type": "object", "properties": {
+                "code": {"type": "string", "pattern": "^[A-Z]{3}$"}
+            }})
+        )
+        sent = client._client.messages.calls[0]["output_config"]["format"]["schema"]
+        assert sent["properties"]["code"]["pattern"] == "^[A-Z]{3}$"
+
+    def test_numeric_bounds_are_removed(self) -> None:
+        """``Field(ge=0)`` becomes ``minimum``, which this dialect refuses on
+        integers - the second 400, hiding behind the first."""
+        client = _client()
+        client.complete(
+            _request(json_schema={"type": "object", "properties": {
+                "count": {"type": "integer", "minimum": 0, "maximum": 10}
+            }})
+        )
+        sent = client._client.messages.calls[0]["output_config"]["format"]["schema"]
+        assert sent["properties"]["count"] == {"type": "integer"}
+
+    def test_structure_is_never_touched(self) -> None:
+        """The part a model actually needs in order to answer in the right
+        shape. Only validation keywords go."""
+        schema = {
+            "type": "object",
+            "required": ["a"],
+            "properties": {"a": {"type": "string", "minLength": 2}},
+            "$defs": {"X": {"enum": ["one", "two"]}},
+        }
+        client = _client()
+        client.complete(_request(json_schema=schema))
+
+        sent = client._client.messages.calls[0]["output_config"]["format"]["schema"]
+        assert sent["required"] == ["a"]
+        assert sent["$defs"]["X"]["enum"] == ["one", "two"]
+        assert sent["properties"]["a"]["type"] == "string"
+
+    def test_the_caller_s_schema_is_not_mutated(self) -> None:
+        """It is usually a module constant or a cached pydantic result, and the
+        local validation built from it is the actual guarantee."""
+        schema = {"type": "object", "properties": {"n": {"type": "integer", "minimum": 0}}}
+        _client().complete(_request(json_schema=schema))
+        assert schema["properties"]["n"]["minimum"] == 0
+
+
+class TestFallingBackWhenTheGrammarIsTooLarge:
+    """``RulesSpec`` has enough optional fields that the compiled grammar is
+    refused outright. The brief is fine; the request shape is not."""
+
+    def _retrying(self, answer: str = '{"verdict": "APPROVE"}') -> AnthropicLLMClient:
+        messages = _RefuseThenAccept(
+            _schema_refusal("The compiled grammar is too large"), _Message(answer)
+        )
+        return AnthropicLLMClient("test-key", client=_TwoShotClient(messages))
+
+    def test_it_asks_again_without_the_schema(self) -> None:
+        client = self._retrying()
+        client.complete(_request())
+
+        calls = client._client.messages.calls
+        assert len(calls) == 2
+        assert "format" in calls[0]["output_config"]
+        assert "format" not in calls[1]["output_config"]
+
+    def test_the_schema_moves_into_the_prompt(self) -> None:
+        """The part that is easy to miss. The callers' instructions already say
+        "matching the supplied schema", and the field just removed was the only
+        thing supplying it - without this the model answers a plausible shape
+        that then fails RulesSpec validation."""
+        client = self._retrying()
+        client.complete(_request())
+
+        system = client._client.messages.calls[1]["system"]
+        assert "You are a gate." in system
+        assert "JSON Schema" in system
+        assert json.dumps(SCHEMA, separators=(",", ":")) in system
+
+    def test_a_fenced_answer_is_still_read(self) -> None:
+        """An unconstrained model very often answers in a Markdown fence. That
+        is a formatted answer, not a malformed one."""
+        client = self._retrying('```json\n{"verdict": "APPROVE"}\n```')
+        assert client.complete(_request()).result.parsed == {"verdict": "APPROVE"}
+
+    def test_a_failure_unrelated_to_the_schema_does_not_retry(self) -> None:
+        """A rate limit is not a reason to spend a second call."""
+        client = _client(_Refusal("Error code: 429 - rate limited"))
+        with pytest.raises(CrosError):
+            client.complete(_request())
+        assert len(client._client.messages.calls) == 1
+
+    def test_a_request_with_no_schema_never_retries(self) -> None:
+        messages = _RefuseThenAccept(_schema_refusal("schema is bad"), _Message())
+        client = AnthropicLLMClient("test-key", client=_TwoShotClient(messages))
+        with pytest.raises(CrosError):
+            client.complete(_request(json_schema=None))
+        assert len(messages.calls) == 1

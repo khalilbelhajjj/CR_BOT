@@ -187,9 +187,14 @@ class AnthropicLLMClient:
         try:
             message = self._client.messages.create(**payload)
         except Exception as exc:
-            # Every SDK failure becomes one of the port's two kinds. Nothing
-            # escapes as a raw vendor exception, and nothing is swallowed.
-            raise _translate(exc, model=self._model, purpose=request.purpose) from exc
+            if _is_schema_refusal(exc) and "format" in payload.get("output_config", {}):
+                # The schema was the problem, not the request. Ask again without
+                # it rather than failing the campaign - see _retry_unconstrained.
+                message = self._retry_unconstrained(payload, request, exc)
+            else:
+                # Every other SDK failure becomes one of the port's two kinds.
+                # Nothing escapes as a raw vendor exception, nothing is swallowed.
+                raise _translate(exc, model=self._model, purpose=request.purpose) from exc
         latency_ms = int((time.monotonic() - started) * 1000)
 
         response = self._read(message, request)
@@ -209,6 +214,59 @@ class AnthropicLLMClient:
     # =========================================================================
     # Request
     # =========================================================================
+
+    def _retry_unconstrained(
+        self, payload: dict[str, Any], request: LLMRequest, cause: Exception
+    ) -> Any:
+        """Ask again without the schema, once, when the schema was refused.
+
+        **Why this is a fallback and not a failure.** ``RulesSpec`` has enough
+        optional fields that pydantic emits thirty-one ``anyOf`` branches, and
+        the API compiles a constrained-decoding grammar from those; past a size
+        it declines. The refusal is about the *shape of the request*, not about
+        the brief - so failing the campaign here would park a perfectly good
+        brief for a reason that has nothing to do with it.
+
+        **What is lost, and why it is safe to lose.** The schema is a hint about
+        the shape of an answer. The guarantee has always been local validation:
+        ``LLMBriefParser`` builds a ``RulesSpec`` from whatever comes back, and a
+        malformed one raises and routes the campaign to REVIEW_REQUIRED. A model
+        answering prose therefore cannot produce a permissive parse - it produces
+        a human looking at it (SPEC 49).
+
+        **Once, and loudly.** No loop: if the unconstrained call fails too, the
+        original refusal is what the caller sees, because that is the one that
+        explains the problem. The warning names the schema so this shows up as
+        an operating fact rather than as a mysteriously expensive campaign.
+        """
+        logger.warning(
+            "llm.schema_refused_retrying_unconstrained",
+            provider=PROVIDER,
+            model=self._model,
+            purpose=request.purpose,
+            detail=str(cause)[:200],
+            consequence="the answer is validated locally instead of by the API",
+        )
+        unconstrained = dict(payload)
+        config = dict(unconstrained.get("output_config", {}))
+        config.pop("format", None)
+        unconstrained["output_config"] = config
+
+        # The schema has to move into the prompt, and this is the part that is
+        # easy to miss: the callers' instructions already say "matching the
+        # supplied schema", and until now the only thing supplying it was the
+        # field just removed. Without this the model answers a *plausible*
+        # shape - `rate_per_views`, `total_budget`, `model_type: "CPM"` - which
+        # then fails RulesSpec validation and parks a good brief.
+        if request.json_schema is not None:
+            unconstrained["system"] = _with_schema(
+                payload.get("system", ""), request.json_schema
+            )
+
+        try:
+            return self._client.messages.create(**unconstrained)
+        except Exception as exc:
+            raise _translate(exc, model=self._model, purpose=request.purpose) from exc
 
     def _payload(self, request: LLMRequest) -> dict[str, Any]:
         """Build the request body.
@@ -239,7 +297,7 @@ class AnthropicLLMClient:
             # parsing problem.
             output_config["format"] = {
                 "type": "json_schema",
-                "schema": request.json_schema,
+                "schema": _accepted_schema(request.json_schema),
             }
 
         payload: dict[str, Any] = {
@@ -297,7 +355,7 @@ class AnthropicLLMClient:
         parsed: dict[str, Any] | None = None
         if request.json_schema is not None and stop_reason != "max_tokens":
             try:
-                loaded = json.loads(text)
+                loaded = json.loads(_unfenced(text))
             except json.JSONDecodeError as exc:
                 raise ProviderError(
                     "The model's answer was requested as JSON and did not parse",
@@ -433,3 +491,161 @@ def _refusal_category(message: Any) -> str:
     details = getattr(message, "stop_details", None)
     category = getattr(details, "category", None) if details is not None else None
     return str(category) if category else "unspecified"
+
+
+def _with_schema(system: str, schema: dict[str, Any]) -> str:
+    """The system prompt, with the schema spelled out in it.
+
+    Only used on the unconstrained path. The full schema goes in rather than a
+    summary: field *names* are the thing the model gets wrong without it, and
+    the difference between a summary and the schema is a few hundred tokens
+    against a campaign that would otherwise be parked for nothing.
+    """
+    instruction = (
+        "The JSON object you return must match this JSON Schema exactly. Use "
+        "these field names and no others; omit a field rather than renaming it."
+    )
+    rendered = json.dumps(schema, separators=(",", ":"))
+    return "\n\n".join([system, instruction, rendered]) if system else (
+        "\n\n".join([instruction, rendered])
+    )
+
+
+def _is_schema_refusal(exc: Exception) -> bool:
+    """Whether this 400 is about the schema rather than about the request.
+
+    Matched on the message because the API has no machine-readable code for it.
+    Deliberately narrow: a false positive here would silently drop constrained
+    decoding for a request that could have used it, so only the two things the
+    validator actually says are matched.
+    """
+    detail = str(exc).lower()
+    if "invalid_request_error" not in detail and "400" not in detail:
+        return False
+    return "schema" in detail or "compiled grammar" in detail
+
+
+def _unfenced(text: str) -> str:
+    """JSON out of a Markdown code fence, if it arrived in one.
+
+    Only needed on the unconstrained path: a model told to answer in JSON very
+    often answers ```json\n{...}\n```, and that is not a malformed answer, it
+    is a formatted one. Stripping it here rather than in each caller keeps
+    "the model did not answer in JSON" meaning what it says.
+    """
+    stripped = text.strip()
+    if not stripped.startswith("```"):
+        return stripped
+    # Drop the opening fence line, which may carry a language tag.
+    _, _, body = stripped.partition("\n")
+    body = body.rstrip()
+    if body.endswith("```"):
+        body = body[: -len("```")]
+    return body.strip()
+
+
+# =============================================================================
+# The schema dialect this API accepts
+# =============================================================================
+
+#: JSON Schema keywords this API's structured-output validator rejects.
+#:
+#: Every one of them is a *validation* keyword - it constrains a value that
+#: already has the right shape. None is structural: nothing here changes which
+#: fields exist, what type they are, or which are required, and that is the part
+#: a model actually needs in order to answer in the right form.
+#:
+#: Found one 400 at a time against the real API, because the validator reports
+#: only the first keyword it objects to.
+_UNSUPPORTED_KEYWORDS: Final[frozenset[str]] = frozenset(
+    {
+        # Numbers
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "multipleOf",
+        # Strings
+        "minLength",
+        "maxLength",
+        # Arrays
+        "minItems",
+        "maxItems",
+        "uniqueItems",
+        # Objects
+        "minProperties",
+        "maxProperties",
+    }
+)
+
+#: Regex constructs the validator cannot compile even where ``pattern`` itself
+#: is accepted. Its engine is RE2-shaped: linear-time, and therefore without the
+#: backtracking that lookarounds and backreferences need. Python's ``re``
+#: compiles all of them happily, which is exactly why this went unnoticed.
+_UNSUPPORTED_REGEX: Final[tuple[str, ...]] = ("(?=", "(?!", "(?<=", "(?<!", "(?P=")
+
+
+def _accepted_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """The caller's schema, reduced to what this API will actually accept.
+
+    **Found by the first real call the front of the pipeline ever made**, which
+    is to say it had never worked. ``RulesSpec`` has ``Decimal`` fields;
+    pydantic generates a pattern carrying a negative lookahead for each of them;
+    the validator's regex engine cannot compile a lookahead; and so every
+    request carrying a payout rate came back 400. Behind that sat a second one:
+    ``Field(ge=0)`` becomes ``minimum``, which this dialect does not accept on
+    integers either.
+
+    No test could see either failure. A fake client validates nothing, so the
+    suite was green against a schema no server would ever have accepted - the
+    M4 and M6 lesson for the third time, the first two having been about an
+    FFmpeg filtergraph and a presigned URL.
+
+    **Dropping these is a repair rather than a workaround**, because of where
+    validation actually happens. A schema handed to a model is a *hint* about
+    the shape of an answer. The guarantee is ``RulesSpec`` validating what comes
+    back, in this process, where a negative rate or an out-of-range integer is
+    refused whatever the model was told. Losing a hint costs a retry at worst;
+    losing the request costs the entire pipeline.
+
+    Structure is never touched. ``type``, ``properties``, ``required``,
+    ``items``, ``enum``, ``anyOf`` and ``$ref`` pass through unchanged.
+    """
+    dropped: list[str] = []
+    cleaned: dict[str, Any] = _reduce(schema, dropped)
+    if dropped:
+        logger.debug(
+            "llm.schema_reduced",
+            provider=PROVIDER,
+            dropped=sorted(set(dropped)),
+            reason="this API's structured-output dialect rejects these keywords",
+        )
+    return cleaned
+
+
+def _reduce(node: Any, dropped: list[str]) -> Any:
+    """Walk a schema, copying it, leaving out what would be refused.
+
+    Copies rather than mutates: the caller's schema is usually a module-level
+    constant or a cached pydantic result, and reaching into it would quietly
+    weaken every later use of the same object - including the local validation
+    that is the actual guarantee.
+    """
+    if isinstance(node, dict):
+        out: dict[str, Any] = {}
+        for key, value in node.items():
+            if key in _UNSUPPORTED_KEYWORDS:
+                dropped.append(key)
+                continue
+            if (
+                key == "pattern"
+                and isinstance(value, str)
+                and any(token in value for token in _UNSUPPORTED_REGEX)
+            ):
+                dropped.append(key)
+                continue
+            out[key] = _reduce(value, dropped)
+        return out
+    if isinstance(node, list):
+        return [_reduce(item, dropped) for item in node]
+    return node
