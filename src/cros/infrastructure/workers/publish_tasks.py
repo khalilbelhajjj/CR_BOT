@@ -37,6 +37,8 @@ from sqlalchemy.orm import Session
 
 from cros.campaign.eligibility import fails_brief
 from cros.core.clock import SystemClock
+from cros.core.content.tagger import TagSuggester
+from cros.core.content.tags import TagPlan, assemble
 from cros.core.domain.enums import AccountHealth, ClipState, PostState
 from cros.core.domain.events import Actor, EventType
 from cros.core.domain.rules_spec import ContentConstraints
@@ -47,7 +49,7 @@ from cros.core.services.idempotency import publish_key
 from cros.infrastructure.postgres.accounts import account_kpi, account_store
 from cros.infrastructure.postgres.campaign_rules import campaign_rules_store
 from cros.infrastructure.postgres.clips import clip_store
-from cros.infrastructure.postgres.models import Post
+from cros.infrastructure.postgres.models import Moment, Post
 from cros.infrastructure.postgres.posts import post_store
 from cros.infrastructure.postgres.session import session_scope
 from cros.infrastructure.postgres.transitions import transition_service
@@ -83,6 +85,24 @@ def configure_publishers(*publishers: Publisher) -> None:
 
 def reset_publishers() -> None:
     _publishers.clear()
+
+
+#: Optional, unlike the publishers. Unset means posts carry the tags the brief
+#: required and nothing else - which is what CROS did before this existed and is
+#: a complete, correct post. A machine with no model key must still be able to
+#: hand a clip to a human.
+_tagger: TagSuggester | None = None
+
+
+def configure_tagger(tagger: TagSuggester | None) -> None:
+    """Declare who proposes tags, or that nobody does."""
+    global _tagger
+    _tagger = tagger
+
+
+def reset_tagger() -> None:
+    global _tagger
+    _tagger = None
 
 
 def _require_publisher(platform: str) -> Publisher:
@@ -150,6 +170,10 @@ def prepare_publication(clip_id: uuid.UUID, account_id: uuid.UUID) -> dict[str, 
             caption=caption,
             idempotency_key=key,
             reason=f"Prepared for manual publication on {platform}.",
+            # Once, here, and never again for this post: a suggestion describes
+            # the clip, and the clip does not change. Re-deriving it on every
+            # re-read would pay a model for an answer that cannot have moved.
+            suggested_tags=_suggest_tags(session, clip, platform),
         )
 
         transition_service.transition(
@@ -341,6 +365,7 @@ def _package(
     stale disclosure is the failure that matters.
     """
     constraints = _constraints(session, clip)
+    plan = _tag_plan(constraints, post.suggested_tags)
     return publisher.prepare_assisted(
         PublishRequest(
             clip_id=post.clip_id,
@@ -348,12 +373,70 @@ def _package(
             platform=post.platform,
             media_key=clip.storage_key or "",
             caption=post.caption or "",
-            hashtags=() if constraints is None else constraints.required_hashtags,
+            hashtags=plan.all_tags,
             mentions=() if constraints is None else constraints.required_mentions,
             idempotency_key=post.idempotency_key,
             metadata={"handle": account.handle},
         )
     )
+
+
+def _tag_plan(constraints: ContentConstraints | None, stored: list[str] | None) -> TagPlan:
+    """The brief's obligations, plus what was proposed, minus what it forbids.
+
+    **The forbidden list is applied here and, before this existed, nowhere.** It
+    has been parsed out of briefs since M1 and thrown away at every use site: a
+    campaign could say "never name a competitor", CROS would record that
+    faithfully, and then post the tag anyway.
+
+    Obligations are re-read from the campaign's *current* rules while
+    suggestions come off the row, and the asymmetry is deliberate: what a brief
+    demands can change under a re-parse and the package must reflect what is
+    required now, whereas what a clip is about was settled when it was cut.
+
+    A brief that both requires and forbids a tag comes back unpostable. Nothing
+    here resolves that - both readings came from one parse of one piece of
+    prose, and a merge function is not where a legal contradiction gets settled.
+    """
+    if constraints is None:
+        return TagPlan(suggested=tuple(stored or ()))
+    return assemble(
+        required=constraints.required_hashtags,
+        forbidden=constraints.forbidden_hashtags,
+        suggested=stored or (),
+    )
+
+
+def _suggest_tags(session: Session, clip: Any, platform: str) -> list[str] | None:
+    """Propose tags from what this clip actually says, or return ``None``.
+
+    ``None`` rather than ``[]`` whenever nobody looked - no tagger configured,
+    no moment to read, no excerpt on it. The difference is what stops a later
+    read from paying for a model call that already came back empty.
+
+    The transcript used is the *moment's* excerpt, not the whole asset's: a clip
+    is one moment, and tagging it from an hour of unrelated speech would produce
+    tags for a video nobody is publishing.
+    """
+    if _tagger is None:
+        return None
+    if clip.moment_id is None:
+        return None
+
+    moment = session.get(Moment, clip.moment_id)
+    excerpt = (moment.transcript_excerpt or "") if moment is not None else ""
+    if not excerpt.strip():
+        return None
+
+    call = _tagger.suggest(
+        transcript=excerpt,
+        platform=platform,
+        duration_s=clip.duration_s,
+    )
+    if call.result.is_empty:
+        logger.info("publish.no_tags_suggested", reason=call.result.reason)
+    # `[]` from here is a real answer: a model looked and found nothing.
+    return list(call.result.tags)
 
 
 def _prepared(post: Post, package: AssistedPackage) -> dict[str, Any]:

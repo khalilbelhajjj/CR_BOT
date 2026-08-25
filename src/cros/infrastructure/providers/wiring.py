@@ -26,6 +26,7 @@ from __future__ import annotations
 from typing import Final
 
 from cros.core.config import Settings, get_settings
+from cros.core.content.tagger import TagSuggester
 from cros.core.domain.enums import PublishMode
 from cros.core.errors import ConfigurationError
 from cros.core.logging import get_logger
@@ -156,7 +157,7 @@ def configure_providers_from_settings(
     pulls in the Celery app and the whole worker package, and this module is
     imported by the CLI entry points too.
     """
-    from cros.infrastructure.workers import campaign_tasks
+    from cros.infrastructure.workers import campaign_tasks, publish_tasks
 
     resolved = settings or get_settings()
     configure_publishing_from_settings(resolved)
@@ -174,5 +175,11 @@ def configure_providers_from_settings(
         return False
 
     campaign_tasks.configure_providers(llm=client)
+    # The same client, a different job. Tag suggestion is optional in a way
+    # brief parsing is not - without it a post carries the tags the brief
+    # required and nothing else, which is a complete post - so it is wired here,
+    # after the key has already proved to exist, rather than being a second
+    # thing that can fail.
+    publish_tasks.configure_tagger(TagSuggester(client))
     logger.info("providers.llm_configured", model=client.model_id, effort=resolved.llm_effort)
     return True

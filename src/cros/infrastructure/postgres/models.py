@@ -589,6 +589,11 @@ class Post(Base):
     external_post_id: Mapped[str | None] = mapped_column(String(256))
     url: Mapped[str | None] = mapped_column(Text)
     caption: Mapped[str | None] = mapped_column(Text)
+    #: Proposed from the clip's own transcript and filtered against the brief.
+    #: **NULL is not []**: NULL means nothing ever proposed tags for this post,
+    #: `[]` means a model looked and found nothing usable. Treating them alike
+    #: re-bills a model call for every re-read of the same package.
+    suggested_tags: Mapped[list[str] | None] = mapped_column(JSONB)
 
     state: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     state_reason: Mapped[str | None] = mapped_column(Text)

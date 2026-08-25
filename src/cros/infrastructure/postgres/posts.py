@@ -48,6 +48,7 @@ class PostStore:
         caption: str,
         idempotency_key: str,
         reason: str,
+        suggested_tags: list[str] | None = None,
     ) -> tuple[Post, bool]:
         """Record one publication attempt. Returns ``(row, created)``.
 
@@ -67,6 +68,8 @@ class PostStore:
             platform=platform,
             mode=mode.value,
             caption=caption,
+            # Left NULL when nothing proposed. `[]` would claim a model looked.
+            suggested_tags=suggested_tags,
             state=PostState.PENDING.value,
             state_reason=reason,
             state_changed_at=self._clock.now(),
