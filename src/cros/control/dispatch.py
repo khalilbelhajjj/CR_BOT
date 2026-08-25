@@ -69,6 +69,38 @@ class CeleryDispatcher:
 
 
 @runtime_checkable
+class BriefIntake(Protocol):
+    """How a brief an operator hands over reaches the code that ingests it."""
+
+    def submit(self, raw_brief: str, *, actor: Actor) -> dict[str, Any]:
+        """Create the campaign. Returns ``{campaign_id, created}``."""
+        ...
+
+
+class TaskBriefIntake:
+    """The real one: ``campaign_tasks.submit_brief``.
+
+    Imported inside the method, exactly as :class:`TaskClipDecider` does it.
+    """
+
+    def submit(self, raw_brief: str, *, actor: Actor) -> dict[str, Any]:
+        from cros.infrastructure.workers.campaign_tasks import submit_brief
+
+        return submit_brief(raw_brief, actor=actor)
+
+
+class RefusingBriefIntake:
+    """Accepts nothing, and says so - the default, for the same reason
+    :class:`RefusingClipDecider` is."""
+
+    def submit(self, raw_brief: str, *, actor: Actor) -> dict[str, Any]:
+        raise CrosError(
+            "No brief intake is configured, so this brief cannot be accepted",
+            remediation="construct ControlPlane(brief_intake=TaskBriefIntake())",
+        )
+
+
+@runtime_checkable
 class EthicalReleaser(Protocol):
     """How a card asks about, and grants, the release of an ethical finding.
 

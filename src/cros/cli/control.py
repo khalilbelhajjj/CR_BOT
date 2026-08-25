@@ -30,7 +30,12 @@ from datetime import timedelta
 from types import FrameType
 
 from cros.control import CeleryDispatcher, ControlPlane, Dispatcher, InlineDispatcher
-from cros.control.dispatch import TaskClipDecider, TaskEthicalReleaser, TaskPostRecorder
+from cros.control.dispatch import (
+    TaskBriefIntake,
+    TaskClipDecider,
+    TaskEthicalReleaser,
+    TaskPostRecorder,
+)
 from cros.core.config import get_settings
 from cros.core.errors import ConfigurationError, CrosError
 from cros.core.logging import configure_logging, get_logger
@@ -121,6 +126,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             clip_decider=TaskClipDecider(),
             post_recorder=TaskPostRecorder(),
             ethical_releaser=TaskEthicalReleaser(),
+            brief_intake=TaskBriefIntake(),
             storage=storage,
         )
 

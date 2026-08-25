@@ -35,8 +35,18 @@ class ActionButton:
 class OutboundMessage:
     text: str
     buttons: tuple[ActionButton, ...] = ()
-    #: Storage key of a media file to attach (the MP4 for a video review).
+    #: A URL the transport's own servers can fetch the media from. Only
+    #: usable where the object store is reachable from the public internet;
+    #: on a local deployment it is not, which is what ``media_bytes`` is for.
     media_key: str | None = None
+    #: The media itself. Preferred over ``media_key`` when both are set,
+    #: because bytes work everywhere and a URL only works sometimes: a
+    #: presigned link to a loopback address is a link the transport cannot
+    #: resolve, and the operator gets a card with no video and no explanation.
+    media_bytes: bytes | None = None
+    #: Filename to present the upload under. Transports use it to infer a
+    #: content type, so the extension is load-bearing.
+    media_filename: str = "clip.mp4"
     media_caption: str | None = None
     parse_mode: str | None = None
     #: Ask for a typed answer rather than offering choices - the two decisions

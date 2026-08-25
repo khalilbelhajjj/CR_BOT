@@ -6,12 +6,14 @@ sits behind whatever transport delivers it.
 """
 
 from cros.control.dispatch import (
+    BriefIntake,
     CeleryDispatcher,
     Dispatcher,
     EthicalReleaser,
     InlineDispatcher,
     NullDispatcher,
     PostRecorder,
+    TaskBriefIntake,
     TaskEthicalReleaser,
     TaskPostRecorder,
 )
@@ -25,6 +27,7 @@ from cros.control.views import CampaignView, PostView, StatusView
 
 __all__ = [
     "AWAITING_HUMAN",
+    "BriefIntake",
     "CampaignView",
     "CeleryDispatcher",
     "ControlPlane",
@@ -37,6 +40,7 @@ __all__ = [
     "PressOutcome",
     "ReplyOutcome",
     "StatusView",
+    "TaskBriefIntake",
     "TaskEthicalReleaser",
     "TaskPostRecorder",
 ]

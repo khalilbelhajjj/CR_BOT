@@ -35,6 +35,9 @@ STRANGER = 999
 NOW = datetime(2026, 8, 16, 12, 0, tzinfo=UTC)
 
 
+BRIEF_CAMPAIGN = uuid.UUID("01a03b00-0000-7000-8000-000000000001")
+
+
 class StubControl:
     """Records what the dispatcher asked for and answers plausibly."""
 
@@ -44,6 +47,8 @@ class StubControl:
         press_error: CrosError | None = None,
         answers: bool = True,
         reply_error: CrosError | None = None,
+        brief_error: CrosError | None = None,
+        brief_created: bool = True,
     ) -> None:
         self.sent: list[str] = []
         self.presented: list[uuid.UUID] = []
@@ -51,9 +56,12 @@ class StubControl:
         self.resumed: list[str] = []
         self.pressed: list[uuid.UUID] = []
         self.replies: list[tuple[int, str]] = []
+        self.briefs: list[str] = []
         self._press_error = press_error
         self._answers = answers
         self._reply_error = reply_error
+        self._brief_error = brief_error
+        self._brief_created = brief_created
 
     # --- what the dispatcher calls ---
     def authorise(self, user_id: int) -> None:
@@ -73,6 +81,12 @@ class StubControl:
     def present(self, campaign_id: uuid.UUID, *, to_user_id: int | None = None) -> Any:
         self.presented.append(campaign_id)
         return None
+
+    def submit_brief(self, raw_brief: str, *, by_user_id: int) -> dict[str, Any]:
+        if self._brief_error is not None:
+            raise self._brief_error
+        self.briefs.append(raw_brief)
+        return {"campaign_id": str(BRIEF_CAMPAIGN), "created": self._brief_created}
 
     def status(self) -> Any:
         raise AssertionError("not used in these tests")
@@ -482,3 +496,84 @@ def test_a_refused_answer_is_explained_rather_than_raised() -> None:
     _updates(api, control).poll_once()
 
     assert control.sent and "already been used" in control.sent[0]
+
+
+# =============================================================================
+# Handing over a brief
+# =============================================================================
+#
+# The gap these cover was the plainest one in the system: briefs could arrive
+# from a mailbox or a Drive folder, and the operator could not hand one over at
+# all. "Here is a campaign, go" - the most obvious thing a person wants from
+# this - had no command.
+
+
+def test_a_pasted_brief_becomes_a_campaign_and_a_card() -> None:
+    control = StubControl()
+    api = StubApi([_message("/brief We pay $2 per 1000 views on Shorts.")])
+
+    _updates(api, control).poll_once()
+
+    assert control.briefs == ["We pay $2 per 1000 views on Shorts."]
+    assert control.presented == [BRIEF_CAMPAIGN]
+
+
+def test_the_whole_message_is_the_brief_newlines_and_all() -> None:
+    """A brief is a paragraph, not a word.
+
+    Everything after the command is the brief - the command parser must not
+    stop at the first line, or a multi-line campaign arrives as its title.
+    """
+    body = "Clipping campaign\nWe pay $2 per 1000 views.\nVertical only."
+    control = StubControl()
+    api = StubApi([_message(f"/brief {body}")])
+
+    _updates(api, control).poll_once()
+
+    assert control.briefs == [body]
+
+
+def test_brief_with_no_text_explains_itself_rather_than_ingesting_nothing() -> None:
+    control = StubControl()
+    api = StubApi([_message("/brief")])
+
+    _updates(api, control).poll_once()
+
+    assert control.briefs == []
+    assert control.presented == []
+    assert any("Usage: /brief" in line for line in control.sent)
+
+
+def test_a_refused_brief_is_reported_and_creates_nothing() -> None:
+    control = StubControl(brief_error=CrosError("An empty brief is not a campaign"))
+    api = StubApi([_message("/brief   ")])
+
+    _updates(api, control).poll_once()
+
+    assert control.presented == []
+
+
+def test_the_same_brief_twice_says_so_and_still_shows_where_it_got_to() -> None:
+    """Duplicate submission is a normal outcome, not an error.
+
+    The operator gets the campaign either way - being told "already known" and
+    then shown nothing would leave them wondering whether it worked.
+    """
+    control = StubControl(brief_created=False)
+    api = StubApi([_message("/brief the same words as before")])
+
+    _updates(api, control).poll_once()
+
+    assert control.presented == [BRIEF_CAMPAIGN]
+    assert any("already have this exact brief" in line for line in control.sent)
+
+
+def test_a_stranger_cannot_put_a_campaign_into_the_system() -> None:
+    """Submitting is a decision like any other, and the allowlist covers it."""
+    control = StubControl()
+    api = StubApi([_message("/brief we pay well", user_id=999)])
+
+    _updates(api, control).poll_once()
+
+    assert control.briefs == []
+    assert control.sent == []

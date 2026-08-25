@@ -85,6 +85,7 @@ from cros.infrastructure.postgres.session import session_scope
 from cros.infrastructure.postgres.transitions import transition_service
 from cros.infrastructure.workers.celery_app import celery_app
 from cros.infrastructure.workers.guards import critical_task
+from cros.infrastructure.workers.tasks import ingest_campaign
 
 logger = get_logger(__name__)
 
@@ -463,6 +464,56 @@ def resume_ethical_review(campaign_id: uuid.UUID) -> dict[str, Any]:
         actor=Actor.llm(verdict.llm_model) if verdict.llm_model else _SYSTEM,
         detail={"categories": list(verdict.categories), "rule": verdict.deterministic_rule},
     )
+
+
+def submit_brief(
+    raw_brief: str, *, actor: Actor, title: str | None = None, source: str = "operator"
+) -> dict[str, Any]:
+    """Take a brief an operator typed or pasted, and start it down the pipeline.
+
+    The gap this closes is embarrassing in hindsight: briefs could arrive from a
+    mailbox or a Drive folder, and **the operator had no way to hand one over at
+    all**. Every real test drove ``ingest_campaign`` from a scratch script. The
+    one thing a person most obviously wants to do with this system - "here is a
+    campaign, go" - was the one thing it did not accept.
+
+    ``external_id`` is the hash of the text, which is the same rule the Drive
+    source uses and it carries the same consequence: **pasting the same brief
+    twice is one campaign, and editing a word makes a second one.** That is the
+    honest answer for a hand-typed brief - "already known" would be wrong for
+    somebody who just fixed a typo and is trying again.
+
+    The title is the brief's own first line unless one is given. Nothing here
+    parses: the brief is stored as written and the gates read it afterwards.
+    """
+    text = raw_brief.strip()
+    if not text:
+        raise CrosError(
+            "An empty brief is not a campaign",
+            remediation="Paste the campaign's terms - what it pays, for what, and by when.",
+        )
+
+    digest = hash_brief(text)
+    return ingest_campaign(
+        source=source,
+        external_id=digest,
+        title=(title or _first_line(text))[:200],
+        raw_brief=text,
+        extra={"submitted_by": actor.render()},
+    )
+
+
+def _first_line(text: str) -> str:
+    """The brief's own first non-empty line, or a stand-in.
+
+    A title is what an operator scans a queue by, so a brief that opens with a
+    blank line or a bare bullet should not produce an empty one.
+    """
+    for line in text.splitlines():
+        stripped = line.strip(" \t#*-•")
+        if stripped:
+            return stripped
+    return "Untitled brief"
 
 
 def apply_campaign_action(

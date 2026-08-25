@@ -16,6 +16,7 @@ under the same thumb on a phone, and the difference between them is a campaign.
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from cros.core.errors import ProviderError
@@ -32,6 +33,17 @@ _TRUNCATION_NOTE = "\n[…truncated]"
 
 #: Telegram's ceiling on ``input_field_placeholder``.
 MAX_PLACEHOLDER = 64
+
+
+def _as_form(value: Any) -> str:
+    """One Bot API argument, encoded for a multipart request.
+
+    Telegram reads multipart fields as strings, so a nested value - a keyboard,
+    a force_reply - has to arrive as serialised JSON rather than as an object.
+    Getting this wrong does not error: the field is simply ignored, and the
+    card arrives with the video and no buttons.
+    """
+    return value if isinstance(value, str) else json.dumps(value)
 
 
 class TelegramNotificationProvider:
@@ -52,7 +64,7 @@ class TelegramNotificationProvider:
         caller's contract is to treat an undelivered approval request as *not
         approved*. Nothing here swallows that.
         """
-        if message.media_key is not None:
+        if message.media_bytes is not None or message.media_key is not None:
             return self._send_media(message)
 
         result = self._api.call(
@@ -104,11 +116,33 @@ class TelegramNotificationProvider:
     def _send_media(self, message: OutboundMessage) -> DeliveredMessage:
         """A video with its caption - M6's video review, wired up now.
 
-        ``media_key`` is a storage key, not a URL. Telegram must be handed
-        something it can fetch, so whoever calls this with media owes a
-        presigned URL in ``media_key``; there is no path here that makes the
-        bucket public to work around it.
+Two ways, and the first is preferred.
+
+        **The bytes, uploaded.** Telegram accepts the file itself on a
+        multipart request, which works no matter where the object store lives.
+        This is the path that matters on a self-hosted deployment: the bucket
+        is on loopback, so a presigned URL is one Telegram's servers cannot
+        resolve - and the operator was handed a card with no video and nothing
+        saying why. Bot uploads are capped at 50 MB, which every clip this
+        system cuts is far below.
+
+        **A URL, fetched by Telegram.** Kept for a deployment whose object
+        store *is* publicly reachable, where handing off the fetch avoids
+        pushing the bytes through this process twice. Nothing here makes a
+        bucket public to earn that.
         """
+        if message.media_bytes is not None:
+            result = self._api.upload(
+                "sendVideo",
+                data={
+                    "chat_id": str(self._chat_id),
+                    "caption": _fit(message.media_caption or message.text, limit=1024),
+                    **{k: _as_form(v) for k, v in self._optional(message).items()},
+                },
+                files={"video": (message.media_filename, message.media_bytes, "video/mp4")},
+            )
+            return self._delivered(result)
+
         result = self._api.call(
             "sendVideo",
             {

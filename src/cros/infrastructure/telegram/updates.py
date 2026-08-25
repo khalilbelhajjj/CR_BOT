@@ -60,6 +60,9 @@ _WANTED_UPDATES: Final[list[str]] = ["message", "callback_query"]
 
 HELP = """CROS control plane.
 
+/brief <text> - hand over a campaign. Paste the brief after the command,
+             newlines and all. CROS parses it and runs every gate, then
+             sends you the card when it needs you.
 /queue     - campaigns waiting on a decision, best first
 /campaign <id> - one campaign in full, with its buttons
 /clips     - clips waiting to be watched, oldest first
@@ -290,6 +293,8 @@ class TelegramUpdates:
     ) -> None:
         if command in ("/start", "/help"):
             control.send(HELP)
+        elif command == "/brief":
+            self._submit_brief(control, argument, user_id=user_id)
         elif command == "/queue":
             self._send_queue(control)
         elif command == "/campaign":
@@ -445,6 +450,39 @@ class TelegramUpdates:
             f"{view.label} is now {view.health}. It will be considered for allocation.\n"
             "Press [RE-EVALUATE] on a parked campaign to try it again."
         )
+
+    def _submit_brief(self, control: ControlPlane, argument: str, *, user_id: int) -> None:
+        """Accept a pasted brief and start it down the pipeline.
+
+        The argument is everything after the command, newlines included - a
+        brief is a paragraph or a page, not a word. Telegram caps a message at
+        4096 characters, which is longer than most real briefs and shorter than
+        some; a brief that does not fit is one to put in the mailbox or the
+        Drive folder instead, and the refusal says so rather than silently
+        ingesting half a campaign.
+
+        The card is sent *after* the walk, so what arrives is the campaign as it
+        actually ended up - recommended, or parked with the reason on its face -
+        rather than a card saying DISCOVERED that is already out of date.
+        """
+        if not argument.strip():
+            control.send(
+                "Usage: /brief <the campaign's terms>\n\n"
+                "Paste it after the command - what it pays, for what, and by when. "
+                "Everything after /brief is read as the brief, newlines included."
+            )
+            return
+
+        try:
+            result = control.submit_brief(argument, by_user_id=user_id)
+        except CrosError as exc:
+            control.send(refusal_line(exc))
+            return
+
+        campaign_id = uuid.UUID(str(result["campaign_id"]))
+        if not result.get("created", True):
+            control.send("I already have this exact brief - here is where it got to.")
+        control.present(campaign_id, to_user_id=user_id)
 
     def _send_campaign(self, control: ControlPlane, argument: str, *, user_id: int) -> None:
         try:

@@ -41,11 +41,13 @@ from sqlalchemy.orm import Session
 
 from cros.campaign.eligibility import fails_brief
 from cros.control.dispatch import (
+    BriefIntake,
     ClipDecider,
     Dispatcher,
     EthicalReleaser,
     NullDispatcher,
     PostRecorder,
+    RefusingBriefIntake,
     RefusingClipDecider,
     RefusingEthicalReleaser,
     RefusingPostRecorder,
@@ -129,6 +131,11 @@ from cros.infrastructure.postgres.transitions import TransitionService, transiti
 from cros.infrastructure.workers.guards import ensure_operations_allowed
 
 logger = get_logger(__name__)
+
+#: Telegram's own ceiling on a bot upload. A clip above it falls back to the
+#: presigned link, which on a private store means the card says it has no
+#: video rather than pretending otherwise.
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 
 #: States in which a campaign is waiting for a person, in the order an operator
 #: should work through them: decide first, then act on what you decided, then
@@ -217,6 +224,7 @@ class ControlPlane:
         clip_decider: ClipDecider | None = None,
         post_recorder: PostRecorder | None = None,
         ethical_releaser: EthicalReleaser | None = None,
+        brief_intake: BriefIntake | None = None,
         storage: StorageProvider | None = None,
         audit: AuditLog | None = None,
     ) -> None:
@@ -235,6 +243,7 @@ class ControlPlane:
         #: and the refusing one answers no, so an unwired control plane
         #: shows no clearance button rather than one that raises.
         self._ethics = ethical_releaser or RefusingEthicalReleaser()
+        self._intake = brief_intake or RefusingBriefIntake()
         #: Optional, and its absence is a normal configuration rather than a
         #: fault: without it a clip card carries no video and says so.
         self._storage = storage
@@ -561,12 +570,17 @@ class ControlPlane:
         and committed before the message goes out, so a keyboard never points
         at rows a failed commit did not create.
 
-        The video travels as a short-lived presigned URL (SPEC 39) - Telegram
-        fetches it from its own servers, so the bucket stays private and no
-        object is ever made public to suit the transport. Where no such URL can
-        be produced, the card goes without it and says so; a card that silently
-        dropped the video would be asking somebody to approve a video they were
-        never shown.
+        The video is **uploaded**, not linked. It used to travel as a
+        presigned URL for Telegram to fetch, which is elegant and does not work
+        on this deployment: the object store listens on loopback, so the link
+        resolves for every process in the system and for nobody at Telegram.
+        The operator got a card with no video - and was asked to approve a clip
+        they had not been shown. Bytes work regardless of where the bucket
+        lives; the presigned URL stays as the fallback for a deployment whose
+        store is publicly reachable.
+
+        Where neither can be produced the card goes without the video and says
+        so, which is the one thing that must never be silent.
         """
         view = self.clip(clip_id)
         specs = actions_for("clip", view.state)
@@ -584,13 +598,18 @@ class ControlPlane:
             )
 
         text = clip_card(view)
-        media = self._video_url(clip_id) if view.has_video else None
+        video = self._video_bytes(clip_id) if view.has_video else None
+        media = None
+        if video is None and view.has_video:
+            media = self._video_url(clip_id)
         delivered = self._notifier.send(
             OutboundMessage(
                 text=text,
                 buttons=buttons,
                 media_key=media,
-                media_caption=text if media else None,
+                media_bytes=video,
+                media_filename=f"clip-{str(clip_id)[:8]}.mp4",
+                media_caption=text if (video is not None or media) else None,
             )
         )
 
@@ -716,6 +735,22 @@ class ControlPlane:
                 for button in buttons:
                     self._actions.attach_message(session, button.action_id, delivered)
         return delivered
+
+    def submit_brief(self, raw_brief: str, *, by_user_id: int) -> dict[str, Any]:
+        """Accept a brief from the operator and walk it as far as it will go.
+
+        Authorised like every other decision: an unlisted user cannot put a
+        campaign into the system any more than they can approve one.
+
+        The walk runs here rather than being left to the caller because a brief
+        handed over and then left sitting at ``DISCOVERED`` would be the same
+        silence this method exists to end - the operator handed it over *in
+        order for something to happen*.
+        """
+        self.authorise(by_user_id)
+        result = self._intake.submit(raw_brief, actor=Actor.human(str(by_user_id)))
+        self._advance(uuid.UUID(str(result["campaign_id"])))
+        return result
 
     def send(self, text: str, buttons: Sequence[ActionButton] = ()) -> DeliveredMessage:
         """Deliver plain text - a queue summary, a status card, a refusal."""
@@ -1478,6 +1513,41 @@ class ControlPlane:
             state_reason=row.state_reason,
             has_video=self._video_url(row.id, storage_key=row.storage_key) is not None,
         )
+
+    def _video_bytes(self, clip_id: uuid.UUID) -> bytes | None:
+        """The rendered clip itself, when it is small enough to hand over.
+
+        ``None`` on every failure rather than raising: a card that cannot carry
+        its video is worth sending without one - the operator can still read the
+        QC result and open it from the terminal - and a card that cannot be sent
+        at all is a decision nobody gets to make.
+
+        The size check is Telegram's, not ours. Bot uploads are capped at 50 MB
+        and the clips this system cuts are under one, so the guard exists for
+        the day a template renders something long rather than for today.
+        """
+        if self._storage is None:
+            return None
+        with session_scope() as session:
+            clip = clip_store.get(session, clip_id)
+            key = clip.storage_key
+        if not key:
+            return None
+        try:
+            # The port returns a stream: a clip is megabytes and the adapter
+            # deliberately does not decide to hold one in memory for its caller.
+            data = self._storage.get(key).read()
+        except Exception as exc:
+            logger.info("control.video_read_failed", clip_id=str(clip_id), error=str(exc))
+            return None
+        if len(data) > MAX_UPLOAD_BYTES:
+            logger.info(
+                "control.video_too_large_to_upload",
+                clip_id=str(clip_id),
+                bytes=len(data),
+            )
+            return None
+        return data
 
     def _video_url(self, clip_id: uuid.UUID, *, storage_key: str | None = None) -> str | None:
         """A short-lived URL for the clip's file, or ``None``.

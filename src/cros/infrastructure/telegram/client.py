@@ -83,6 +83,37 @@ class BotApi:
 
         return self._unwrap(method, response)
 
+    def upload(
+        self,
+        method: str,
+        *,
+        data: dict[str, str],
+        files: dict[str, tuple[str, bytes, str]],
+    ) -> Any:
+        """Invoke one Bot API method with a file attached, as multipart.
+
+        Separate from :meth:`call` rather than folded into it, because the two
+        encode their arguments differently and mixing them silently breaks the
+        one that loses: Telegram reads a multipart request's fields as strings,
+        so a keyboard has to arrive as *serialised* JSON in a form field, not as
+        a nested object. A single method taking both shapes would make that a
+        runtime surprise instead of a signature.
+
+        The same error handling as ``call``, for the same reason - the URL
+        carries the bot token, so the transport error is reported without it.
+        """
+        url = f"{self._base_url}/bot{self._token}/{method}"
+        try:
+            response = self._client.post(url, data=data, files=files)
+        except httpx.HTTPError as exc:
+            raise ProviderUnavailableError(
+                "Telegram upload failed",
+                method=method,
+                error_type=type(exc).__name__,
+            ) from None
+
+        return self._unwrap(method, response)
+
     @staticmethod
     def _unwrap(method: str, response: httpx.Response) -> Any:
         try:
