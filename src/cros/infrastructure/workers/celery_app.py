@@ -22,6 +22,9 @@ Delivery settings and why each one is what it is:
 
 from __future__ import annotations
 
+from datetime import timedelta
+from typing import Any
+
 from celery import Celery
 from celery.signals import (
     setup_logging,
@@ -30,11 +33,26 @@ from celery.signals import (
     worker_process_init,
 )
 
-from cros.core.config import get_settings
+from cros.core.config import Settings, get_settings
 from cros.core.correlation import clear_context, set_correlation_id
 from cros.core.logging import configure_logging, get_logger
 
 logger = get_logger(__name__)
+
+
+#: Every module under ``cros.infrastructure.workers`` that declares a Celery
+#: task. Order is irrelevant; completeness is not.
+TASK_MODULES: tuple[str, ...] = (
+    "tasks",
+    "campaign_tasks",
+    "asset_tasks",
+    "clip_tasks",
+    "discovery_tasks",
+    "publish_tasks",
+    "measurement_tasks",
+    "pipeline",
+    "sweep_tasks",
+)
 
 
 def create_celery_app() -> Celery:
@@ -65,13 +83,50 @@ def create_celery_app() -> Celery:
     # Lazy on purpose: ``force=True`` would import ``workers.tasks`` while this
     # module is still initialising, and tasks.py imports ``celery_app`` back.
     # Deferred discovery lets the worker finalise the app first.
-    app.autodiscover_tasks(["cros.infrastructure.workers"])
-    # Autodiscovery looks for one module name per call, so each task module has
-    # to be named. A module that is not listed here is simply never registered,
-    # and its tasks fail at call time with "unregistered task" - so adding a new
-    # one means adding a line here.
-    app.autodiscover_tasks(["cros.infrastructure.workers"], related_name="campaign_tasks")
+    #
+    # Autodiscovery looks for **one module name per call**, and a module absent
+    # from this loop is simply never registered - its tasks reach the worker as
+    # "received unregistered task" and are thrown away. Two of them mattered:
+    # ``pipeline``, which is what every Telegram button that re-enters the
+    # pipeline enqueues, and ``publish_tasks``, which is how a clip is prepared
+    # for publication. Both were silently unregistered on the containerised
+    # worker while every test passed, because the suite calls the functions
+    # directly and never goes through the broker.
+    #
+    # A test walks this tuple against the modules that actually declare tasks,
+    # so the next one added fails a test rather than a 3am press.
+    for module in TASK_MODULES:
+        app.autodiscover_tasks(["cros.infrastructure.workers"], related_name=module)
+
+    app.conf.beat_schedule = _beat_schedule(settings)
     return app
+
+
+def _beat_schedule(settings: Settings) -> dict[str, dict[str, Any]]:
+    """What beat fires, which is nothing unless the operator turned it on.
+
+    The schedule is **absent** rather than present-and-disabled when the
+    sweeper is off. A registered entry that fires every ten minutes to answer
+    "disabled" is ten minutes of log noise an hour, and it makes "is anything
+    running by itself?" a question you answer by reading code rather than by
+    reading ``celery inspect scheduled``.
+
+    This is the only entry there has ever been. Until it, ``beat`` ran in the
+    compose stack with an empty schedule - a service whose whole job was to
+    fire nothing, kept because the day something needed a timer was coming.
+    """
+    if not settings.sweeper_enabled:
+        return {}
+    return {
+        "sweep": {
+            "task": "cros.default.sweep",
+            "schedule": timedelta(minutes=settings.sweeper_interval_minutes),
+            # Nothing waits on the result, and a stale one is worse than none:
+            # a tick that overruns its interval should be skipped rather than
+            # queued behind the one still running.
+            "options": {"expires": settings.sweeper_interval_minutes * 60},
+        }
+    }
 
 
 celery_app = create_celery_app()

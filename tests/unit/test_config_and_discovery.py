@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pathlib
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -13,6 +15,10 @@ from cros.core.config import Settings
 from cros.core.errors import ConfigurationError, UnsupportedCapabilityError
 
 pytestmark = pytest.mark.unit
+
+
+#: The template every deployment is copied from.
+_ENV_EXAMPLE = pathlib.Path(__file__).resolve().parents[2] / ".env.example"
 
 
 class TestSettings:
@@ -91,6 +97,55 @@ class TestSettings:
 
     def test_log_level_is_normalised(self) -> None:
         assert Settings(log_level="debug").log_level == "DEBUG"
+
+
+class TestTheTemplateIsComplete:
+    """``.env.example`` must list every setting, or it cannot be diffed against.
+
+    This is the fix for a trap that has cost this project twice. The standard
+    check - diff the key *names* in ``.env`` against ``.env.example`` - assumes
+    the template is complete, and twice it was not: the LLM and Whisper blocks
+    were missing from a local file, and the whole IMAP block was missing from
+    *both*, so the two agreed perfectly while neither had a single email key.
+    A diff between two files cannot see what is absent from both.
+
+    So the comparison is against ``Settings`` itself, which is the only thing
+    that actually decides what the process reads. The failure mode it prevents
+    is the quiet one: pydantic fills a missing key with its default and says
+    nothing, so the first symptom is a feature that does not work on a machine
+    whose configuration file looks complete.
+    """
+
+    def test_every_setting_appears_in_the_template(self) -> None:
+        documented = set(
+            re.findall(r"^([A-Z_][A-Z0-9_]*)=", _ENV_EXAMPLE.read_text(encoding="utf-8"), re.M)
+        )
+
+        missing = sorted(
+            f"CROS_{name.upper()}"
+            for name in Settings.model_fields
+            if f"CROS_{name.upper()}" not in documented
+        )
+
+        assert not missing, (
+            "these settings exist in core/config.py and nowhere in .env.example, "
+            f"so nobody can tell they are unset: {missing}"
+        )
+
+    def test_the_template_names_nothing_the_settings_do_not_read(self) -> None:
+        """The other direction, which is a different kind of lie.
+
+        A ``CROS_`` line the settings do not read is a value an operator can
+        set, restart for, and watch do nothing. Lines without the prefix are
+        the compose stack's own (POSTGRES_PASSWORD and friends) and are not
+        this class's business.
+        """
+        known = {f"CROS_{name.upper()}" for name in Settings.model_fields}
+        documented = set(
+            re.findall(r"^(CROS_[A-Z0-9_]*)=", _ENV_EXAMPLE.read_text(encoding="utf-8"), re.M)
+        )
+
+        assert not documented - known
 
 
 class TestManualIngestSource:

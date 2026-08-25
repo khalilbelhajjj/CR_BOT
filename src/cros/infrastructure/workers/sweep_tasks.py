@@ -1,0 +1,342 @@
+"""The scheduled sweep (Known gaps #2), and everything it refuses to do.
+
+Until now nothing in CROS moved except because a human asked. That was a
+property rather than an accident, written into the README, and reopening it was
+a decision the operator took on 2026-08-25: a brief that arrives should be
+carried as far as the first *decision* without being asked twice.
+
+What it carries is deliberately narrow, and the narrowness is enforced in three
+places rather than described in one:
+
+* :mod:`cros.core.services.sweeper` decides *whether* an entity qualifies, and
+  reads the pipeline's own ``STEPS`` tables to do it. Every state absent from
+  those tables is a stopping point with a reason, and a sweeper that invented
+  its own list of safe states would be a second opinion that drifts.
+* The walkers it calls are the same ones a button calls. There is no sweeper
+  copy of any gate, any transition or any refusal.
+* The kill switch is respected by the walkers themselves, because every step in
+  those tables is already a guarded task. A sweep during a halt advances
+  nothing and says so per entity.
+
+What it will never do, whatever it finds:
+
+* **decide anything.** No verdict, no approval, no rejection. It only re-enters
+  work a machine owes.
+* **retry a gate that refused.** A refusal moves the entity to a state the
+  ``STEPS`` table does not contain, so the sweeper cannot see it again.
+* **retry the same entity for ever.** A *failure* leaves the state where it was,
+  which is the one case that would otherwise repeat until the bill arrives, so
+  attempts are counted in the audit log and run out.
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Any
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from cros.core.clock import Clock, SystemClock
+from cros.core.config import Settings, get_settings
+from cros.core.domain.events import Actor, EntityType, EventType
+from cros.core.logging import get_logger
+from cros.core.services.sweeper import SweepCandidate, SweepDecision, SweepPolicy, decide
+from cros.infrastructure.postgres.audit import audit_log
+from cros.infrastructure.postgres.models import Asset, Campaign, Clip, Event
+from cros.infrastructure.postgres.session import session_scope
+from cros.infrastructure.workers.celery_app import celery_app
+from cros.infrastructure.workers.pipeline import (
+    ASSET_STEPS,
+    CLIP_STEPS,
+    STEPS,
+    Walk,
+    advance,
+    advance_asset,
+    advance_clip,
+)
+
+logger = get_logger(__name__)
+
+_SWEEPER = Actor.system("sweeper")
+
+
+@dataclass(frozen=True, slots=True)
+class _Kind:
+    """One entity type the sweeper knows how to pick up and re-drive."""
+
+    name: str
+    entity_type: EntityType
+    model: type[Campaign] | type[Clip] | type[Asset]
+    steps: Mapping[str, Any]
+    walk: Callable[[uuid.UUID], Walk]
+
+
+#: The three machines that have a walker. Posts are deliberately absent: every
+#: state a post can be stuck in is one where a human owes an answer - a URL, a
+#: view count, a "could not post it" - and there is no machine step to re-run.
+KINDS: tuple[_Kind, ...] = (
+    _Kind("campaign", EntityType.CAMPAIGN, Campaign, STEPS, advance),
+    _Kind("clip", EntityType.CLIP, Clip, CLIP_STEPS, advance_clip),
+    _Kind("asset", EntityType.ASSET, Asset, ASSET_STEPS, advance_asset),
+)
+
+
+@dataclass(frozen=True, slots=True)
+class SweepReport:
+    """What one tick did, per kind and in total."""
+
+    swept: int = 0
+    moved: int = 0
+    failed: int = 0
+    skipped: int = 0
+
+    def plus(self, other: SweepReport) -> SweepReport:
+        return SweepReport(
+            swept=self.swept + other.swept,
+            moved=self.moved + other.moved,
+            failed=self.failed + other.failed,
+            skipped=self.skipped + other.skipped,
+        )
+
+    def as_dict(self) -> dict[str, int]:
+        return {
+            "swept": self.swept,
+            "moved": self.moved,
+            "failed": self.failed,
+            "skipped": self.skipped,
+        }
+
+
+def sweep(
+    *,
+    settings: Settings | None = None,
+    clock: Clock | None = None,
+    kinds: Sequence[_Kind] | None = None,
+) -> dict[str, Any]:
+    """One tick. Returns what it did, per kind.
+
+    Disabled is not an error and not a silence: it returns a report saying so,
+    because a sweeper that answers nothing is indistinguishable from a beat
+    schedule that never fired.
+    """
+    settings = settings or get_settings()
+    if not settings.sweeper_enabled:
+        logger.info("sweeper.disabled")
+        return {"enabled": False, "totals": SweepReport().as_dict()}
+
+    clock = clock or SystemClock()
+    policy = SweepPolicy(
+        stale_after=timedelta(minutes=settings.sweeper_stale_after_minutes),
+        max_attempts=settings.sweeper_max_attempts,
+        batch_size=settings.sweeper_batch_size,
+    )
+    window = timedelta(hours=settings.sweeper_attempt_window_hours)
+
+    per_kind: dict[str, dict[str, int]] = {}
+    totals = SweepReport()
+    for kind in kinds or KINDS:
+        report = _sweep_kind(kind, policy=policy, window=window, clock=clock)
+        per_kind[kind.name] = report.as_dict()
+        totals = totals.plus(report)
+
+    logger.info("sweeper.tick", **totals.as_dict())
+    return {"enabled": True, "totals": totals.as_dict(), "kinds": per_kind}
+
+
+def plan(
+    *,
+    settings: Settings | None = None,
+    clock: Clock | None = None,
+    kinds: Sequence[_Kind] | None = None,
+) -> dict[str, tuple[SweepDecision, ...]]:
+    """What a tick would do, deciding everything and touching nothing.
+
+    Honest as a preview because the decision is pure: the same candidates
+    through the same function produce the same answers a real tick would act
+    on. The one thing it cannot promise is the passage of time - an entity one
+    minute short of the grace period here is swept by the tick after next.
+
+    ``sweeper_enabled`` is deliberately ignored. Being able to see what a
+    sweeper *would* do is the main reason to look before turning one on.
+    """
+    settings = settings or get_settings()
+    clock = clock or SystemClock()
+    policy = SweepPolicy(
+        stale_after=timedelta(minutes=settings.sweeper_stale_after_minutes),
+        max_attempts=settings.sweeper_max_attempts,
+        batch_size=settings.sweeper_batch_size,
+    )
+    window = timedelta(hours=settings.sweeper_attempt_window_hours)
+    now = clock.now()
+
+    planned: dict[str, tuple[SweepDecision, ...]] = {}
+    for kind in kinds or KINDS:
+        with session_scope() as session:
+            candidates = _candidates(session, kind, policy=policy, window=window, now=now)
+        planned[kind.name] = decide(candidates, steps=kind.steps, policy=policy, now=now)
+    return planned
+
+
+def _sweep_kind(
+    kind: _Kind, *, policy: SweepPolicy, window: timedelta, clock: Clock
+) -> SweepReport:
+    now = clock.now()
+    with session_scope() as session:
+        candidates = _candidates(session, kind, policy=policy, window=window, now=now)
+
+    decisions = decide(candidates, steps=kind.steps, policy=policy, now=now)
+    report = SweepReport()
+
+    for decision in decisions:
+        if not decision.sweep:
+            _log_skip(kind, decision)
+            report = report.plus(SweepReport(skipped=1))
+            continue
+        report = report.plus(_run_one(kind, decision.candidate, now=now))
+    return report
+
+
+def _candidates(
+    session: Session,
+    kind: _Kind,
+    *,
+    policy: SweepPolicy,
+    window: timedelta,
+    now: datetime,
+) -> list[SweepCandidate]:
+    """Everything in a machine state, oldest first, with its attempt count.
+
+    The state filter is applied in SQL and the rest in
+    :func:`~cros.core.services.sweeper.decide`, which is the split that keeps
+    the interesting decisions testable without a database - but it means the
+    query has to ask for the *same* states the pure decision will accept, so
+    both read ``kind.steps``.
+
+    Oldest first is not cosmetic. Under a backlog, a queue ordered by anything
+    else starves the entities that have been stuck longest, which are exactly
+    the ones an operator is waiting on.
+    """
+    rows = (
+        session.execute(
+            select(kind.model.id, kind.model.state, kind.model.state_changed_at)
+            .where(kind.model.state.in_(list(kind.steps)))
+            .order_by(kind.model.state_changed_at.asc().nullsfirst())
+            .limit(policy.batch_size * 4)
+        )
+        .tuples()
+        .all()
+    )
+    if not rows:
+        return []
+
+    attempts = _attempts_since(
+        session,
+        kind.entity_type,
+        [row[0] for row in rows],
+        since=now - window,
+    )
+    return [
+        SweepCandidate(
+            entity_id=row[0],
+            state=str(row[1]),
+            state_changed_at=row[2],
+            attempts=attempts.get(row[0], 0),
+        )
+        for row in rows
+    ]
+
+
+def _attempts_since(
+    session: Session,
+    entity_type: EntityType,
+    entity_ids: Sequence[uuid.UUID],
+    *,
+    since: datetime,
+) -> dict[uuid.UUID, int]:
+    """How many times each entity has been swept inside the window.
+
+    Counted from the audit log rather than from a column, for two reasons. The
+    log is append-only and already indexed on ``(entity_type, entity_id)``, so
+    the budget cannot be quietly reset by anything short of forging history;
+    and a sweep attempt is exactly the kind of fact the log exists to hold -
+    "the machine picked this up by itself at 04:10" is something an operator
+    reading a bill needs to be able to find.
+    """
+    rows = session.execute(
+        select(Event.entity_id, func.count())
+        .where(
+            Event.event_type == EventType.SWEEP_ATTEMPTED.value,
+            Event.entity_type == entity_type.value,
+            Event.entity_id.in_(list(entity_ids)),
+            Event.occurred_at >= since,
+        )
+        .group_by(Event.entity_id)
+    ).tuples()
+    return {entity_id: int(count) for entity_id, count in rows if entity_id is not None}
+
+
+def _run_one(kind: _Kind, candidate: SweepCandidate, *, now: datetime) -> SweepReport:
+    """Record the attempt, then make it.
+
+    In that order, and it matters. If the walk crashes the process, the attempt
+    is already on file - so a step that kills its worker every time is spent out
+    of budget rather than retried until somebody notices. The opposite order
+    optimises for a tidier log and pays for it with an infinite loop.
+    """
+    with session_scope() as session:
+        audit_log.record(
+            session,
+            event_type=EventType.SWEEP_ATTEMPTED,
+            entity_type=kind.entity_type,
+            entity_id=candidate.entity_id,
+            actor=_SWEEPER,
+            reason=f"Stuck in {candidate.state}; re-entering the pipeline unasked.",
+            input_={"state": candidate.state, "attempt": candidate.attempts + 1},
+            # The sweeper's own instant, not the audit log's. The budget is
+            # counted from these rows against the same clock that decides
+            # staleness, and two clocks would make the window mean one thing
+            # when it is written and another when it is read.
+            occurred_at=now,
+        )
+
+    try:
+        walk = kind.walk(candidate.entity_id)
+    except Exception as exc:  # pragma: no cover - a walker that raises is a bug
+        # The walkers carry their errors on the result rather than raising, so
+        # this is the unexpected path. It must not take the tick down with it:
+        # one poisoned entity would stop every other entity being swept.
+        logger.error(
+            "sweeper.walk_raised",
+            kind=kind.name,
+            entity_id=str(candidate.entity_id),
+            error=str(exc),
+        )
+        return SweepReport(swept=1, failed=1)
+
+    logger.info(
+        "sweeper.swept",
+        kind=kind.name,
+        entity_id=str(candidate.entity_id),
+        path=walk.summary(),
+        moved=walk.moved,
+    )
+    return SweepReport(swept=1, moved=int(walk.moved), failed=int(walk.error is not None))
+
+
+def _log_skip(kind: _Kind, decision: SweepDecision) -> None:
+    logger.info(
+        "sweeper.skipped",
+        kind=kind.name,
+        entity_id=str(decision.candidate.entity_id),
+        state=decision.candidate.state,
+        reason=decision.reason,
+    )
+
+
+@celery_app.task(name="cros.default.sweep")
+def sweep_task() -> dict[str, Any]:
+    return sweep()

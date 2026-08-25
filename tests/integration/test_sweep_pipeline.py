@@ -1,0 +1,299 @@
+"""The sweep against a real database: what it picks up, and what stops it.
+
+The unit tests prove the decision. What only a database shows is the half that
+was never written down before: that the attempt is recorded *before* the walk,
+so a step that kills its worker is spent out of budget rather than retried for
+ever, and that the budget is read back from the log on the next tick.
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+
+import pytest
+from sqlalchemy import Engine, delete, select
+from sqlalchemy.orm import Session, sessionmaker
+
+from cros.core.clock import FrozenClock
+from cros.core.config import Settings
+from cros.core.domain.enums import CampaignState
+from cros.core.domain.events import EventType
+from cros.core.domain.rules_spec import PayoutModel, PayoutTerms, RulesSpec
+from cros.infrastructure.fakes import FakeBriefParser, FakeLLMClient
+from cros.infrastructure.postgres import session as session_module
+from cros.infrastructure.postgres.kill_switch import PostgresKillSwitch
+from cros.infrastructure.postgres.models import Campaign, Cost, Event
+from cros.infrastructure.workers import campaign_tasks, guards, sweep_tasks
+
+pytestmark = pytest.mark.integration
+
+NOW = datetime(2026, 8, 25, 12, 0, tzinfo=UTC)
+
+PARSED_SPEC = RulesSpec(
+    advertiser="Acme",
+    summary="Short vertical edits.",
+    payout=PayoutTerms(model_type=PayoutModel.PER_THOUSAND_VIEWS, rate=Decimal("2")),
+)
+
+
+def _settings(**overrides: object) -> Settings:
+    base: dict[str, object] = {
+        "sweeper_enabled": True,
+        "sweeper_stale_after_minutes": 15,
+        "sweeper_max_attempts": 2,
+        "sweeper_batch_size": 25,
+    }
+    return Settings(**{**base, **overrides})  # type: ignore[arg-type]
+
+
+@pytest.fixture
+def factory(db_engine: Engine) -> sessionmaker[Session]:
+    return sessionmaker(bind=db_engine, expire_on_commit=False, future=True)
+
+
+@pytest.fixture
+def wired(
+    db_engine: Engine,
+    factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[None]:
+    monkeypatch.setattr(session_module, "_engine", db_engine)
+    monkeypatch.setattr(session_module, "_session_factory", factory)
+    switch = PostgresKillSwitch(session_factory=factory)
+    guards.set_kill_switch(switch)
+    switch.deactivate(reason="test setup", actor="tests")
+    yield
+    switch.deactivate(reason="test teardown", actor="tests")
+    guards.set_kill_switch(None)
+    campaign_tasks.reset_providers()
+
+
+@pytest.fixture
+def cleanup(factory: sessionmaker[Session]) -> Iterator[list[uuid.UUID]]:
+    created: list[uuid.UUID] = []
+    yield created
+
+    session = factory()
+    try:
+        if created:
+            session.execute(delete(Cost).where(Cost.campaign_id.in_(created)))
+            session.execute(delete(Campaign).where(Campaign.id.in_(created)))
+        session.commit()
+    finally:
+        session.close()
+
+
+def _campaign(
+    factory: sessionmaker[Session],
+    created: list[uuid.UUID],
+    *,
+    state: str,
+    minutes_ago: int = 60,
+) -> uuid.UUID:
+    session = factory()
+    try:
+        campaign = Campaign(
+            source="sweep-test",
+            external_id=f"ext-{uuid.uuid4().hex[:12]}",
+            title="Sweeper test campaign",
+            raw_brief=f"brief {uuid.uuid4().hex}",
+            content_hash=uuid.uuid4().hex * 2,
+            state=state,
+            state_reason="set up by a test",
+            state_changed_at=NOW - timedelta(minutes=minutes_ago),
+            discovered_at=NOW - timedelta(minutes=minutes_ago),
+        )
+        session.add(campaign)
+        session.commit()
+        created.append(campaign.id)
+        return campaign.id
+    finally:
+        session.close()
+
+
+def _state(factory: sessionmaker[Session], campaign_id: uuid.UUID) -> str:
+    session = factory()
+    try:
+        row = session.get(Campaign, campaign_id)
+        assert row is not None
+        return row.state
+    finally:
+        session.close()
+
+
+def _sweep_attempts(factory: sessionmaker[Session], entity_id: uuid.UUID) -> int:
+    session = factory()
+    try:
+        return len(
+            session.execute(
+                select(Event).where(
+                    Event.entity_id == entity_id,
+                    Event.event_type == EventType.SWEEP_ATTEMPTED.value,
+                )
+            )
+            .scalars()
+            .all()
+        )
+    finally:
+        session.close()
+
+
+def _campaigns_only() -> tuple[sweep_tasks._Kind, ...]:
+    """Only the campaign walker.
+
+    Clips and assets are swept by the same code path; restricting the tick
+    keeps these tests from picking up rows another test left in the shared
+    database, which would make them pass or fail depending on run order.
+    """
+    return tuple(kind for kind in sweep_tasks.KINDS if kind.name == "campaign")
+
+
+@pytest.mark.usefixtures("wired")
+class TestOneTick:
+    def test_it_is_off_until_it_is_turned_on(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        campaign_id = _campaign(factory, cleanup, state=CampaignState.DEDUPED)
+
+        result = sweep_tasks.sweep(
+            settings=_settings(sweeper_enabled=False),
+            clock=FrozenClock(NOW),
+            kinds=_campaigns_only(),
+        )
+
+        assert result["enabled"] is False
+        assert _sweep_attempts(factory, campaign_id) == 0
+
+    def test_a_campaign_stuck_in_a_machine_state_is_carried_on(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        """The whole point: a brief that arrived at 03:00 is scored by 03:10
+        without anybody being asked twice."""
+        campaign_tasks.configure_providers(
+            llm=FakeLLMClient(model_id="m").queue_json(
+                {"verdict": "APPROVE", "reasoning": "-"}
+            ),
+            parser=FakeBriefParser(spec_factory=lambda _: PARSED_SPEC),
+        )
+        campaign_id = _campaign(factory, cleanup, state=CampaignState.DEDUPED)
+
+        sweep_tasks.sweep(
+            settings=_settings(), clock=FrozenClock(NOW), kinds=_campaigns_only()
+        )
+
+        assert _state(factory, campaign_id) != CampaignState.DEDUPED.value
+        assert _sweep_attempts(factory, campaign_id) == 1
+
+    def test_a_campaign_waiting_for_a_person_is_never_touched(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        for state in (
+            CampaignState.RECOMMENDED,
+            CampaignState.REVIEW_REQUIRED,
+            CampaignState.MANUAL_JOIN_REQUIRED,
+        ):
+            campaign_id = _campaign(factory, cleanup, state=state)
+
+            sweep_tasks.sweep(
+                settings=_settings(), clock=FrozenClock(NOW), kinds=_campaigns_only()
+            )
+
+            assert _state(factory, campaign_id) == state.value
+            assert _sweep_attempts(factory, campaign_id) == 0
+
+    def test_the_attempt_is_on_file_even_when_the_walk_fails(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        """Recorded before the walk, deliberately.
+
+        A step that dies hard - or kills its worker - must still spend budget,
+        or the entity is retried until somebody reads a bill.
+        """
+        campaign_tasks.reset_providers()  # no parser: the walk will fail
+        campaign_id = _campaign(factory, cleanup, state=CampaignState.DEDUPED)
+
+        result = sweep_tasks.sweep(
+            settings=_settings(), clock=FrozenClock(NOW), kinds=_campaigns_only()
+        )
+
+        assert _state(factory, campaign_id) == CampaignState.DEDUPED.value
+        assert _sweep_attempts(factory, campaign_id) == 1
+        assert result["totals"]["failed"] >= 1
+
+    def test_a_failing_entity_runs_out_of_attempts(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        """The bound on "a way to spend money on the same refusal repeatedly".
+
+        Three ticks, a budget of two: the third finds the entity over budget
+        and leaves it, so a broken gate costs a fixed number of calls rather
+        than one per tick until it is noticed.
+        """
+        campaign_tasks.reset_providers()
+        campaign_id = _campaign(factory, cleanup, state=CampaignState.DEDUPED)
+
+        for _ in range(3):
+            sweep_tasks.sweep(
+                settings=_settings(sweeper_max_attempts=2),
+                clock=FrozenClock(NOW),
+                kinds=_campaigns_only(),
+            )
+
+        assert _sweep_attempts(factory, campaign_id) == 2
+
+    def test_the_budget_ages_out(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        """It is a rolling window, not a life sentence: a provider that was
+        down yesterday should be asked again today."""
+        campaign_tasks.reset_providers()
+        campaign_id = _campaign(factory, cleanup, state=CampaignState.DEDUPED)
+
+        for _ in range(3):
+            sweep_tasks.sweep(
+                settings=_settings(sweeper_max_attempts=2),
+                clock=FrozenClock(NOW),
+                kinds=_campaigns_only(),
+            )
+        sweep_tasks.sweep(
+            settings=_settings(sweeper_max_attempts=2, sweeper_attempt_window_hours=1),
+            clock=FrozenClock(NOW + timedelta(hours=2)),
+            kinds=_campaigns_only(),
+        )
+
+        assert _sweep_attempts(factory, campaign_id) == 3
+
+    def test_something_that_just_moved_is_left_alone(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        campaign_id = _campaign(factory, cleanup, state=CampaignState.DEDUPED, minutes_ago=1)
+
+        sweep_tasks.sweep(
+            settings=_settings(), clock=FrozenClock(NOW), kinds=_campaigns_only()
+        )
+
+        assert _sweep_attempts(factory, campaign_id) == 0
+
+    def test_a_halted_system_sweeps_nothing_forward(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        """The kill switch is inherited rather than re-implemented: every step
+        in the pipeline's table is already a guarded task."""
+        campaign_tasks.configure_providers(
+            llm=FakeLLMClient(model_id="m").queue_json({"verdict": "APPROVE", "reasoning": "-"}),
+            parser=FakeBriefParser(spec_factory=lambda _: PARSED_SPEC),
+        )
+        campaign_id = _campaign(factory, cleanup, state=CampaignState.DEDUPED)
+        switch = PostgresKillSwitch(session_factory=factory)
+        switch.activate(reason="test halt", actor="tests")
+        try:
+            sweep_tasks.sweep(
+                settings=_settings(), clock=FrozenClock(NOW), kinds=_campaigns_only()
+            )
+        finally:
+            switch.deactivate(reason="test end", actor="tests")
+
+        assert _state(factory, campaign_id) == CampaignState.DEDUPED.value

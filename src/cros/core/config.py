@@ -263,6 +263,31 @@ class Settings(BaseSettings):
             return None
         return (self.youtube_client_id, secret, refresh)
 
+    # --- The sweeper (Known gaps #2) ----------------------------------------
+    #: **Off by default, and that is a statement rather than caution.** "Nothing
+    #: moves except because a human asked" has been a property of CROS since
+    #: M0, written into the README. Turning this on reopens it deliberately, for
+    #: an operator who wants a brief that arrives to be carried as far as the
+    #: first decision without being asked twice.
+    sweeper_enabled: bool = False
+    #: How long an entity must have sat still before the sweeper touches it.
+    #: Not a delay for its own sake: it is what distinguishes something *stuck*
+    #: from something a worker is holding right now, and without it the sweeper
+    #: races the pipeline it is meant to rescue.
+    sweeper_stale_after_minutes: Annotated[int, Field(ge=1, le=1440)] = 15
+    #: How many times the sweeper may pick up the same entity within
+    #: ``sweeper_attempt_window_hours``. The number that stops "a sweeper that
+    #: retries a gate that just refused is a way to spend money on the same
+    #: refusal repeatedly" - the exact objection this feature was deferred on.
+    #: After this, the entity is left for a human and says so in the log.
+    sweeper_max_attempts: Annotated[int, Field(ge=1, le=20)] = 3
+    sweeper_attempt_window_hours: Annotated[int, Field(ge=1, le=168)] = 24
+    #: Most entities swept in one tick. A ceiling on how wrong a single run can
+    #: go, and on how long it holds a worker.
+    sweeper_batch_size: Annotated[int, Field(ge=1, le=500)] = 25
+    #: Minutes between ticks.
+    sweeper_interval_minutes: Annotated[int, Field(ge=1, le=1440)] = 10
+
     # --- Credential encryption ---------------------------------------------
     credential_encryption_key: SecretStr = SecretStr("")
 

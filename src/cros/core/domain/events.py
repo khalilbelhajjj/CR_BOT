@@ -80,6 +80,11 @@ class EventType(StrEnum):
     KILL_SWITCH_ACTIVATED = "KILL_SWITCH_ACTIVATED"
     KILL_SWITCH_DEACTIVATED = "KILL_SWITCH_DEACTIVATED"
     CRITICAL_TASK_BLOCKED = "CRITICAL_TASK_BLOCKED"
+    #: The scheduled sweeper picked an entity up by itself. Its own type
+    #: because it is also the sweeper's budget: attempts are counted from
+    #: the log, so a gate that fails every time runs out of them instead
+    #: of being retried until the bill arrives.
+    SWEEP_ATTEMPTED = "SWEEP_ATTEMPTED"
 
     # --- State machine & control plane ---
     STATE_TRANSITIONED = "STATE_TRANSITIONED"
