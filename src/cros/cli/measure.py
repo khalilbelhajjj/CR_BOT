@@ -279,7 +279,13 @@ def _print_reconciliation(result: Reconciliation) -> None:
         print(f"  Unverifiable: {result.unverifiable_posts} post(s) nobody can price")
 
     if not result.findings:
-        print("\nNothing to report - no published posts on file for this campaign.")
+        if result.posts:
+            print(
+                f"\nNothing to report yet - {result.posts} published post(s) on file, "
+                "none of them owing or owed anything."
+            )
+        else:
+            print("\nNothing to report - no published posts on file for this campaign.")
         return
 
     print()

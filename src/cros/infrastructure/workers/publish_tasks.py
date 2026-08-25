@@ -39,7 +39,7 @@ from cros.campaign.eligibility import fails_brief
 from cros.core.clock import SystemClock
 from cros.core.content.tagger import TagSuggester
 from cros.core.content.tags import TagPlan, assemble
-from cros.core.domain.enums import AccountHealth, ClipState, PostState
+from cros.core.domain.enums import AccountHealth, ClipState, PostState, PublishMode
 from cros.core.domain.events import Actor, EventType
 from cros.core.domain.rules_spec import ContentConstraints
 from cros.core.errors import CrosError
@@ -49,6 +49,7 @@ from cros.core.services.idempotency import publish_key
 from cros.infrastructure.postgres.accounts import account_kpi, account_store
 from cros.infrastructure.postgres.campaign_rules import campaign_rules_store
 from cros.infrastructure.postgres.clips import clip_store
+from cros.infrastructure.postgres.costs import cost_store
 from cros.infrastructure.postgres.models import Moment, Post
 from cros.infrastructure.postgres.posts import post_store
 from cros.infrastructure.postgres.session import session_scope
@@ -233,6 +234,148 @@ def publication_package(post_id: uuid.UUID) -> dict[str, Any]:
 # =============================================================================
 # 2. Confirm, or not
 # =============================================================================
+
+
+def publish_now(post_id: uuid.UUID, *, actor: Actor) -> dict[str, Any]:
+    """Upload a prepared post to the platform, for real, and record what came back.
+
+    **This is the call the automatic adapters were written for, and until now
+    nothing made it.** ``YouTubePublisher`` shipped, was wired, and declared
+    ``OFFICIAL_API`` to the risk gate - which is a claim that CROS can publish
+    without a human - while ``prepare_publication`` built an assisted package
+    on every path. The adapter had no caller. The claim was true of the code
+    and false of the system.
+
+    The order below is the whole safety argument, and it is the same one
+    ``confirm_published`` makes for a human's upload:
+
+    **The row is claimed before the network call.** ``PENDING -> SUBMITTED``
+    happens first, in its own transaction, so a second worker - or a retry, or
+    an impatient operator - finds the post already claimed and refuses. This is
+    the only guard there is: the platform has no idempotency key, so nothing on
+    the far side will refuse a duplicate upload. A crash between the claim and
+    the answer leaves the post at ``SUBMITTED``, which is exactly right: it says
+    "an upload was started and nobody knows how it ended", and it is a state a
+    human can see and resolve rather than a silent gap.
+
+    **The cost is recorded whatever happens.** A failed upload still spent
+    quota, and quota is what actually limits this - YouTube grants 10,000 units
+    a day against 1,600 per upload, which is six.
+
+    ``record_failure`` is not called on an error here. It is terminal for the
+    attempt, and an upload that failed *after* the claim may or may not have
+    created a video: deciding that from an exception would be inventing a fact.
+    A human resolves a stuck ``SUBMITTED`` post by looking at the channel.
+    """
+    with session_scope() as session:
+        post = post_store.get(session, post_id)
+        _require_post_state(post, PostState.PENDING)
+        platform = post.platform
+        publisher = _require_publisher(platform)
+
+        if publisher.capability() is not PublishMode.OFFICIAL_API:
+            raise CrosError(
+                f"{platform} has no automatic publisher on this machine",
+                remediation=(
+                    "Hand it to a human instead: "
+                    f"python -m cros.cli.publish --package {post_id}"
+                ),
+                entity_type="post",
+                entity_id=str(post_id),
+            )
+
+        clip = clip_store.get(session, post.clip_id)
+        account = account_store.get(session, post.account_id)
+        constraints = _constraints(session, clip)
+        plan = _tag_plan(constraints, post.suggested_tags)
+        request = PublishRequest(
+            clip_id=post.clip_id,
+            account_id=post.account_id,
+            platform=platform,
+            media_key=clip.storage_key or "",
+            caption=post.caption or "",
+            hashtags=plan.all_tags,
+            mentions=() if constraints is None else constraints.required_mentions,
+            idempotency_key=post.idempotency_key,
+            metadata={"handle": account.handle},
+        )
+
+        # Claimed before anything leaves the machine.
+        transition_service.transition(
+            session,
+            entity_type="post",
+            entity_id=post_id,
+            to_state=PostState.SUBMITTED,
+            expected_from=PostState.PENDING,
+            actor=actor,
+            reason=f"Uploading to {platform} automatically.",
+            event_type=EventType.PUBLISH_REQUESTED,
+        )
+
+    # Outside the transaction: this is minutes of upload, not a query.
+    call = publisher.publish(request)
+
+    with session_scope() as session:
+        if not call.usage.cost.is_zero or call.usage.units:
+            cost_store.record(
+                session,
+                call.usage,
+                post_id=post_id,
+                fallback_identity={"post": post_id, "purpose": "publish"},
+            )
+
+        result = call.result
+        if not result.published:
+            raise CrosError(
+                f"{platform} did not report the upload as published",
+                entity_type="post",
+                entity_id=str(post_id),
+            )
+
+        post = post_store.get(session, post_id)
+        url = result.url or ""
+        post_store.record_live(
+            session, post, url=url, external_post_id=result.external_post_id
+        )
+        transition_service.transition(
+            session,
+            entity_type="post",
+            entity_id=post_id,
+            to_state=PostState.LIVE,
+            expected_from=PostState.SUBMITTED,
+            actor=actor,
+            reason=f"Published automatically at {url or result.external_post_id}.",
+            event_type=EventType.PUBLISHED,
+            output=post_store.snapshot(post),
+        )
+        transition_service.transition(
+            session,
+            entity_type="clip",
+            entity_id=post.clip_id,
+            to_state=ClipState.PUBLISHED,
+            expected_from=ClipState.PUBLISH_PENDING,
+            actor=actor,
+            reason=f"Published on {platform} at {url or result.external_post_id}.",
+            event_type=EventType.PUBLISHED,
+        )
+        clip_id = post.clip_id
+
+    logger.info(
+        "publish.published",
+        post_id=str(post_id),
+        clip_id=str(clip_id),
+        platform=platform,
+        url=url,
+        external_post_id=result.external_post_id,
+        units=dict(call.usage.units),
+    )
+    return {
+        "post_id": str(post_id),
+        "clip_id": str(clip_id),
+        "state": PostState.LIVE.value,
+        "url": url,
+        "external_post_id": result.external_post_id,
+    }
 
 
 def confirm_published(
@@ -614,6 +757,15 @@ def _require_post_state(post: Post, expected: PostState) -> None:
 # =============================================================================
 
 prepare_publication_guarded = critical_task("prepare_publication")(prepare_publication)
+#: Guarded for the same reason, and more so: this one puts a video on a
+#: platform. An operator who has just thrown the kill switch is not asking
+#: for one more upload.
+publish_now_guarded = critical_task("publish_now")(publish_now)
+
+
+@celery_app.task(name="cros.critical.publish_now")
+def publish_now_task(post_id: str, actor: str = "SYSTEM:worker") -> dict[str, Any]:
+    return publish_now_guarded(uuid.UUID(post_id), actor=Actor.system(actor))
 
 
 @celery_app.task(name="cros.critical.prepare_publication")
@@ -628,6 +780,8 @@ __all__ = [
     "prepare_publication_guarded",
     "prepare_publication_task",
     "publication_package",
+    "publish_now",
+    "publish_now_guarded",
     "record_failure",
     "reset_publishers",
 ]

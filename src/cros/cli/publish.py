@@ -1,23 +1,32 @@
-"""Publish an approved clip, with a human doing the posting (SPEC 26, M6).
+"""Publish an approved clip - by machine where that is allowed, by hand otherwise.
 
     python -m cros.cli.publish --pending                     # what is waiting
-    python -m cros.cli.publish --package <post-id>           # a fresh link for one
     python -m cros.cli.publish --prepare <clip-id> --account <account-id>
+    python -m cros.cli.publish --publish <post-id>           # upload it, for real
+    python -m cros.cli.publish --package <post-id>           # a fresh link for one
     python -m cros.cli.publish --confirm <post-id> --url https://...
     python -m cros.cli.publish --failed <post-id> --reason "..."
 
-``--prepare`` is the whole of assisted mode: it produces the file link, the
-caption to paste and numbered steps, and moves the clip to ``PUBLISH_PENDING``.
-Nothing is published by it, and nothing pretends to be.
+``--prepare`` records the attempt and moves the clip to ``PUBLISH_PENDING``. It
+publishes nothing and does not pretend to; what happens next depends on what
+the platform allows.
 
-``--confirm`` needs the URL and will not take a confirmation without one. It is
-the only handle CROS has on a post it did not make: M7 measures from it, a
-dispute is argued from it, and a takedown is checked against it.
+``--publish`` is the automatic path, and it exists because the adapter it calls
+had been shipped, wired and declared ``OFFICIAL_API`` to the risk gate - a claim
+that CROS can publish without a human - while **nothing in the system ever
+called it**. YouTube allows this; TikTok and Instagram do not, and there the
+command refuses by name rather than doing something else quietly.
 
-Automatic publication is not here because no authorised path to it exists yet -
-neither TikTok nor YouTube developer access has been granted (open questions 2
-and 4). When it is, the adapter goes behind the same ``Publisher`` port this
-already calls, and this command does not change.
+``--package`` is the manual path: the file link, the caption to paste and
+numbered steps. ``--confirm`` then needs the URL and will not take a
+confirmation without one - it is the only handle CROS has on a post it did not
+make, and M7 measures from it, a dispute is argued from it, and a takedown is
+checked against it.
+
+**Privacy is not decided here.** ``CROS_YOUTUBE_PRIVACY_STATUS`` decides it and
+defaults to ``private``, which earns nothing on purpose: a private video gets no
+views so no campaign pays for it, and an accidentally public one cannot be
+un-seen.
 """
 
 from __future__ import annotations
@@ -45,6 +54,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _package(args)
         if args.prepare:
             return _prepare(args)
+        if args.publish:
+            return _publish(args)
         if args.confirm:
             return _confirm(args)
         if args.failed:
@@ -114,6 +125,27 @@ def _prepare(args: argparse.Namespace) -> int:
     return 0
 
 
+def _publish(args: argparse.Namespace) -> int:
+    """Upload it, for real, on a platform that allows it.
+
+    Refused where the platform does not, by name. A command that quietly did
+    something other than what it says would be bad anywhere; on a publication
+    path it is the worst kind of surprise.
+    """
+    _wire()
+    result = publish_tasks.publish_now_guarded(
+        uuid.UUID(args.publish), actor=Actor.human("cli")
+    )
+    print(f"Published: {result['url'] or result['external_post_id']}")
+    print(f"  post {result['post_id']} is now {result['state']}.")
+    print(
+        "\n  Privacy is whatever CROS_YOUTUBE_PRIVACY_STATUS says, and it defaults to\n"
+        "  private - which earns nothing, deliberately: a video that is up by\n"
+        "  accident cannot be un-seen."
+    )
+    return 0
+
+
 def _confirm(args: argparse.Namespace) -> int:
     if not args.url:
         print("error: --confirm needs --url; it is what M7 measures", file=sys.stderr)
@@ -165,6 +197,11 @@ def _parser() -> argparse.ArgumentParser:
     action.add_argument("--pending", action="store_true", help="posts waiting for a human")
     action.add_argument("--package", metavar="POST_ID", help="a fresh link for a prepared post")
     action.add_argument("--prepare", metavar="CLIP_ID", help="prepare a clip for posting")
+    action.add_argument(
+        "--publish",
+        metavar="POST_ID",
+        help="upload it now, where the platform allows it",
+    )
     action.add_argument("--confirm", metavar="POST_ID", help="record that it is live")
     action.add_argument("--failed", metavar="POST_ID", help="record that it was not posted")
 

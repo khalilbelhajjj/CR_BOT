@@ -66,7 +66,7 @@ from cros.infrastructure.postgres.accounts import account_store
 from cros.infrastructure.postgres.audit import audit_log
 from cros.infrastructure.postgres.campaign_rules import campaign_rules_store
 from cros.infrastructure.postgres.metrics import metric_store
-from cros.infrastructure.postgres.models import Payout, Post, Submission
+from cros.infrastructure.postgres.models import Campaign, Payout, Post, Submission
 from cros.infrastructure.postgres.payouts import payout_store
 from cros.infrastructure.postgres.posts import post_store
 from cros.infrastructure.postgres.session import session_scope
@@ -545,10 +545,26 @@ def reconcile_campaign(campaign_id: uuid.UUID, *, now: datetime | None = None) -
     acted on its own findings would be a system deciding to accuse a
     counterparty, and that is a person's decision made from the evidence this
     assembles.
+
+    An id that names no campaign is **refused**, not reported on. Every number
+    in this report would be zero and every one of them would be true of nothing,
+    so "expected 0.00, received 0.00, nothing to report" reads as an all-clear
+    for a campaign that is fine - which is exactly what a mistyped id, or a post
+    id passed where a campaign id belongs, must not produce.
     """
     at = now or _clock.now()
 
     with session_scope() as session:
+        if session.get(Campaign, campaign_id) is None:
+            raise CrosError(
+                "no campaign with that id",
+                remediation=(
+                    "Reconciliation is per campaign. A post id is not one: "
+                    "python -m cros.cli.measure --live lists posts with their campaigns."
+                ),
+                entity_type="campaign",
+                entity_id=str(campaign_id),
+            )
         rules = _rules_for(session, campaign_id)
         outcomes: list[PostOutcome] = []
 

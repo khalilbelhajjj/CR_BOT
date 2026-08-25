@@ -573,9 +573,7 @@ def rerun_gates(campaign_id: uuid.UUID, *, reason: str, actor: Actor) -> dict[st
     return {"campaign_id": str(campaign_id), "state": CampaignState.ETHICAL_REVIEW.value}
 
 
-def _acknowledged_factors(
-    session: Session, campaign: Campaign, *, policy_version: str | None
-) -> tuple[str, ...]:
+def _acknowledged_factors(session: Session, campaign: Campaign) -> tuple[str, ...]:
     """Risk factor codes released for this brief, with the prefix stripped.
 
     The prefix is what keeps one clearance table honest across gates: an
@@ -583,16 +581,17 @@ def _acknowledged_factors(
     ``risk:unparsed_clauses``, so neither can be read as the other by a gate
     that does not know about it.
 
-    ``policy_version`` is the *risk* policy, and there is not one - the risk
-    engine is code, not a YAML file with a digest. The empty string is used
-    rather than the ethical policy's version, which would silently revoke every
-    risk acknowledgement whenever an unrelated ethical category was edited.
+    There is no risk *policy version* to scope against - the risk engine is
+    code, not a YAML file with a digest - so acknowledgements are filed under
+    their own constant. Filing them under the ethical policy's version would
+    silently revoke every one of them whenever an unrelated ethical category
+    was edited.
     """
     released = gate_clearance_store.categories_for(
         session,
         campaign_id=campaign.id,
         content_hash=campaign.content_hash,
-        policy_version=policy_version or _RISK_POLICY_VERSION,
+        policy_version=_RISK_POLICY_VERSION,
     )
     return tuple(
         item[len(RISK_PREFIX) :] for item in released if item.startswith(RISK_PREFIX)
@@ -621,7 +620,7 @@ def _releasable_risk_factors(session: Session, campaign: Campaign) -> list[str]:
         return []
 
     output = (row.payload or {}).get("output") or {}
-    already = set(_acknowledged_factors(session, campaign, policy_version=None))
+    already = set(_acknowledged_factors(session, campaign))
     return [
         f"{RISK_PREFIX}{code}"
         for factor in output.get("factors") or []
@@ -955,7 +954,7 @@ def risk_review_campaign(
             rules,
             content_types,
             context,
-            acknowledged=_acknowledged_factors(session, campaign, policy_version=None),
+            acknowledged=_acknowledged_factors(session, campaign),
         )
         target = _RISK_ROUTING[assessment.level]
 

@@ -108,6 +108,12 @@ class Reconciliation:
     findings: tuple[Finding, ...] = ()
     priced_posts: int = 0
     unverifiable_posts: int = 0
+    #: Every published post looked at, including the ones that are neither
+    #: priced nor unverifiable - a post that is live and still inside its
+    #: submission grace period is both, correctly, uncounted. Without this the
+    #: caller cannot tell "no posts" from "posts, nothing to say yet", and the
+    #: report said the first while the second was true.
+    posts: int = 0
 
     @property
     def difference(self) -> Money:
@@ -156,6 +162,7 @@ def reconcile(
         findings=tuple(totals.findings),
         priced_posts=totals.priced,
         unverifiable_posts=totals.unverifiable,
+        posts=len(outcomes),
     )
 
 

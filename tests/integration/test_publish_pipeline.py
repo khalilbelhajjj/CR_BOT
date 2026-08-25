@@ -39,7 +39,7 @@ from cros.core.domain.rules_spec import (
 )
 from cros.core.errors import CrosError, KillSwitchActiveError
 from cros.core.ports.brief_parser import ParseResult
-from cros.infrastructure.fakes import InMemoryStorage
+from cros.infrastructure.fakes import FakeOfficialPublisher, InMemoryStorage
 from cros.infrastructure.postgres import session as session_module
 from cros.infrastructure.postgres.campaign_rules import campaign_rules_store
 from cros.infrastructure.postgres.kill_switch import PostgresKillSwitch
@@ -724,3 +724,110 @@ class TestWhatTheBriefObliges:
 
         assert result["caption"] == ""
         assert result["media_url"]
+
+
+@pytest.mark.usefixtures("wired")
+class TestPublishingItAutomatically:
+    """The call the automatic adapters were written for and nobody ever made.
+
+    `YouTubePublisher` shipped, was wired, and declared OFFICIAL_API to the risk
+    gate - which is a claim that CROS can publish without a human - while
+    `prepare_publication` built an assisted package on every path. The adapter
+    had no caller. The claim was true of the code and false of the system, and
+    the only way to find that was to try to publish something.
+    """
+
+    def _official(self, storage: InMemoryStorage) -> FakeOfficialPublisher:
+        """Swap the assisted publisher the fixture wired for an automatic one.
+
+        The fake needs no storage: it does not read the media, it records that
+        it was asked. What the *real* adapter does with the key is the real
+        adapter's business, and is why `--publish` was smoke-tested against
+        YouTube rather than trusted to this.
+        """
+        publisher = FakeOfficialPublisher("tiktok")
+        publish_tasks.configure_publishers(publisher)
+        return publisher
+
+    def test_it_uploads_and_records_where_it_went(
+        self,
+        wired: InMemoryStorage,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        publisher = self._official(wired)
+        clip_id = _approved_clip(factory, cleanup)
+        account_id = _account(factory, cleanup)
+        post_id = uuid.UUID(publish_tasks.prepare_publication(clip_id, account_id)["post_id"])
+
+        result = publish_tasks.publish_now(post_id, actor=Actor.human("tests"))
+
+        assert result["state"] == PostState.LIVE.value
+        assert result["url"]
+        assert len(publisher.published) == 1
+        assert _state(factory, Post, post_id) == PostState.LIVE.value
+        assert _state(factory, Clip, clip_id) == ClipState.PUBLISHED.value
+
+    def test_the_row_is_claimed_before_the_upload(
+        self,
+        wired: InMemoryStorage,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """The only guard there is.
+
+        The platform has no idempotency key, so nothing on the far side refuses
+        a duplicate upload. A second call must find the post already claimed -
+        and it must find that *before* anything leaves the machine, which is
+        what asserting on the publisher's call count proves.
+        """
+        publisher = self._official(wired)
+        clip_id = _approved_clip(factory, cleanup)
+        account_id = _account(factory, cleanup)
+        post_id = uuid.UUID(publish_tasks.prepare_publication(clip_id, account_id)["post_id"])
+        publish_tasks.publish_now(post_id, actor=Actor.human("tests"))
+
+        with pytest.raises(CrosError):
+            publish_tasks.publish_now(post_id, actor=Actor.human("tests"))
+
+        assert len(publisher.published) == 1
+
+    def test_an_assisted_platform_refuses_by_name(
+        self,
+        wired: InMemoryStorage,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """A command that quietly did something else than what it says would be
+        bad anywhere; on a publication path it is the worst kind of surprise."""
+        clip_id = _approved_clip(factory, cleanup)
+        account_id = _account(factory, cleanup)
+        post_id = uuid.UUID(publish_tasks.prepare_publication(clip_id, account_id)["post_id"])
+
+        with pytest.raises(CrosError, match="no automatic publisher"):
+            publish_tasks.publish_now(post_id, actor=Actor.human("tests"))
+
+        assert _state(factory, Post, post_id) == PostState.PENDING.value
+
+    def test_the_kill_switch_stops_it(
+        self,
+        wired: InMemoryStorage,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """An operator who has just thrown the switch is not asking for one
+        more upload."""
+        publisher = self._official(wired)
+        clip_id = _approved_clip(factory, cleanup)
+        account_id = _account(factory, cleanup)
+        post_id = uuid.UUID(publish_tasks.prepare_publication(clip_id, account_id)["post_id"])
+        switch = PostgresKillSwitch(session_factory=factory)
+        switch.activate(reason="test halt", actor="tests")
+        try:
+            with pytest.raises(KillSwitchActiveError):
+                publish_tasks.publish_now_guarded(post_id, actor=Actor.human("tests"))
+        finally:
+            switch.deactivate(reason="test end", actor="tests")
+
+        assert publisher.published == []
+        assert _state(factory, Post, post_id) == PostState.PENDING.value
