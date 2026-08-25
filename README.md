@@ -38,7 +38,19 @@ Profit never justifies a forbidden or dangerous action.
 
 ---
 
-## Status: M7 (measurement) — the loop closes, by hand
+## Status: the loop is closed, and it has been round once for real
+
+On 2026-08-25 a brief went in and a video came out, with no human step in
+the upload itself: parsed by the real model, gated, scored `VIABLE`,
+approved, cut from a real recording, captioned, QC'd, watched, and
+**uploaded to YouTube by CROS** - private, because a private video earns
+nothing and that is the safe default to prove a pipeline with. Then
+measured at zero views and reconciled to nothing owed, which is the true
+answer for a private video and the point of recording it.
+
+The campaign was a test fixture: its economics are invented and nothing
+here says the machine can earn. What is proven is that the machine runs.
+
 
 | Milestone | Scope | Status |
 |---|---|---|
@@ -48,7 +60,7 @@ Profit never justifies a forbidden or dangerous action.
 | **M5** | Telegram control plane, action vocabulary, one-shot tokens, pipeline orchestration *(moved ahead of M3/M4 — see below)* | ✅ **done** |
 | **M3** | Asset ingestion, SSRF-pinned fetcher, local faster-whisper transcription, moment detection, indexing, asset CLI | ✅ **done** |
 | **M4** | Templates, content types A–D, render planner, FFmpeg, QC, clip CLI | ✅ **done** |
-| **M6** | Publisher adapters, assisted mode, idempotent publication | 🟡 **assisted mode done**; adapters blocked on platform access |
+| **M6** | Publisher adapters, assisted mode, idempotent publication | ✅ **done for YouTube** — a real clip was uploaded automatically; TikTok and Instagram stay assisted, blocked on their own access |
 | **M7** | Metrics, submissions, payouts, reconciliation, disputes, quarantine | ✅ **done** — every number is entered by a person; automatic collectors need the same platform access M6's adapters do |
 | M8 | Prediction tracking, calibration, exploration, allocation optimisation | ⬜ |
 
@@ -91,7 +103,7 @@ they look like they do:
 |---|---|
 | ~~`CROS_ANTHROPIC_API_KEY`~~ | **Supplied 2026-08-25.** Briefs are parsed for real, the prices are measured rather than estimated, and the container image installs the SDK — before that it did not, so a containerised CROS started, wired publishing, and then refused every brief. |
 | ~~One real channel, with real KPIs, declared `HEALTHY`~~ | **Done 2026-08-25**: a YouTube channel, read from the live API rather than typed in. Eligibility decides against something real. |
-| TikTok / YouTube developer access (Q2, Q4) | M6's automatic adapters. **Staying assisted forever is a legitimate answer** — nothing else in the system depends on the automatic path existing. |
+| TikTok / Instagram developer access (Q2, Q4) | Their automatic adapters only. YouTube needed no audit and is done. **Staying assisted forever is a legitimate answer** — nothing else in the system depends on the automatic path existing. |
 | Rotating the Telegram bot token | Hygiene: `httpx` was logging it at INFO before that was fixed. The old token still authenticated on 2026-08-24, so it has not been rotated. |
 
 Everything else needs nothing from outside:

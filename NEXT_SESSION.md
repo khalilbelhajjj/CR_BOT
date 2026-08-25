@@ -191,6 +191,28 @@ the vocabulary and refuses to guess: an unrecognised name is tidied and otherwis
 left alone, so a brief naming Snapchat still compares unequal to everything and
 still says the right thing.
 
+### The fifth wall, and the one that mattered most
+
+**`Publisher.publish` had no caller.** `YouTubePublisher` shipped in August, was
+wired at start-up and declared `OFFICIAL_API` to the risk gate - a claim that
+CROS can publish without a human, which campaigns were *priced against* - while
+`prepare_publication` built an assisted package on every path. The adapter was
+unreachable from anywhere in the system. Nothing short of trying to publish
+something would have found it, because everything about it looked finished.
+
+`publish_now` is the missing call. Its order is the safety argument: the row is
+claimed (`PENDING -> SUBMITTED`) in its own transaction *before* the network
+call, because the platform has no idempotency key and nothing on the far side
+refuses a duplicate upload; the cost is recorded whichever way the upload goes,
+because a failure still spent quota and quota is the real limit (10,000 units a
+day against 1,600 per upload is six); and `record_failure` is deliberately *not*
+called on an exception, because an upload that failed after the claim may or may
+not have created a video, and deciding that from an exception would be inventing
+a fact. A stuck `SUBMITTED` post is resolved by a human looking at the channel.
+
+Verified against the live API: https://www.youtube.com/shorts/2LNBnd6Y8jI,
+private, 1600 quota units, `LIVE` with its URL and video id on the row.
+
 ### What the run produced
 
 `DISCOVERED -> DEDUPED -> PARSED -> REVIEW_REQUIRED` (8 unrepresentable clauses,
@@ -201,6 +223,21 @@ views against the brief's own 5000-view payment floor, capacity 270 clips,
 expected value **UNKNOWN** with `NO_DATA` confidence, and nine disclosure factors
 saying exactly which numbers do not exist. Parse cost $0.0736, ethical review
 $0.0235 per call.
+
+Then the rest of it, the same day: approved, joined, `source.mp4` ingested and
+transcribed by local faster-whisper `medium` (12 segments, real speech), one
+moment ranked from 26 candidates at 00:00-00:40.2 - starting and ending at a
+pause, inside the brief's own 15-60s window - cut as `B_CREATIVE_CLIP` at
+1080x1920 with burned captions, QC passed 5 of 6 (fps skipped), **a frame
+actually looked at** before approval, prepared against the Joker channel, and
+uploaded automatically. Measured at 0 views, which is true of a private video,
+and reconciled to nothing owed.
+
+The identifiers, in case any of it needs re-reading: campaign
+`01a03948-b37e-7b2c-babf-f3473d53a439`, asset
+`01a03a8e-9ee4-7217-9483-b203ca39ce25`, clip
+`01a03aa2-4e0a-70d9-aa47-4225fd5ea544`, post
+`01a03aa4-a292-7631-a6da-76b5d58adb6c`.
 
 ## The sweeper, and why it is off by default
 
