@@ -2,6 +2,7 @@
 
     python -m cros.cli.review --list                        # everything parked
     python -m cros.cli.review --show <campaign-id>          # why this one is
+    python -m cros.cli.review --rerun <campaign-id> --reason "..."
     python -m cros.cli.review --clear <campaign-id> --reason "..."
     python -m cros.cli.review --clear <id> --reason "..." --only crypto_assets
 
@@ -11,18 +12,36 @@ read, an ethical pattern that matched. ``--list`` says which, because "twelve
 campaigns need you" is not an actionable sentence and "three of them are
 waiting on a word in a hashtag" is.
 
-``--clear`` is the release the state did not have. It is deliberately narrow:
+``--rerun`` is the ordinary exit, and the commonest: a brief whose parser
+could not represent every clause stops here, a human reads the ones it listed,
+and decides they do not change what the campaign is worth. Nothing is
+overridden - every gate runs again on the same spec and may park it again.
 
-* It releases **deterministic findings**, never the model's own reading. A
-  pattern that matched a word is something a person can check; a judgement a
-  model made is not released by a sentence.
+``--clear`` is the other one, the release the state did not have. It names
+findings of three kinds, and each is refused unless the gate that produced it
+says that kind may be released:
+
+* a **policy category** the denylist matched - ``crypto_assets`` on a brief
+  whose only mention of crypto is the brief forbidding the tag;
+* ``model_judgement``, the model deferring rather than refusing - "I cannot
+  rule this out from the brief alone", which is often the honest answer and is
+  a question only somebody who looks at the material can close;
+* ``risk:<code>``, a risk factor, and only one is releasable at all:
+  ``unparsed_clauses``, whose whole content is that nobody has read something.
+
+Four properties hold across all of them:
+
 * It never releases a ``REJECT``. That lives in ``ethical_policy.yaml``, and a
   per-campaign exception would make the file advisory.
-* It moves the campaign **back into the gate, not past it**. Every gate runs
-  again, the model is asked again about the brief as written, and anything else
-  wrong with the campaign parks it a second time.
-* The reason is **mandatory**, here and everywhere else. In six months it is
-  the entire record of why somebody overrode the ethical layer.
+* It never releases a verdict the model did not give. A timeout is not a
+  judgement, and overriding one would approve a brief nothing assessed.
+* It moves the campaign **back to the first gate, not past the gates**. All of
+  them run again, and anything else wrong parks it a second time.
+* The reason is **mandatory**. In six months it is the entire record of why
+  somebody overrode a gate.
+
+A release is scoped to the brief's hash and the policy version, so editing the
+brief or tightening the policy revokes it with nobody having to remember.
 
 The same release is one tap away on Telegram, where the operator usually is.
 This exists for the same reason ``cli.clips --approve`` does: a terminal is
@@ -42,13 +61,17 @@ from sqlalchemy import select
 from cros.core.domain.enums import CampaignState
 from cros.core.domain.events import Actor
 from cros.core.errors import CrosError
+from cros.core.ethical import MODEL_JUDGEMENT
+from cros.core.risk import RISK_PREFIX
 from cros.infrastructure.postgres.models import Campaign
 from cros.infrastructure.postgres.session import session_scope
 from cros.infrastructure.providers.wiring import configure_providers_from_settings
+from cros.infrastructure.workers import pipeline
 from cros.infrastructure.workers.campaign_tasks import (
     _require_gate,
-    clear_ethical_flag,
+    clear_findings,
     clearable_findings,
+    rerun_gates,
 )
 
 
@@ -60,6 +83,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _list()
         if args.show:
             return _show(args.show)
+        if args.rerun:
+            return _rerun(args.rerun, reason=args.reason)
         return _clear(args.clear, reason=args.reason, only=args.only)
     except CrosError as exc:
         # ``__str__`` already renders the context, remediation included.
@@ -118,15 +143,15 @@ def _show(campaign_id: uuid.UUID) -> int:
     findings = _releasable(campaign_id)
     if not findings:
         print(
-            "\nNo deterministic ethical finding is releasable here.\n"
-            "  This campaign is parked for something else - re-run the gates,\n"
-            "  re-parse the brief, or discard it."
+            "\nNothing here is releasable - this campaign is parked for something\n"
+            "no sentence can change. If what it says above is acceptable anyway:\n"
+            f'  python -m cros.cli.review --rerun {campaign_id} --reason "what you read"'
         )
         return 0
 
-    print("\nReleasable findings (deterministic, REVIEW_REQUIRED only):")
+    print("\nReleasable findings:")
     for finding in findings:
-        print(f"  - {finding}")
+        print(f"  - {finding}    {_explain(finding)}")
     print(f'\n  python -m cros.cli.review --clear {campaign_id} --reason "what you checked"')
     return 0
 
@@ -136,9 +161,29 @@ def _show(campaign_id: uuid.UUID) -> int:
 # =============================================================================
 
 
+def _rerun(campaign_id: uuid.UUID, *, reason: str) -> int:
+    _wire()
+    result = rerun_gates(campaign_id, reason=reason, actor=Actor.human("cli"))
+    print(f"{campaign_id} is back at {result['state']}; every gate runs again.")
+    _advance(campaign_id)
+    return 0
+
+
+def _advance(campaign_id: uuid.UUID) -> int:
+    """Walk it from where the release left it, and say where it stopped.
+
+    Run here rather than queued: somebody at a terminal asked for this and is
+    waiting to see what happened, and the walk carries its own errors rather
+    than raising them.
+    """
+    walk = pipeline.advance(campaign_id)
+    print(f"  {walk.summary()}")
+    return 0
+
+
 def _clear(campaign_id: uuid.UUID, *, reason: str, only: Sequence[str] | None) -> int:
     _wire()
-    result = clear_ethical_flag(
+    result = clear_findings(
         campaign_id,
         reason=reason,
         actor=Actor.human("cli"),
@@ -146,14 +191,23 @@ def _clear(campaign_id: uuid.UUID, *, reason: str, only: Sequence[str] | None) -
     )
     released = ", ".join(result["cleared"])
     print(f"Released for this brief only: {released}")
-    print(f"  {campaign_id} is back at {result['state']}.")
-    print(
-        "\nEvery gate runs again from here, including the model. Advance it with:\n"
-        "  python -m cros.cli.score --campaign "
-        f"{campaign_id}   (after the gates pass)\n"
-        "  or let the worker do it from the Telegram card."
-    )
-    return 0
+    print(f"  {campaign_id} is back at {result['state']}; every gate runs again.")
+    return _advance(campaign_id)
+
+
+def _explain(finding: str) -> str:
+    """One clause saying what kind of thing this is, so a list of ids reads.
+
+    An operator deciding at 2am should not have to know that a bare id is a
+    policy category while ``risk:`` is a factor and ``model_judgement`` is the
+    model declining to conclude - the three are released for very different
+    reasons and the line has room to say so.
+    """
+    if finding.startswith(RISK_PREFIX):
+        return "- a risk factor: something nobody had read"
+    if finding == MODEL_JUDGEMENT:
+        return "- the model deferred rather than refused"
+    return "- a policy pattern matched the brief"
 
 
 def _releasable(campaign_id: uuid.UUID) -> tuple[str, ...]:
@@ -198,11 +252,17 @@ def _parser() -> argparse.ArgumentParser:
     target.add_argument(
         "--show", type=uuid.UUID, metavar="ID", help="one campaign, and its findings"
     )
+    target.add_argument(
+        "--rerun",
+        type=uuid.UUID,
+        metavar="ID",
+        help="run every gate again, releasing nothing",
+    )
     target.add_argument("--clear", type=uuid.UUID, metavar="ID", help="release its findings")
     parser.add_argument(
         "--reason",
         default="",
-        help="what you checked. Mandatory with --clear; it is the only record of why.",
+        help="what you checked. Mandatory with --rerun and --clear; it is the only record of why.",
     )
     parser.add_argument(
         "--only",

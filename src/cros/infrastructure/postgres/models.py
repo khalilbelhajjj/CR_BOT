@@ -231,8 +231,8 @@ class EthicalReview(Base):
     )
 
 
-class EthicalClearance(Base):
-    """One deterministic finding a human looked at and released (SPEC 5.3).
+class GateClearance(Base):
+    """One finding a human looked at and released (SPEC 5.3).
 
     The gap it closes: the denylist is a pattern list, so it fires on the word
     and not on the sentence. A brief that says *"do not use #crypto"* tripped
@@ -249,7 +249,11 @@ class EthicalClearance(Base):
       tightening a category invalidates the releases taken under the looser
       one. Nobody has to remember to revoke anything.
     * ``categories`` - the finding, not the campaign. A campaign released for
-      ``crypto_assets`` that later trips ``gambling`` parks again.
+      ``crypto_assets`` that later trips ``gambling`` parks again. Findings
+      from different gates are namespaced: a bare id is a policy category,
+      ``model_judgement`` is the model's own deferral, and ``risk:<code>`` is a
+      risk factor. Only a few are releasable at all, and each gate decides
+      which of its own.
 
     Append-only, like ``ethical_reviews`` and for the same reason: a release is
     evidence about what a person decided on a day, and deleting it would erase
@@ -262,7 +266,7 @@ class EthicalClearance(Base):
     a decision with a diff, reviewable by someone who was not there.
     """
 
-    __tablename__ = "ethical_clearances"
+    __tablename__ = "gate_clearances"
 
     id: Mapped[uuid.UUID] = pk_column()
     campaign_id: Mapped[uuid.UUID] = mapped_column(
@@ -288,9 +292,9 @@ class EthicalClearance(Base):
     created_at: Mapped[datetime] = created_at_column()
 
     __table_args__ = (
-        Index("ix_ethical_clearances_campaign_id", "campaign_id"),
+        Index("ix_gate_clearances_campaign_id", "campaign_id"),
         Index(
-            "ix_ethical_clearances_lookup",
+            "ix_gate_clearances_lookup",
             "campaign_id",
             "content_hash",
             "policy_version",
@@ -963,7 +967,7 @@ ALL_MODELS = (
     Campaign,
     CampaignRules,
     EthicalReview,
-    EthicalClearance,
+    GateClearance,
     CampaignScore,
     Asset,
     Transcript,

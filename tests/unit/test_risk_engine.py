@@ -318,3 +318,91 @@ class TestResolvingTargets:
         a risk factor, and saying it twice in two vocabularies helps nobody.
         """
         assert resolve_targets((), ("tiktok",)) == ()
+
+
+class TestAcceptingAFactor:
+    """A human reading something is the only thing that retires a factor.
+
+    The gap this closes was found by driving a real brief the whole way. Every
+    real brief has clauses a schema cannot hold - this one had eight - and
+    ``unparsed_clauses`` is HIGH, so every real brief parked at the risk gate
+    for ever. The operator had already read those eight clauses, in order to
+    release the campaign from its *first* park. There was no way to say so.
+    """
+
+    #: ``CLEAN`` with the one thing every real brief has: a clause the schema
+    #: could not hold.
+    UNREAD = CLEAN.model_copy(update={"unparsed_clauses": ("a clause nobody could map",)})
+
+    def _brief_with_unread_clauses(self) -> RulesSpec:
+        return self.UNREAD
+
+    def test_an_unread_clause_is_high_until_somebody_reads_it(self) -> None:
+        rules = self._brief_with_unread_clauses()
+
+        assessment = assess(rules, (ContentType.CREATIVE_CLIP,), OK_CONTEXT)
+
+        assert any(f.code == "unparsed_clauses" for f in assessment.factors)
+        assert assessment.level is RiskLevel.HIGH
+
+    def test_accepting_it_lowers_the_level(self) -> None:
+        rules = self._brief_with_unread_clauses()
+
+        before = assess(rules, (ContentType.CREATIVE_CLIP,), OK_CONTEXT)
+        after = assess(
+            rules, (ContentType.CREATIVE_CLIP,), OK_CONTEXT, acknowledged=("unparsed_clauses",)
+        )
+
+        assert before.level is RiskLevel.HIGH
+        assert after.level is RiskLevel.LOW
+        assert after.acknowledged == ("unparsed_clauses",)
+
+    def test_the_factor_is_still_reported(self) -> None:
+        """Dropped from the level, never from the record.
+
+        A factor that vanished when accepted would make an accepted risk
+        indistinguishable from one that never fired, which is the opposite of
+        what an audit trail is for.
+        """
+        assessment = assess(
+            self._brief_with_unread_clauses(),
+            (ContentType.CREATIVE_CLIP,),
+            OK_CONTEXT,
+            acknowledged=("unparsed_clauses",),
+        )
+
+        assert any(f.code == "unparsed_clauses" for f in assessment.factors)
+        assert "unparsed_clauses" in assessment.payload()["acknowledged"]
+        assert "Accepted by the operator" in assessment.explain()
+
+    def test_a_factor_nobody_may_accept_is_not_accepted(self) -> None:
+        """The list is short and the reason is uniform: an acknowledgement can
+        only retire a factor whose whole content is "this was not looked at".
+
+        A platform the brief does not permit is a fact about the account
+        inventory, and a sentence does not change what channels exist.
+        """
+        rules = CLEAN.model_copy(
+            update={"publication": PublicationRules(allowed_platforms=("tiktok",))}
+        )
+        context = RiskContext(publish_mode=PublishMode.OFFICIAL_API, target_platforms=("youtube",))
+
+        before = assess(rules, context=context)
+        after = assess(rules, context=context, acknowledged=("platform_not_permitted",))
+
+        assert after.level is before.level
+        assert after.acknowledged == ()
+
+    def test_accepting_one_factor_leaves_the_others_counting(self) -> None:
+        rules = CLEAN.model_copy(
+            update={
+                "publication": PublicationRules(allowed_platforms=("tiktok",)),
+                "unparsed_clauses": ("a clause nobody could map",),
+            }
+        )
+        context = RiskContext(publish_mode=PublishMode.OFFICIAL_API, target_platforms=("youtube",))
+
+        assessment = assess(rules, context=context, acknowledged=("unparsed_clauses",))
+
+        # The platform factor is untouched and still HIGH, so the level is too.
+        assert assessment.level.rank >= RiskLevel.HIGH.rank

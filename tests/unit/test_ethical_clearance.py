@@ -24,9 +24,10 @@ import itertools
 import pytest
 
 from cros.core.domain.enums import Verdict
+from cros.core.errors import ProviderError
 from cros.core.ethical import EthicalGate, evaluate
 from cros.core.ethical.denylist import mask_forbidden_tags
-from cros.core.ethical.models import EthicalVerdict
+from cros.core.ethical.models import MODEL_JUDGEMENT, EthicalVerdict
 from cros.core.policies.loader import EthicalPolicy, PolicyCategory
 from cros.infrastructure.fakes import FakeLLMClient
 
@@ -193,6 +194,102 @@ class TestReleasingAFinding:
 
         assert result.verdict is Verdict.APPROVE
         assert result.cleared == ("crypto_assets",)
+        assert result.categories_payload()["cleared"] == ["crypto_assets"]
+
+
+class TestReleasingTheModelsOwnReading:
+    """The half the first version of this got wrong.
+
+    The release was scoped to patterns, on the argument that a model judgement
+    varies per call and so cannot be a stable fact. The very first real brief
+    it was tried on disproved that: the pattern stopped firing, and the model
+    parked the campaign anyway - correctly - because it could not rule
+    something out *from the brief alone*. That is the commonest real park, and
+    it is precisely the question a human closes by looking at the material.
+
+    So it is releasable, under the same three scopes and with the same two
+    refusals: never a REJECT, and never a verdict the model did not give.
+    """
+
+    def _gate(self, verdict: str) -> EthicalGate:
+        llm = FakeLLMClient()
+        llm.queue_json({"verdict": verdict, "reasoning": "cannot rule it out", "categories": []})
+        return EthicalGate(llm, _policy(_crypto()))
+
+    def test_a_model_deferral_parks_when_nothing_is_released(self) -> None:
+        result = self._gate("REVIEW_REQUIRED").review(title="t", brief="a clean brief").result
+
+        assert result.verdict is Verdict.REVIEW_REQUIRED
+
+    def test_releasing_it_lets_the_brief_through(self) -> None:
+        result = (
+            self._gate("REVIEW_REQUIRED")
+            .review(title="t", brief="a clean brief", cleared_categories=(MODEL_JUDGEMENT,))
+            .result
+        )
+
+        assert result.verdict is Verdict.APPROVE
+        assert result.extra["model_verdict"] == "REVIEW_REQUIRED"
+        assert MODEL_JUDGEMENT in result.extra["cleared_applied"]
+        assert "released by a human" in result.reasoning
+
+    def test_a_model_reject_is_not_released_by_it(self) -> None:
+        """The line: a release lowers a deferral, never a refusal."""
+        result = (
+            self._gate("REJECT")
+            .review(title="t", brief="a clean brief", cleared_categories=(MODEL_JUDGEMENT,))
+            .result
+        )
+
+        assert result.verdict is Verdict.REJECT
+
+    def test_the_deterministic_layer_still_stands(self) -> None:
+        """Releasing the model's reading says nothing about the patterns.
+
+        The brief here trips ``crypto_assets``, which was not released - so the
+        campaign still parks, on the finding that is still live.
+        """
+        result = (
+            self._gate("REVIEW_REQUIRED")
+            .review(title="t", brief="a bitcoin campaign", cleared_categories=(MODEL_JUDGEMENT,))
+            .result
+        )
+
+        assert result.verdict is Verdict.REVIEW_REQUIRED
+        assert result.categories == ("crypto_assets",)
+
+    def test_a_provider_failure_is_not_a_judgement_to_release(self) -> None:
+        """Overriding a timeout would approve a brief nothing ever assessed."""
+        llm = FakeLLMClient(fail_with=ProviderError("the provider is down", provider="fake"))
+        gate = EthicalGate(llm, _policy(_crypto()))
+
+        result = gate.review(
+            title="t", brief="a clean brief", cleared_categories=(MODEL_JUDGEMENT,)
+        ).result
+
+        assert result.verdict is Verdict.REVIEW_REQUIRED
+        assert result.extra.get("cleared_applied") == []
+
+    def test_the_release_is_recorded_as_asked_for_not_as_applied(self) -> None:
+        """The cache is keyed on the question, not on the answer.
+
+        A release of ``crypto_assets`` on a brief where the tag masking already
+        stopped it matching applies to nothing. Recording the empty result
+        would make every later run miss the cache and pay for the same call
+        again - which is exactly what a release is supposed to stop.
+        """
+        result = (
+            self._gate("APPROVE")
+            .review(
+                title="t",
+                brief="a clean brief",
+                cleared_categories=("crypto_assets",),
+            )
+            .result
+        )
+
+        assert result.cleared == ("crypto_assets",)
+        assert result.extra["cleared_applied"] == []
         assert result.categories_payload()["cleared"] == ["crypto_assets"]
 
 

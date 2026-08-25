@@ -13,6 +13,23 @@ from typing import Any, ClassVar
 
 from cros.core.domain.enums import Verdict
 
+#: The reserved clearance id for *the model's own reading* of a brief, as
+#: opposed to a pattern the denylist matched.
+#:
+#: It is not a policy category and never will be. A category is a rule somebody
+#: wrote down; this is one model, on one day, saying "I cannot rule this out
+#: from the brief alone" - which is frequently the honest answer and is also
+#: frequently a question only a human can close, by looking at the material the
+#: brief describes.
+#:
+#: Releasing it is the same kind of act as releasing a deterministic finding
+#: and carries the same three scopes: the brief's hash, the policy version, and
+#: a written reason. Two things it deliberately cannot do: release a verdict
+#: the model never gave (a timeout is not a judgement, and overriding one would
+#: be approving something nobody assessed), and release a REJECT - which never
+#: reaches REVIEW_REQUIRED anyway, because it is terminal.
+MODEL_JUDGEMENT: str = "model_judgement"
+
 
 @dataclass(frozen=True, slots=True)
 class DeterministicOutcome:
@@ -61,10 +78,12 @@ class EthicalVerdict:
     llm_response: str | None = None
     #: Set when the model layer was skipped or failed, explaining which.
     llm_status: str = "not_called"
-    #: Deterministic categories a human released before this verdict was
-    #: reached. Persisted into ``categories`` so the cache can tell a verdict
-    #: taken with a clearance from one taken without: they are answers to
-    #: different questions and must not be served for each other.
+    #: What the human released before this verdict was reached - *as asked
+    #: for*, not as it turned out to apply. That distinction is the cache key:
+    #: a release of ``crypto_assets`` on a brief where the tag masking already
+    #: stopped it matching applies to nothing, and recording the empty result
+    #: would make every later run miss the cache and pay for the same call
+    #: again. What actually took effect is in ``extra["cleared_applied"]``.
     cleared: tuple[str, ...] = ()
     extra: dict[str, Any] = field(default_factory=dict)
 

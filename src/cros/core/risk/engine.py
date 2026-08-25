@@ -15,6 +15,7 @@ on by tests:
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from cros.core.domain.enums import (
@@ -23,8 +24,9 @@ from cros.core.domain.enums import (
     PublishMode,
     RiskLevel,
 )
+from cros.core.domain.platforms import permits_platform
 from cros.core.domain.rules_spec import ModificationPolicy, RulesSpec
-from cros.core.risk.models import RiskAssessment, RiskFactor
+from cros.core.risk.models import RiskAssessment, RiskFactor, acknowledgeable
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,7 +84,9 @@ def resolve_targets(
     """
     if not allowed:
         return available
-    permitted = tuple(platform for platform in available if platform in allowed)
+    permitted = tuple(
+        platform for platform in available if permits_platform(allowed, platform)
+    )
     return permitted or available
 
 
@@ -90,8 +94,21 @@ def assess(
     rules: RulesSpec,
     content_types: tuple[ContentType, ...] = (),
     context: RiskContext | None = None,
+    acknowledged: Sequence[str] = (),
 ) -> RiskAssessment:
-    """Score one campaign. Pure: same inputs, same assessment, always."""
+    """Score one campaign. Pure: same inputs, same assessment, always.
+
+    ``acknowledged`` names risk factors a human has read and released for this
+    brief. An acknowledged factor is **still reported** - it is dropped from
+    the level, never from the assessment - because the whole value of the list
+    is that somebody can look at it afterwards and see what was accepted and by
+    what argument. A factor that vanished when accepted would make an accepted
+    risk indistinguishable from one that never fired.
+
+    Only :data:`~cros.core.risk.models.ACKNOWLEDGEABLE_FACTORS` may be released,
+    and the filter is here rather than at the call site so that no caller can
+    widen it.
+    """
     ctx = context or RiskContext()
     factors: list[RiskFactor] = []
 
@@ -100,11 +117,14 @@ def assess(
     factors.extend(_compliance_factors(rules))
     factors.extend(_execution_factors(rules, ctx))
 
-    level = max((f.level for f in factors), key=lambda lvl: lvl.rank, default=RiskLevel.LOW)
+    released = {code for code in acknowledged if acknowledgeable(code)}
+    counting = [factor for factor in factors if factor.code not in released]
+    level = max((f.level for f in counting), key=lambda lvl: lvl.rank, default=RiskLevel.LOW)
 
     return RiskAssessment(
         level=level,
         factors=tuple(factors),
+        acknowledged=tuple(sorted(released)),
         confidence=ConfidenceLevel.from_sample_size(ctx.observation_count),
         observation_count=ctx.observation_count,
     )
@@ -295,7 +315,11 @@ def _execution_factors(rules: RulesSpec, ctx: RiskContext) -> list[RiskFactor]:
 
     allowed = rules.publication.allowed_platforms
     if allowed and ctx.target_platforms:
-        outside = tuple(p for p in ctx.target_platforms if p not in allowed)
+        # Through the vocabulary, not literally. A brief saying "YouTube
+        # Shorts" and a channel recorded as "youtube" are the same platform,
+        # and comparing the strings raised HIGH on the one campaign the
+        # operator could actually serve.
+        outside = tuple(p for p in ctx.target_platforms if not permits_platform(allowed, p))
         if outside:
             factors.append(
                 RiskFactor(

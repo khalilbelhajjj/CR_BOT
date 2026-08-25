@@ -44,6 +44,7 @@ from cros.campaign.eligibility.models import (
 )
 from cros.campaign.eligibility.remedy import RemedyAssessment, assess
 from cros.core.domain.enums import Verdict
+from cros.core.domain.platforms import permits_platform
 from cros.core.domain.rules_spec import RulesSpec
 from cros.core.logging import get_logger
 
@@ -184,7 +185,10 @@ def _first_failure(rules: RulesSpec, account: AccountKPI) -> tuple[str, str] | N
 def _brief_failure(rules: RulesSpec, account: AccountKPI) -> tuple[str, str] | None:
     """Everything the brief itself asks of a channel, in the order it is read."""
     allowed_platforms = rules.publication.allowed_platforms
-    if allowed_platforms and account.platform not in allowed_platforms:
+    # Compared through the platform vocabulary rather than literally: a brief
+    # that says "YouTube Shorts" is a brief that pays a YouTube channel, and
+    # comparing the strings ruled every one of them ineligible - terminally.
+    if allowed_platforms and not permits_platform(allowed_platforms, account.platform):
         return (
             "platform_not_allowed",
             f"The brief allows {', '.join(allowed_platforms)}; this account is on "

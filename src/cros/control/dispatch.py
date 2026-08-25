@@ -101,9 +101,9 @@ class TaskEthicalReleaser:
             return clearable_findings(session, campaign_id, policy=_require_gate().policy)
 
     def clear(self, campaign_id: uuid.UUID, *, reason: str, actor: Actor) -> dict[str, Any]:
-        from cros.infrastructure.workers.campaign_tasks import clear_ethical_flag
+        from cros.infrastructure.workers.campaign_tasks import clear_findings
 
-        return clear_ethical_flag(campaign_id, reason=reason, actor=actor)
+        return clear_findings(campaign_id, reason=reason, actor=actor)
 
 
 class RefusingEthicalReleaser:

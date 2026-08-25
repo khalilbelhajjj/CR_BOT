@@ -35,6 +35,13 @@ class EventType(StrEnum):
     #: ethical layer" is the single most important line this log can
     #: carry, and it should be greppable without reading reasons.
     ETHICAL_FLAG_CLEARED = "ETHICAL_FLAG_CLEARED"
+    #: A human read a risk factor and accepted it for one brief. Its own
+    #: type rather than sharing the ethical one: they are scoped
+    #: differently - an ethical release dies with the policy file it was
+    #: granted under, a risk acceptance has no policy file - and an
+    #: auditor asking "what has anyone overridden?" should be able to ask
+    #: each question separately.
+    RISK_FACTOR_ACCEPTED = "RISK_FACTOR_ACCEPTED"
     LEGAL_REVIEWED = "LEGAL_REVIEWED"
     RISK_REVIEWED = "RISK_REVIEWED"
     ELIGIBILITY_CHECKED = "ELIGIBILITY_CHECKED"

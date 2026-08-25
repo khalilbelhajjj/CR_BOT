@@ -27,7 +27,7 @@ from sqlalchemy.orm import Session
 from cros.core.clock import Clock, SystemClock
 from cros.core.domain.events import Actor
 from cros.core.ethical.models import EthicalVerdict
-from cros.infrastructure.postgres.models import EthicalClearance, EthicalReview
+from cros.infrastructure.postgres.models import EthicalReview, GateClearance
 
 #: How far back ``find`` looks for a usable verdict. Small on purpose: the
 #: rows above a good verdict are retries, and a campaign with more than a
@@ -94,6 +94,43 @@ class EthicalReviewStore:
             return row
         return None
 
+    def latest(
+        self,
+        session: Session,
+        *,
+        campaign_id: uuid.UUID,
+        content_hash: str,
+        policy_version: str,
+    ) -> EthicalReview | None:
+        """The most recent verdict the model actually gave, whatever was released.
+
+        A different question from :meth:`find`, and the difference matters.
+        ``find`` asks "may I serve this instead of asking again?", so it
+        compares the clearance the caller is asking *with*. This asks "what
+        does the file say about this brief?", which is what a card needs before
+        it can offer anything - and the answer must not change depending on
+        what somebody has already released, or an operator who cleared one
+        finding would be told there is nothing left to look at.
+        """
+        rows = (
+            session.execute(
+                select(EthicalReview)
+                .where(
+                    EthicalReview.campaign_id == campaign_id,
+                    EthicalReview.content_hash == content_hash,
+                    EthicalReview.policy_version == policy_version,
+                )
+                .order_by(EthicalReview.reviewed_at.desc())
+                .limit(_CACHE_SCAN)
+            )
+            .scalars()
+            .all()
+        )
+        for row in rows:
+            if (row.categories or {}).get("llm_status") in EthicalVerdict.AUTHORITATIVE:
+                return row
+        return None
+
     def record(
         self,
         session: Session,
@@ -125,15 +162,19 @@ class EthicalReviewStore:
         return row
 
 
-class EthicalClearanceStore:
+class GateClearanceStore:
     """What a human released, and for which exact finding.
 
-    Read on the way *into* the gate rather than applied on the way out, which
-    is the whole reason the release is safe: the gate re-runs in full, the
-    model is asked again about the brief as written, and the release only
-    removes the deterministic categories it names. Everything else - another
-    category, a harder model verdict, a tightened policy - still parks the
-    campaign.
+    Read on the way *into* a gate rather than applied on the way out, which is
+    the whole reason a release is safe: the gate re-runs in full and the
+    release only removes the findings it names. Everything else - another
+    category, a harder model verdict, a tightened policy, a different risk
+    factor - still parks the campaign.
+
+    One store for every gate: the row shape is "a human looked at this finding
+    on this brief under this policy and wrote down why", which is the same fact
+    whichever gate produced the finding. What differs is which findings a gate
+    will accept a release for, and that belongs to the gate.
     """
 
     def __init__(self, clock: Clock | None = None) -> None:
@@ -155,10 +196,10 @@ class EthicalClearanceStore:
         """
         rows = (
             session.execute(
-                select(EthicalClearance).where(
-                    EthicalClearance.campaign_id == campaign_id,
-                    EthicalClearance.content_hash == content_hash,
-                    EthicalClearance.policy_version == policy_version,
+                select(GateClearance).where(
+                    GateClearance.campaign_id == campaign_id,
+                    GateClearance.content_hash == content_hash,
+                    GateClearance.policy_version == policy_version,
                 )
             )
             .scalars()
@@ -181,9 +222,9 @@ class EthicalClearanceStore:
         categories: Sequence[str],
         reason: str,
         actor: Actor,
-    ) -> EthicalClearance:
+    ) -> GateClearance:
         """Append one release. Does not commit - the caller's scope does."""
-        row = EthicalClearance(
+        row = GateClearance(
             campaign_id=campaign_id,
             content_hash=content_hash,
             policy_version=policy_version,
@@ -197,4 +238,4 @@ class EthicalClearanceStore:
 
 
 ethical_review_store = EthicalReviewStore()
-ethical_clearance_store = EthicalClearanceStore()
+gate_clearance_store = GateClearanceStore()

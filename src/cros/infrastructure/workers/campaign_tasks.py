@@ -56,7 +56,7 @@ from cros.core.domain.events import Actor, EntityType, EventType
 from cros.core.domain.rules_spec import RulesSpec
 from cros.core.economics import AccountCapacity, CampaignScore, ScoreContext, best_of
 from cros.core.errors import CrosError, ProviderError
-from cros.core.ethical import EthicalGate, EthicalVerdict
+from cros.core.ethical import MODEL_JUDGEMENT, EthicalGate, EthicalVerdict
 from cros.core.legal import LegalVerdict, legal_gate
 from cros.core.logging import get_logger
 from cros.core.measurement import ViewHistory
@@ -66,7 +66,7 @@ from cros.core.ports.brief_parser import BriefParser, ParseResult
 from cros.core.ports.campaign_source import RawCampaign
 from cros.core.ports.llm import LLMClient
 from cros.core.ports.usage import Money
-from cros.core.risk import RiskAssessment, RiskContext
+from cros.core.risk import ACKNOWLEDGEABLE_FACTORS, RISK_PREFIX, RiskAssessment, RiskContext
 from cros.core.risk import assess as assess_risk
 from cros.core.services.idempotency import content_hash as hash_brief
 from cros.infrastructure.postgres.accounts import account_kpi
@@ -74,11 +74,11 @@ from cros.infrastructure.postgres.audit import audit_log
 from cros.infrastructure.postgres.campaign_rules import campaign_rules_store
 from cros.infrastructure.postgres.costs import cost_store
 from cros.infrastructure.postgres.ethical_reviews import (
-    ethical_clearance_store,
     ethical_review_store,
+    gate_clearance_store,
 )
 from cros.infrastructure.postgres.metrics import metric_store
-from cros.infrastructure.postgres.models import Account, Campaign, CampaignRules
+from cros.infrastructure.postgres.models import Account, Campaign, CampaignRules, Event
 from cros.infrastructure.postgres.scores import score_store
 from cros.infrastructure.postgres.session import session_scope
 from cros.infrastructure.postgres.transitions import transition_service
@@ -88,6 +88,12 @@ from cros.infrastructure.workers.guards import critical_task
 logger = get_logger(__name__)
 
 _SYSTEM = Actor.system("campaign_pipeline")
+
+#: The "policy version" a risk acknowledgement is scoped to. The risk engine
+#: is code rather than a policy file, so it has no digest to key on; the empty
+#: string is an honest placeholder, and it stops an unrelated edit to the
+#: ethical YAML from silently revoking a risk acknowledgement.
+_RISK_POLICY_VERSION = "risk"
 
 
 # =============================================================================
@@ -398,7 +404,7 @@ def resume_ethical_review(campaign_id: uuid.UUID) -> dict[str, Any]:
         # Both are read here, inside the same transaction as the state check,
         # so a clearance granted between the read and the call cannot be
         # applied to a verdict taken without it.
-        cleared = ethical_clearance_store.categories_for(
+        cleared = gate_clearance_store.categories_for(
             session,
             campaign_id=campaign_id,
             content_hash=digest,
@@ -458,46 +464,176 @@ def resume_ethical_review(campaign_id: uuid.UUID) -> dict[str, Any]:
     )
 
 
+def rerun_gates(campaign_id: uuid.UUID, *, reason: str, actor: Actor) -> dict[str, Any]:
+    """REVIEW_REQUIRED -> ETHICAL_REVIEW, with nothing released.
+
+    The ordinary way out of a park, and the commonest: a spec the parser could
+    not fully represent stops here, a human reads the clauses it listed, and
+    decides they do not change what the campaign is worth. Nothing is
+    overridden - every gate runs, on the same spec, and can park it again.
+
+    ``ETHICAL_REVIEW`` and not further, which is SPEC 5.4 and not a
+    convenience: re-entering at the eligibility gate would reach SCORING
+    without passing the ethical, legal and risk gates, and the state machine
+    would refuse it. Going round again is a database read, because the ethical
+    review is cached on (content_hash, policy_version).
+
+    The reason is mandatory here for the same reason it is mandatory on a
+    clearance: this is a human deciding that eight unrepresented clauses are
+    acceptable, and "released from the CLI" is not a record of that.
+    """
+    if not reason.strip():
+        raise CrosError(
+            "Releasing a parked campaign needs a reason",
+            remediation="Say what you read and why it is acceptable.",
+            entity_type="campaign",
+            entity_id=str(campaign_id),
+        )
+
+    with session_scope() as session:
+        campaign = _load(session, campaign_id)
+        _require_state(campaign, CampaignState.REVIEW_REQUIRED)
+        transition_service.transition(
+            session,
+            entity_type="campaign",
+            entity_id=campaign_id,
+            to_state=CampaignState.ETHICAL_REVIEW,
+            expected_from=CampaignState.REVIEW_REQUIRED,
+            actor=actor,
+            reason=reason,
+            event_type=EventType.STATE_TRANSITIONED,
+        )
+
+    logger.info("campaign.released_for_gates", campaign_id=str(campaign_id), actor=actor.render())
+    return {"campaign_id": str(campaign_id), "state": CampaignState.ETHICAL_REVIEW.value}
+
+
+def _acknowledged_factors(
+    session: Session, campaign: Campaign, *, policy_version: str | None
+) -> tuple[str, ...]:
+    """Risk factor codes released for this brief, with the prefix stripped.
+
+    The prefix is what keeps one clearance table honest across gates: an
+    ethical release names ``crypto_assets`` and a risk release names
+    ``risk:unparsed_clauses``, so neither can be read as the other by a gate
+    that does not know about it.
+
+    ``policy_version`` is the *risk* policy, and there is not one - the risk
+    engine is code, not a YAML file with a digest. The empty string is used
+    rather than the ethical policy's version, which would silently revoke every
+    risk acknowledgement whenever an unrelated ethical category was edited.
+    """
+    released = gate_clearance_store.categories_for(
+        session,
+        campaign_id=campaign.id,
+        content_hash=campaign.content_hash,
+        policy_version=policy_version or _RISK_POLICY_VERSION,
+    )
+    return tuple(
+        item[len(RISK_PREFIX) :] for item in released if item.startswith(RISK_PREFIX)
+    )
+
+
+def _releasable_risk_factors(session: Session, campaign: Campaign) -> list[str]:
+    """Risk factors on this campaign's last assessment that a human may accept.
+
+    Read from the ``RISK_REVIEWED`` event rather than from a table, because
+    there is no assessments table - the audit log is where a risk verdict
+    lives. That is a read of evidence for presentation, not a query the system
+    depends on: an event that cannot be found costs the operator a button, and
+    the gate still refuses on its own terms.
+    """
+    row = session.execute(
+        select(Event)
+        .where(
+            Event.entity_id == campaign.id,
+            Event.event_type == EventType.RISK_REVIEWED.value,
+        )
+        .order_by(Event.occurred_at.desc())
+        .limit(1)
+    ).scalar_one_or_none()
+    if row is None:
+        return []
+
+    output = (row.payload or {}).get("output") or {}
+    already = set(_acknowledged_factors(session, campaign, policy_version=None))
+    return [
+        f"{RISK_PREFIX}{code}"
+        for factor in output.get("factors") or []
+        if isinstance(factor, dict)
+        and (code := str(factor.get("code", "")))
+        and code in ACKNOWLEDGEABLE_FACTORS
+        and code not in already
+    ]
+
+
 def clearable_findings(
     session: Session, campaign_id: uuid.UUID, *, policy: EthicalPolicy
 ) -> tuple[str, ...]:
-    """The deterministic categories a human could release for this campaign.
+    """What a human could release for this campaign, if anything.
 
-    Empty is the common and correct answer, and the caller must treat it as a
-    refusal rather than as "release everything". A campaign parked for an
-    unpriceable payout, for a missing channel, or by the *model own* reading
-    has nothing here: what a human may release is a pattern that matched, not a
-    judgement that was made.
+    Empty is a common and correct answer, and the caller must treat it as a
+    refusal rather than as "release everything": a campaign parked for an
+    unpriceable payout or a missing channel has nothing here.
 
-    ``REJECT`` categories are filtered out here as well as in the gate. The
-    gate refusal is the one that counts; this one keeps a button that could
-    never work from being drawn in the first place.
+    Two kinds of thing can be in the list, and they are different in kind:
+
+    * a **policy category** the denylist matched - a pattern, checkable by
+      reading the brief and the rule;
+    * ``model_judgement``, when the *model* deferred. The commonest real park,
+      and the one this project got wrong twice: the first version of the
+      release covered only the patterns, and the very first brief it was tried
+      on parked anyway because the model said - correctly and unhelpfully -
+      that it could not rule something out from the brief alone. A human who
+      has looked at the material can close that; nothing else can.
+
+    Two exclusions, both in the gate as well as here. A ``REJECT`` category is
+    never releasable, and a verdict the model never gave - a timeout, a
+    truncation - is not a judgement to release.
     """
     campaign = _load(session, campaign_id)
-    row = ethical_review_store.find(
+    findings: list[str] = []
+    findings.extend(_releasable_risk_factors(session, campaign))
+
+    # ``latest`` rather than ``find``: the question is what the file says about
+    # this brief, not what may be served from cache. Asking the cache would
+    # tell an operator who has already released one finding that there is
+    # nothing left to look at, because the row on file was written under a
+    # different clearance than the one they now hold.
+    row = ethical_review_store.latest(
         session,
         campaign_id=campaign_id,
         content_hash=campaign.content_hash,
         policy_version=policy.version_tag,
-        cleared=ethical_clearance_store.categories_for(
+    )
+    if row is None or Verdict(row.verdict) is not Verdict.REVIEW_REQUIRED:
+        return tuple(findings)
+
+    already = set(
+        gate_clearance_store.categories_for(
             session,
             campaign_id=campaign_id,
             content_hash=campaign.content_hash,
             policy_version=policy.version_tag,
-        ),
+        )
     )
-    if row is None or Verdict(row.verdict) is not Verdict.REVIEW_REQUIRED:
-        return ()
-
-    matched = {str(item) for item in (row.categories or {}).get("matched") or ()}
-    return tuple(
+    payload = row.categories or {}
+    matched = {str(item) for item in payload.get("matched") or ()}
+    findings.extend(
         category.id
         for category in policy.categories
-        if category.id in matched and category.verdict is not Verdict.REJECT
+        if category.id in matched
+        and category.verdict is not Verdict.REJECT
+        and category.id not in already
     )
+    if payload.get("model_verdict") == Verdict.REVIEW_REQUIRED.value and (
+        MODEL_JUDGEMENT not in already
+    ):
+        findings.append(MODEL_JUDGEMENT)
+    return tuple(findings)
 
 
-def clear_ethical_flag(
+def clear_findings(
     campaign_id: uuid.UUID,
     *,
     reason: str,
@@ -507,12 +643,16 @@ def clear_ethical_flag(
     """REVIEW_REQUIRED -> ETHICAL_REVIEW, carrying what a human released.
 
     This is the "I looked, it is fine" that ``REVIEW_REQUIRED`` did not have.
-    What makes it safe is what it does *not* do: it moves the campaign back
-    into the gate, not past it. Every gate runs again, the model is asked again
-    about the brief as written, and the release removes only the deterministic
-    categories it names. A second category, a harder model verdict or a
-    tightened policy still parks the campaign - so this is a release of one
-    finding, never an approval of a campaign.
+    What makes it safe is what it does *not* do: it moves the campaign back to
+    the *first* gate, not past the gates. Every one of them runs again, the
+    model is asked again about the brief as written, and the release removes
+    only the findings it names. Another category, a harder model verdict, a
+    tightened policy or a different risk factor still parks the campaign - so
+    this is a release of named findings, never an approval of a campaign.
+
+    Three kinds of finding can be named, and each is refused unless the gate
+    that produced it says it is releasable: a policy category, the model's own
+    deferral (``model_judgement``), and a risk factor (``risk:<code>``).
 
     ``categories`` defaults to everything releasable, which is what a card can
     offer; the CLI can name a subset. An empty result is refused rather than
@@ -559,15 +699,25 @@ def clear_ethical_flag(
                 entity_id=str(campaign_id),
             )
 
-        ethical_clearance_store.record(
-            session,
-            campaign_id=campaign_id,
-            content_hash=campaign.content_hash,
-            policy_version=policy.version_tag,
-            categories=wanted,
-            reason=reason,
-            actor=actor,
-        )
+        # Split by gate, because they are scoped to different things: an
+        # ethical release is void when the policy file changes, and a risk
+        # acknowledgement has no policy file to be void against. Recording both
+        # under one version would make an unrelated YAML edit silently revoke
+        # the operator's reading of eight clauses.
+        ethical = tuple(item for item in wanted if not item.startswith(RISK_PREFIX))
+        risk = tuple(item for item in wanted if item.startswith(RISK_PREFIX))
+        for group, version in ((ethical, policy.version_tag), (risk, _RISK_POLICY_VERSION)):
+            if not group:
+                continue
+            gate_clearance_store.record(
+                session,
+                campaign_id=campaign_id,
+                content_hash=campaign.content_hash,
+                policy_version=version,
+                categories=group,
+                reason=reason,
+                actor=actor,
+            )
         transition_service.transition(
             session,
             entity_type="campaign",
@@ -576,10 +726,26 @@ def clear_ethical_flag(
             expected_from=CampaignState.REVIEW_REQUIRED,
             actor=actor,
             reason=reason,
-            event_type=EventType.ETHICAL_FLAG_CLEARED,
+            # The transition carries the ethical name only when something
+            # ethical was released. "Somebody overrode the ethical layer" is the
+            # single most important line this log can hold, and a risk
+            # acceptance filed under it would dilute exactly that.
+            event_type=(
+                EventType.ETHICAL_FLAG_CLEARED if ethical else EventType.STATE_TRANSITIONED
+            ),
             policy_version=policy.version_tag,
             output={"cleared": list(wanted)},
         )
+        if risk:
+            audit_log.record(
+                session,
+                event_type=EventType.RISK_FACTOR_ACCEPTED,
+                entity_type=EntityType.CAMPAIGN,
+                entity_id=campaign_id,
+                actor=actor,
+                reason=reason,
+                output={"accepted": list(risk)},
+            )
 
     logger.info(
         "ethical_review.flag_cleared",
@@ -718,7 +884,14 @@ def risk_review_campaign(
                 reason="No current rules spec is on file; risk cannot be assessed.",
             )
 
-        assessment: RiskAssessment = assess_risk(rules, content_types, context)
+        # What a human has already read and released for this brief. Passed
+        # in rather than looked up inside the gate, which stays pure.
+        assessment: RiskAssessment = assess_risk(
+            rules,
+            content_types,
+            context,
+            acknowledged=_acknowledged_factors(session, campaign, policy_version=None),
+        )
         target = _RISK_ROUTING[assessment.level]
 
         transition_service.transition(

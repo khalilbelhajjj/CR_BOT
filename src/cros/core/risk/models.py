@@ -17,6 +17,35 @@ from typing import Any
 
 from cros.core.domain.enums import ConfidenceLevel, RiskLevel
 
+#: Prefix that tells a clearance which gate a released finding came from.
+#: ``crypto_assets`` is an ethical policy category; ``risk:unparsed_clauses``
+#: is a risk factor. Bare ids keep meaning what they meant before risk factors
+#: were releasable at all.
+RISK_PREFIX: str = "risk:"
+
+#: The risk factors a human may acknowledge, and it is a very short list.
+#:
+#: ``unparsed_clauses`` is on it because its premise is *literally* that nobody
+#: has read something: "an unread clause is an unmet obligation". Once an
+#: operator has read the clauses the parser listed and said in writing that they
+#: change nothing, the premise is gone for that brief. Without this, no real
+#: brief could ever be scored - every one of them has clauses a schema cannot
+#: hold, so every one of them raised HIGH for ever, and the campaign could only
+#: loop or be discarded.
+#:
+#: Nothing else is on it, and the reasons are worth stating because they are the
+#: rule for whatever is proposed next. ``platform_not_permitted`` and
+#: ``quarantined_accounts`` are facts about the account inventory, and a
+#: sentence does not change what channels exist. ``missing_rights_grant`` is a
+#: legal conclusion about the brief's own words. An acknowledgement can only
+#: retire a factor whose whole content is "this was not looked at".
+ACKNOWLEDGEABLE_FACTORS: frozenset[str] = frozenset({"unparsed_clauses"})
+
+
+def acknowledgeable(code: str) -> bool:
+    """Whether a human reading something can retire this factor."""
+    return code in ACKNOWLEDGEABLE_FACTORS
+
 
 @dataclass(frozen=True, slots=True)
 class RiskFactor:
@@ -42,11 +71,15 @@ class RiskAssessment:
 
     level: RiskLevel
     factors: tuple[RiskFactor, ...]
-    confidence: ConfidenceLevel
+    #: Factors a human read and released for this brief. They are still in
+    #: ``factors`` - dropped from the level, never from the record - so an
+    #: accepted risk stays distinguishable from one that never fired.
+    acknowledged: tuple[str, ...] = ()
+    confidence: ConfidenceLevel = ConfidenceLevel.NO_DATA
     #: Number of past observations the confidence is derived from. Always
     #: reported with the confidence: "HIGH confidence" from three data points
     #: and from three hundred are different statements (V7 correction #2).
-    observation_count: int
+    observation_count: int = 0
 
     @property
     def is_blocked(self) -> bool:
@@ -66,12 +99,17 @@ class RiskAssessment:
             "confidence": self.confidence.value,
             "observation_count": self.observation_count,
             "factors": [f.payload() for f in self.factors],
+            "acknowledged": list(self.acknowledged),
         }
 
     def explain(self) -> str:
         """One line an operator can read at 2am."""
         if not self.factors:
             return f"{self.level.value}: no risk factors identified."
-        top = self.factors_at_or_above(self.level) or self.factors
-        reasons = "; ".join(f.label for f in top)
-        return f"{self.level.value} ({self.confidence.value} confidence): {reasons}."
+        counting = tuple(f for f in self.factors if f.code not in self.acknowledged)
+        top = tuple(f for f in counting if f.level.rank >= self.level.rank) or counting
+        reasons = "; ".join(f.label for f in top) if top else "every factor was accepted"
+        line = f"{self.level.value} ({self.confidence.value} confidence): {reasons}."
+        if self.acknowledged:
+            line += f" Accepted by the operator: {', '.join(self.acknowledged)}."
+        return line

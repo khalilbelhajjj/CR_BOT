@@ -27,9 +27,9 @@ from cros.core.domain.rules_spec import ContentConstraints, PayoutModel, PayoutT
 from cros.core.errors import CrosError
 from cros.infrastructure.fakes import FakeBriefParser, FakeLLMClient
 from cros.infrastructure.postgres import session as session_module
-from cros.infrastructure.postgres.ethical_reviews import ethical_clearance_store
+from cros.infrastructure.postgres.ethical_reviews import gate_clearance_store
 from cros.infrastructure.postgres.kill_switch import PostgresKillSwitch
-from cros.infrastructure.postgres.models import Campaign, Cost, EthicalClearance, Event
+from cros.infrastructure.postgres.models import Campaign, Cost, Event, GateClearance
 from cros.infrastructure.postgres.models import EthicalReview as EthicalReviewRow
 from cros.infrastructure.workers import campaign_tasks, guards
 from cros.infrastructure.workers.tasks import ingest_campaign
@@ -186,7 +186,7 @@ class TestReleasing:
     ) -> None:
         campaign_id = _park_on_crypto(cleanup)
 
-        result = campaign_tasks.clear_ethical_flag(
+        result = campaign_tasks.clear_findings(
             campaign_id,
             reason="The only mention is the brief forbidding the tag.",
             actor=Actor.human("42"),
@@ -208,7 +208,7 @@ class TestReleasing:
             llm=_llm(APPROVING_VERDICT), parser=_parser(SPEC_WITHOUT_TAGS)
         )
 
-        campaign_tasks.clear_ethical_flag(
+        campaign_tasks.clear_findings(
             campaign_id, reason="Checked: it is a prohibition.", actor=Actor.human("42")
         )
         state = campaign_tasks.resume_ethical_review(campaign_id)["state"]
@@ -220,14 +220,14 @@ class TestReleasing:
     ) -> None:
         campaign_id = _park_on_crypto(cleanup)
 
-        campaign_tasks.clear_ethical_flag(
+        campaign_tasks.clear_findings(
             campaign_id, reason="A prohibition, not a subject.", actor=Actor.human("42")
         )
 
         session = factory()
         try:
             row = session.execute(
-                select(EthicalClearance).where(EthicalClearance.campaign_id == campaign_id)
+                select(GateClearance).where(GateClearance.campaign_id == campaign_id)
             ).scalar_one()
             assert row.categories == {"cleared": ["crypto_assets"]}
             assert row.reason == "A prohibition, not a subject."
@@ -249,7 +249,7 @@ class TestReleasing:
         campaign_id = _park_on_crypto(cleanup)
 
         with pytest.raises(CrosError, match="needs a reason"):
-            campaign_tasks.clear_ethical_flag(campaign_id, reason="   ", actor=Actor.human("42"))
+            campaign_tasks.clear_findings(campaign_id, reason="   ", actor=Actor.human("42"))
 
         assert _state(factory, campaign_id) == CampaignState.REVIEW_REQUIRED.value
 
@@ -259,7 +259,7 @@ class TestReleasing:
         campaign_id = _park_on_crypto(cleanup)
 
         with pytest.raises(CrosError, match="Not releasable"):
-            campaign_tasks.clear_ethical_flag(
+            campaign_tasks.clear_findings(
                 campaign_id,
                 reason="-",
                 actor=Actor.human("42"),
@@ -275,13 +275,13 @@ class TestReleasing:
         so a clearance keyed on a different content hash does not apply.
         """
         campaign_id = _park_on_crypto(cleanup)
-        campaign_tasks.clear_ethical_flag(
+        campaign_tasks.clear_findings(
             campaign_id, reason="Checked.", actor=Actor.human("42")
         )
 
         session = factory()
         try:
-            still_applies = ethical_clearance_store.categories_for(
+            still_applies = gate_clearance_store.categories_for(
                 session,
                 campaign_id=campaign_id,
                 content_hash="a" * 64,

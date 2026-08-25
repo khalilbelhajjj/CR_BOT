@@ -27,7 +27,7 @@ from typing import Any, Final
 from cros.core.domain.enums import CostCategory, Verdict
 from cros.core.errors import ProviderError
 from cros.core.ethical.denylist import evaluate, screening_text
-from cros.core.ethical.models import DeterministicOutcome, EthicalVerdict
+from cros.core.ethical.models import MODEL_JUDGEMENT, DeterministicOutcome, EthicalVerdict
 from cros.core.ethical.prompt import VERDICT_SCHEMA, render_system_prompt, render_user_prompt
 from cros.core.logging import get_logger
 from cros.core.policies.loader import EthicalPolicy, load_policy
@@ -81,11 +81,12 @@ class EthicalGate:
         no path by which a model makes an outcome more permissive.
         """
         text = screening_text(title, brief, advertiser, category)
+        released = tuple(cleared_categories)
         deterministic = evaluate(
             text,
             self._policy,
             forbidden_tags=forbidden_tags,
-            cleared_categories=cleared_categories,
+            cleared_categories=released,
         )
 
         if deterministic.is_terminal:
@@ -105,7 +106,8 @@ class EthicalGate:
                     deterministic_rule=deterministic.rule,
                     categories=deterministic.categories,
                     llm_status="skipped_deterministic_reject",
-                    cleared=deterministic.cleared,
+                    cleared=released,
+                    extra={"cleared_applied": list(deterministic.cleared)},
                 )
             )
 
@@ -115,6 +117,7 @@ class EthicalGate:
             brief=brief,
             advertiser=advertiser,
             category=category,
+            released=released,
         )
 
     # -- model layer ---------------------------------------------------------
@@ -127,6 +130,7 @@ class EthicalGate:
         brief: str,
         advertiser: str | None,
         category: str | None,
+        released: tuple[str, ...],
     ) -> ProviderCall[EthicalVerdict]:
         system = render_system_prompt(self._policy)
         user = render_user_prompt(
@@ -156,11 +160,12 @@ class EthicalGate:
                     prompt=prompt_record,
                     status="provider_error",
                     detail=f"{exc.code}: {exc.message}",
+                    released=released,
                 )
             )
 
         response = call.result
-        verdict = self._verdict_from(response, deterministic, prompt_record)
+        verdict = self._verdict_from(response, deterministic, prompt_record, released)
         return ProviderCall(result=verdict, usage=call.usage, raw=call.raw)
 
     def _verdict_from(
@@ -168,6 +173,7 @@ class EthicalGate:
         response: LLMResponse,
         deterministic: DeterministicOutcome,
         prompt: str,
+        released: tuple[str, ...],
     ) -> EthicalVerdict:
         if response.was_truncated:
             return self._deferred(
@@ -176,6 +182,7 @@ class EthicalGate:
                 status="truncated",
                 detail=f"finish_reason={response.finish_reason}",
                 response=response,
+                released=released,
             )
 
         payload = _payload_of(response)
@@ -186,6 +193,7 @@ class EthicalGate:
                 status="unparseable",
                 detail="the response was not a JSON object",
                 response=response,
+                released=released,
             )
 
         raw_verdict = payload.get("verdict")
@@ -200,13 +208,29 @@ class EthicalGate:
                 status="invalid_verdict",
                 detail=f"verdict={raw_verdict!r}",
                 response=response,
+                released=released,
             )
 
         model_categories = _string_tuple(payload.get("categories"))
         reasoning = str(payload.get("reasoning") or "").strip() or "(the model gave no reasoning)"
-        final = Verdict.strictest(deterministic.verdict, model_verdict)
 
-        if final is not model_verdict:
+        # A human who has looked at the material may set the model's own
+        # deferral aside. Only its *deferral*: a REJECT is not released here,
+        # and the deterministic layer's verdict is untouched, so the release
+        # can only ever lower the answer to what the patterns already said.
+        applied = list(deterministic.cleared)
+        contribution = model_verdict
+        if MODEL_JUDGEMENT in released and model_verdict is Verdict.REVIEW_REQUIRED:
+            contribution = Verdict.APPROVE
+            applied.append(MODEL_JUDGEMENT)
+            reasoning = (
+                f"{reasoning} [the model's deferral was released by a human for this "
+                "brief; the deterministic layer's verdict stands]"
+            )
+
+        final = Verdict.strictest(deterministic.verdict, contribution)
+
+        if final is not model_verdict and contribution is model_verdict:
             reasoning = (
                 f"{reasoning} [hardened from {model_verdict.value} to {final.value} "
                 f"by the deterministic layer: {deterministic.rule}]"
@@ -222,10 +246,11 @@ class EthicalGate:
             llm_prompt=prompt,
             llm_response=response.text,
             llm_status="ok",
-            cleared=deterministic.cleared,
+            cleared=released,
             extra={
                 "model_verdict": model_verdict.value,
                 "masked_tags": list(deterministic.masked_tags),
+                "cleared_applied": applied,
             },
         )
 
@@ -236,6 +261,7 @@ class EthicalGate:
         prompt: str,
         status: str,
         detail: str,
+        released: tuple[str, ...] = (),
         response: LLMResponse | None = None,
     ) -> EthicalVerdict:
         """The model layer could not answer usably: defer to a human.
@@ -244,6 +270,12 @@ class EthicalGate:
         ``REVIEW_REQUIRED``, and could never raise one to ``APPROVE`` - but
         writing it as a max rather than a constant means that stays true if a
         verdict is ever added to the vocabulary.
+
+        A released model judgement is deliberately **not** honoured on this
+        path. The human released a reading; a timeout is not a reading, and
+        treating one as released would approve a brief nothing ever assessed.
+        The release is still recorded on the row, because it is what the caller
+        asked with and the cache is keyed on it.
         """
         logger.warning("ethical_gate.review_required", status=status, detail=detail)
         return EthicalVerdict(
@@ -259,8 +291,8 @@ class EthicalGate:
             llm_prompt=prompt,
             llm_response=response.text if response else None,
             llm_status=status,
-            cleared=deterministic.cleared,
-            extra={"detail": detail},
+            cleared=released,
+            extra={"detail": detail, "cleared_applied": list(deterministic.cleared)},
         )
 
 
