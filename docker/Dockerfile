@@ -27,7 +27,24 @@ ENV PATH="/opt/venv/bin:$PATH"
 WORKDIR /build
 COPY pyproject.toml README.md ./
 COPY src/ ./src/
-RUN pip install --upgrade pip && pip install .
+
+# ``[llm]``, and it is not optional here even though it is optional in the
+# package. Without it the worker starts, wires publishing, and then refuses
+# every brief with "the anthropic package is not installed" - so a
+# containerised CROS could never parse a brief or run the ethical gate, and
+# every campaign stopped at the first paid step. The extra is optional for a
+# developer who only wants to render clips; an image that is the whole system
+# has no such excuse.
+#
+# ``[transcription]`` is deliberately still absent: faster-whisper carries the
+# CTranslate2 runtime and downloads model weights on first use, and on this
+# deployment transcription runs on the host where the GPU is. An install
+# without it refuses at that step by name rather than failing to start.
+#
+# setuptools is upgraded with pip: the version bundled with the base image has
+# known advisories, and it is build-stage code that runs over this project's
+# own source.
+RUN pip install --upgrade pip setuptools wheel && pip install ".[llm]"
 
 
 # -----------------------------------------------------------------------------
