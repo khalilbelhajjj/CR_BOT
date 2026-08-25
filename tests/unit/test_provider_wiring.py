@@ -73,6 +73,52 @@ class TestPublishingWiring:
         assert pipeline._publishing is not None
         assert pipeline._publishing.publish_mode is PublishMode.ASSISTED
 
+    def test_a_youtube_grant_upgrades_that_platform_and_leaves_the_others(self) -> None:
+        """The rung is per platform, even though the declared mode is one number.
+
+        A TikTok campaign must not be priced as if it could publish itself
+        because a YouTube grant happens to exist in the same process.
+        """
+        configure_publishing_from_settings(
+            _settings(
+                youtube_client_id="client-id",
+                youtube_client_secret="client-secret",
+                youtube_refresh_token="1//0grefresh",
+            )
+        )
+
+        assert publish_tasks._require_publisher("youtube").capability() is PublishMode.OFFICIAL_API
+        assert publish_tasks._require_publisher("tiktok").capability() is PublishMode.ASSISTED
+        assert publish_tasks._require_publisher("instagram").capability() is PublishMode.ASSISTED
+
+    def test_the_declared_mode_is_the_best_rung_any_platform_reaches(self) -> None:
+        """What the risk gate is actually asking: can this system publish
+        without a human? Yes, as soon as one platform can."""
+        mode = configure_publishing_from_settings(
+            _settings(
+                youtube_client_id="client-id",
+                youtube_client_secret="client-secret",
+                youtube_refresh_token="1//0grefresh",
+            )
+        )
+
+        assert mode is PublishMode.OFFICIAL_API
+        assert pipeline._publishing is not None
+        assert pipeline._publishing.publish_mode is PublishMode.OFFICIAL_API
+
+    def test_a_partial_youtube_grant_stays_assisted(self) -> None:
+        """Half a credential is not a capability.
+
+        Declaring OFFICIAL_API here would have the risk gate price a campaign
+        against an upload that fails on the first token exchange.
+        """
+        mode = configure_publishing_from_settings(
+            _settings(youtube_client_id="client-id", youtube_client_secret="client-secret")
+        )
+
+        assert mode is PublishMode.ASSISTED
+        assert publish_tasks._require_publisher("youtube").capability() is PublishMode.ASSISTED
+
     def test_no_model_key_does_not_stop_publishing_being_wired(self) -> None:
         """Two different failures, and they should not share a fate.
 

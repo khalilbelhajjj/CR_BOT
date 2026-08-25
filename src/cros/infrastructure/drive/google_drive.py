@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any, Final
 from urllib.parse import quote
 
@@ -44,11 +44,11 @@ from cros.campaign.discovery.drive_source import GOOGLE_DOC, DriveFile
 from cros.core.clock import Clock, SystemClock
 from cros.core.errors import ProviderError, ProviderUnavailableError
 from cros.core.logging import get_logger
+from cros.infrastructure.google import GoogleOAuth
 
 logger = get_logger(__name__)
 
 DRIVE_API: Final[str] = "https://www.googleapis.com/drive/v3"
-OAUTH_REFRESH_URL: Final[str] = "https://oauth2.googleapis.com/token"
 
 #: The only scope this needs. ``drive.file`` would see nothing (it is limited to
 #: files the app itself created) and anything wider than ``drive.readonly``
@@ -61,10 +61,6 @@ SCOPE: Final[str] = "https://www.googleapis.com/auth/drive.readonly"
 DEFAULT_BATCH: Final[int] = 50
 
 DEFAULT_TIMEOUT: Final[float] = 30.0
-
-#: Refreshed this long before it actually expires, so a token cannot lapse
-#: between the check and the request it was checked for.
-EXPIRY_MARGIN: Final[timedelta] = timedelta(seconds=60)
 
 #: What a real Drive folder id looks like. See the constructor for why this is
 #: checked rather than trusted.
@@ -111,19 +107,23 @@ class GoogleDriveFolder:
                 ),
             )
         self._folder_id = folder_id
-        self._client_id = client_id
-        #: Held as plain strings because an HTTP body needs them. They arrive
-        #: from ``Settings`` as ``SecretStr``, and are never logged, never put
-        #: in an exception message, and never returned.
-        self._client_secret = client_secret
-        self._refresh_token = refresh_token
         self._batch = batch
         # Injectable so the tests can drive a MockTransport. Nothing in the
         # tests is allowed to reach the network.
         self._client = client or httpx.Client(timeout=timeout)
-        self._clock = clock or SystemClock()
-        self._access_token: str | None = None
-        self._expires_at: datetime | None = None
+        self._grant = GoogleOAuth(
+            client_id=client_id,
+            client_secret=client_secret,
+            refresh_token=refresh_token,
+            client=self._client,
+            clock=clock or SystemClock(),
+            grant_name="Drive",
+            remediation=(
+                "re-issue the grant and set CROS_DRIVE_REFRESH_TOKEN; a refresh "
+                "token expires if it goes unused, and is revoked by changing the "
+                "account's password"
+            ),
+        )
 
     # --- DriveFolderReader --------------------------------------------------
 
@@ -195,7 +195,7 @@ class GoogleDriveFolder:
         return body
 
     def _get(self, url: str, params: dict[str, Any]) -> httpx.Response:
-        headers = {"Authorization": f"Bearer {self._token()}"}
+        headers = self._grant.authorization()
         try:
             response = self._client.get(url, params=params, headers=headers)
         except httpx.HTTPError as exc:
@@ -206,56 +206,6 @@ class GoogleDriveFolder:
             ) from None
         _raise_for(response, url)
         return response
-
-    def _token(self) -> str:
-        """A valid access token, refreshing only when the held one is stale.
-
-        The margin matters more than it looks: without it a token checked as
-        valid can expire in the milliseconds before the request that used it
-        arrives, and the symptom is an intermittent 401 on a healthy config.
-        """
-        now = self._clock.now()
-        if self._access_token and self._expires_at and now + EXPIRY_MARGIN < self._expires_at:
-            return self._access_token
-
-        try:
-            response = self._client.post(
-                OAUTH_REFRESH_URL,
-                data={
-                    "client_id": self._client_id,
-                    "client_secret": self._client_secret,
-                    "refresh_token": self._refresh_token,
-                    "grant_type": "refresh_token",
-                },
-            )
-        except httpx.HTTPError as exc:
-            # Deliberately not ``str(exc)``: this is the one request in the
-            # class whose body carries the client secret.
-            raise ProviderUnavailableError(
-                "Could not reach Google to refresh the Drive token",
-                error_type=type(exc).__name__,
-            ) from None
-
-        if response.status_code >= 400:
-            # A revoked or expired grant answers 400, not 401, and it is not
-            # retryable: it is fixed by re-consenting, not by waiting.
-            raise ProviderError(
-                "Google refused the Drive refresh token",
-                status=response.status_code,
-                remediation=(
-                    "re-issue the grant and set CROS_DRIVE_REFRESH_TOKEN; a refresh "
-                    "token expires if it goes unused, and is revoked by changing the "
-                    "account's password"
-                ),
-            )
-
-        payload = response.json()
-        token = payload.get("access_token")
-        if not token:
-            raise ProviderError("Google returned no access token for the Drive grant")
-        self._access_token = str(token)
-        self._expires_at = now + timedelta(seconds=int(payload.get("expires_in", 3600)))
-        return self._access_token
 
     def close(self) -> None:
         self._client.close()

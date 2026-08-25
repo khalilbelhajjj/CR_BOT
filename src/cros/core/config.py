@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from enum import StrEnum
 from functools import lru_cache
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
@@ -224,6 +224,44 @@ class Settings(BaseSettings):
                 ),
             )
         return (self.drive_folder_id, self.drive_client_id, secret, refresh)
+
+    # --- Automatic publication to YouTube (M6) ------------------------------
+    #: The same OAuth shape as Drive, and for the same reason: acting as the
+    #: operator. A service account has no YouTube channel and cannot upload at
+    #: all, so there is no alternative here even in principle.
+    #:
+    #: Unset means YouTube stays ASSISTED - a legitimate configuration, not a
+    #: broken one. The composition root checks and declares what is verified to
+    #: work (SPEC 48).
+    youtube_client_id: str = ""
+    youtube_client_secret: SecretStr = SecretStr("")
+    youtube_refresh_token: SecretStr = SecretStr("")
+    #: **A declaration the operator makes, not a default CROS is comfortable
+    #: with.** `private` earns nothing - a private video gets no views, so no
+    #: reward campaign pays for it - and that is deliberate: the first automatic
+    #: upload of a pipeline nobody has watched run should not be broadcast, and
+    #: an accidentally public video cannot be made un-seen. Set `public` on
+    #: purpose.
+    youtube_privacy_status: Literal["private", "unlisted", "public"] = "private"
+    #: YouTube's category ids. 22 is "People & Blogs", which is what a clip is
+    #: unless the operator knows better.
+    youtube_category_id: str = "22"
+    #: A legal declaration (COPPA), sent verbatim. CROS cannot look at a video
+    #: and know the answer, so it does not decide this one.
+    youtube_made_for_kids: bool = False
+
+    def youtube_grant(self) -> tuple[str, str, str] | None:
+        """The grant, or ``None`` when YouTube should stay assisted.
+
+        Returns rather than raises, unlike ``require_llm`` or ``require_drive``:
+        an unconfigured YouTube is not a misconfiguration to refuse at, it is a
+        system that publishes the way it published yesterday.
+        """
+        secret = self.youtube_client_secret.get_secret_value()
+        refresh = self.youtube_refresh_token.get_secret_value()
+        if not (self.youtube_client_id and secret and refresh):
+            return None
+        return (self.youtube_client_id, secret, refresh)
 
     # --- Credential encryption ---------------------------------------------
     credential_encryption_key: SecretStr = SecretStr("")

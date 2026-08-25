@@ -24,7 +24,7 @@ from cros.campaign.discovery.drive_source import GOOGLE_DOC, DriveFile
 from cros.core.clock import FrozenClock
 from cros.core.errors import ProviderError, ProviderUnavailableError
 from cros.infrastructure.drive import SCOPE, GoogleDriveFolder
-from cros.infrastructure.drive.google_drive import EXPIRY_MARGIN
+from cros.infrastructure.google import EXPIRY_MARGIN
 
 pytestmark = pytest.mark.unit
 

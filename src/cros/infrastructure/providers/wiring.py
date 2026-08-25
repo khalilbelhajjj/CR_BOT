@@ -23,14 +23,19 @@ where starting up to fail later is worse than not starting.
 
 from __future__ import annotations
 
+from typing import Final
+
 from cros.core.config import Settings, get_settings
 from cros.core.domain.enums import PublishMode
 from cros.core.errors import ConfigurationError
 from cros.core.logging import get_logger
 from cros.core.ports.llm import LLMClient
+from cros.core.ports.publisher import Publisher
 from cros.core.risk.engine import RiskContext
 from cros.infrastructure.providers.anthropic_llm import AnthropicLLMClient
 from cros.infrastructure.publishing import ASSISTED_PLATFORMS, AssistedPublisher
+from cros.infrastructure.publishing.youtube import PLATFORM as YOUTUBE_PLATFORM
+from cros.infrastructure.publishing.youtube import YouTubePublisher
 from cros.infrastructure.storage.s3_storage import S3Storage
 
 logger = get_logger(__name__)
@@ -68,22 +73,72 @@ def configure_publishing_from_settings(settings: Settings | None = None) -> Publ
 
     Needs no key and therefore never refuses: the storage client is built from
     settings that always exist, and the final action is a human's.
+
+    **YouTube is upgraded in place when a grant exists.** It is the only one of
+    the three platforms that lets an ordinary account upload through a
+    documented API, so if ``CROS_YOUTUBE_REFRESH_TOKEN`` is set, the assisted
+    publisher for that platform is replaced by the real one and the declared
+    mode rises to ``OFFICIAL_API``. Unset, nothing changes and nothing warns:
+    staying assisted is a configuration, not a fault.
+
+    The declared mode is the *best* rung any registered publisher reaches, which
+    is what the risk gate is asking about - "can this system publish without a
+    human" - and the answer is yes as soon as one platform can. Each publisher
+    still reports its own capability to ``publish_tasks``, so a TikTok campaign
+    is not mispriced by YouTube's grant.
     """
     from cros.infrastructure.workers import pipeline, publish_tasks
 
     resolved = settings or get_settings()
     storage = S3Storage(resolved)
-    publish_tasks.configure_publishers(
-        *(AssistedPublisher(platform, storage=storage) for platform in ASSISTED_PLATFORMS)
-    )
-    pipeline.configure_publishing(RiskContext(publish_mode=PublishMode.ASSISTED))
+    grant = resolved.youtube_grant()
+
+    publishers: list[Publisher] = [
+        AssistedPublisher(platform, storage=storage)
+        for platform in ASSISTED_PLATFORMS
+        if not (grant and platform == YOUTUBE_PLATFORM)
+    ]
+    if grant:
+        client_id, client_secret, refresh_token = grant
+        publishers.append(
+            YouTubePublisher(
+                storage=storage,
+                client_id=client_id,
+                client_secret=client_secret,
+                refresh_token=refresh_token,
+                privacy_status=resolved.youtube_privacy_status,
+                category_id=resolved.youtube_category_id,
+                made_for_kids=resolved.youtube_made_for_kids,
+            )
+        )
+
+    publish_tasks.configure_publishers(*publishers)
+    mode = max((p.capability() for p in publishers), key=_rung, default=PublishMode.ASSISTED)
+    pipeline.configure_publishing(RiskContext(publish_mode=mode))
 
     logger.info(
         "providers.publishing_configured",
-        mode=PublishMode.ASSISTED.value,
-        platforms=list(ASSISTED_PLATFORMS),
+        mode=mode.value,
+        platforms=[p.platform for p in publishers],
+        youtube=("official" if grant else "assisted"),
+        # Worth a log line of its own: an operator who meant to go public and
+        # left the default will otherwise learn it from an empty view count.
+        youtube_privacy=(resolved.youtube_privacy_status if grant else None),
     )
-    return PublishMode.ASSISTED
+    return mode
+
+
+#: Best-first ordering of the capability ladder, for picking what to declare.
+_LADDER: Final[tuple[PublishMode, ...]] = (
+    PublishMode.UNSUPPORTED,
+    PublishMode.ASSISTED,
+    PublishMode.AUTHORIZED_INTEGRATION,
+    PublishMode.OFFICIAL_API,
+)
+
+
+def _rung(mode: PublishMode) -> int:
+    return _LADDER.index(mode)
 
 
 def configure_providers_from_settings(
