@@ -89,8 +89,8 @@ they look like they do:
 
 | Thing | What it unblocks |
 |---|---|
-| `CROS_ANTHROPIC_API_KEY` | Nothing parses a brief in production today — the front of the pipeline runs only through the test suite's fake parser. It is also the last unmeasured price in `economic_policy.yaml`. |
-| One real channel, with real KPIs, declared `HEALTHY` | Eligibility and allocation are deciding against an empty table. Inventing follower counts would break the rule the whole project is built on. |
+| ~~`CROS_ANTHROPIC_API_KEY`~~ | **Supplied 2026-08-25.** Briefs are parsed for real, the prices are measured rather than estimated, and the container image installs the SDK — before that it did not, so a containerised CROS started, wired publishing, and then refused every brief. |
+| ~~One real channel, with real KPIs, declared `HEALTHY`~~ | **Done 2026-08-25**: a YouTube channel, read from the live API rather than typed in. Eligibility decides against something real. |
 | TikTok / YouTube developer access (Q2, Q4) | M6's automatic adapters. **Staying assisted forever is a legitimate answer** — nothing else in the system depends on the automatic path existing. |
 | Rotating the Telegram bot token | Hygiene: `httpx` was logging it at INFO before that was fixed. The old token still authenticated on 2026-08-24, so it has not been rotated. |
 
@@ -111,10 +111,11 @@ Everything else needs nothing from outside:
 4. ~~**Google Drive as a second `CampaignSource`**~~ — **done.** A folder the
    operator owns, polled read-only; `cros.cli.drive`. See "Two ingresses, two
    different ways of knowing who sent a brief" below. What is left in this line
-   is the scheduled sweeper, which is deliberately unbuilt, and *choosing* among
-   several eligible channels, which is a scheduling question nothing tracks the
-   data for.
-5. **M8**, once there is history: calibration, exploration, allocation
+   is *choosing* among several eligible channels, which is a scheduling question
+   nothing tracks the data for.
+5. ~~**The scheduled sweeper**~~ — **done 2026-08-25, and off by default.** See
+   "Nothing moves unless somebody asks — unless you turn the sweeper on" below.
+6. **M8**, once there is history: calibration, exploration, allocation
    optimisation. Nothing to do until the median has posts behind it.
 
 Two things are decided and not open: **TYPE E is out of scope**, and **earned
@@ -887,6 +888,36 @@ brief that will be posted to TikTok. Only when *nothing* linked is permitted doe
 the factor fire, which is the case worth hearing about — a campaign that cannot
 be served at all, said before a render is spent on it.
 
+### Nothing moves unless somebody asks — unless you turn the sweeper on
+
+For most of this project's life that was a property rather than an accident:
+`advance` walked one campaign because a human pressed something, and no timer
+called anything. It is still the default. `CROS_SWEEPER_ENABLED=false` ships in
+`.env.example`, and turning it on reopens the property deliberately.
+
+What the sweeper may touch is not a list it owns. An entity is sweepable exactly
+when its state is a key of the pipeline's own `STEPS` table — the same table the
+manual walk reads — so `RECOMMENDED`, `REVIEW_REQUIRED`, `MANUAL_JOIN_REQUIRED`,
+`VIDEO_REVIEW_REQUIRED`, `QC_PENDING`, `DOWNLOADING` and every terminal state are
+outside it by construction. A second list here would be a second opinion, and the
+two would drift.
+
+Three restraints beyond that:
+
+* **stillness** — an entity is only picked up once it has held its state longer
+  than the grace period, so the sweeper cannot race the worker it exists to
+  rescue;
+* **a budget** — a gate that fails on a provider error leaves the state
+  unchanged, so without one the same entity would be retried, and the same call
+  paid for, every tick for ever. Attempts are counted in the append-only audit
+  log and run out;
+* **the kill switch**, inherited rather than re-implemented: every step in those
+  tables is already a guarded task.
+
+`python -m cros.cli.sweep --dry-run` prints exactly what the next tick would pick
+up, and works whether or not the sweeper is on — which is the right way to decide
+whether to turn it on.
+
 ### The audit log cannot be edited
 
 `events` is append-only, enforced by a PostgreSQL trigger — not by application
@@ -898,6 +929,21 @@ ERROR:  events is append-only; UPDATE is not permitted
 
 An audit log that can be edited is not evidence, and the dispute files planned
 for M7 are only worth anything if this holds.
+
+### A brief's platform name is not a platform
+
+A brief is prose. It says "YouTube Shorts", "IG Reels", "Shorts"; CROS's own
+vocabulary is the value in `accounts.platform`. Comparing the two with `in` gave
+two wrong answers on the first real brief that reached either gate — the risk
+gate raised `platform_not_permitted` HIGH against the only channel the operator
+owns, and the eligibility gate ruled that channel ineligible, which is terminal.
+
+`core/domain/platforms.py` maps surface forms onto the vocabulary and **refuses
+to guess**: an unrecognised name is tidied for case and spacing and otherwise
+left alone, so a brief naming "Snapchat Spotlight" still compares unequal to
+every channel that exists, still raises the factor, and still says the right
+thing. Never a similarity score — a platform that is *nearly* the right one is
+the wrong one, and the cost of guessing is posting where the brief does not pay.
 
 ### Rejection is terminal, structurally
 
@@ -920,6 +966,40 @@ by example.
 Any failure of the model layer — timeout, refusal, truncation, unparseable JSON,
 a verdict string the schema does not know — yields `REVIEW_REQUIRED`. A broken
 provider must never be able to produce an approval.
+
+### A human may release a finding, in writing
+
+`REVIEW_REQUIRED` means *a human decides*, and until 2026-08-25 there was no way
+for a human to decide **yes**. The first real brief driven the whole way parked
+three times and each park was the same shape: a pattern matched a word the brief
+was *forbidding*, then the model deferred because the brief does not describe its
+own source material, then the risk gate raised HIGH on eight clauses the operator
+had just finished reading. Every exit led back into the same wall.
+
+A clearance closes it, and its shape is the safety argument:
+
+* it names the **finding**, not the campaign — `crypto_assets`, or
+  `model_judgement`, or `risk:unparsed_clauses`;
+* it is scoped to the **brief's hash** and the **policy version**, so editing the
+  brief or tightening the policy revokes it with nobody having to remember;
+* the **reason is mandatory** everywhere it can be granted, because six months
+  later that sentence is the whole of why;
+* and it moves the campaign **back to the first gate, not past the gates**. All
+  of them run again; anything else wrong parks it a second time.
+
+Three things can never be released. A `REJECT`, because what CROS will not
+promote at all is written in `ethical_policy.yaml` and a per-campaign exception
+would make that file advisory — change it by editing the YAML and bumping its
+version, which is a decision with a diff. A verdict the model never gave, because
+a timeout is not a judgement and overriding one would approve a brief nothing
+assessed. And a risk factor that is not about *reading*: `unparsed_clauses` is
+acceptable because its whole content is "nobody has looked at this", while
+`platform_not_permitted` is a fact about which channels exist and no sentence
+changes that.
+
+`python -m cros.cli.review --show <id>` says what is releasable, and `--clear`
+releases it. Both are also on Telegram, where the reason is asked as a question
+because a button carries no free text.
 
 ### Idempotency keys are derived, never generated
 
@@ -1026,9 +1106,16 @@ pytest --cov=cros.core        # domain coverage gate: 90%
 ```
 
 Integration tests need a migrated PostgreSQL and are **skipped** without one.
-The committed stack publishes no database port, so the suite — which runs from
-the host venv, not a container — needs a local override to reach it. Bind it to
-loopback and keep it out of git:
+They also need one **of their own**: the suite commits rows and reads the
+accounts and campaigns already on file, so pointed at a working database it
+corrupts both that data and its own verdicts — linking one real YouTube channel
+turned nine passing tests red on a working tree nobody had touched. conftest
+refuses a database whose name does not look like a test database, on the command
+line rather than three minutes into the run.
+
+The committed stack publishes no database port either, so the suite — which runs
+from the host venv, not a container — needs a local override to reach it. Bind it
+to loopback and keep it out of git:
 
 ```yaml
 # docker-compose.override.yml   (gitignored; compose loads it automatically)
@@ -1042,15 +1129,25 @@ The schema is applied by Alembic, never by `create_all`, and conftest expects it
 to already exist — so migrate once against a fresh volume:
 
 ```bash
-export CROS_DATABASE_URL="postgresql+psycopg://cros:<pw>@localhost:5432/cros"
+docker compose exec postgres psql -U cros -d postgres \
+    -c "CREATE DATABASE cros_test OWNER cros;"
+
+# 127.0.0.1, not localhost: the override publishes the port on IPv4 only, and
+# localhost resolves to ::1 first, so psycopg waits on IPv6 and the command
+# looks like it is hanging rather than failing.
+export CROS_DATABASE_URL="postgresql+psycopg://cros:<pw>@127.0.0.1:5432/cros_test"
 alembic upgrade head
 
 export CROS_TEST_DATABASE_URL="$CROS_DATABASE_URL"
 pytest -m integration
 ```
 
-Current state: **1476 tests without infrastructure, 1719 with PostgreSQL, all
-passing; 97% branch coverage on `cros.core` against a 90% gate.**
+On Windows, `scripts\check.ps1` runs all of it — ruff, mypy and the full suite
+against the right database — and `-Setup` creates and migrates `cros_test` the
+first time.
+
+Current state: **1902 tests, no failures and no skips with PostgreSQL; 97% branch
+coverage on `cros.core` against a 90% gate.**
 
 | Marker | What it proves |
 |---|---|

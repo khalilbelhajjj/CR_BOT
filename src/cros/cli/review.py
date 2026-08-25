@@ -1,10 +1,26 @@
-"""What is parked for a human, and the one release only a human can grant.
+"""Every decision a campaign is waiting on a human for, from a terminal.
 
-    python -m cros.cli.review --list                        # everything parked
+    python -m cros.cli.review --list                        # everything waiting
     python -m cros.cli.review --show <campaign-id>          # why this one is
     python -m cros.cli.review --rerun <campaign-id> --reason "..."
     python -m cros.cli.review --clear <campaign-id> --reason "..."
     python -m cros.cli.review --clear <id> --reason "..." --only crypto_assets
+    python -m cros.cli.review --approve <campaign-id>       # at RECOMMENDED
+    python -m cros.cli.review --joined <campaign-id>        # you signed up
+    python -m cros.cli.review --reject <campaign-id>        # terminal
+
+The decisions belong on Telegram, where the operator usually is, and they are
+all there. This exists for the same reason ``cli.clips --approve`` does: a
+terminal is where you are when something is wrong, and no decision should
+require a phone to be reachable.
+
+``--approve``, ``--joined`` and ``--reject`` do not restate any rule. They name
+an action from the shipped vocabulary and the transition comes from its own
+``ActionSpec`` - the same row a button would have used, with the same target
+state, the same audit event and the same recorded reason. Approving carries its
+follow-up with it: CROS never joins a campaign, whatever API exists, so an
+approval buys a *request* to a human and both transitions are written in one
+transaction.
 
 ``REVIEW_REQUIRED`` is one state holding campaigns parked for unrelated
 reasons - an unpriceable payout, a missing channel, a legal clause nobody could
@@ -58,6 +74,7 @@ from collections.abc import Sequence
 
 from sqlalchemy import select
 
+from cros.core.control import ControlAction
 from cros.core.domain.enums import CampaignState
 from cros.core.domain.events import Actor
 from cros.core.errors import CrosError
@@ -69,6 +86,7 @@ from cros.infrastructure.providers.wiring import configure_providers_from_settin
 from cros.infrastructure.workers import pipeline
 from cros.infrastructure.workers.campaign_tasks import (
     _require_gate,
+    apply_campaign_action,
     clear_findings,
     clearable_findings,
     rerun_gates,
@@ -85,6 +103,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _show(args.show)
         if args.rerun:
             return _rerun(args.rerun, reason=args.reason)
+        for campaign_id, action in (
+            (args.approve, ControlAction.APPROVE),
+            (args.joined, ControlAction.JOINED),
+            (args.reject, ControlAction.REJECT),
+        ):
+            if campaign_id:
+                return _decide(campaign_id, action)
         return _clear(args.clear, reason=args.reason, only=args.only)
     except CrosError as exc:
         # ``__str__`` already renders the context, remediation included.
@@ -97,29 +122,40 @@ def main(argv: Sequence[str] | None = None) -> int:
 # =============================================================================
 
 
+#: The states where nothing moves until a person says something. Listed rather
+#: than derived from ``pipeline.stops_at``, which also stops at terminal states
+#: and at ACTIVE - and an operator asking "what is waiting on me" does not mean
+#: "what has finished".
+_WAITING_ON_A_HUMAN = (
+    CampaignState.REVIEW_REQUIRED,
+    CampaignState.RECOMMENDED,
+    CampaignState.MANUAL_JOIN_REQUIRED,
+)
+
+
 def _list() -> int:
     with session_scope() as session:
         rows = (
             session.execute(
                 select(Campaign)
-                .where(Campaign.state == CampaignState.REVIEW_REQUIRED)
+                .where(Campaign.state.in_(_WAITING_ON_A_HUMAN))
                 .order_by(Campaign.discovered_at)
             )
             .scalars()
             .all()
         )
-        parked = [(row.id, row.title, row.state_reason or "") for row in rows]
+        parked = [(row.id, row.state, row.title, row.state_reason or "") for row in rows]
 
     if not parked:
-        print("Nothing is parked for review.")
+        print("Nothing is waiting on you.")
         return 0
 
-    print(f"{len(parked)} parked at REVIEW_REQUIRED:\n")
-    for campaign_id, title, reason in parked:
-        print(f"  {campaign_id}  {title[:56]}")
+    print(f"{len(parked)} waiting on you:\n")
+    for campaign_id, state, title, reason in parked:
+        print(f"  {campaign_id}  [{state}]  {title[:44]}")
         if reason:
             print(f"      {reason[:100]}")
-    print("\nWhat can be released:  python -m cros.cli.review --show <id>")
+    print("\nWhy one of them is:  python -m cros.cli.review --show <id>")
     return 0
 
 
@@ -195,6 +231,20 @@ def _clear(campaign_id: uuid.UUID, *, reason: str, only: Sequence[str] | None) -
     return _advance(campaign_id)
 
 
+def _decide(campaign_id: uuid.UUID, action: ControlAction) -> int:
+    """Take one declared decision, and say where the campaign ended up."""
+    _wire()
+    result = apply_campaign_action(campaign_id, action, actor=Actor.human("cli"))
+    print(f"{result['action']}: {campaign_id} is now {result['state']}.")
+    if result["state"] == CampaignState.MANUAL_JOIN_REQUIRED.value:
+        print(
+            "\n  CROS does not join campaigns, whatever API exists (SPEC 3.1).\n"
+            "  Sign up yourself, then:\n"
+            f"    python -m cros.cli.review --joined {campaign_id}"
+        )
+    return 0
+
+
 def _explain(finding: str) -> str:
     """One clause saying what kind of thing this is, so a list of ids reads.
 
@@ -245,7 +295,7 @@ def _wire() -> None:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="cros.cli.review",
-        description="What is parked at REVIEW_REQUIRED, and releasing a deterministic flag.",
+        description="Every decision a campaign is waiting on a human for.",
     )
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument("--list", action="store_true", help="every campaign parked for review")
@@ -259,6 +309,15 @@ def _parser() -> argparse.ArgumentParser:
         help="run every gate again, releasing nothing",
     )
     target.add_argument("--clear", type=uuid.UUID, metavar="ID", help="release its findings")
+    target.add_argument(
+        "--approve", type=uuid.UUID, metavar="ID", help="approve a RECOMMENDED campaign"
+    )
+    target.add_argument(
+        "--joined", type=uuid.UUID, metavar="ID", help="you signed up; the campaign is live"
+    )
+    target.add_argument(
+        "--reject", type=uuid.UUID, metavar="ID", help="refuse a RECOMMENDED campaign (terminal)"
+    )
     parser.add_argument(
         "--reason",
         default="",

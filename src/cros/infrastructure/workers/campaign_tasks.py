@@ -45,6 +45,7 @@ from cros.campaign.eligibility import AccountKPI, EligibilityResult
 from cros.campaign.eligibility import check as check_accounts
 from cros.campaign.parsing import LLMBriefParser
 from cros.core.clock import Clock, SystemClock
+from cros.core.control import ControlAction, spec_for
 from cros.core.domain.enums import (
     CampaignState,
     ContentType,
@@ -462,6 +463,70 @@ def resume_ethical_review(campaign_id: uuid.UUID) -> dict[str, Any]:
         actor=Actor.llm(verdict.llm_model) if verdict.llm_model else _SYSTEM,
         detail={"categories": list(verdict.categories), "rule": verdict.deterministic_rule},
     )
+
+
+def apply_campaign_action(
+    campaign_id: uuid.UUID, action: ControlAction, *, actor: Actor
+) -> dict[str, Any]:
+    """Make one declared decision about a campaign, from anywhere.
+
+    The **rules** are not restated here: the target state, the audit event and
+    the recorded reason all come from the ``ActionSpec`` a Telegram button
+    would have used, and a closed-vocabulary test already asserts every one of
+    those transitions is legal. What this adds is the ability to take the
+    decision without a token - which a terminal has to do, because there is no
+    button to consume.
+
+    ``follow_up`` is applied in the same transaction, exactly as the control
+    plane applies it: approving a campaign moves it to ``HUMAN_APPROVED`` and
+    then to ``MANUAL_JOIN_REQUIRED``, and a crash between them would leave a
+    campaign approved but never requested.
+    """
+    spec = spec_for(action)
+    if spec.entity_type != "campaign":
+        raise CrosError(
+            f"{action.value} is not a campaign decision",
+            entity_type=spec.entity_type,
+            entity_id=str(campaign_id),
+        )
+
+    with session_scope() as session:
+        campaign = _load(session, campaign_id)
+        _require_state(campaign, CampaignState(spec.expected_state))
+
+        transition_service.transition(
+            session,
+            entity_type="campaign",
+            entity_id=campaign_id,
+            to_state=spec.target_state,
+            expected_from=spec.expected_state,
+            actor=actor,
+            reason=spec.reason,
+            event_type=spec.event_type,
+            output={"action": spec.action.value},
+        )
+        final = spec.target_state
+        if spec.follow_up is not None:
+            transition_service.transition(
+                session,
+                entity_type="campaign",
+                entity_id=campaign_id,
+                to_state=spec.follow_up.target_state,
+                expected_from=spec.target_state,
+                actor=_SYSTEM,
+                reason=spec.follow_up.reason,
+                event_type=spec.follow_up.event_type,
+            )
+            final = spec.follow_up.target_state
+
+    logger.info(
+        "campaign.decision_applied",
+        campaign_id=str(campaign_id),
+        action=action.value,
+        state=final,
+        actor=actor.render(),
+    )
+    return {"campaign_id": str(campaign_id), "state": final, "action": action.value}
 
 
 def rerun_gates(campaign_id: uuid.UUID, *, reason: str, actor: Actor) -> dict[str, Any]:

@@ -1,5 +1,25 @@
 # Resume here
 
+**2026-08-25, second session: the first campaign reached `RECOMMENDED`, and
+getting it there found four production defects that no amount of reading would
+have.** They are written up under "The four walls" below. The short version:
+
+* the integration suite was running against the **working database** - reading
+  the operator's real accounts and committing rows into it. It has its own now,
+  and conftest refuses anything not named like one.
+* **nine of twenty Celery tasks were never registered**, including the one every
+  Telegram button that re-enters the pipeline enqueues. The card said "queued
+  for the worker"; the worker said "unregistered task" and threw it away.
+* the **container image had no model**: `pip install .` omits the optional
+  Anthropic SDK, so a containerised CROS could never parse a brief.
+* `REVIEW_REQUIRED` **had no exit that meant yes** - in three different places,
+  each discovered only by walking into it.
+
+Counts after all of it: **1902 tests, no failures, no skips**; ruff and mypy
+clean on 176 files.
+
+---
+
 **M0, M1, M2, M3 and M5 are complete and verified**, and transcription is no
 longer a stub — open question 9 is answered and the faster-whisper adapter is
 wired. Nothing is half-finished. **1719 tests pass with PostgreSQL and zero
@@ -52,6 +72,161 @@ to link a publishing channel at all.
 
 **The oldest gap in this file is closed** — what rights actually cleared is no
 longer thrown away into an event payload. See "The clearance" below.
+
+## The four walls, and what each one cost to find
+
+Driving one real brief from ingestion to `RECOMMENDED` on 2026-08-25 took four
+fixes. Not one of them is visible from the code; all four needed the thing to
+actually run. The M4/M6 lesson - *an adapter over an external system is not
+verified by its unit tests* - turns out to understate it: **a system is not
+verified by its unit tests either.**
+
+### Wall 0: the suite was running against the working database
+
+`CROS_TEST_DATABASE_URL` pointed at `cros`. The integration fixtures are not
+read-only - `db_session` rolls back but `db_session_factory` commits by design -
+so the suite had been leaving rows behind in the operator's own database for
+months. **1213 orphan clips** were still there. Worse, it *read* what was
+already on file: linking one real YouTube channel turned nine passing
+eligibility and control-plane tests red on a working tree nobody had touched,
+because a brief the fixtures expect nobody to qualify for suddenly had a
+qualifying channel.
+
+Neither half is a test bug. A suite that writes into production data is a
+data-loss path that has been lucky, and a suite whose verdict depends on the
+machine's real inventory is not a suite. `conftest` now refuses a database whose
+name does not end in `_test`, **on the command line** rather than three minutes
+into the run, and `CROS_TEST_ALLOW_ANY_DATABASE=1` is the deliberate override.
+
+A second leak of the same kind, fixed with it: `Settings()` loads `.env`, and the
+suite runs from the repo root, so every `Settings()` in a test was reading the
+developer's own credentials. It stayed invisible until YouTube was configured
+here and three wiring tests started failing. `pytest_configure` takes the file
+away from the whole suite. Exported `CROS_` variables are deliberately left
+alone: a variable somebody exported for this run is an instruction, unlike a
+file that is merely lying around.
+
+### Wall 1: nine of twenty Celery tasks were never registered
+
+`autodiscover_tasks` takes **one module name per call** and only two were named.
+`pipeline`, `clip_tasks`, `asset_tasks`, `publish_tasks` and `discovery_tasks`
+were invisible to the containerised worker, so `cros.critical.advance_campaign` -
+what every Telegram button that re-enters the pipeline enqueues - arrived as
+"received unregistered task" and was discarded. The card said "queued for the
+worker". Nothing ran, ever.
+
+Nothing caught it because the suite calls the functions directly, which is the
+right way to test what they do and cannot notice that the *broker* cannot find
+them. `tests/unit/test_celery_registration.py` reads the source for
+`@celery_app.task` and asserts the app registers every one.
+
+### Wall 2: the image could not parse a brief
+
+`pip install .` installs the base dependencies; the Anthropic SDK is an optional
+extra. Every worker started, wired publishing, and then failed its own provider
+signal with *"the anthropic package is not installed"*. The extra is optional for
+a developer who only wants to render clips; an image that **is** the whole system
+has no such excuse, so the Dockerfile installs `.[llm]`. `[transcription]` stays
+out on purpose - faster-whisper carries the CTranslate2 runtime and downloads
+weights on first use, and here transcription runs on the host where the GPU is.
+
+### Wall 3: `REVIEW_REQUIRED` had no exit that meant yes
+
+This is the one that was flagged "decide before production", and it turned out to
+be three walls stacked. The operator's answer, taken on 2026-08-25: **a tracked
+override, plus fewer false positives.**
+
+**3a - the pattern.** The deterministic layer flagged `crypto_assets` on a brief
+whose only mention of crypto was a *prohibition*: "do not use #crypto". Two
+mechanisms answer it and they are different in kind. The **mask** stops the false
+positive being produced - the brief's own forbidden hashtags are blanked before
+the denylist reads the text, only the hashtag token, only where the brief listed
+it, and only for the deterministic layer, because the model must still see the
+brief as written. The **clearance** releases one that was produced anyway: a row
+naming the finding, the reason, the author, scoped to the brief's hash and the
+policy version.
+
+**3b - the model's own deferral.** With the pattern gone, the campaign parked
+anyway: the model said, correctly, that it could not rule out `financial_promises`
+from a brief that never describes what its source material claims. That is the
+*commonest* real park and precisely the question a human closes by looking at the
+material. `model_judgement` is releasable under the same scopes, with the same
+refusals: never a `REJECT`, never a verdict the model did not give.
+
+**3c - the eight clauses.** Then the risk gate raised HIGH on `unparsed_clauses` -
+the same eight clauses the operator had just read in order to release the campaign
+the first time. Every real brief has clauses a schema cannot hold, so **no real
+brief could ever have been scored**. A risk factor may now be accepted, and
+exactly one is acceptable: `unparsed_clauses`, whose whole content is "nobody has
+read this". `platform_not_permitted` and `quarantined_accounts` are facts about
+the account inventory and a sentence does not change what channels exist;
+`missing_rights_grant` is a conclusion about the brief's own words. An accepted
+factor is dropped from the **level** and never from the record.
+
+`ethical_clearances` became `gate_clearances` with 3c: the row records "a human
+looked at this finding and released it", which is the same fact whichever gate
+produced it. Findings are namespaced - a bare id is a policy category,
+`model_judgement` is the model's deferral, `risk:<code>` is a factor - and each
+gate decides which of its own may be released. Ethical releases die with the
+policy file they were granted under; risk acceptances have no policy file, so they
+are scoped separately rather than silently revoked by an unrelated YAML edit.
+
+### The bug underneath all three
+
+"Re-run gates does nothing" had a second cause nobody had looked for: **every
+verdict was cached, including the deferrals recorded because the provider timed
+out.** Once one was on file, re-running read the outage straight back and parked
+the campaign again - for as long as the brief and the policy were unchanged, which
+is for ever. A five-minute outage became a permanent verdict whose only escape was
+discarding the campaign. The rows stay (they are evidence of what happened) and
+are no longer served as answers.
+
+### And one that was not a dead end, just wrong
+
+A brief says "YouTube Shorts"; an account says `youtube`. The two were compared
+with `in`, so the risk gate raised `platform_not_permitted` **HIGH** against the
+only channel the operator owns, *and* the eligibility gate ruled that channel
+ineligible - which is terminal. `core/domain/platforms.py` maps surface forms onto
+the vocabulary and refuses to guess: an unrecognised name is tidied and otherwise
+left alone, so a brief naming Snapchat still compares unequal to everything and
+still says the right thing.
+
+### What the run produced
+
+`DISCOVERED -> DEDUPED -> PARSED -> REVIEW_REQUIRED` (8 unrepresentable clauses,
+correctly), then the three releases, then
+`ETHICAL_REVIEW -> LEGAL_REVIEW -> RISK_REVIEW -> ELIGIBILITY_CHECK -> SCORING ->
+RECOMMENDED`. **VIABLE** as `B_CREATIVE_CLIP`: 0.0175 USD/clip, break-even at 18
+views against the brief's own 5000-view payment floor, capacity 270 clips,
+expected value **UNKNOWN** with `NO_DATA` confidence, and nine disclosure factors
+saying exactly which numbers do not exist. Parse cost $0.0736, ethical review
+$0.0235 per call.
+
+## The sweeper, and why it is off by default
+
+Known gaps #2 is closed - the operator asked for it on 2026-08-25 - and it ships
+**disabled**. "Nothing moves except because a human asked" stays true of a fresh
+clone; turning it on reopens that deliberately.
+
+The design decision worth keeping: **the sweeper does not own a list of safe
+states.** An entity is sweepable exactly when its state is a key of the pipeline's
+own `STEPS` table, which is the same table the manual walk reads - so every state
+absent from it is outside the sweeper by construction, for the reason it is a
+stopping point. A second list would be a second opinion that drifts.
+
+Two restraints are its own. **Stillness**: an entity is only picked up once it has
+held its state longer than the grace period, or the sweeper races the worker it
+exists to rescue. **A budget**: a gate that fails on a provider error leaves the
+state unchanged, so the entity qualifies again every tick, for ever - which is
+exactly the objection this feature was deferred on for months. Attempts are
+counted in the append-only audit log (`SWEEP_ATTEMPTED`) and recorded *before* the
+walk, so a step that kills its worker is spent out of budget rather than repeated.
+
+`python -m cros.cli.sweep --dry-run` decides everything and touches nothing, and
+ignores `CROS_SWEEPER_ENABLED` - being able to see what a sweeper *would* do is
+the main reason to look before turning one on. It earned that on the first try:
+the dry run showed 1213 leftover test clips at `MOMENT_DETECTED` that the sweeper
+would have spent its first hour rendering. They were cleaned out first.
 
 ## What "finished" means, and what is left
 
@@ -1428,10 +1603,10 @@ drift. One ORM annotation changed — `Transcript.segments` is now
    on file keep `NULL` and keep the old, safe behaviour, because reconstructing
    a clearance from an event payload written for humans would mean re-deciding
    a legal question from prose.
-2. **Nothing sweeps on a schedule.** `advance` and `advance_asset` walk one
-   entity because a human asked; no timer calls either. Deliberate for now — a
-   sweeper that retries a gate that just refused is a way to spend money on the
-   same refusal repeatedly — but it is the obvious next orchestration piece.
+2. ~~**Nothing sweeps on a schedule.**~~ — **closed 2026-08-25**, and off by
+   default. The objection that deferred it for months is answered rather than
+   waved away: a failing gate leaves the state unchanged, so attempts are
+   counted in the audit log and run out. See "The sweeper" above.
 3. ~~**An asset's duration comes from its transcript**~~ — **closed for real
    media.** faster-whisper reports the decoder's own `info.duration`, which is
    the container's, and the adapter passes that through rather than the end of
@@ -1474,6 +1649,22 @@ drift. One ORM annotation changed — `Transcript.segments` is now
    See "Clip cards" below. What it did *not* do: the video only travels where
    the object store is reachable from Telegram's servers, which on this machine
    it is not — the card says so on its face and names `cli.clips --show`.
+14. **The parse is billed on every re-parse of the same brief.** The rules
+    spec is cached on `(parser_version, content_hash)`, so re-entering at
+    `DEDUPED` is free - but a *second ingestion* of the same text is a second
+    campaign by design, and pays for its own parse at $0.074. That is correct
+    for an edited brief and wasteful for a re-sent identical one. Nothing has
+    hit it yet; it will show up as duplicate cost rows before it shows up as a
+    bill.
+
+15. **A released finding is scoped to the brief, not to the review.** A human
+    who releases `model_judgement` releases the model's deferral about *this
+    brief* until the brief or the policy changes - not about one particular
+    sentence the model produced on one call. That is the honest object of the
+    decision (they read the brief, not the sentence), and it is worth knowing
+    before someone assumes a release expires when the model is upgraded. It
+    does not; bump the policy version to void every release under it.
+
 10. **Account KPIs are typed in and never refreshed.** `cros.cli.accounts` is a
     manual store: follower counts, niches and health are whatever a human last
     said they were, and nothing re-reads them from a platform. That is honest
