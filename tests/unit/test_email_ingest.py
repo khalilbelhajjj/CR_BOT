@@ -18,7 +18,7 @@ from cros.campaign.discovery import (
     InboundMessage,
     TrustLevel,
 )
-from cros.campaign.discovery.email_source import MAX_BRIEF_CHARS
+from cros.campaign.discovery.trust import MAX_BRIEF_CHARS
 from cros.core.clock import FrozenClock
 
 pytestmark = pytest.mark.unit

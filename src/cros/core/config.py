@@ -152,13 +152,17 @@ class Settings(BaseSettings):
     #: quarantined - visible, rather than silently accepted.
     email_allowed_senders: Annotated[frozenset[str], NoDecode] = frozenset()
 
-    @field_validator("email_allowed_senders", mode="before")
+    @field_validator("email_allowed_senders", "drive_allowed_contributors", mode="before")
     @classmethod
-    def _parse_senders(cls, value: object) -> object:
+    def _parse_allowlist(cls, value: object) -> object:
         """Accept ``"@a.example,b@c.example"``. Same ``NoDecode`` reason as the
         Telegram allowlist: a collection field is JSON-decoded before any
         validator runs, so an empty value would fail to start rather than mean
-        "nobody"."""
+        "nobody".
+
+        Shared by both ingresses because it is the same question - which
+        addresses and domains is a brief allowed to come from - asked of a
+        mailbox and of a Drive folder."""
         if value is None or value == "":
             return frozenset()
         if isinstance(value, str):
@@ -182,6 +186,44 @@ class Settings(BaseSettings):
                 ),
             )
         return (self.imap_host, self.imap_port, self.imap_username, password, self.imap_folder)
+
+    # --- Campaign discovery from a Drive folder -----------------------------
+    #: A dedicated folder, not the whole Drive: the grant below is read-only
+    #: over the account, and this id is what narrows it to one place briefs are
+    #: meant to be dropped.
+    drive_folder_id: str = ""
+    #: An OAuth *installed app* grant belonging to the operator - not a service
+    #: account. See ``infrastructure/drive/google_drive.py``: acting as the
+    #: operator is what makes "who owns this file" answerable, and a service
+    #: account would own everything shared with it.
+    drive_client_id: str = ""
+    drive_client_secret: SecretStr = SecretStr("")
+    drive_refresh_token: SecretStr = SecretStr("")
+    #: Accounts and domains a brief may come from; a domain carries its leading
+    #: "@". **Empty means nothing is pre-trusted**, so every file arrives
+    #: quarantined - visible, rather than silently accepted because it happened
+    #: to be in the folder.
+    drive_allowed_contributors: Annotated[frozenset[str], NoDecode] = frozenset()
+
+    def require_drive(self) -> tuple[str, str, str, str]:
+        """Folder, client id, client secret and refresh token, or refuse.
+
+        Called only by the poller, for the mailbox's reason: an unconfigured
+        folder is not a failure to start - everything else in CROS works without
+        one - but it is a refusal at the step that would otherwise list nothing.
+        """
+        secret = self.drive_client_secret.get_secret_value()
+        refresh = self.drive_refresh_token.get_secret_value()
+        if not (self.drive_folder_id and self.drive_client_id and secret and refresh):
+            raise ConfigurationError(
+                "The brief folder on Drive is not configured",
+                remediation=(
+                    "set CROS_DRIVE_FOLDER_ID, CROS_DRIVE_CLIENT_ID, "
+                    "CROS_DRIVE_CLIENT_SECRET and CROS_DRIVE_REFRESH_TOKEN; the grant "
+                    "needs only the drive.readonly scope"
+                ),
+            )
+        return (self.drive_folder_id, self.drive_client_id, secret, refresh)
 
     # --- Credential encryption ---------------------------------------------
     credential_encryption_key: SecretStr = SecretStr("")

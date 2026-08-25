@@ -2,12 +2,19 @@
 
 **M0, M1, M2, M3 and M5 are complete and verified**, and transcription is no
 longer a stub — open question 9 is answered and the faster-whisper adapter is
-wired. Nothing is half-finished. **1652 tests pass with PostgreSQL and zero
-skips**, `ruff` and `mypy` are clean on 159 source files.
+wired. Nothing is half-finished. **1719 tests pass with PostgreSQL and zero
+skips**, `ruff` and `mypy` are clean on 164 source files.
 
 **Everything buildable without an API key, a platform grant or real published
 history is now built** (2026-08-24). The last three were Known gaps #12 and #13
 and the payable half of account allocation.
+
+**Drive is the second ingress, shipped 2026-08-25**, and it was the last item on
+the buildable list. A folder the operator owns, polled read-only, with a trust
+model that is *not* the mailbox's because a folder cannot tell you the same
+things a mailbox can. See "The second ingress" below. It needs an OAuth grant to
+do anything, so it joins the mailbox in "waiting on the operator" - but unlike
+the LLM key, nothing else in CROS is waiting on it.
 
 **Every decision in CROS can now be made from a phone.** The last two could not
 be buttons - a post's URL and a view count - and are asked as questions answered
@@ -73,6 +80,7 @@ exists.
 | 2 | One real channel, real KPIs, declared `HEALTHY` | Eligibility and allocation decide against an empty table. Inventing follower counts breaks the project's own rule. |
 | 3 | TikTok / YouTube developer access (Q2, Q4) | M6's automatic adapters, and nothing else. **Staying assisted forever is a legitimate answer.** |
 | 4 | Rotating the Telegram bot token | `httpx` logged it at INFO before that was fixed; unknown whether it was rotated. |
+| 5 | A Drive OAuth grant, or a brief mailbox, or neither | Either ingress, if you want briefs to arrive on their own. **Optional, unlike the rows above**: pasting a brief into Telegram reaches the same pipeline, so nothing else in CROS is blocked on this. `drive.readonly` is the only scope needed. |
 
 ### Buildable now, in the order that pays
 
@@ -91,8 +99,9 @@ exists.
    `DISCOVERED -> RECOMMENDED` and record the cost per gate. The adapter, the
    wiring and the config are shipped and green; a ready-to-run harness sits at
    the scratchpad's `live_brief_run.py`.
-6. Google Drive as a second `CampaignSource` (audited 2026-08-18, deferred - it
-   fits the port cleanly and is *after* the LLM, not before).
+6. ~~Google Drive as a second `CampaignSource`~~ - **done 2026-08-25.** It did
+   fit the port cleanly, and it needed no new dependency: Drive v3 is JSON over
+   HTTPS and `httpx` was already here. See "The second ingress" below.
 
 **Nothing else in this file is buildable without something from outside it.**
 After #4, every remaining item waits on one of: the API key, real published
@@ -171,10 +180,10 @@ Verifying the suite needs two things a fresh clone does not have:
 Then:
 
 ```powershell
-.venv\Scripts\python.exe -m pytest                # 1409 passing, 243 skipped
+.venv\Scripts\python.exe -m pytest                # 1476 passing, 243 skipped
 
 $env:CROS_TEST_DATABASE_URL="postgresql+psycopg://cros:<pw>@127.0.0.1:5432/cros"
-.venv\Scripts\python.exe -m pytest                # 1652 passing, 0 skipped
+.venv\Scripts\python.exe -m pytest                # 1719 passing, 0 skipped
 .venv\Scripts\python.exe -m ruff check src tests migrations
 .venv\Scripts\python.exe -m mypy src
 ```
@@ -185,6 +194,8 @@ The operator's way in:
 .venv\Scripts\python.exe -m cros.cli.control --check   # token + allowlist, then exit
 .venv\Scripts\python.exe -m cros.cli.control           # poll loop
 .venv\Scripts\python.exe -m cros.cli.score --all --dry-run
+.venv\Scripts\python.exe -m cros.cli.inbox --check       # the brief mailbox
+.venv\Scripts\python.exe -m cros.cli.drive --check       # the brief folder on Drive
 .venv\Scripts\python.exe -m cros.cli.assets --list
 .venv\Scripts\python.exe -m cros.cli.accounts --list      # the publishing channels
                                                           # (or /accounts on Telegram)
@@ -196,6 +207,154 @@ The operator's way in:
 ```
 
 ---
+
+## The second ingress: a Drive folder, and why its trust model is not the mailbox's
+
+Shipped 2026-08-25, and it closes the last item on "buildable now". A folder the
+operator owns is polled read-only; every readable file in it becomes a campaign,
+carrying a verdict about who put it there.
+
+    python -m cros.cli.drive --check     # list the folder, download nothing
+    python -m cros.cli.drive --dry-run   # what would be ingested, and its trust
+    python -m cros.cli.drive --poll      # ingest it
+
+### What was built
+
+- `campaign/discovery/drive_source.py` - `DriveIngestSource`, the decision half.
+  Pure: it depends on a two-method `DriveFolderReader` protocol and knows nothing
+  about Google.
+- `infrastructure/drive/google_drive.py` - `GoogleDriveFolder`, the transport
+  half. **No new dependency.** Drive v3 is JSON over HTTPS and the refresh-token
+  exchange is one form POST, so this is `httpx` - the same call the Telegram
+  adapter made, for the same reason. `google-api-python-client` would have
+  brought an auth stack and a discovery-document cache in order to perform a
+  `GET`.
+- `campaign/discovery/trust.py` - what the two ingresses genuinely share, pulled
+  out of `email_source.py`: the two verdicts, the brief cap, the allowlist match.
+  Not transport, and not *how* a sender is authenticated - each ingress keeps its
+  own answer to that, because they are different answers.
+- `cros.cli.drive`, the settings block, and `.env.example` entries for **both**
+  ingresses (see the environment note below - the mailbox's were never there).
+
+### The trust model, and the three ways it differs from the mailbox's
+
+The rule is the same and it is the one worth keeping: **an unverified brief is
+ingested, quarantined and visible, never dropped.** A false positive costs a
+glance; a false negative is a campaign nobody learns about, and it is silent.
+
+What differs is how "who sent this" is established:
+
+1. **There is no DKIM here, and none is invented.** A `From` header is written
+   by the sender, so the mailbox must re-check it against what the receiving
+   host attests. A Drive file's owner is *Google's own record* of which
+   authenticated account put the file there, handed to a caller Google has
+   already authenticated. There is no signature to verify. The allowlist is
+   checked against that record and that is the whole check.
+
+2. **A shared drive records no owner at all**, because the drive owns its files.
+   Provenance is then genuinely unknown, and the answer is quarantine naming that
+   fact - not a guess from `lastModifyingUser`, which says who touched it last
+   rather than who put it there. The last modifier is printed as a *hint* for the
+   human reviewing it, never as the verdict.
+
+3. **The last modifier is checked too, and this is the case the obvious
+   implementation gets wrong.** An allowlisted owner creates a document; a
+   collaborator rewrites it. Checking only the owner would verify a brief whose
+   text - the text that becomes the LLM prompt - was written by a stranger. So an
+   unrecognised last modifier quarantines a file its owner is allowlisted for.
+   An *unknown* one does not: Drive reports one for anything touched since
+   creation, so its absence is what an untouched file looks like.
+
+### Nothing is ever written back, which is the decision with the widest reach
+
+There is no read flag on a Drive file. "Already ingested" could only be recorded
+by moving the file, renaming it, or stamping `appProperties` on it - and all
+three need **write scope over the operator's Drive**, which is a much larger
+thing for CROS to hold than this feature is worth. So the grant is
+`drive.readonly`, and the duplicate is caught the way a mail message's is when it
+could not be flagged: downstream, on the content hash.
+
+What pays for that: `since` becomes a `modifiedTime >` clause (to the second,
+unlike IMAP's whole-day `SINCE`), a batch cap bounds a first run over a neglected
+folder, and **a size cap is applied to metadata before a single byte is
+fetched**. Most refusals therefore cost no download at all. A poll can be re-run
+any number of times, safely and without duplicates, and the folder is bit-for-bit
+as it was.
+
+### An edited brief becomes a second campaign, on purpose
+
+The one structural difference between the two ingresses that changes behaviour
+rather than plumbing: **a message is immutable and a file is not.**
+
+`external_id` is the hash of the *text*, so editing a brief produces a new
+campaign beside the old one. Keying on the file id instead would make the edit
+collide with the version already scored and be answered "already known" - an
+operator who fixes a brief, re-polls, and is told nothing at all. Two visible
+campaigns is the worse-looking option and the right one; `file_id` and
+`modified_at` travel on both so they can be related afterwards.
+
+### What it will not read, and why the list is short
+
+Google Docs (exported to text), `text/plain`, `text/markdown`. Anything else is
+skipped, logged with the reason, and **left exactly where it is** - which is safe
+for the mailbox's reason: the operator's own folder, in front of the person who
+can fix it, is where an unreadable brief belongs.
+
+No PDF and no `.docx`. Adding them means decoding hostile input, on behalf of
+anyone the folder is shared with, into text that then goes to a model. "We could
+probably extract most of it" does not justify that, and "save it as text" is a
+five-second fix the log names explicitly.
+
+A subfolder is skipped *quietly* where a PDF is skipped *loudly*: a folder is not
+an unreadable brief, it is not a brief.
+
+### `--check` answers two questions, because there are two
+
+Found by running the CLI and reading its output rather than by a test: the first
+version marked a file `OK` when CROS could *read* it, which put "OK" beside a
+file about to arrive quarantined. Every input to the trust verdict is metadata,
+so `--check` can compute it with no download - and now does. Three markers:
+`OK` verified, `??` readable but quarantined, `--` not read at all. This is why
+`trust_of` and `unreadable_reason` are public on the source rather than private.
+
+### The invariants it added
+
+- **Trust comes from the API's record, never from the file.** A document
+  declaring itself verified, or naming an allowlisted owner in its text, or a
+  filename carrying one, changes nothing. `tests/security/test_drive_ingress.py`.
+- **Being in the operator's folder is not provenance.** Anyone the folder is
+  shared with can put a file in it.
+- **A refusal costs no download.** Type and size are decided from metadata; the
+  stub folder's `reads` list is asserted empty in those tests.
+- **The listing excludes trashed files.** A brief the operator deleted must not
+  come back on the next poll, and Drive keeps trashed files listable.
+- **`fields` is narrow deliberately.** Not an optimisation - it is the request
+  being specific about what it wants to know about somebody's documents.
+- **A revoked grant is `ProviderError`, not `ProviderUnavailableError`.** Google
+  answers 400 and it is fixed by re-consenting, not by waiting; the remediation
+  names the variable.
+- **No credential reaches an exception.** The refresh exchange posts the client
+  secret in a body, so no `str(exc)` from that call is repeated - only the
+  exception's type. `core/redaction.py` now also knows `ya29.` and `1//`, as a
+  second line of defence.
+
+### What it did not do
+
+- **No Telegram card.** `/inbox` does not exist either; both ingresses are CLI
+  only, and a card would be the same reply-to-message machinery that `/publish`
+  already uses. Not needed to decide anything - the campaigns it creates reach
+  the phone through `/queue` exactly as every other campaign does.
+- **No sweeper.** Still nothing polls on a timer, deliberately, and this does not
+  change that - `--poll` runs because a human ran it. See Known gaps #2, which is
+  still a decision about the system's character.
+- **Not wired into `providers/wiring.py`.** `configure_discovery` is called by
+  whichever CLI is polling, which is how the mailbox works too; a composition
+  root that picked one source would have to pick.
+- **Not verified against real Drive.** No OAuth grant exists on this machine. The
+  M4/M6 lesson stands and is stated at the top of
+  `tests/unit/test_google_drive_client.py`: the unit tests pin the shape of the
+  request and the reading of the reply, and a run against Google is what would
+  find the rest. `--check` is built to be the first thing that run does.
 
 ## The two decisions a button could not carry
 
@@ -1501,10 +1660,12 @@ Q2 and Q4 remain the largest open variables overall.
   `docker compose` does anything; launch
   `C:\Program Files\Docker\Docker\Docker Desktop.exe` and wait for
   `docker info` to succeed.
-- FFmpeg is **not** on the host — container image only. No longer a problem for
-  transcription (PyAV, which faster-whisper decodes through, ships the FFmpeg
-  libraries inside its wheel), and still a live one for all of M4, which has to
-  cut and encode.
+- **FFmpeg is on the host now** (9.0, installed via WinGet at
+  `~/AppData/Local/Microsoft/WinGet/Links/ffmpeg`) - this note used to say it was
+  container-only and that this blocked running M4 from the host venv. It no
+  longer does: `cli.clips` can cut and encode without the container. Transcription
+  never needed it anyway - PyAV, which faster-whisper decodes through, ships the
+  FFmpeg libraries inside its wheel.
 - `docker-compose.override.yml` now also publishes **MinIO** on
   `127.0.0.1:9000`. `cli.assets` runs from the host venv, stores media and — now
   that transcription is wired — reads it back out, so without this it reaches
@@ -1548,6 +1709,15 @@ Q2 and Q4 remain the largest open variables overall.
   sed -n 's/^\([A-Z_][A-Z0-9_]*\)=.*//p' .env.example | sort -u > /tmp/want.txt
   comm -13 /tmp/have.txt /tmp/want.txt   # in the example, missing locally
   ```
+- **A seventh trap, 2026-08-25, and it is the one that defeats the check above.**
+  The key-name diff assumes `.env.example` is complete. It was not: the whole
+  **IMAP block had never been added to it**, so `.env` and `.env.example` agreed
+  perfectly while both were missing every key email ingestion needs. A diff
+  between two files cannot see what is absent from both. The blocks for both
+  ingresses are in `.env.example` now, and in the local `.env` at their defaults;
+  when a feature adds a setting, the file to check it against is
+  **`core/config.py`**, not the template.
+
 - **Use `127.0.0.1`, not `localhost`, in `CROS_DATABASE_URL` on this machine.**
   The override publishes Postgres on `127.0.0.1:5432` only, and `localhost`
   resolves to `::1` first — so psycopg tries IPv6, waits, and the command

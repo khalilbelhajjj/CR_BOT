@@ -81,6 +81,11 @@ _PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
     re.compile(r"\b\d{6,12}:[A-Za-z0-9_\-]{30,}"),
     # JSON Web Tokens
     re.compile(r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"),
+    # Google OAuth: ya29. access tokens, and 1// refresh tokens. The second
+    # line of defence for the Drive grant - the adapter is the first, and it
+    # never re-raises an httpx message from the refresh exchange.
+    re.compile(r"\bya29\.[A-Za-z0-9\-._~+/=]{16,}"),
+    re.compile(r"(?<![A-Za-z0-9])1//[A-Za-z0-9\-_]{20,}"),
     # Credentials embedded in a URL: scheme://user:pass@host
     re.compile(r"(?<=://)[^:/\s]{1,64}:[^@/\s]{1,128}(?=@)"),
     # PEM private key blocks

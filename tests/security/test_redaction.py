@@ -72,6 +72,8 @@ def test_non_string_values_pass_through() -> None:
         "AKIAIOSFODNN7EXAMPLE",
         "123456789:AAHqwertyuiopasdfghjklzxcvbnm1234567",
         "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NSJ9.abcdefghijklmnop",
+        "ya29.a0AfB_byGabcdefghijklmnopqrstuvwxyz0123456789",
+        "1//0gabcdefghijklmnopqrstuvwxyz0123456789",
     ],
 )
 def test_credential_shaped_strings_are_redacted(text: str) -> None:

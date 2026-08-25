@@ -61,7 +61,8 @@ operator interface, and the CLI is the fallback rather than the way in.
 The milestone table says when the *code* is done. This says when the *system*
 is, and they are not the same sentence:
 
-> A brief arrives by email, is parsed, scored and gated; the clips it justifies
+> A brief arrives by email or in a Drive folder, is parsed, scored and gated;
+> the clips it justifies
 > are cut and approved from a phone; the approved ones are published; and the
 > views and the money that come back are recorded and reconciled against what
 > CROS predicted — with no number anywhere in the system that CROS invented.
@@ -107,8 +108,12 @@ Everything else needs nothing from outside:
 3. ~~**Per-campaign risk context**~~ — **done.** The gate now reads the accounts
    table for the campaign in front of it, so "no channel on a permitted
    platform" and "a quarantine where this would post" are factors it can raise.
-4. Account allocation, a scheduled sweeper (deliberately unbuilt), and Google
-   Drive as a second `CampaignSource` (audited, deferred).
+4. ~~**Google Drive as a second `CampaignSource`**~~ — **done.** A folder the
+   operator owns, polled read-only; `cros.cli.drive`. See "Two ingresses, two
+   different ways of knowing who sent a brief" below. What is left in this line
+   is the scheduled sweeper, which is deliberately unbuilt, and *choosing* among
+   several eligible channels, which is a scheduling question nothing tracks the
+   data for.
 5. **M8**, once there is history: calibration, exploration, allocation
    optimisation. Nothing to do until the median has posts behind it.
 
@@ -790,8 +795,8 @@ cros/
 │   │                          and the walk
 │   └── fakes/               ← in-memory implementation of every port
 ├── cli/                     ← `python -m cros.cli.control`, `.score`, `.assets`,
-│                              `.clips`, `.inbox`, `.accounts`, `.publish`,
-│                              `.measure`
+│                              `.clips`, `.inbox`, `.drive`, `.accounts`,
+│                              `.publish`, `.measure`
 └── api/                     ← health, readiness, status
 ```
 
@@ -822,6 +827,48 @@ path — you forward a link or brief, and CROS does everything from there.
 Deduplication, parsing, all four gates, scoring and ranking are unchanged. An
 automatic source is added per platform the moment a documented, sanctioned API
 key exists, and `supports_polling()` is how a source declares which kind it is.
+
+### Two ingresses, two different ways of knowing who sent a brief
+
+Two sources poll, and both poll something the operator owns rather than a
+platform that never agreed to be read: a **mailbox** (`cros.cli.inbox`) and a
+**Drive folder** (`cros.cli.drive`). That is what makes `supports_polling()`
+true for them and false for everything else — the operator's own storage, the
+operator's own credentials, the vendor's own documented API.
+
+They share one vocabulary, in `campaign/discovery/trust.py`: a brief is either
+`verified` or `quarantined`, a quarantined brief is *ingested and visible*
+rather than dropped, and the reason travels with the verdict. They do not share
+how the verdict is reached, because the two ingresses know who sent something in
+genuinely different ways:
+
+| | Mailbox | Drive folder |
+|---|---|---|
+| Who claims to have sent it | a `From` header the sender wrote | Google's record of the file's owner |
+| So the check is | the allowlist **and** the host's DKIM/SPF stamp, because a header alone is forgeable | the allowlist against that record, and nothing else — there is no signature to verify and none is invented |
+| What it cannot see | — | a **shared drive** records no owner at all, and a collaborator can rewrite a file somebody else created |
+| Marking it done | `\Seen`, after it becomes a campaign | **nothing** — the grant is read-only |
+
+The last row is the design decision with the widest consequences. There is no
+read flag on a Drive file, so "already ingested" could only be recorded by
+moving, renaming or stamping the file — all of which need write scope over the
+operator's Drive. Instead the folder is re-read, `since` narrows it, a size cap
+is applied to *metadata* before any bytes are fetched, and the duplicate is
+caught downstream on the content hash. CROS can read that folder and cannot
+change it.
+
+Two consequences worth knowing:
+
+- **An edited brief becomes a second campaign, not a silent no-op.** A file is
+  mutable and a message is not. Keying on the file id would make an edit collide
+  with the version already scored and be ignored — an operator fixing a brief and
+  being told nothing. Two visible campaigns is the better failure, and the file
+  id travels on both so they can be related.
+- **An unowned file is quarantined, not trusted for being in the folder.** Being
+  somewhere the operator controls is not provenance: anyone the folder is shared
+  with can drop a file in it. And a file whose *last modifier* is not on the
+  allowlist is quarantined even when its owner is, because the text that becomes
+  the prompt was written by whoever changed it last.
 
 ### The risk gate is asked about *this* campaign
 
@@ -1002,7 +1049,7 @@ export CROS_TEST_DATABASE_URL="$CROS_DATABASE_URL"
 pytest -m integration
 ```
 
-Current state: **1409 tests without infrastructure, 1652 with PostgreSQL, all
+Current state: **1476 tests without infrastructure, 1719 with PostgreSQL, all
 passing; 97% branch coverage on `cros.core` against a 90% gate.**
 
 | Marker | What it proves |

@@ -50,6 +50,9 @@ from email.message import EmailMessage, MIMEPart
 from email.utils import parseaddr, parsedate_to_datetime
 from typing import Any, Final, Protocol
 
+from cros.campaign.discovery.trust import TrustLevel
+from cros.campaign.discovery.trust import matches as _matches
+from cros.campaign.discovery.trust import truncate as _truncate
 from cros.core.clock import Clock, SystemClock
 from cros.core.errors import ProviderError
 from cros.core.logging import get_logger
@@ -57,11 +60,6 @@ from cros.core.ports.campaign_source import RawCampaign
 from cros.core.services.idempotency import content_hash
 
 logger = get_logger(__name__)
-
-#: A brief longer than this is not a brief. The cap exists because the body
-#: becomes an LLM prompt: a newsletter with a hundred campaigns in it should be
-#: refused rather than turned into one enormous, expensive, ambiguous parse.
-MAX_BRIEF_CHARS: Final[int] = 20_000
 
 #: What a message must carry to be treated as verified.
 _DKIM_PASS: Final[re.Pattern[str]] = re.compile(r"dkim=pass", re.IGNORECASE)
@@ -72,18 +70,6 @@ _STYLE_OR_SCRIPT: Final[re.Pattern[str]] = re.compile(
     r"<(script|style)\b.*?</\1>", re.IGNORECASE | re.DOTALL
 )
 _WHITESPACE: Final[re.Pattern[str]] = re.compile(r"[ \t]*\n[ \t]*")
-
-
-class TrustLevel:
-    """Why a message is trusted, or why it is not.
-
-    Carried on ``RawCampaign.metadata`` rather than kept as a private decision,
-    because it is the thing a human releasing a quarantined campaign needs to
-    read.
-    """
-
-    VERIFIED: Final[str] = "verified"
-    QUARANTINED: Final[str] = "quarantined"
 
 
 @dataclass(frozen=True, slots=True)
@@ -268,16 +254,6 @@ class EmailIngestSource:
 # =============================================================================
 
 
-def _matches(sender: str, allowed: Sequence[str]) -> bool:
-    """Exact address, or a domain written with its leading ``@``."""
-    if not sender:
-        return False
-    return any(
-        sender == entry or (entry.startswith("@") and sender.endswith(entry))
-        for entry in allowed
-    )
-
-
 def _body_of(parsed: EmailMessage) -> tuple[str, str]:
     """The message's text, and how it was obtained.
 
@@ -326,18 +302,6 @@ def _strip_html(html: str) -> str:
     ):
         text = text.replace(entity, character)
     return _WHITESPACE.sub("\n", re.sub(r"[ \t]{2,}", " ", text)).strip()
-
-
-def _truncate(text: str) -> str:
-    """Cap the brief, and say so inside the brief itself.
-
-    The marker is part of the text on purpose: whatever reads this next - a
-    parser, or a human in review - should see that it is looking at part of a
-    message rather than all of one.
-    """
-    if len(text) <= MAX_BRIEF_CHARS:
-        return text
-    return text[:MAX_BRIEF_CHARS] + "\n\n[truncated by CROS: the message exceeded the brief cap]"
 
 
 def _received_at(parsed: EmailMessage) -> datetime | None:
