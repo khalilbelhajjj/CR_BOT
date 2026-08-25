@@ -29,6 +29,12 @@ class EventType(StrEnum):
     CAMPAIGN_DEDUPED = "CAMPAIGN_DEDUPED"
     CAMPAIGN_PARSED = "CAMPAIGN_PARSED"
     ETHICAL_REVIEWED = "ETHICAL_REVIEWED"
+    #: A human looked at a deterministic finding and released it, in
+    #: writing, for one brief under one policy version. Its own type
+    #: rather than a bare STATE_TRANSITIONED: "somebody overrode the
+    #: ethical layer" is the single most important line this log can
+    #: carry, and it should be greppable without reading reasons.
+    ETHICAL_FLAG_CLEARED = "ETHICAL_FLAG_CLEARED"
     LEGAL_REVIEWED = "LEGAL_REVIEWED"
     RISK_REVIEWED = "RISK_REVIEWED"
     ELIGIBILITY_CHECKED = "ELIGIBILITY_CHECKED"

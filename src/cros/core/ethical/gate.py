@@ -21,6 +21,7 @@ looks at it. The one thing a broken provider must never produce is an approval
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from typing import Any, Final
 
 from cros.core.domain.enums import CostCategory, Verdict
@@ -67,10 +68,25 @@ class EthicalGate:
         brief: str,
         advertiser: str | None = None,
         category: str | None = None,
+        forbidden_tags: Sequence[str] = (),
+        cleared_categories: Sequence[str] = (),
     ) -> ProviderCall[EthicalVerdict]:
-        """Return a verdict and what producing it cost."""
+        """Return a verdict and what producing it cost.
+
+        ``forbidden_tags`` are the hashtags the brief itself refuses, and
+        ``cleared_categories`` the deterministic findings a human has already
+        looked at and released for this brief. Both narrow the *deterministic*
+        layer only, and neither reaches the model: it is shown the brief as
+        written, and its answer is still combined with ``max``. There remains
+        no path by which a model makes an outcome more permissive.
+        """
         text = screening_text(title, brief, advertiser, category)
-        deterministic = evaluate(text, self._policy)
+        deterministic = evaluate(
+            text,
+            self._policy,
+            forbidden_tags=forbidden_tags,
+            cleared_categories=cleared_categories,
+        )
 
         if deterministic.is_terminal:
             logger.info(
@@ -89,6 +105,7 @@ class EthicalGate:
                     deterministic_rule=deterministic.rule,
                     categories=deterministic.categories,
                     llm_status="skipped_deterministic_reject",
+                    cleared=deterministic.cleared,
                 )
             )
 
@@ -205,7 +222,11 @@ class EthicalGate:
             llm_prompt=prompt,
             llm_response=response.text,
             llm_status="ok",
-            extra={"model_verdict": model_verdict.value},
+            cleared=deterministic.cleared,
+            extra={
+                "model_verdict": model_verdict.value,
+                "masked_tags": list(deterministic.masked_tags),
+            },
         )
 
     def _deferred(
@@ -238,6 +259,7 @@ class EthicalGate:
             llm_prompt=prompt,
             llm_response=response.text if response else None,
             llm_status=status,
+            cleared=deterministic.cleared,
             extra={"detail": detail},
         )
 

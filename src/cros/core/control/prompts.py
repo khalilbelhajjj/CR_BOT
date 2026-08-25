@@ -6,6 +6,12 @@ recording an observation needs a view count. **A button carries no free text.**
 The four canned clip rejections worked because a rejection has categories; a
 link and a number have none, so no keyboard can be drawn for them.
 
+A third has joined them since, and it is the reason a question can now be
+asked about a *campaign*: releasing a deterministic ethical finding. The
+canned-button trick that worked for clip rejections cannot work here - the
+reason is the substance of the decision, not a category of it, and a release
+recorded as "released from the card" is a release nobody can check later.
+
 This module is the other half of the control vocabulary: an action that, when
 pressed, *asks* instead of transitioning. Telegram's ``force_reply`` turns the
 question into a message the operator's keyboard is already aimed at, and the
@@ -40,8 +46,13 @@ from enum import StrEnum
 from typing import Final
 from urllib.parse import urlparse
 
-from cros.core.control.actions import CLIP_ENTITY, POST_ENTITY, ControlAction
-from cros.core.domain.enums import ClipState, PostState
+from cros.core.control.actions import (
+    CAMPAIGN_ENTITY,
+    CLIP_ENTITY,
+    POST_ENTITY,
+    ControlAction,
+)
+from cros.core.domain.enums import CampaignState, ClipState, PostState
 from cros.core.errors import CrosError
 
 
@@ -145,6 +156,19 @@ PROMPT_SPECS: Final[Mapping[ControlAction, PromptSpec]] = {
             ),
             placeholder="what went wrong",
             reason="Reported as not posted by the operator from the card.",
+        ),
+        PromptSpec(
+            action=ControlAction.CLEAR_ETHICAL_FLAG,
+            entity_type=CAMPAIGN_ENTITY,
+            expected_state=CampaignState.REVIEW_REQUIRED,
+            kind=ReplyKind.REASON,
+            label="I looked - this flag is a false positive",
+            question=(
+                "Reply with what you checked, and the flag is released for this "
+                "brief only.\nEvery gate then runs again, including the model."
+            ),
+            placeholder="what you checked",
+            reason="A deterministic ethical finding released by the operator after review.",
         ),
         PromptSpec(
             action=ControlAction.OBSERVE_VIEWS,
@@ -327,4 +351,5 @@ __all__ = [
 _ENTITY_STATES: Final[Mapping[str, type[StrEnum]]] = {
     POST_ENTITY: PostState,
     CLIP_ENTITY: ClipState,
+    CAMPAIGN_ENTITY: CampaignState,
 }

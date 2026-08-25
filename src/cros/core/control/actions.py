@@ -84,6 +84,10 @@ class ControlAction(StrEnum):
     RE_EVALUATE = "re_evaluate"
     REPARSE = "reparse"
     DISCARD = "discard"
+    #: Asks rather than moves; its spec lives in ``prompts``. The one thing an
+    #: operator could not say from REVIEW_REQUIRED was "I looked, this pattern
+    #: matched a word the brief forbids, it is fine".
+    CLEAR_ETHICAL_FLAG = "clear_ethical_flag"
 
     # --- Clip, at VIDEO_REVIEW_REQUIRED ---
     APPROVE_CLIP = "approve_clip"

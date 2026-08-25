@@ -231,6 +231,73 @@ class EthicalReview(Base):
     )
 
 
+class EthicalClearance(Base):
+    """One deterministic finding a human looked at and released (SPEC 5.3).
+
+    The gap it closes: the denylist is a pattern list, so it fires on the word
+    and not on the sentence. A brief that says *"do not use #crypto"* tripped
+    ``crypto_assets`` and parked for a human - who could then re-run the gates
+    (same patterns, same brief, parks again), re-parse (same text, parks
+    again), or discard a good campaign. There was no way to say *"I looked, it
+    is fine"*, and this is the row that says it.
+
+    **Scoped three ways, and every one of them matters.**
+
+    * ``content_hash`` - a clearance is about the words that were read. Edit
+      the brief and it stops applying, because nobody looked at the new ones.
+    * ``policy_version`` - it carries a digest of the policy file, so
+      tightening a category invalidates the releases taken under the looser
+      one. Nobody has to remember to revoke anything.
+    * ``categories`` - the finding, not the campaign. A campaign released for
+      ``crypto_assets`` that later trips ``gambling`` parks again.
+
+    Append-only, like ``ethical_reviews`` and for the same reason: a release is
+    evidence about what a person decided on a day, and deleting it would erase
+    the trail rather than change the decision.
+
+    A ``REJECT`` category is deliberately not releasable, and the gate refuses
+    it rather than this table: what CROS will not promote at all is written in
+    the policy file, and a per-campaign exception would make that file
+    advisory. Changing it means editing the YAML and bumping the version -
+    a decision with a diff, reviewable by someone who was not there.
+    """
+
+    __tablename__ = "ethical_clearances"
+
+    id: Mapped[uuid.UUID] = pk_column()
+    campaign_id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True), ForeignKey("campaigns.id", ondelete="CASCADE"), nullable=False
+    )
+    #: Denormalised from ``campaigns.content_hash`` for the reason
+    #: ``ethical_reviews`` denormalises it: the release must stay attached to
+    #: the text it was granted against.
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    policy_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    #: ``{"cleared": ["crypto_assets", ...]}``. JSONB rather than text[]
+    #: because it is what the rest of this schema stores lists in.
+    categories: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    #: Why, in the operator's own words. Mandatory at every entry point: a
+    #: release with no reason is the one thing this row must never be able to
+    #: record, because six months later the reason is all there is.
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    #: "HUMAN:<telegram id>", same shape as ``events.actor``.
+    cleared_by: Mapped[str] = mapped_column(String(128), nullable=False)
+    cleared_at: Mapped[datetime] = mapped_column(nullable=False)
+    created_at: Mapped[datetime] = created_at_column()
+
+    __table_args__ = (
+        Index("ix_ethical_clearances_campaign_id", "campaign_id"),
+        Index(
+            "ix_ethical_clearances_lookup",
+            "campaign_id",
+            "content_hash",
+            "policy_version",
+        ),
+    )
+
+
 class CampaignScore(Base):
     """One economic assessment of one campaign (SPEC 18, SPEC 46).
 
@@ -896,6 +963,7 @@ ALL_MODELS = (
     Campaign,
     CampaignRules,
     EthicalReview,
+    EthicalClearance,
     CampaignScore,
     Asset,
     Transcript,

@@ -32,6 +32,7 @@ from cros.control import ControlPlane, NullDispatcher
 from cros.control.dispatch import TaskClipDecider, TaskPostRecorder
 from cros.core.clock import FrozenClock
 from cros.core.control import (
+    CAMPAIGN_ENTITY,
     CLIP_ENTITY,
     ControlAction,
     prompt_for,
@@ -157,6 +158,54 @@ def control(wired: None, clock: FrozenClock, notifier: FakeNotificationProvider)
         transitions=TransitionService(clock=clock),
         kill_switch=PostgresKillSwitch(clock=clock),
         dispatcher=NullDispatcher(),
+    )
+
+
+class _StubReleaser:
+    """An ethical gate that says there is one finding here.
+
+    A stub rather than the real ``TaskEthicalReleaser`` because what these
+    tests check is the *card* - that the question is offered from the state it
+    declares, and only where something is releasable. What may be released is
+    the gate's own rule and is tested against a real database in
+    ``test_clearance_pipeline``.
+    """
+
+    def __init__(self, findings: tuple[str, ...] = ("crypto_assets",)) -> None:
+        self.findings = findings
+        self.cleared: list[tuple[uuid.UUID, str]] = []
+
+    def releasable(self, campaign_id: uuid.UUID) -> tuple[str, ...]:
+        return self.findings
+
+    def clear(self, campaign_id: uuid.UUID, *, reason: str, actor: Actor) -> dict[str, object]:
+        self.cleared.append((campaign_id, reason))
+        return {"campaign_id": str(campaign_id), "cleared": list(self.findings)}
+
+
+@pytest.fixture
+def releaser() -> _StubReleaser:
+    return _StubReleaser()
+
+
+@pytest.fixture
+def clearance_control(
+    wired: None,
+    clock: FrozenClock,
+    notifier: FakeNotificationProvider,
+    releaser: _StubReleaser,
+) -> ControlPlane:
+    """The plane with something to release, which is what draws the button."""
+    return ControlPlane(
+        notifier,
+        allowed_user_ids=frozenset({OPERATOR}),
+        action_ttl=timedelta(hours=1),
+        clock=clock,
+        actions=ActionStore(clock=clock),
+        transitions=TransitionService(clock=clock),
+        kill_switch=PostgresKillSwitch(clock=clock),
+        dispatcher=NullDispatcher(),
+        ethical_releaser=releaser,
     )
 
 
@@ -2182,9 +2231,157 @@ class TestTheMeasurementQueue:
 # =============================================================================
 
 
+@pytest.mark.usefixtures("wired")
+class TestReleasingAFlagFromTheCard:
+    """The last decision that could not be made from a phone.
+
+    A campaign parked by a deterministic ethical pattern had four buttons and
+    none of them meant "I looked, it is fine": two led back into the same
+    patterns, one back to the same text, one abandoned it. The release is a
+    question rather than a button because the reason is the substance of the
+    decision - see ``cros.core.control.prompts``.
+    """
+
+    def test_a_parked_campaign_with_a_finding_is_asked_about_it(
+        self,
+        clearance_control: ControlPlane,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        campaign_id = _campaign(factory, cleanup, state=CampaignState.REVIEW_REQUIRED)
+
+        clearance_control.present(campaign_id, to_user_id=OPERATOR)
+
+        spec = prompt_for(ControlAction.CLEAR_ETHICAL_FLAG)
+        assert spec is not None
+        assert spec.label in {button.label for button in notifier.last.buttons}
+
+    def test_the_release_is_not_the_button_nearest_the_thumb(
+        self,
+        clearance_control: ControlPlane,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """Discard ends the campaign, so it stays last - inserting a question
+        above it must not have moved it."""
+        campaign_id = _campaign(factory, cleanup, state=CampaignState.REVIEW_REQUIRED)
+
+        clearance_control.present(campaign_id, to_user_id=OPERATOR)
+
+        labels = [button.label for button in notifier.last.buttons]
+        assert labels[-1] == spec_for(ControlAction.DISCARD).label
+
+    def test_a_campaign_with_nothing_to_release_is_not_asked(
+        self,
+        wired: None,
+        clock: FrozenClock,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """REVIEW_REQUIRED holds campaigns parked for unrelated reasons.
+
+        Offering the release on a campaign parked for an unpriceable payout
+        would promise a fix for a problem it has no bearing on, so the card
+        asks the gate before it draws anything.
+        """
+        plane = ControlPlane(
+            notifier,
+            allowed_user_ids=frozenset({OPERATOR}),
+            action_ttl=timedelta(hours=1),
+            clock=clock,
+            actions=ActionStore(clock=clock),
+            transitions=TransitionService(clock=clock),
+            kill_switch=PostgresKillSwitch(clock=clock),
+            dispatcher=NullDispatcher(),
+            ethical_releaser=_StubReleaser(findings=()),
+        )
+        campaign_id = _campaign(factory, cleanup, state=CampaignState.REVIEW_REQUIRED)
+
+        plane.present(campaign_id, to_user_id=OPERATOR)
+
+        spec = prompt_for(ControlAction.CLEAR_ETHICAL_FLAG)
+        assert spec is not None
+        assert spec.label not in {button.label for button in notifier.last.buttons}
+
+    def test_an_unwired_plane_offers_nothing_rather_than_a_button_that_raises(
+        self,
+        control: ControlPlane,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        campaign_id = _campaign(factory, cleanup, state=CampaignState.REVIEW_REQUIRED)
+
+        control.present(campaign_id, to_user_id=OPERATOR)
+
+        spec = prompt_for(ControlAction.CLEAR_ETHICAL_FLAG)
+        assert spec is not None
+        assert spec.label not in {button.label for button in notifier.last.buttons}
+
+    def test_the_answer_reaches_the_gate_with_the_operator_on_it(
+        self,
+        clearance_control: ControlPlane,
+        releaser: _StubReleaser,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        campaign_id = _campaign(factory, cleanup, state=CampaignState.REVIEW_REQUIRED)
+        clearance_control.present(campaign_id, to_user_id=OPERATOR)
+        spec = prompt_for(ControlAction.CLEAR_ETHICAL_FLAG)
+        assert spec is not None
+        offered = {button.label: button.action_id for button in notifier.last.buttons}
+        clearance_control.press(offered[spec.label], by_user_id=OPERATOR)
+        asked_in = _question_message(factory, campaign_id)
+
+        outcome = clearance_control.reply(
+            chat_id=notifier._chat_id,
+            message_id=asked_in,
+            text="The only mention is the brief forbidding the tag.",
+            by_user_id=OPERATOR,
+        )
+
+        assert outcome is not None
+        assert outcome.applied is True
+        assert releaser.cleared == [
+            (campaign_id, "The only mention is the brief forbidding the tag.")
+        ]
+
+    def test_an_empty_answer_leaves_the_question_standing(
+        self,
+        clearance_control: ControlPlane,
+        releaser: _StubReleaser,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """A blank message is a typo, not a decision - the same asymmetry the
+        rest of the reply flow has."""
+        campaign_id = _campaign(factory, cleanup, state=CampaignState.REVIEW_REQUIRED)
+        clearance_control.present(campaign_id, to_user_id=OPERATOR)
+        spec = prompt_for(ControlAction.CLEAR_ETHICAL_FLAG)
+        assert spec is not None
+        offered = {button.label: button.action_id for button in notifier.last.buttons}
+        clearance_control.press(offered[spec.label], by_user_id=OPERATOR)
+        asked_in = _question_message(factory, campaign_id)
+
+        outcome = clearance_control.reply(
+            chat_id=notifier._chat_id, message_id=asked_in, text="   ", by_user_id=OPERATOR
+        )
+
+        assert outcome is not None
+        assert outcome.applied is False
+        assert outcome.spent is False
+        assert releaser.cleared == []
+
+
 def test_every_action_is_offered_from_the_state_it_declares(
     control: ControlPlane,
     post_control: ControlPlane,
+    clearance_control: ControlPlane,
     notifier: FakeNotificationProvider,
     factory: sessionmaker[Session],
     cleanup: list[uuid.UUID],
@@ -2203,13 +2400,19 @@ def test_every_action_is_offered_from_the_state_it_declares(
     for action in ControlAction:
         prompt = prompt_for(action)
         if prompt is not None:
-            # A question, and the only card that offers one is the post card.
-            entity_id = (
-                _prepared_post(factory, cleanup)
-                if prompt.expected_state == PostState.PENDING
-                else _live_post(factory, cleanup)
-            )
-            post_control.present_post(entity_id, to_user_id=OPERATOR)
+            if prompt.entity_type == CAMPAIGN_ENTITY:
+                # The one question asked about a campaign, and the only one
+                # offered conditionally: the card asks the gate whether there
+                # is a finding to release before it draws the button.
+                entity_id = _campaign(factory, cleanup, state=prompt.expected_state)
+                clearance_control.present(entity_id, to_user_id=OPERATOR)
+            else:
+                entity_id = (
+                    _prepared_post(factory, cleanup)
+                    if prompt.expected_state == PostState.PENDING
+                    else _live_post(factory, cleanup)
+                )
+                post_control.present_post(entity_id, to_user_id=OPERATOR)
             _assert_offered_once(factory, entity_id, action, prompt.expected_state)
             continue
 

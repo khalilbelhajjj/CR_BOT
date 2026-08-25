@@ -243,6 +243,7 @@ def test_action_values_are_stable_strings() -> None:
         "confirm_published",
         "publish_failed",
         "observe_views",
+        "clear_ethical_flag",
     }
 
 

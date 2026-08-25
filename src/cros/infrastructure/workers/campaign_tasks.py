@@ -61,6 +61,7 @@ from cros.core.legal import LegalVerdict, legal_gate
 from cros.core.logging import get_logger
 from cros.core.measurement import ViewHistory
 from cros.core.policies import EconomicPolicy, load_economic_policy
+from cros.core.policies.loader import EthicalPolicy
 from cros.core.ports.brief_parser import BriefParser, ParseResult
 from cros.core.ports.campaign_source import RawCampaign
 from cros.core.ports.llm import LLMClient
@@ -72,7 +73,10 @@ from cros.infrastructure.postgres.accounts import account_kpi
 from cros.infrastructure.postgres.audit import audit_log
 from cros.infrastructure.postgres.campaign_rules import campaign_rules_store
 from cros.infrastructure.postgres.costs import cost_store
-from cros.infrastructure.postgres.ethical_reviews import ethical_review_store
+from cros.infrastructure.postgres.ethical_reviews import (
+    ethical_clearance_store,
+    ethical_review_store,
+)
 from cros.infrastructure.postgres.metrics import metric_store
 from cros.infrastructure.postgres.models import Account, Campaign, CampaignRules
 from cros.infrastructure.postgres.scores import score_store
@@ -391,11 +395,24 @@ def resume_ethical_review(campaign_id: uuid.UUID) -> dict[str, Any]:
         digest = campaign.content_hash
         title, brief, advertiser = campaign.title, campaign.raw_brief, campaign.advertiser
 
+        # Both are read here, inside the same transaction as the state check,
+        # so a clearance granted between the read and the call cannot be
+        # applied to a verdict taken without it.
+        cleared = ethical_clearance_store.categories_for(
+            session,
+            campaign_id=campaign_id,
+            content_hash=digest,
+            policy_version=policy_version,
+        )
+        rules = _current_rules(session, campaign_id)
+        forbidden_tags = rules.content.forbidden_hashtags if rules is not None else ()
+
         cached = ethical_review_store.find(
             session,
             campaign_id=campaign_id,
             content_hash=digest,
             policy_version=policy_version,
+            cleared=cleared,
         )
         cached_verdict = Verdict(cached.verdict) if cached is not None else None
 
@@ -410,7 +427,13 @@ def resume_ethical_review(campaign_id: uuid.UUID) -> dict[str, Any]:
         )
 
     # The paid call, with no locks held.
-    call = gate.review(title=title, brief=brief, advertiser=advertiser)
+    call = gate.review(
+        title=title,
+        brief=brief,
+        advertiser=advertiser,
+        forbidden_tags=forbidden_tags,
+        cleared_categories=cleared,
+    )
     verdict: EthicalVerdict = call.result
 
     with session_scope() as session:
@@ -433,6 +456,142 @@ def resume_ethical_review(campaign_id: uuid.UUID) -> dict[str, Any]:
         actor=Actor.llm(verdict.llm_model) if verdict.llm_model else _SYSTEM,
         detail={"categories": list(verdict.categories), "rule": verdict.deterministic_rule},
     )
+
+
+def clearable_findings(
+    session: Session, campaign_id: uuid.UUID, *, policy: EthicalPolicy
+) -> tuple[str, ...]:
+    """The deterministic categories a human could release for this campaign.
+
+    Empty is the common and correct answer, and the caller must treat it as a
+    refusal rather than as "release everything". A campaign parked for an
+    unpriceable payout, for a missing channel, or by the *model own* reading
+    has nothing here: what a human may release is a pattern that matched, not a
+    judgement that was made.
+
+    ``REJECT`` categories are filtered out here as well as in the gate. The
+    gate refusal is the one that counts; this one keeps a button that could
+    never work from being drawn in the first place.
+    """
+    campaign = _load(session, campaign_id)
+    row = ethical_review_store.find(
+        session,
+        campaign_id=campaign_id,
+        content_hash=campaign.content_hash,
+        policy_version=policy.version_tag,
+        cleared=ethical_clearance_store.categories_for(
+            session,
+            campaign_id=campaign_id,
+            content_hash=campaign.content_hash,
+            policy_version=policy.version_tag,
+        ),
+    )
+    if row is None or Verdict(row.verdict) is not Verdict.REVIEW_REQUIRED:
+        return ()
+
+    matched = {str(item) for item in (row.categories or {}).get("matched") or ()}
+    return tuple(
+        category.id
+        for category in policy.categories
+        if category.id in matched and category.verdict is not Verdict.REJECT
+    )
+
+
+def clear_ethical_flag(
+    campaign_id: uuid.UUID,
+    *,
+    reason: str,
+    actor: Actor,
+    categories: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """REVIEW_REQUIRED -> ETHICAL_REVIEW, carrying what a human released.
+
+    This is the "I looked, it is fine" that ``REVIEW_REQUIRED`` did not have.
+    What makes it safe is what it does *not* do: it moves the campaign back
+    into the gate, not past it. Every gate runs again, the model is asked again
+    about the brief as written, and the release removes only the deterministic
+    categories it names. A second category, a harder model verdict or a
+    tightened policy still parks the campaign - so this is a release of one
+    finding, never an approval of a campaign.
+
+    ``categories`` defaults to everything releasable, which is what a card can
+    offer; the CLI can name a subset. An empty result is refused rather than
+    recorded, because a release of nothing would still read in the audit trail
+    as a human having waved something through.
+    """
+    if not reason.strip():
+        raise CrosError(
+            "A clearance needs a reason",
+            remediation="Say what you checked; in six months it is the only record of why.",
+            entity_type="campaign",
+            entity_id=str(campaign_id),
+        )
+
+    gate = _require_gate()
+    policy = gate.policy
+
+    with session_scope() as session:
+        campaign = _load(session, campaign_id)
+        _require_state(campaign, CampaignState.REVIEW_REQUIRED)
+
+        releasable = clearable_findings(session, campaign_id, policy=policy)
+        wanted = tuple(categories) if categories is not None else releasable
+        unknown = [item for item in wanted if item not in releasable]
+        if unknown:
+            raise CrosError(
+                f"Not releasable here: {', '.join(sorted(unknown))}",
+                remediation=(
+                    "Only a deterministic REVIEW_REQUIRED finding on this campaign's "
+                    "current review can be released. A REJECT is changed by editing "
+                    "the policy file and bumping its version."
+                ),
+                entity_type="campaign",
+                entity_id=str(campaign_id),
+            )
+        if not wanted:
+            raise CrosError(
+                "This campaign is not parked on a deterministic ethical finding",
+                remediation=(
+                    "There is nothing here for a clearance to release. Re-run the "
+                    "gates, re-parse the brief, or discard it."
+                ),
+                entity_type="campaign",
+                entity_id=str(campaign_id),
+            )
+
+        ethical_clearance_store.record(
+            session,
+            campaign_id=campaign_id,
+            content_hash=campaign.content_hash,
+            policy_version=policy.version_tag,
+            categories=wanted,
+            reason=reason,
+            actor=actor,
+        )
+        transition_service.transition(
+            session,
+            entity_type="campaign",
+            entity_id=campaign_id,
+            to_state=CampaignState.ETHICAL_REVIEW,
+            expected_from=CampaignState.REVIEW_REQUIRED,
+            actor=actor,
+            reason=reason,
+            event_type=EventType.ETHICAL_FLAG_CLEARED,
+            policy_version=policy.version_tag,
+            output={"cleared": list(wanted)},
+        )
+
+    logger.info(
+        "ethical_review.flag_cleared",
+        campaign_id=str(campaign_id),
+        cleared=list(wanted),
+        actor=actor.render(),
+    )
+    return {
+        "campaign_id": str(campaign_id),
+        "state": CampaignState.ETHICAL_REVIEW.value,
+        "cleared": list(wanted),
+    }
 
 
 def _exit_ethical_gate(

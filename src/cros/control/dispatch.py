@@ -69,6 +69,64 @@ class CeleryDispatcher:
 
 
 @runtime_checkable
+class EthicalReleaser(Protocol):
+    """How a card asks about, and grants, the release of an ethical finding.
+
+    A protocol for the reason :class:`ClipDecider` is one: the rule about what
+    may be released - deterministic findings only, never a ``REJECT``, never
+    the model's own reading - belongs to the gate's own module, and a second
+    copy of it here would be a second thing to keep right.
+    """
+
+    def releasable(self, campaign_id: uuid.UUID) -> tuple[str, ...]:
+        """The findings a human could release, empty when there are none."""
+        ...
+
+    def clear(self, campaign_id: uuid.UUID, *, reason: str, actor: Actor) -> dict[str, Any]:
+        """REVIEW_REQUIRED -> ETHICAL_REVIEW, recording what was released."""
+        ...
+
+
+class TaskEthicalReleaser:
+    """The real one: ``campaign_tasks``, which owns the gate.
+
+    Imported inside the methods, exactly as :class:`TaskClipDecider` does it.
+    """
+
+    def releasable(self, campaign_id: uuid.UUID) -> tuple[str, ...]:
+        from cros.infrastructure.postgres.session import session_scope
+        from cros.infrastructure.workers.campaign_tasks import _require_gate, clearable_findings
+
+        with session_scope() as session:
+            return clearable_findings(session, campaign_id, policy=_require_gate().policy)
+
+    def clear(self, campaign_id: uuid.UUID, *, reason: str, actor: Actor) -> dict[str, Any]:
+        from cros.infrastructure.workers.campaign_tasks import clear_ethical_flag
+
+        return clear_ethical_flag(campaign_id, reason=reason, actor=actor)
+
+
+class RefusingEthicalReleaser:
+    """Releases nothing, and offers nothing.
+
+    ``releasable`` returning empty is what keeps the default inert: a control
+    plane assembled without this wiring draws no clearance button at all,
+    rather than drawing one that raises when pressed.
+    """
+
+    def releasable(self, campaign_id: uuid.UUID) -> tuple[str, ...]:
+        return ()
+
+    def clear(self, campaign_id: uuid.UUID, *, reason: str, actor: Actor) -> dict[str, Any]:
+        raise CrosError(
+            "No ethical releaser is configured, so this clearance cannot be honoured",
+            remediation="construct ControlPlane(ethical_releaser=TaskEthicalReleaser())",
+            entity_type="campaign",
+            entity_id=str(campaign_id),
+        )
+
+
+@runtime_checkable
 class ClipDecider(Protocol):
     """How a pressed clip button reaches the code that owns clip decisions."""
 

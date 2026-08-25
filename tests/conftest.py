@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 from collections.abc import Iterator
 from datetime import UTC, datetime
+from urllib.parse import urlsplit
 
 import pytest
 from sqlalchemy import Engine, create_engine, text
@@ -36,6 +37,33 @@ TEST_DB_URL_ENV = "CROS_TEST_DATABASE_URL"
 
 #: A fixed instant so that any test asserting on time is reproducible.
 FIXED_NOW = datetime(2026, 1, 15, 12, 0, 0, tzinfo=UTC)
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """A test's ``Settings()`` must mean "a machine with nothing configured".
+
+    ``Settings`` loads ``.env`` by design, and the suite runs from the repo
+    root, so every ``Settings()`` built in a test was silently reading the
+    developer's own credentials. It stayed invisible for as long as the local
+    file held nothing the tests asserted about - then YouTube was configured on
+    this machine and three wiring tests began failing on a working tree that
+    had not changed, because the process really did hold a YouTube grant.
+
+    The failure mode that matters is the opposite one: a test asserting
+    ASSISTED would have *passed* on a machine with a grant if the assertion had
+    been written the other way round, and CI would have disagreed with the
+    laptop with no code to blame. So the file is taken away from the whole
+    suite in one place rather than per test.
+
+    Exported ``CROS_`` variables are deliberately left alone: the integration
+    fixtures read ``CROS_TEST_DATABASE_URL`` from the same environment, and a
+    variable someone exported for this run is an instruction, unlike a file
+    that is merely lying around.
+    """
+    Settings.model_config["env_file"] = None
+    # Fail on the command line rather than three minutes into the run, when
+    # the first integration test finally asks for an engine.
+    _test_database_url()
 
 
 # =============================================================================
@@ -119,8 +147,55 @@ def assisted_publisher() -> FakeAssistedPublisher:
 # =============================================================================
 
 
+#: Set to ``1`` to run the integration suite against a database whose name does
+#: not look like a test database. It exists so the refusal below can be
+#: overridden deliberately and never by accident.
+ALLOW_ANY_DB_ENV = "CROS_TEST_ALLOW_ANY_DATABASE"
+
+_NOT_A_TEST_DATABASE = """{env} points at {name!r}, which does not look like a test database.
+
+The integration suite commits rows and reads the accounts and campaigns
+already on file, so running it against a working database corrupts both that
+data and its own verdicts. Create one instead:
+
+  docker compose exec postgres psql -U cros -d postgres \
+      -c "CREATE DATABASE cros_test OWNER cros;"
+  CROS_DATABASE_URL=<...>/cros_test python -m alembic upgrade head
+
+To override deliberately, set {allow}=1.
+"""
+
+
 def _test_database_url() -> str | None:
-    return os.environ.get(TEST_DB_URL_ENV)
+    """The integration database, refused unless it is one.
+
+    The integration fixtures are not read-only. ``db_session`` rolls back, but
+    ``db_session_factory`` commits by design, and every test that reads an
+    inventory - the accounts table, the campaigns table - reads *whatever is
+    already there*. Pointed at the operator's live database, that suite both
+    leaves rows behind and decides differently depending on what the operator
+    happens to own: linking one real YouTube channel turned nine passing tests
+    red on a working tree nobody had touched, because a brief the fixtures
+    expect nobody to qualify for suddenly had a qualifying channel.
+
+    Neither half is a test bug. A suite that writes into production data is a
+    data-loss path that has so far been lucky, and a suite whose verdict
+    depends on the machine's real inventory is not a suite.
+
+    The check is on the *name* rather than on emptiness, because an empty
+    production database is still a production database, and the day it stops
+    being empty is not the day to find this out.
+    """
+    url = os.environ.get(TEST_DB_URL_ENV)
+    if not url or os.environ.get(ALLOW_ANY_DB_ENV) == "1":
+        return url
+
+    name = urlsplit(url).path.lstrip("/")
+    if name and not (name.endswith("_test") or name.startswith("test_")):
+        raise pytest.UsageError(
+            _NOT_A_TEST_DATABASE.format(env=TEST_DB_URL_ENV, name=name, allow=ALLOW_ANY_DB_ENV)
+        )
+    return url
 
 
 @pytest.fixture(scope="session")

@@ -8,9 +8,11 @@ sits behind whatever transport delivers it.
 from cros.control.dispatch import (
     CeleryDispatcher,
     Dispatcher,
+    EthicalReleaser,
     InlineDispatcher,
     NullDispatcher,
     PostRecorder,
+    TaskEthicalReleaser,
     TaskPostRecorder,
 )
 from cros.control.service import (
@@ -27,6 +29,7 @@ __all__ = [
     "CeleryDispatcher",
     "ControlPlane",
     "Dispatcher",
+    "EthicalReleaser",
     "InlineDispatcher",
     "NullDispatcher",
     "PostRecorder",
@@ -34,5 +37,6 @@ __all__ = [
     "PressOutcome",
     "ReplyOutcome",
     "StatusView",
+    "TaskEthicalReleaser",
     "TaskPostRecorder",
 ]

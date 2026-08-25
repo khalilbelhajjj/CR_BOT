@@ -43,9 +43,11 @@ from cros.campaign.eligibility import fails_brief
 from cros.control.dispatch import (
     ClipDecider,
     Dispatcher,
+    EthicalReleaser,
     NullDispatcher,
     PostRecorder,
     RefusingClipDecider,
+    RefusingEthicalReleaser,
     RefusingPostRecorder,
 )
 from cros.control.render import (
@@ -214,6 +216,7 @@ class ControlPlane:
         dispatcher: Dispatcher | None = None,
         clip_decider: ClipDecider | None = None,
         post_recorder: PostRecorder | None = None,
+        ethical_releaser: EthicalReleaser | None = None,
         storage: StorageProvider | None = None,
         audit: AuditLog | None = None,
     ) -> None:
@@ -227,6 +230,11 @@ class ControlPlane:
         self._dispatcher = dispatcher or NullDispatcher()
         self._clips = clip_decider or RefusingClipDecider()
         self._posts = post_recorder or RefusingPostRecorder()
+        #: Inert by default in a way the others are not: it is asked
+        #: whether a clearance is offerable *before* any button is drawn,
+        #: and the refusing one answers no, so an unwired control plane
+        #: shows no clearance button rather than one that raises.
+        self._ethics = ethical_releaser or RefusingEthicalReleaser()
         #: Optional, and its absence is a normal configuration rather than a
         #: fault: without it a clip card carries no video and says so.
         self._storage = storage
@@ -465,6 +473,12 @@ class ControlPlane:
         # can select was already legal from ``view.state``, so a wrong remedy
         # on a row costs an oddly worded button and nothing more.
         specs = actions_for("campaign", view.state, remedy=view.remedy)
+        # Offered only where there is a finding to release, which is why it is
+        # asked of the gate rather than read off the state: REVIEW_REQUIRED is
+        # one state holding campaigns parked for unrelated reasons, and a
+        # "release the flag" button on a campaign parked for an unpriceable
+        # payout would promise something it cannot do.
+        questions = self._clearance_prompts(campaign_id, view.state)
 
         with session_scope() as session:
             buttons = tuple(
@@ -476,6 +490,31 @@ class ControlPlane:
                     ttl=self._ttl,
                 )
                 for spec in specs
+                if not spec.terminal
+            )
+            buttons += tuple(
+                self._actions.offer_prompt(
+                    session,
+                    spec=question,
+                    entity_id=campaign_id,
+                    issued_to_user_id=to_user_id,
+                    ttl=self._ttl,
+                )
+                for question in questions
+            )
+            # Terminal last, as ``actions_for`` already orders them: a button
+            # that abandons the campaign should not be the one nearest the
+            # thumb, and inserting the question above it keeps that true.
+            buttons += tuple(
+                self._actions.issue(
+                    session,
+                    spec=spec,
+                    entity_id=campaign_id,
+                    issued_to_user_id=to_user_id,
+                    ttl=self._ttl,
+                )
+                for spec in specs
+                if spec.terminal
             )
 
         message = OutboundMessage(
@@ -489,6 +528,29 @@ class ControlPlane:
                 for button in buttons:
                     self._actions.attach_message(session, button.action_id, delivered)
         return delivered
+
+    def _clearance_prompts(self, campaign_id: uuid.UUID, state: str) -> tuple[PromptSpec, ...]:
+        """The clearance question, when there is a finding for it to release.
+
+        A failure to answer is swallowed on purpose. This is asked while
+        drawing a card, and a gate that is unconfigured - or a database that
+        blinked - should cost the operator one button, not the whole card
+        including the buttons that would let them discard the campaign.
+        """
+        specs = prompts_for(CAMPAIGN_ENTITY, state)
+        if not specs:
+            return ()
+        try:
+            if not self._ethics.releasable(campaign_id):
+                return ()
+        except Exception as exc:
+            logger.info(
+                "control.clearance_unavailable",
+                campaign_id=str(campaign_id),
+                error=str(exc),
+            )
+            return ()
+        return specs
 
     def present_clip(
         self, clip_id: uuid.UUID, *, to_user_id: int | None = None
@@ -757,7 +819,16 @@ class ControlPlane:
             consumed = self._actions.consume(
                 session, action_id=pending.action_id, by_user_id=by_user_id
             )
-            return self._record(session, consumed, spec, value, by_user_id=by_user_id)
+            outcome = self._record(session, consumed, spec, value, by_user_id=by_user_id)
+
+        # Outside the transaction, for the reason ``press`` dispatches outside
+        # its own: this is a network call to a broker. A pressed button that
+        # re-enters the pipeline is followed by a walk, and an *answered*
+        # question that does the same must be too - otherwise the clearance is
+        # recorded, the campaign sits in the gate, and nothing runs it.
+        if outcome.applied and outcome.entity_type == CAMPAIGN_ENTITY:
+            self._advance(outcome.entity_id)
+        return outcome
 
     def _ask(
         self, session: Session, consumed: ConsumedAction, prompt: PromptSpec
@@ -917,6 +988,8 @@ class ControlPlane:
             self._posts.fail(entity_id, reason=str(value), actor=actor)
         elif spec.action is ControlAction.OBSERVE_VIEWS:
             self._posts.observe(entity_id, views=int(value), actor=actor)
+        elif spec.action is ControlAction.CLEAR_ETHICAL_FLAG:
+            self._ethics.clear(entity_id, reason=str(value), actor=actor)
         else:  # pragma: no cover - a spec added without a route
             raise CrosError(
                 f"No route for answered action {spec.action.value}",
@@ -961,6 +1034,13 @@ class ControlPlane:
             return post_store.get(session, entity_id).state
         if entity_type == CLIP_ENTITY:
             return clip_store.get(session, entity_id).state
+        if entity_type == CAMPAIGN_ENTITY:
+            row = session.get(Campaign, entity_id)
+            if row is None:
+                raise CrosError(
+                    "campaign not found", entity_type=entity_type, entity_id=str(entity_id)
+                )
+            return row.state
         raise CrosError(
             f"No state is readable for {entity_type}",
             entity_type=entity_type,
@@ -1321,16 +1401,25 @@ class ControlPlane:
             return
         if outcome.to_state not in (CampaignState.DEDUPED, CampaignState.ETHICAL_REVIEW):
             return
+        self._advance(outcome.entity_id)
+
+    def _advance(self, campaign_id: uuid.UUID) -> None:
+        """Ask for the walk, and never let its failure undo what was decided.
+
+        The transition is already committed by the time this runs. A broker
+        that is down must therefore be logged and survived: raising here would
+        report a refusal for a decision the database has already accepted.
+        """
         try:
-            note = self._dispatcher.advance(outcome.entity_id)
+            note = self._dispatcher.advance(campaign_id)
         except Exception as exc:
             logger.error(
                 "control.dispatch_failed",
-                campaign_id=str(outcome.entity_id),
+                campaign_id=str(campaign_id),
                 error=str(exc),
             )
             return
-        logger.info("control.dispatched", campaign_id=str(outcome.entity_id), note=note)
+        logger.info("control.dispatched", campaign_id=str(campaign_id), note=note)
 
     # =========================================================================
     # The switch
