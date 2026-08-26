@@ -310,6 +310,20 @@ class Settings(BaseSettings):
     #: Minutes between ticks.
     sweeper_interval_minutes: Annotated[int, Field(ge=1, le=1440)] = 10
 
+    # --- Polling for briefs on a timer --------------------------------------
+    #: **Off by default, for the sweeper's reason.** Ingesting a brief nobody
+    #: asked for is the first thing in CROS that happens without a human, and
+    #: an operator should turn that on rather than discover it. What it costs is
+    #: worth stating plainly: a poll that finds nothing new costs nothing at all
+    #: - a brief is claimed on the hash of its own text, so re-reading an
+    #: unchanged file is recognised before anything is parsed - and a poll that
+    #: finds a genuinely new brief costs one parse, once.
+    discovery_poll_enabled: bool = False
+    #: Minutes between polls. Ten is not a performance number: it is short
+    #: enough that dropping a brief in the folder feels immediate and long
+    #: enough that a folder nobody touches produces six log lines an hour.
+    discovery_poll_interval_minutes: Annotated[int, Field(ge=1, le=1440)] = 10
+
     # --- Credential encryption ---------------------------------------------
     credential_encryption_key: SecretStr = SecretStr("")
 

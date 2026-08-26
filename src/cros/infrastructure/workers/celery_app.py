@@ -111,14 +111,13 @@ def _beat_schedule(settings: Settings) -> dict[str, dict[str, Any]]:
     running by itself?" a question you answer by reading code rather than by
     reading ``celery inspect scheduled``.
 
-    This is the only entry there has ever been. Until it, ``beat`` ran in the
-    compose stack with an empty schedule - a service whose whole job was to
-    fire nothing, kept because the day something needed a timer was coming.
+    Each entry is absent unless its own switch is on, so ``celery inspect
+    scheduled`` answers "is anything running by itself?" without anybody having
+    to read this function.
     """
-    if not settings.sweeper_enabled:
-        return {}
-    return {
-        "sweep": {
+    schedule: dict[str, dict[str, Any]] = {}
+    if settings.sweeper_enabled:
+        schedule["sweep"] = {
             "task": "cros.default.sweep",
             "schedule": timedelta(minutes=settings.sweeper_interval_minutes),
             # Nothing waits on the result, and a stale one is worse than none:
@@ -126,7 +125,18 @@ def _beat_schedule(settings: Settings) -> dict[str, dict[str, Any]]:
             # queued behind the one still running.
             "options": {"expires": settings.sweeper_interval_minutes * 60},
         }
-    }
+    # Gated on a source existing as well as on the switch. A timer that fires
+    # into "No campaign source is configured" every ten minutes is a fault
+    # report nobody reads, and the absence of the entry is the honest way to
+    # say that nothing is being watched.
+    if settings.discovery_poll_enabled and (settings.drive_folder_id or settings.imap_host):
+        minutes = settings.discovery_poll_interval_minutes
+        schedule["poll_briefs"] = {
+            "task": "cros.critical.poll_source",
+            "schedule": timedelta(minutes=minutes),
+            "options": {"expires": minutes * 60},
+        }
+    return schedule
 
 
 celery_app = create_celery_app()

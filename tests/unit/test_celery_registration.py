@@ -26,7 +26,12 @@ import pathlib
 
 import pytest
 
-from cros.infrastructure.workers.celery_app import TASK_MODULES, celery_app
+from cros.core.config import Settings
+from cros.infrastructure.workers.celery_app import (
+    TASK_MODULES,
+    _beat_schedule,
+    celery_app,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -77,9 +82,7 @@ def test_the_source_declares_tasks_at_all() -> None:
 def test_every_declared_task_is_registered() -> None:
     celery_app.loader.import_default_modules()
 
-    missing = {
-        name: module for name, module in _declared().items() if name not in celery_app.tasks
-    }
+    missing = {name: module for name, module in _declared().items() if name not in celery_app.tasks}
 
     assert not missing, (
         "these tasks exist in the source and not in the app, so a worker "
@@ -97,3 +100,63 @@ def test_every_module_that_declares_a_task_is_listed() -> None:
 
 def test_no_module_is_listed_twice() -> None:
     assert len(TASK_MODULES) == len(set(TASK_MODULES))
+
+
+# =============================================================================
+# The schedule, which is the same failure wearing a timer
+# =============================================================================
+
+
+def _schedule(**overrides: object) -> dict:
+    """A schedule built from settings that never touch the developer's .env."""
+    return _beat_schedule(Settings(**overrides))  # type: ignore[arg-type]
+
+
+class TestTheBeatSchedule:
+    def test_every_scheduled_task_name_exists(self) -> None:
+        """A beat entry naming a task nobody registered fires into the same
+        silence the nine unregistered tasks did - except on a timer, so it
+        fails forever instead of once. Written after exactly that: the first
+        draft of the brief poll scheduled ``cros.default.poll_source`` and the
+        task is called ``cros.critical.poll_source``."""
+        celery_app.loader.import_default_modules()
+        declared = _declared()
+
+        schedule = _schedule(
+            sweeper_enabled=True,
+            discovery_poll_enabled=True,
+            drive_folder_id="FOLDER123",
+        )
+
+        assert schedule, "the guard is worthless if nothing was scheduled"
+        for entry, config in schedule.items():
+            assert config["task"] in declared, (
+                f"beat entry {entry!r} names {config['task']!r}, which no task declares"
+            )
+
+    def test_nothing_is_scheduled_by_default(self) -> None:
+        """ "Nothing moves except because a human asked" is a property of CROS,
+        not a default that drifted."""
+        assert _schedule() == {}
+
+    def test_polling_needs_a_source_as_well_as_the_switch(self) -> None:
+        """A timer firing into "No campaign source is configured" every ten
+        minutes is a fault report nobody reads."""
+        assert "poll_briefs" not in _schedule(discovery_poll_enabled=True)
+
+    def test_polling_is_scheduled_once_a_folder_exists(self) -> None:
+        schedule = _schedule(discovery_poll_enabled=True, drive_folder_id="FOLDER123")
+
+        assert "poll_briefs" in schedule
+
+    def test_a_tick_expires_before_the_next_one(self) -> None:
+        """A tick that overruns should be skipped, not queued behind the one
+        still running."""
+        schedule = _schedule(
+            sweeper_enabled=True,
+            discovery_poll_enabled=True,
+            imap_host="imap.example",
+            discovery_poll_interval_minutes=7,
+        )
+
+        assert schedule["poll_briefs"]["options"]["expires"] == 7 * 60

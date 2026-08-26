@@ -142,6 +142,90 @@ def _rung(mode: PublishMode) -> int:
     return _LADDER.index(mode)
 
 
+def configure_discovery_from_settings(settings: Settings | None = None) -> str | None:
+    """Give the worker a campaign source, or leave it without one.
+
+    **This is what a scheduled poll was missing.** ``poll_source`` has been a
+    registered Celery task since M4 and could never once have run in a worker:
+    the source registry is populated by ``configure_discovery``, and until now
+    the only callers were the two CLIs. A beat entry without this would fire
+    every ten minutes into "No campaign source is configured".
+
+    Returns the source id it wired, or ``None``. Not raising is deliberate and
+    matches the model client above: a machine with no Drive grant should run a
+    worker that renders clips and refuses at ingestion, not a worker that will
+    not start.
+
+    **Only one source can be polled**, because the registry holds one. Drive
+    wins when both are configured, and the choice is logged rather than
+    silently made - an operator who set up a mailbox and sees it never polled
+    deserves a line saying why.
+    """
+    resolved = settings or get_settings()
+    from cros.infrastructure.workers.discovery_tasks import configure_discovery
+
+    if resolved.drive_folder_id:
+        from cros.campaign.discovery import DriveIngestSource
+        from cros.infrastructure.drive import GoogleDriveFolder
+
+        try:
+            folder_id, client_id, secret, refresh = resolved.require_drive()
+        except ConfigurationError as exc:
+            logger.warning(
+                "discovery.drive_unconfigured",
+                error=str(exc),
+                consequence="briefs in the folder will not be ingested on a timer",
+            )
+            return None
+        configure_discovery(
+            DriveIngestSource(
+                folder=GoogleDriveFolder(
+                    folder_id=folder_id,
+                    client_id=client_id,
+                    client_secret=secret,
+                    refresh_token=refresh,
+                ),
+                allowed_contributors=sorted(resolved.drive_allowed_contributors),
+            )
+        )
+        if resolved.imap_host:
+            logger.info(
+                "discovery.one_source_only",
+                chosen="drive",
+                ignored="mailbox",
+                reason="the source registry holds one source at a time",
+            )
+        logger.info(
+            "discovery.configured",
+            source="drive",
+            folder_id=folder_id,
+            allowlisted=len(resolved.drive_allowed_contributors),
+        )
+        return "drive"
+
+    if resolved.imap_host:
+        from cros.campaign.discovery import EmailIngestSource
+        from cros.infrastructure.email import ImapMailbox
+
+        try:
+            host, port, username, password, folder = resolved.require_mailbox()
+        except ConfigurationError as exc:
+            logger.warning("discovery.mailbox_unconfigured", error=str(exc))
+            return None
+        configure_discovery(
+            EmailIngestSource(
+                mailbox=ImapMailbox(
+                    host=host, port=port, username=username, password=password, folder=folder
+                ),
+                allowed_senders=sorted(resolved.email_allowed_senders),
+            )
+        )
+        logger.info("discovery.configured", source="mailbox", host=host, folder=folder)
+        return "mailbox"
+
+    return None
+
+
 def configure_providers_from_settings(
     settings: Settings | None = None, *, strict: bool = False
 ) -> bool:
@@ -161,6 +245,9 @@ def configure_providers_from_settings(
 
     resolved = settings or get_settings()
     configure_publishing_from_settings(resolved)
+    # Before the model, and outside its try: a worker with no API key still
+    # ingests briefs perfectly well - it simply cannot parse them afterwards.
+    configure_discovery_from_settings(resolved)
 
     try:
         client = build_llm_client(resolved)
