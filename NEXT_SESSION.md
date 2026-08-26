@@ -494,8 +494,12 @@ first refresh - days later, unattended); and no message from the exchange is
 repeated, because that request body carries the client secret.
 
 **Verified 2026-08-26** against the live API: `drive/v3/about` returned 200 and
-named `khalilbelhadjj@gmail.com`. Not verified: a real folder or file link
-end-to-end, which needs a link from a real campaign.
+named `khalilbelhadjj@gmail.com`, and both read-only paths were then run against
+the operator's real folder - `--check` and `--dry-run` resolved the shortcut,
+exported the Doc behind it (2386 characters) and quarantined it as
+`adi@clipfarm.biz`. Still not run: `--poll`, which is the first one that writes
+a campaign row and spends a brief parse. Also not verified: a source-footage
+link end-to-end, which needs a link from a real campaign.
 
 ### Shortcuts are followed, and a Sheet is read (2026-08-26)
 
