@@ -1,8 +1,21 @@
-"""Read campaign briefs out of a Drive folder (SPEC 16.1).
+"""Grant CROS read access to Drive, and read campaign briefs out of a folder.
 
-    python -m cros.cli.drive --check    # list the folder, ingest nothing
-    python -m cros.cli.drive --poll     # ingest what is readable
-    python -m cros.cli.drive --dry-run  # show what would be ingested, and its trust
+    python -m cros.cli.drive --authorize  # one-time: consent, and print the token
+    python -m cros.cli.drive --check      # list the folder, ingest nothing
+    python -m cros.cli.drive --poll       # ingest what is readable
+    python -m cros.cli.drive --dry-run    # show what would be ingested, and its trust
+
+``--authorize`` is the one that comes first, and it is the only one that is not
+about the briefs folder. The grant it produces is what *every* Drive read uses:
+the folder poll below, and equally ``cros.cli.assets --drive`` and the bot's
+``/drive``, which take source footage out of a link somebody shared. Those need
+no folder at all, which is why the grant and the folder are configured
+separately.
+
+The scope asked for is ``drive.readonly`` and nothing else. CROS can read what
+the signed-in account can already read, and can never write, rename or delete
+anything - a campaign's source folder is somebody else's property, and the
+grant is narrow enough that no mistake in this codebase can damage it.
 
 ``--check`` is the one to run first: it exercises the refresh token, names what
 is in the folder and says which files CROS will not read, without downloading a
@@ -29,8 +42,10 @@ from collections.abc import Sequence
 from cros.campaign.discovery import DriveIngestSource, TrustLevel
 from cros.campaign.discovery.drive_source import DriveFile
 from cros.core.config import get_settings
-from cros.core.errors import CrosError
+from cros.core.errors import ConfigurationError, CrosError
 from cros.infrastructure.drive import GoogleDriveFolder
+from cros.infrastructure.drive.google_drive import SCOPE
+from cros.infrastructure.google.consent import announce, grant
 from cros.infrastructure.workers.discovery_tasks import (
     configure_discovery,
     poll_source_guarded,
@@ -40,6 +55,9 @@ from cros.infrastructure.workers.discovery_tasks import (
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
+        # Before ``_folder()``, which needs the grant this is here to produce.
+        if args.authorize:
+            return _authorize()
         folder = _folder()
         source = _source(folder)
         if args.check:
@@ -58,12 +76,49 @@ def _parser() -> argparse.ArgumentParser:
         description="Ingest campaign briefs from a Google Drive folder.",
     )
     action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument(
+        "--authorize", action="store_true", help="consent in a browser, print the refresh token"
+    )
     action.add_argument("--check", action="store_true", help="list the folder, ingest nothing")
     action.add_argument("--poll", action="store_true", help="ingest what is in the folder")
     action.add_argument(
         "--dry-run", action="store_true", help="show what would be ingested, writing nothing"
     )
     return parser
+
+
+def _authorize() -> int:
+    """Consent once, in a browser, and print what to paste into ``.env``.
+
+    Deliberately does not touch the briefs folder: an operator whose only use
+    for Drive is pulling footage out of a shared link should not have to
+    nominate a folder they will never poll.
+    """
+    settings = get_settings()
+    client_id = settings.drive_client_id
+    client_secret = settings.drive_client_secret.get_secret_value()
+    if not (client_id and client_secret):
+        raise ConfigurationError(
+            "The Drive OAuth client is not configured",
+            remediation=(
+                "in Google Cloud, enable the Google Drive API and create an OAuth "
+                "client of type 'Desktop app', then set CROS_DRIVE_CLIENT_ID and "
+                "CROS_DRIVE_CLIENT_SECRET; the YouTube client works here too if it "
+                "is in the same project"
+            ),
+        )
+
+    refresh = grant(
+        client_id=client_id,
+        client_secret=client_secret,
+        scopes=(SCOPE,),
+        sign_in_as=(
+            "Sign in as the account that can already open the files you want CROS "
+            "to read. Access is read-only: nothing can be written or deleted."
+        ),
+    )
+    announce("CROS_DRIVE_REFRESH_TOKEN", refresh)
+    return 0
 
 
 def _folder() -> GoogleDriveFolder:
@@ -112,6 +167,11 @@ def _check(folder: GoogleDriveFolder, source: DriveIngestSource) -> int:
         trust, why = source.trust_of(file)
         print(f"{_marker(reason, trust)}{file.name}")
         print(f"    {file.mime_type}  {_owner_of(file)}")
+        if file.via_shortcut:
+            # Where the owner column stops being self-explanatory: the file is
+            # not in the folder, a pointer to it is, and the owner shown is the
+            # owner of a document somewhere else in somebody else's Drive.
+            print(f"    reached through the shortcut {file.via_shortcut!r}")
         if reason:
             print(f"    skipped: {reason}")
         else:
