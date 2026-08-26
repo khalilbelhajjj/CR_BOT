@@ -207,8 +207,8 @@ def ingest_from_drive(
     from cros.infrastructure.drive import GoogleDriveMedia, parse_drive_link
 
     target = parse_drive_link(link)
-    folder_id, client_id, secret, refresh = get_settings().require_drive()
-    del folder_id  # the configured briefs folder is irrelevant here
+    # The grant, not the briefs folder: the link says which folder to read.
+    client_id, secret, refresh = get_settings().require_drive_grant()
 
     outcomes: list[dict[str, Any]] = []
     with GoogleDriveMedia(

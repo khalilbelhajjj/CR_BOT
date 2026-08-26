@@ -205,6 +205,30 @@ class Settings(BaseSettings):
     #: to be in the folder.
     drive_allowed_contributors: Annotated[frozenset[str], NoDecode] = frozenset()
 
+    def require_drive_grant(self) -> tuple[str, str, str]:
+        """Client id, secret and refresh token for Drive, or refuse.
+
+        Split from :meth:`require_drive` because the two are different asks
+        that happen to share credentials. Reading *footage* out of a link needs
+        the grant and nothing else - the link says which folder - while polling
+        for *briefs* additionally needs the one folder to watch. Requiring the
+        folder for both would mean an operator who only wants to pull source
+        material has to nominate a briefs folder they do not use, and a
+        configuration nobody means is one nobody maintains.
+        """
+        secret = self.drive_client_secret.get_secret_value()
+        refresh = self.drive_refresh_token.get_secret_value()
+        if not (self.drive_client_id and secret and refresh):
+            raise ConfigurationError(
+                "Drive is not authorised",
+                remediation=(
+                    "set CROS_DRIVE_CLIENT_ID, CROS_DRIVE_CLIENT_SECRET and "
+                    "CROS_DRIVE_REFRESH_TOKEN; the grant needs only the "
+                    "drive.readonly scope"
+                ),
+            )
+        return (self.drive_client_id, secret, refresh)
+
     def require_drive(self) -> tuple[str, str, str, str]:
         """Folder, client id, client secret and refresh token, or refuse.
 
@@ -212,18 +236,16 @@ class Settings(BaseSettings):
         folder is not a failure to start - everything else in CROS works without
         one - but it is a refusal at the step that would otherwise list nothing.
         """
-        secret = self.drive_client_secret.get_secret_value()
-        refresh = self.drive_refresh_token.get_secret_value()
-        if not (self.drive_folder_id and self.drive_client_id and secret and refresh):
+        client_id, secret, refresh = self.require_drive_grant()
+        if not self.drive_folder_id:
             raise ConfigurationError(
                 "The brief folder on Drive is not configured",
                 remediation=(
-                    "set CROS_DRIVE_FOLDER_ID, CROS_DRIVE_CLIENT_ID, "
-                    "CROS_DRIVE_CLIENT_SECRET and CROS_DRIVE_REFRESH_TOKEN; the grant "
-                    "needs only the drive.readonly scope"
+                    "set CROS_DRIVE_FOLDER_ID to the folder briefs arrive in; "
+                    "reading footage from a link does not need it"
                 ),
             )
-        return (self.drive_folder_id, self.drive_client_id, secret, refresh)
+        return (self.drive_folder_id, client_id, secret, refresh)
 
     # --- Automatic publication to YouTube (M6) ------------------------------
     #: The same OAuth shape as Drive, and for the same reason: acting as the
