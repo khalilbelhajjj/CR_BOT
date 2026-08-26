@@ -18,7 +18,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 from decimal import Decimal
 
-from cros.core.content.edit_prompt import SCHEMA, SYSTEM, build
+from cros.core.content.angles import Angle, parse_angles
+from cros.core.content.edit_prompt import (
+    ANGLES_SCHEMA,
+    ANGLES_SYSTEM,
+    SCHEMA,
+    SYSTEM,
+    build,
+    build_angles,
+)
 from cros.core.content.editor import EditDecision, SourceTranscript, parse_decision
 from cros.core.errors import ProviderError
 from cros.core.logging import get_logger
@@ -120,3 +128,50 @@ def decide_edit(
         model=response.model,
     )
     return ProviderCall(result=decision, usage=call.usage)
+
+
+def find_angles(
+    llm: LLMClient,
+    *,
+    sources: tuple[SourceTranscript, ...],
+    campaign_summary: str | None,
+    wanted: int,
+) -> ProviderCall[tuple[Angle, ...]]:
+    """Ask what distinct shorts are in this footage, before cutting any of them.
+
+    One call for the whole batch, and the reason is the same as for the edit
+    itself: distinctness is comparative. A model asked separately for ten
+    angles returns the strongest one ten times, because each answer is the best
+    answer to the question it was asked.
+    """
+    if not sources:
+        raise ProviderError("There is no footage to find angles in")
+
+    request = LLMRequest(
+        messages=(
+            LLMMessage(role="system", content=ANGLES_SYSTEM),
+            LLMMessage(
+                role="user",
+                content=build_angles(
+                    sources=sources, campaign_summary=campaign_summary, wanted=wanted
+                ),
+            ),
+        ),
+        max_output_tokens=MAX_OUTPUT_TOKENS,
+        json_schema=ANGLES_SCHEMA,
+        purpose="edit_angles",
+        metadata={"sources": len(sources), "wanted": wanted},
+    )
+
+    call = llm.complete(request)
+    response = call.result
+    if response.was_truncated or response.parsed is None:
+        raise ProviderError(
+            "The angle pass did not answer usably",
+            finish_reason=response.finish_reason,
+            model=response.model,
+        )
+
+    angles = parse_angles(response.parsed, sources=sources, wanted=wanted)
+    logger.info("edit.angles_found", wanted=wanted, kept=len(angles), model=response.model)
+    return ProviderCall(result=angles, usage=call.usage)

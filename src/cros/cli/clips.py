@@ -5,6 +5,7 @@
     python -m cros.cli.clips --from-moment <id> --template name # create a clip
     python -m cros.cli.clips --from-moments <id,id,id> --template name  # edit one
     python -m cros.cli.clips --edit <campaign-id> --template name  # let the model cut
+    python -m cros.cli.clips --edit <campaign-id> --template name --batch 8  # a lot
     python -m cros.cli.clips --advance <clip-id>                # render, then check
     python -m cros.cli.clips --plan <clip-id>                   # plan only, write nothing
     python -m cros.cli.clips --list                             # what is where
@@ -68,7 +69,11 @@ from cros.infrastructure.workers.clip_tasks import (
     preview_plan,
     reject_clip,
 )
-from cros.infrastructure.workers.edit_tasks import configure_editing, edit_campaign
+from cros.infrastructure.workers.edit_tasks import (
+    configure_editing,
+    edit_batch,
+    edit_campaign,
+)
 from cros.infrastructure.workers.pipeline import advance_clip
 
 
@@ -97,6 +102,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _plan(args.plan)
         if args.advance:
             return _advance(args.advance)
+        if args.edit and args.batch:
+            return _batch(args.edit, args.template, args.seconds, args.batch)
         if args.edit:
             return _edit(args.edit, args.template, args.seconds, args.angle, args.complete)
         if args.from_moments:
@@ -142,6 +149,17 @@ def _parser() -> argparse.ArgumentParser:
         help="why - required for --reject, optional for --approve",
     )
     parser.add_argument("--template", help="template name, for --from-moment")
+    parser.add_argument(
+        "--batch",
+        type=int,
+        metavar="N",
+        help=(
+            "for --edit: find up to N distinct shorts in the footage and cut every "
+            "one. Volume is the strategy - most posts do a few hundred views and one "
+            "does forty thousand - and the angle pass is what stops N runs returning "
+            "the same clip N times."
+        ),
+    )
     parser.add_argument(
         "--complete",
         action="store_true",
@@ -244,6 +262,41 @@ def _from_moment(
     clip_id = create_clip(moment_id, template_name=template, parent_clip_id=parent)
     print(f"Clip {clip_id}")
     return _advance(clip_id)
+
+
+def _batch(campaign_id: uuid.UUID, template: str | None, seconds: int | None, count: int) -> int:
+    """Cut everything the footage holds, and say what each one is.
+
+    Renders as it goes rather than at the end: a batch of eight is minutes of
+    encoding, and an operator watching it should see clips appear rather than a
+    silent terminal.
+    """
+    if not template:
+        print("error: --batch needs --template NAME", file=sys.stderr)
+        return 1
+    if count < 1:
+        print("error: --batch needs a positive number", file=sys.stderr)
+        return 1
+
+    result = edit_batch(campaign_id, template_name=template, count=count, target_max_s=seconds)
+
+    print(f"{len(result['angles'])} distinct shorts found in this footage:")
+    print()
+    for index, angle in enumerate(result["angles"], start=1):
+        print(f"{index}. {angle['subject']}")
+        if angle["rationale"]:
+            print(f"   {angle['rationale']}")
+    print()
+
+    for clip in result["clips"]:
+        print(f"  {clip['clip_id']}  {clip['duration_s']}s  {clip['premise']}")
+    for refusal in result["refused"]:
+        print(f"  refused: {refusal['angle']}")
+        print(f"           {refusal['error']}")
+
+    print()
+    print(f"{len(result['clips'])} clip(s) made. Render them with --advance <clip-id>.")
+    return 0
 
 
 def _edit(

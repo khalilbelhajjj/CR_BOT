@@ -193,3 +193,91 @@ def build(
             lines.append(f"[{segment.index}] {segment.start_s}-{segment.end_s}  {segment.text}")
 
     return "\n".join(lines)
+
+
+# =============================================================================
+# Finding the angles, before any of them is edited
+# =============================================================================
+
+ANGLES_SYSTEM: Final[str] = """\
+You are a short-form content strategist. You are given the full transcripts of \
+several source videos from one advertising campaign, and you name the distinct \
+shorts that are actually in them.
+
+You are not writing the clips. You are deciding what they are about.
+
+What makes a good list:
+
+- Every angle is a different *post*, not a different wording. If two of your \
+angles would use the same passage, they are one angle and you have one fewer \
+than you thought.
+- Each one is a reason somebody stops scrolling: a surprising number, a \
+contradiction, a mistake people make, a thing that sounds impossible. Not a \
+topic - "the dashboard" is a topic and nobody watches a topic.
+- Say which sources it lives in. An angle you cannot point at is one you \
+invented rather than found.
+- Return fewer than asked for rather than padding. Footage that holds four \
+shorts holds four, and the fifth would be the same post twice - which the \
+platforms treat as spam and the advertiser treats as one submission.
+"""
+
+ANGLES_SCHEMA: Final[dict[str, Any]] = {
+    "type": "object",
+    "required": ["angles"],
+    "additionalProperties": False,
+    "properties": {
+        "angles": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+                "type": "object",
+                "required": ["subject", "rationale", "sources"],
+                "additionalProperties": False,
+                "properties": {
+                    "subject": {
+                        "type": "string",
+                        "description": (
+                            "What this short is about, written as an instruction to "
+                            "an editor. One sentence."
+                        ),
+                    },
+                    "rationale": {
+                        "type": "string",
+                        "description": "Why somebody would stop scrolling for it.",
+                    },
+                    "sources": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "description": "The source numbers this angle lives in.",
+                    },
+                },
+            },
+        }
+    },
+}
+
+
+def build_angles(
+    *,
+    sources: tuple[SourceTranscript, ...],
+    campaign_summary: str | None,
+    wanted: int,
+) -> str:
+    """The user message for the angle pass: everything, and how many to find."""
+    lines = [
+        "# The campaign",
+        campaign_summary or "(no summary was parsed from the brief)",
+        "",
+        "# What to return",
+        f"Up to {wanted} distinct shorts. Fewer if the footage does not hold "
+        f"{wanted} genuinely different ones.",
+        "",
+        "# The footage",
+        "Every segment of every source, numbered.",
+    ]
+    for source in sources:
+        lines.append("")
+        lines.append(f"## Source {source.number}: {source.label}")
+        for segment in source.segments:
+            lines.append(f"[{segment.index}] {segment.text}")
+    return "\n".join(lines)

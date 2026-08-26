@@ -33,7 +33,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from cros.core.clock import Clock, SystemClock
-from cros.core.content.edit_planner import EditBudget, decide_edit
+from cros.core.content.edit_planner import EditBudget, decide_edit, find_angles
 from cros.core.content.editor import SourceTranscript, segments_of
 from cros.core.domain.enums import AssetState
 from cros.core.errors import CrosError
@@ -294,4 +294,93 @@ def edit_campaign_task(
     )
 
 
-__all__ = ["configure_editing", "edit_campaign", "edit_campaign_task", "reset_editing"]
+__all__ = [
+    "configure_editing",
+    "edit_batch",
+    "edit_batch_task",
+    "edit_campaign",
+    "edit_campaign_task",
+    "reset_editing",
+]
+
+
+def edit_batch(
+    campaign_id: uuid.UUID,
+    *,
+    template_name: str,
+    count: int,
+    target_max_s: int | None = None,
+) -> dict[str, Any]:
+    """Find several shorts in this campaign's footage and cut every one of them.
+
+    **One angle pass, then one edit per angle.** The angle pass is what makes
+    the batch a batch rather than the same clip N times: the edit call is
+    deterministic, so without distinct subjects every run returns the same
+    answer, correctly.
+
+    **A failed edit does not fail the batch.** Nine good clips and one refusal
+    is nine good clips; raising would throw away the nine and the model calls
+    that produced them. Each refusal is returned with its angle, so an operator
+    can see which subject the footage would not support.
+    """
+    llm = _require_llm()
+    policy = load_render_policy()
+
+    with session_scope() as session:
+        sources, _ = _transcripts_of(session, campaign_id)
+        summary, _ = _campaign_context(session, campaign_id)
+
+    angles_call = find_angles(llm, sources=sources, campaign_summary=summary, wanted=count)
+    angles = angles_call.result
+
+    with session_scope() as session:
+        cost_store.record(
+            session,
+            angles_call.usage,
+            fallback_identity={"campaign": str(campaign_id), "purpose": "edit_angles"},
+            campaign_id=campaign_id,
+        )
+
+    made: list[dict[str, Any]] = []
+    refused: list[dict[str, str]] = []
+    for angle in angles:
+        try:
+            made.append(
+                edit_campaign(
+                    campaign_id,
+                    template_name=template_name,
+                    target_max_s=target_max_s,
+                    angle=angle.subject,
+                )
+            )
+        except CrosError as exc:
+            logger.warning("edit.angle_refused", angle=angle.subject, error=str(exc))
+            refused.append({"angle": angle.subject, "error": str(exc)})
+
+    logger.info(
+        "edit.batch_done",
+        campaign_id=str(campaign_id),
+        asked=count,
+        angles=len(angles),
+        made=len(made),
+        refused=len(refused),
+    )
+    return {
+        "angles": [{"subject": angle.subject, "rationale": angle.rationale} for angle in angles],
+        "clips": made,
+        "refused": refused,
+        "renderer_version": policy.renderer_version,
+    }
+
+
+@celery_app.task(name="cros.critical.edit_batch")
+@critical_task("edit_batch")
+def edit_batch_task(
+    campaign_id: str, template_name: str, count: int, target_max_s: int | None = None
+) -> dict[str, Any]:
+    return edit_batch(
+        uuid.UUID(campaign_id),
+        template_name=template_name,
+        count=count,
+        target_max_s=target_max_s,
+    )
