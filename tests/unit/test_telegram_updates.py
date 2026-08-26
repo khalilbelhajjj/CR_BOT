@@ -36,6 +36,7 @@ NOW = datetime(2026, 8, 16, 12, 0, tzinfo=UTC)
 
 
 BRIEF_CAMPAIGN = uuid.UUID("01a03b00-0000-7000-8000-000000000001")
+ASSET = uuid.UUID("01a03b00-0000-7000-8000-000000000002")
 
 
 class StubControl:
@@ -49,6 +50,8 @@ class StubControl:
         reply_error: CrosError | None = None,
         brief_error: CrosError | None = None,
         brief_created: bool = True,
+        asset_state: str = "INDEXED",
+        asset_error: str | None = None,
     ) -> None:
         self.sent: list[str] = []
         self.presented: list[uuid.UUID] = []
@@ -57,11 +60,14 @@ class StubControl:
         self.pressed: list[uuid.UUID] = []
         self.replies: list[tuple[int, str]] = []
         self.briefs: list[str] = []
+        self.media: list[tuple[bytes, str, uuid.UUID | None]] = []
         self._press_error = press_error
         self._answers = answers
         self._reply_error = reply_error
         self._brief_error = brief_error
         self._brief_created = brief_created
+        self._asset_state = asset_state
+        self._asset_error = asset_error
 
     # --- what the dispatcher calls ---
     def authorise(self, user_id: int) -> None:
@@ -81,6 +87,18 @@ class StubControl:
     def present(self, campaign_id: uuid.UUID, *, to_user_id: int | None = None) -> Any:
         self.presented.append(campaign_id)
         return None
+
+    def submit_media(
+        self,
+        data: bytes,
+        *,
+        by_user_id: int,
+        media_type: str = "video/mp4",
+        note: str = "",
+        campaign_id: uuid.UUID | None = None,
+    ) -> dict[str, Any]:
+        self.media.append((data, media_type, campaign_id))
+        return {"asset_id": str(ASSET), "state": self._asset_state, "error": self._asset_error}
 
     def submit_brief(self, raw_brief: str, *, by_user_id: int) -> dict[str, Any]:
         if self._brief_error is not None:
@@ -137,9 +155,17 @@ class StubControl:
 class StubApi:
     """Answers getUpdates from a script and records everything else."""
 
-    def __init__(self, *batches: list[dict[str, Any]]) -> None:
+    def __init__(
+        self, *batches: list[dict[str, Any]], file_bytes: bytes = b""
+    ) -> None:
         self._batches = list(batches)
         self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.downloaded: list[str] = []
+        self._file_bytes = file_bytes
+
+    def download_file(self, file_id: str) -> bytes:
+        self.downloaded.append(file_id)
+        return self._file_bytes
 
     def call(self, method: str, payload: dict[str, Any] | None = None) -> Any:
         self.calls.append((method, payload or {}))
@@ -576,4 +602,128 @@ def test_a_stranger_cannot_put_a_campaign_into_the_system() -> None:
     _updates(api, control).poll_once()
 
     assert control.briefs == []
+    assert control.sent == []
+
+
+# =============================================================================
+# Sending a video
+# =============================================================================
+#
+# The last hole in the loop: a campaign could be handed over and approved, and
+# then there was no way to give CROS anything to cut. Media only entered from
+# the terminal.
+
+
+def _video_message(
+    *,
+    file_id: str = "BAADvideo",
+    size: int = 2 * 1024 * 1024,
+    caption: str | None = None,
+    kind: str = "video",
+    mime: str = "video/mp4",
+    user_id: int = OPERATOR,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {"file_id": file_id, "file_size": size, "mime_type": mime}
+    message: dict[str, Any] = {"from": {"id": user_id}, "chat": {"id": 42}, kind: payload}
+    if caption is not None:
+        message["caption"] = caption
+    return {"update_id": 1, "message": message}
+
+
+def test_a_sent_video_is_downloaded_and_stored() -> None:
+    control = StubControl()
+    api = StubApi([_video_message()], file_bytes=b"an mp4")
+
+    _updates(api, control).poll_once()
+
+    assert control.media and control.media[0][0] == b"an mp4"
+    assert api.downloaded == ["BAADvideo"]
+
+
+def test_a_video_sent_as_a_file_still_counts() -> None:
+    """Telegram calls it a document when the operator ticks 'send as file' -
+    which is what somebody does to avoid re-compression, so refusing it would
+    refuse the best-quality path."""
+    control = StubControl()
+    api = StubApi([_video_message(kind="document")], file_bytes=b"mp4")
+
+    _updates(api, control).poll_once()
+
+    assert len(control.media) == 1
+
+
+def test_a_document_that_is_not_a_video_is_ignored() -> None:
+    control = StubControl()
+    api = StubApi(
+        [_video_message(kind="document", mime="application/pdf")], file_bytes=b"%PDF"
+    )
+
+    _updates(api, control).poll_once()
+
+    assert control.media == []
+    assert control.sent == []
+
+
+def test_a_video_too_large_to_fetch_says_the_number_before_downloading() -> None:
+    """The size is on the message, so refusing after the download would spend
+    somebody's connection to learn what was already known."""
+    control = StubControl()
+    api = StubApi([_video_message(size=40 * 1024 * 1024)], file_bytes=b"x")
+
+    _updates(api, control).poll_once()
+
+    assert control.media == []
+    assert api.downloaded == []
+    assert any("40 MB" in line for line in control.sent)
+
+
+def test_a_caption_that_is_a_campaign_id_attaches_the_asset() -> None:
+    control = StubControl()
+    api = StubApi([_video_message(caption=str(BRIEF_CAMPAIGN))], file_bytes=b"mp4")
+
+    _updates(api, control).poll_once()
+
+    assert control.media[0][2] == BRIEF_CAMPAIGN
+
+
+def test_a_caption_that_is_not_an_id_is_not_an_error() -> None:
+    """People caption videos. Treating prose as a malformed id would refuse a
+    perfectly ordinary upload."""
+    control = StubControl()
+    api = StubApi([_video_message(caption="the good bit")], file_bytes=b"mp4")
+
+    _updates(api, control).poll_once()
+
+    assert control.media and control.media[0][2] is None
+
+
+def test_an_indexed_asset_says_what_to_do_next() -> None:
+    control = StubControl(asset_state="INDEXED")
+    api = StubApi([_video_message()], file_bytes=b"mp4")
+
+    _updates(api, control).poll_once()
+
+    assert any("ready to cut" in line for line in control.sent)
+
+
+def test_a_walk_that_stopped_names_the_reason_rather_than_erroring() -> None:
+    """Storage succeeded. The card must not read as a failure just because
+    transcription lives on the operator's machine and not in the container."""
+    control = StubControl(asset_state="STORED", asset_error="faster-whisper is not installed")
+    api = StubApi([_video_message()], file_bytes=b"mp4")
+
+    _updates(api, control).poll_once()
+
+    blob = "\n".join(control.sent)
+    assert "Stored" in blob
+    assert "cli.assets --advance" in blob
+
+
+def test_a_stranger_cannot_upload() -> None:
+    control = StubControl()
+    api = StubApi([_video_message(user_id=999)], file_bytes=b"mp4")
+
+    _updates(api, control).poll_once()
+
+    assert control.media == []
     assert control.sent == []

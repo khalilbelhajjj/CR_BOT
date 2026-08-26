@@ -11,10 +11,12 @@ from cros.control.dispatch import (
     Dispatcher,
     EthicalReleaser,
     InlineDispatcher,
+    MediaIntake,
     NullDispatcher,
     PostRecorder,
     TaskBriefIntake,
     TaskEthicalReleaser,
+    TaskMediaIntake,
     TaskPostRecorder,
 )
 from cros.control.service import (
@@ -34,6 +36,7 @@ __all__ = [
     "Dispatcher",
     "EthicalReleaser",
     "InlineDispatcher",
+    "MediaIntake",
     "NullDispatcher",
     "PostRecorder",
     "PostView",
@@ -42,5 +45,6 @@ __all__ = [
     "StatusView",
     "TaskBriefIntake",
     "TaskEthicalReleaser",
+    "TaskMediaIntake",
     "TaskPostRecorder",
 ]

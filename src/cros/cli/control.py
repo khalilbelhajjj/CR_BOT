@@ -34,6 +34,7 @@ from cros.control.dispatch import (
     TaskBriefIntake,
     TaskClipDecider,
     TaskEthicalReleaser,
+    TaskMediaIntake,
     TaskPostRecorder,
 )
 from cros.core.config import get_settings
@@ -127,6 +128,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             post_recorder=TaskPostRecorder(),
             ethical_releaser=TaskEthicalReleaser(),
             brief_intake=TaskBriefIntake(),
+            media_intake=TaskMediaIntake(),
             storage=storage,
         )
 

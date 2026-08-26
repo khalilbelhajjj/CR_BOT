@@ -45,11 +45,13 @@ from cros.control.dispatch import (
     ClipDecider,
     Dispatcher,
     EthicalReleaser,
+    MediaIntake,
     NullDispatcher,
     PostRecorder,
     RefusingBriefIntake,
     RefusingClipDecider,
     RefusingEthicalReleaser,
+    RefusingMediaIntake,
     RefusingPostRecorder,
 )
 from cros.control.render import (
@@ -225,6 +227,7 @@ class ControlPlane:
         post_recorder: PostRecorder | None = None,
         ethical_releaser: EthicalReleaser | None = None,
         brief_intake: BriefIntake | None = None,
+        media_intake: MediaIntake | None = None,
         storage: StorageProvider | None = None,
         audit: AuditLog | None = None,
     ) -> None:
@@ -244,6 +247,7 @@ class ControlPlane:
         #: shows no clearance button rather than one that raises.
         self._ethics = ethical_releaser or RefusingEthicalReleaser()
         self._intake = brief_intake or RefusingBriefIntake()
+        self._media = media_intake or RefusingMediaIntake()
         #: Optional, and its absence is a normal configuration rather than a
         #: fault: without it a clip card carries no video and says so.
         self._storage = storage
@@ -750,6 +754,43 @@ class ControlPlane:
         self.authorise(by_user_id)
         result = self._intake.submit(raw_brief, actor=Actor.human(str(by_user_id)))
         self._advance(uuid.UUID(str(result["campaign_id"])))
+        return result
+
+    def submit_media(
+        self,
+        data: bytes,
+        *,
+        by_user_id: int,
+        media_type: str = "video/mp4",
+        note: str = "",
+        campaign_id: uuid.UUID | None = None,
+    ) -> dict[str, Any]:
+        """Store a video the operator sent, and index it if this machine can.
+
+        The walk is attempted and its failure is *reported*, not raised. On the
+        container stack it fails predictably and for a good reason:
+        transcription runs on faster-whisper against the operator's GPU, and
+        the image deliberately does not ship it. Storing the video still
+        succeeded, and the asset sits at ``STORED`` where the host can pick it
+        up - so the honest answer is "kept it, here is what is left to do",
+        not an exception that loses the upload.
+        """
+        self.authorise(by_user_id)
+        result = self._media.submit(
+            data, media_type=media_type, note=note, campaign_id=campaign_id
+        )
+        asset_id = uuid.UUID(str(result["asset_id"]))
+
+        try:
+            from cros.infrastructure.workers.pipeline import advance_asset
+
+            walk = advance_asset(asset_id)
+            result["walk"] = walk.summary()
+            result["state"] = walk.finished_in
+            result["error"] = walk.error
+        except Exception as exc:  # pragma: no cover - the walk carries its own errors
+            logger.info("control.asset_walk_failed", asset_id=str(asset_id), error=str(exc))
+            result["error"] = str(exc)
         return result
 
     def send(self, text: str, buttons: Sequence[ActionButton] = ()) -> DeliveredMessage:

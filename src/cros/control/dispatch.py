@@ -69,6 +69,79 @@ class CeleryDispatcher:
 
 
 @runtime_checkable
+class MediaIntake(Protocol):
+    """How a video the operator sent reaches the code that stores it."""
+
+    def submit(
+        self,
+        data: bytes,
+        *,
+        media_type: str,
+        note: str,
+        campaign_id: uuid.UUID | None = None,
+    ) -> dict[str, Any]:
+        """Store the media and return ``{asset_id, state, advanced}``."""
+        ...
+
+
+class TaskMediaIntake:
+    """The real one: ``asset_tasks``, run **in this process**.
+
+    Not dispatched to a worker, and that is the load-bearing detail. The bytes
+    arrive here, and the only way to hand a worker a file is a path both
+    processes can see - which, in the container stack, they cannot: the control
+    plane and the worker are separate containers with separate filesystems. A
+    temp file written here and named in a Celery message would be a path the
+    worker resolves to nothing.
+
+    So the download lands in a temp file, ``ingest_asset`` reads it into the
+    object store, and the temp file goes away. What happens *after* storage -
+    transcription, moment detection - is dispatched normally, because by then
+    the material is somewhere both processes can reach.
+    """
+
+    def submit(
+        self,
+        data: bytes,
+        *,
+        media_type: str,
+        note: str,
+        campaign_id: uuid.UUID | None = None,
+    ) -> dict[str, Any]:
+        import tempfile
+        from pathlib import Path
+
+        from cros.infrastructure.workers.asset_tasks import ingest_asset, register_asset
+
+        asset_id = register_asset(media_type=media_type, campaign_id=campaign_id, note=note)
+
+        with tempfile.TemporaryDirectory(prefix="cros-upload-") as folder:
+            path = Path(folder) / "upload.bin"
+            path.write_bytes(data)
+            result = ingest_asset(asset_id, local_path=path)
+
+        return {"asset_id": str(asset_id), **result}
+
+
+class RefusingMediaIntake:
+    """Stores nothing, and says so - the default, for the same reason
+    :class:`RefusingClipDecider` is."""
+
+    def submit(
+        self,
+        data: bytes,
+        *,
+        media_type: str,
+        note: str,
+        campaign_id: uuid.UUID | None = None,
+    ) -> dict[str, Any]:
+        raise CrosError(
+            "No media intake is configured, so this video cannot be stored",
+            remediation="construct ControlPlane(media_intake=TaskMediaIntake())",
+        )
+
+
+@runtime_checkable
 class BriefIntake(Protocol):
     """How a brief an operator hands over reaches the code that ingests it."""
 

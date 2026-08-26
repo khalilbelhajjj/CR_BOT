@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any, Final, Protocol
 
 from cros.control import ControlPlane
@@ -58,11 +59,88 @@ DEFAULT_POLL_TIMEOUT: Final[int] = 25
 #: field an attacker in a shared chat gets to choose.
 _WANTED_UPDATES: Final[list[str]] = ["message", "callback_query"]
 
+#: Telegram's ceiling on what a *bot* may download, which is lower than what a
+#: person may send - so an operator can watch a video in the chat that this
+#: cannot fetch. The refusal names the number rather than saying "failed".
+MAX_UPLOAD_BYTES: Final[int] = 20 * 1024 * 1024
+
+
+@dataclass(frozen=True, slots=True)
+class _Video:
+    """The parts of a Telegram media message this needs."""
+
+    file_id: str
+    size: int
+    media_type: str
+
+
+def _video_of(message: dict[str, Any]) -> _Video | None:
+    """The video on a message, however Telegram chose to send it.
+
+    Three shapes, and they are not interchangeable to the sender: ``video`` is
+    a normal upload, ``video_note`` is the round camera bubble, and
+    ``document`` is what Telegram uses when the operator ticks "send as file" -
+    which is exactly what somebody does to avoid re-compression, so refusing it
+    would refuse the highest-quality path.
+
+    A document that is not a video is ignored. CROS cuts video; a PDF sent to
+    the chat is not a silent failure worth an error message.
+    """
+    video = message.get("video") or message.get("video_note")
+    if isinstance(video, dict) and video.get("file_id"):
+        return _Video(
+            file_id=str(video["file_id"]),
+            size=int(video.get("file_size") or 0),
+            media_type=str(video.get("mime_type") or "video/mp4"),
+        )
+
+    document = message.get("document")
+    if isinstance(document, dict) and document.get("file_id"):
+        mime = str(document.get("mime_type") or "")
+        if mime.startswith("video/"):
+            return _Video(
+                file_id=str(document["file_id"]),
+                size=int(document.get("file_size") or 0),
+                media_type=mime,
+            )
+    return None
+
+
+def _asset_outcome(result: dict[str, Any], *, size: int) -> str:
+    """What to tell the operator once the upload has landed.
+
+    The interesting case is the one that is *not* a failure: on the container
+    stack the walk stops at STORED, because transcription runs on
+    faster-whisper against the operator's own GPU and the image deliberately
+    does not ship it. The video is safe, and what is left is one command on the
+    machine that has the card. Saying "error" there would be wrong twice.
+    """
+    asset_id = result.get("asset_id")
+    state = str(result.get("state") or result.get("asset_state") or "STORED")
+    megabytes = size / (1024 * 1024)
+    lines = [f"Stored {megabytes:.1f} MB.", f"Asset {asset_id}", f"State: {state}"]
+
+    if state == "INDEXED":
+        lines.append("")
+        lines.append("Indexed and ready to cut. Cut a clip from its best moment:")
+        lines.append("  python -m cros.cli.clips --from-moment <id> --template vertical-captions")
+    elif result.get("error"):
+        lines.append("")
+        lines.append("It did not get further, and this is the usual reason:")
+        lines.append("transcription runs on your machine's GPU, not in Docker.")
+        lines.append("Finish it there:")
+        lines.append(f"  python -m cros.cli.assets --advance {asset_id}")
+    return "\n".join(lines)
+
+
 HELP = """CROS control plane.
 
 /brief <text> - hand over a campaign. Paste the brief after the command,
              newlines and all. CROS parses it and runs every gate, then
              sends you the card when it needs you.
+Send a video - just send it, no command. It is stored and indexed, and
+             becomes the material clips are cut from. Caption it with a
+             campaign id to attach it to that campaign.
 /queue     - campaigns waiting on a decision, best first
 /campaign <id> - one campaign in full, with its buttons
 /clips     - clips waiting to be watched, oldest first
@@ -232,6 +310,18 @@ class TelegramUpdates:
         chat_id = int((message.get("chat") or {}).get("id", 0))
         text = str(message.get("text") or "").strip()
         answering = int((message.get("reply_to_message") or {}).get("message_id", 0))
+
+        # A video is a message with no text at all, so it has to be recognised
+        # before the "no text, nothing to do" rule below throws it away.
+        media = _video_of(message)
+        if media is not None:
+            control = self._control_for(chat_id)
+            try:
+                control.authorise(user_id)
+            except UnauthorisedError:
+                return
+            self._receive_video(control, media, message, user_id=user_id)
+            return
 
         if not text or (not text.startswith("/") and not answering):
             return
@@ -450,6 +540,66 @@ class TelegramUpdates:
             f"{view.label} is now {view.health}. It will be considered for allocation.\n"
             "Press [RE-EVALUATE] on a parked campaign to try it again."
         )
+
+    def _receive_video(
+        self,
+        control: ControlPlane,
+        media: _Video,
+        message: dict[str, Any],
+        *,
+        user_id: int,
+    ) -> None:
+        """Take a video the operator sent and put it into the pipeline.
+
+        The size is checked **before** the download rather than after: Telegram
+        reports it on the message, and a 40 MB video refused after being pulled
+        is 40 MB of somebody's connection spent to learn the same thing.
+
+        The caption, when there is one, is read as the campaign this material
+        is for. A caption that is not an id is *not* an error - people caption
+        videos - so it is kept as the note instead, where a human reading the
+        asset later can see what they wrote.
+        """
+        if media.size and media.size > MAX_UPLOAD_BYTES:
+            control.send(
+                f"That video is {media.size // (1024 * 1024)} MB. Telegram only lets a bot "
+                f"download up to {MAX_UPLOAD_BYTES // (1024 * 1024)} MB, so I cannot fetch it.\n"
+                "Send a shorter cut, or ingest it from the terminal:\n"
+                "  python -m cros.cli.assets --file <path>"
+            )
+            return
+
+        caption = str(message.get("caption") or "").strip()
+        campaign_id: uuid.UUID | None = None
+        if caption:
+            try:
+                campaign_id = uuid.UUID(caption)
+            except ValueError:
+                campaign_id = None
+
+        control.send("Got it - downloading and storing.")
+        try:
+            data = self._api.download_file(media.file_id)
+        except (ProviderError, ProviderUnavailableError) as exc:
+            control.send(refusal_line(exc))
+            return
+
+        note = f"Sent on Telegram by {user_id}"
+        if caption and campaign_id is None:
+            note = f"{note}: {caption}"
+        try:
+            result = control.submit_media(
+                data,
+                by_user_id=user_id,
+                media_type=media.media_type,
+                note=note,
+                campaign_id=campaign_id,
+            )
+        except CrosError as exc:
+            control.send(refusal_line(exc))
+            return
+
+        control.send(_asset_outcome(result, size=len(data)))
 
     def _submit_brief(self, control: ControlPlane, argument: str, *, user_id: int) -> None:
         """Accept a pasted brief and start it down the pipeline.

@@ -114,6 +114,45 @@ class BotApi:
 
         return self._unwrap(method, response)
 
+    def download_file(self, file_id: str) -> bytes:
+        """Fetch a file the operator sent, by its Telegram file id.
+
+        Two calls, because that is the shape of the Bot API: ``getFile``
+        resolves the id to a temporary path, and the bytes come from a
+        different host to the JSON API. The path is valid for about an hour and
+        the id is not a URL, so there is nothing to store and re-fetch later.
+
+        **The 20 MB ceiling is Telegram's, not ours**, and it applies to what a
+        bot may *download* rather than to what a person may send - so an
+        operator can be shown a 40 MB video in the chat that this cannot pull.
+        The refusal names the number, because "it failed" would send somebody
+        looking at their network.
+        """
+        info = self.call("getFile", {"file_id": file_id})
+        path = str((info or {}).get("file_path") or "")
+        if not path:
+            raise ProviderError(
+                "Telegram returned no path for that file",
+                remediation="Send the video again; a file id is only good for about an hour.",
+            )
+
+        url = f"{self._base_url}/file/bot{self._token}/{path}"
+        try:
+            response = self._client.get(url)
+        except httpx.HTTPError as exc:
+            # Not ``str(exc)``: httpx puts the URL in its message, token included.
+            raise ProviderUnavailableError(
+                "Telegram file download failed",
+                error_type=type(exc).__name__,
+            ) from None
+
+        if response.status_code >= 400:
+            raise ProviderUnavailableError(
+                "Telegram refused the file download",
+                status_code=response.status_code,
+            )
+        return response.content
+
     @staticmethod
     def _unwrap(method: str, response: httpx.Response) -> Any:
         try:
