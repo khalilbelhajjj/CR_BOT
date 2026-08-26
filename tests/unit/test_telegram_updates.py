@@ -22,11 +22,18 @@ from cros.core.control import CAMPAIGN_ENTITY, POST_ENTITY, ControlAction
 from cros.core.errors import (
     ActionAlreadyConsumedError,
     CrosError,
+    ProviderUnavailableError,
     UnauthorisedError,
 )
 from cros.core.services.kill_switch import KillSwitchState
 from cros.infrastructure.telegram.offsets import MemoryOffsetStore
-from cros.infrastructure.telegram.updates import TelegramUpdates, _link_fields
+from cros.infrastructure.telegram.updates import (
+    FIRST_BACKOFF_S,
+    MAX_BACKOFF_S,
+    TelegramUpdates,
+    _link_fields,
+    _next_backoff,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -730,3 +737,98 @@ def test_a_stranger_cannot_upload() -> None:
 
     assert control.media == []
     assert control.sent == []
+
+
+# =============================================================================
+# The poll loop, which ran twenty hours without waiting
+# =============================================================================
+
+
+class FailingApi:
+    """Refuses ``getUpdates`` a set number of times, then answers empty."""
+
+    def __init__(self, failures: int) -> None:
+        self._left = failures
+        self.attempts = 0
+
+    def call(self, method: str, payload: dict[str, Any] | None = None) -> Any:
+        self.attempts += 1
+        if self._left > 0:
+            self._left -= 1
+            raise ProviderUnavailableError("Telegram request failed", method=method)
+        return []
+
+
+class Stopper:
+    """Stops the loop after a fixed number of turns, so it can be run at all."""
+
+    def __init__(self, turns: int) -> None:
+        self._left = turns
+
+    def __call__(self) -> bool:
+        if self._left <= 0:
+            return True
+        self._left -= 1
+        return False
+
+
+def _loop(api: object, sleeps: list[float]) -> TelegramUpdates:
+    return TelegramUpdates(
+        api,  # type: ignore[arg-type]
+        control_for=lambda _chat_id: None,  # type: ignore[arg-type,return-value]
+        allowed_user_ids=frozenset({OPERATOR}),
+        offsets=MemoryOffsetStore(),
+        sleep=sleeps.append,
+    )
+
+
+def test_the_backoff_ladder_doubles_to_a_ceiling() -> None:
+    """Pure, so the shape is checkable without waiting for it."""
+    waits: list[float] = []
+    current = 0.0
+    for _ in range(10):
+        current = _next_backoff(current)
+        waits.append(current)
+
+    assert waits[0] == FIRST_BACKOFF_S
+    assert waits[1] == FIRST_BACKOFF_S * 2
+    assert max(waits) == MAX_BACKOFF_S
+    assert waits[-1] == MAX_BACKOFF_S
+
+
+def test_a_failing_poll_waits_before_retrying() -> None:
+    """The defect this exists for.
+
+    Telegram was unreachable from the control container for about twenty hours
+    and the loop retried immediately every time - 21,539 attempts, roughly
+    eighteen a minute. The outage was not the fault; reconnecting that hard at
+    a service that is refusing you is how a client earns a rate limit it then
+    cannot tell apart from the original problem.
+    """
+    api = FailingApi(failures=3)
+    sleeps: list[float] = []
+
+    _loop(api, sleeps).run_forever(should_stop=Stopper(4))
+
+    assert sleeps == [1.0, 2.0, 4.0], "each failure should wait longer than the last"
+
+
+def test_a_recovered_poll_forgets_the_backoff() -> None:
+    """A blip must not leave the loop crawling once Telegram is back."""
+    api = FailingApi(failures=2)
+    sleeps: list[float] = []
+
+    _loop(api, sleeps).run_forever(should_stop=Stopper(5))
+
+    # Two failures waited; the successes after them waited not at all.
+    assert sleeps == [1.0, 2.0]
+
+
+def test_a_healthy_poll_never_sleeps() -> None:
+    """``getUpdates`` long-polls on Telegram's side. A loop that also slept
+    would add its own latency to every command the operator sends."""
+    sleeps: list[float] = []
+
+    _loop(FailingApi(failures=0), sleeps).run_forever(should_stop=Stopper(3))
+
+    assert sleeps == []

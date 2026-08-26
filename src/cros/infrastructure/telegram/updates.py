@@ -27,6 +27,7 @@ construction; ``/kill`` is not. That is what the durable offset in
 
 from __future__ import annotations
 
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -256,6 +257,22 @@ class OffsetStore(Protocol):
     def write(self, offset: int) -> None: ...
 
 
+#: How long the poll loop waits after a transport failure, doubling to a
+#: ceiling. The first wait is short because most outages are a blip; the
+#: ceiling exists because a client that keeps reconnecting hard at a service
+#: that is refusing it earns a rate limit it then cannot tell apart from the
+#: original fault.
+FIRST_BACKOFF_S: Final[float] = 1.0
+MAX_BACKOFF_S: Final[float] = 60.0
+
+
+def _next_backoff(current: float) -> float:
+    """The wait after one more failure. Pure, so the ladder is testable."""
+    if current <= 0:
+        return FIRST_BACKOFF_S
+    return min(current * 2, MAX_BACKOFF_S)
+
+
 class TelegramUpdates:
     """Polls for updates and turns them into control-plane calls."""
 
@@ -268,6 +285,7 @@ class TelegramUpdates:
         offsets: OffsetStore,
         poll_timeout: int = DEFAULT_POLL_TIMEOUT,
         queue_limit: int = 5,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self._api = api
         self._control_for = control_for
@@ -275,6 +293,8 @@ class TelegramUpdates:
         self._offsets = offsets
         self._poll_timeout = poll_timeout
         self._queue_limit = queue_limit
+        #: Injectable so a test can prove the backoff without waiting for it.
+        self._sleep = sleep
 
     # --- The loop -----------------------------------------------------------
 
@@ -287,16 +307,44 @@ class TelegramUpdates:
         logged against that update and the offset still advances, because an
         update that raises once will raise every time and a poll loop stuck on
         one poisoned message is a control plane that has stopped.
+
+        **The failure path waits, and it did not.** Telegram was unreachable
+        from this container for about twenty hours, and the loop retried
+        immediately every time: 21,539 attempts, roughly eighteen a minute,
+        each one a fresh connection to a host that was refusing them. Two
+        things are wrong with that and neither is the outage. A client that
+        reconnects that hard is asking to be rate-limited by the service it is
+        waiting for, and 21,539 identical warnings is a log nobody can read -
+        the one line that mattered, "it started working again", was invisible
+        because it looked exactly like silence.
+
+        So a failure now backs off, doubling to a ceiling, and only *changes*
+        in state are logged: the first failure, each new wait, and the
+        recovery. A steady outage becomes a handful of lines instead of tens of
+        thousands, and the recovery is a line rather than an absence.
         """
         logger.info("telegram.poll_started", timeout=self._poll_timeout)
+        wait = 0.0
         while not should_stop():
             try:
                 self.poll_once()
             except ProviderUnavailableError as exc:
-                logger.warning("telegram.poll_unavailable", error=str(exc))
+                previous, wait = wait, _next_backoff(wait)
+                if wait != previous:
+                    logger.warning(
+                        "telegram.poll_unavailable",
+                        error=str(exc),
+                        retry_in_s=wait,
+                    )
+                self._sleep(wait)
+                continue
             except ProviderError as exc:
                 logger.error("telegram.poll_refused", error=str(exc))
                 raise
+
+            if wait:
+                logger.info("telegram.poll_recovered", after_backoff_s=wait)
+                wait = 0.0
 
     def poll_once(self) -> int:
         """One ``getUpdates`` round. Returns how many updates were handled."""
