@@ -77,6 +77,20 @@ output:
   # platform serves; a template that states its own fps still wins.
   assembly_fps: 30
 
+  # **Where a phone's own interface sits on top of the clip.** Burned text
+  # inside these bands is text nobody reads: TikTok stacks the caption, the
+  # handle and the music ticker over the bottom of the frame, Reels and Shorts
+  # do the same slightly higher, and all three put a button rail down the right
+  # edge. A required overlay - a discount code the brief demands - placed there
+  # is present in the file, absent to the viewer, and passes every check CROS
+  # has.
+  #
+  # Fractions of the frame height, measured from each edge. The values are the
+  # worst case of the three platforms rather than an average, because the point
+  # is that one clip is posted to all of them.
+  safe_top_ratio: "0.12"
+  safe_bottom_ratio: "0.22"
+
   # How much of the frame a CROP may remove before it is worth saying so. 16:9
   # into 9:16 discards about 72% of the width, which is normal and still worth
   # disclosing, because it is where a speaker walks out of frame.

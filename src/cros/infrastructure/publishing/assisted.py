@@ -103,7 +103,7 @@ class AssistedPublisher:
     def prepare_assisted(self, request: PublishRequest) -> AssistedPackage:
         """Everything a human needs, in the order they need it."""
         media_url = self._storage.presigned_url(request.media_key, ttl_seconds=self._ttl)
-        caption = _full_caption(request)
+        caption = request.full_caption()
 
         return AssistedPackage(
             media_url=media_url,
@@ -124,24 +124,3 @@ class AssistedPublisher:
             ),
             expires_at=None,
         )
-
-
-def _full_caption(request: PublishRequest) -> str:
-    """The caption exactly as it should be pasted, hashtags included.
-
-    Assembled here rather than left to the operator, because a required hashtag
-    is a contractual obligation of the brief (a missing ``#ad`` is an
-    undisclosed advertisement) and "remember to add the tags" is the instruction
-    people skip at 2am. Anything already present in the caption is not repeated.
-    """
-    parts = [request.caption.strip()] if request.caption.strip() else []
-    existing = request.caption.lower()
-
-    for mention in request.mentions:
-        if mention.lower() not in existing:
-            parts.append(mention)
-    for hashtag in request.hashtags:
-        if hashtag.lower() not in existing:
-            parts.append(hashtag)
-
-    return " ".join(parts)

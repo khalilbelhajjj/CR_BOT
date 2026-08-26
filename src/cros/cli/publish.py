@@ -41,7 +41,10 @@ from cros.core.domain.events import Actor
 from cros.core.errors import CrosError
 from cros.infrastructure.postgres.posts import post_store
 from cros.infrastructure.postgres.session import session_scope
-from cros.infrastructure.providers.wiring import configure_publishing_from_settings
+from cros.infrastructure.providers.wiring import (
+    configure_providers_from_settings,
+    configure_publishing_from_settings,
+)
 from cros.infrastructure.workers import publish_tasks
 
 
@@ -181,6 +184,15 @@ def _wire() -> None:
     assessed against a capability it never declared.
     """
     configure_publishing_from_settings()
+    # **And the model, which is what proposes tags beyond the brief's own.**
+    # ``configure_publishing_from_settings`` wires publishers;
+    # ``configure_providers_from_settings`` additionally builds the tag
+    # suggester. Without it every post carried the required hashtags and
+    # nothing else, and ``posts.suggested_tags`` was NULL - which the column's
+    # own comment defines as "no model was configured", correctly, and for a
+    # reason nobody would have found. Third command in this session with the
+    # same shape: capability shipped, process that runs it wires nothing.
+    configure_providers_from_settings()
 
 
 def _parser() -> argparse.ArgumentParser:

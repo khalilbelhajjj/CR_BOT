@@ -47,6 +47,7 @@ TASK_MODULES: tuple[str, ...] = (
     "campaign_tasks",
     "asset_tasks",
     "clip_tasks",
+    "edit_tasks",
     "discovery_tasks",
     "publish_tasks",
     "measurement_tasks",

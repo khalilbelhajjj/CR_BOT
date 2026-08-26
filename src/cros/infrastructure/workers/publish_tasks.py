@@ -555,11 +555,19 @@ def _suggest_tags(session: Session, clip: Any, platform: str) -> list[str] | Non
     """
     if _tagger is None:
         return None
-    if clip.moment_id is None:
+
+    # An *edited* clip has no moment behind it - its cuts were chosen from
+    # transcript segments - so its words live on the clip row itself. Without
+    # this branch every edited clip silently skipped tagging and carried only
+    # the hashtags the brief demanded.
+    if clip.assembled_from:
+        excerpt = " ".join(str(piece.get("text") or "") for piece in clip.assembled_from).strip()
+    elif clip.moment_id is not None:
+        moment = session.get(Moment, clip.moment_id)
+        excerpt = (moment.transcript_excerpt or "") if moment is not None else ""
+    else:
         return None
 
-    moment = session.get(Moment, clip.moment_id)
-    excerpt = (moment.transcript_excerpt or "") if moment is not None else ""
     if not excerpt.strip():
         return None
 

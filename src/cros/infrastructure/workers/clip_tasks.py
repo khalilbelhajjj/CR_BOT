@@ -650,9 +650,12 @@ def _gather(session: Session, clip: Clip) -> _Inputs:
             start_s=quantize_time(Decimal(str(moment.start_s))),
             end_s=quantize_time(Decimal(str(moment.end_s))),
         )
-    elif spec.content_type is not ContentType.NO_MODIFICATION:
+    elif not clip.assembled_from and spec.content_type is not ContentType.NO_MODIFICATION:
+        # An edited clip legitimately names no moment: its cuts were chosen
+        # from transcript segments, not from detected passages, so there is no
+        # moment row to point at. The pieces below are what it is made of.
         raise CrosError(
-            "clip names no moment and its production type is a cut",
+            "clip names neither a moment nor any pieces, and its production type is a cut",
             entity_type="clip",
             entity_id=str(clip.id),
             content_type=spec.content_type.value,
@@ -660,8 +663,16 @@ def _gather(session: Session, clip: Clip) -> _Inputs:
 
     pieces: list[tuple[SourceMedia, Span]] = []
     for entry in clip.assembled_from or ():
-        piece_moment = _moment(session, uuid.UUID(str(entry["moment_id"])))
-        piece_asset = asset_store.get(session, piece_moment.asset_id)
+        # Two shapes, one meaning. A piece chosen from a detected moment names
+        # the moment; a piece chosen by the editor names the asset directly,
+        # because the editor works from transcript segments and there is no
+        # moment row behind its cuts. Both carry the span, which is the part
+        # the plan actually needs.
+        if "asset_id" in entry:
+            piece_asset = asset_store.get(session, uuid.UUID(str(entry["asset_id"])))
+        else:
+            piece_moment = _moment(session, uuid.UUID(str(entry["moment_id"])))
+            piece_asset = asset_store.get(session, piece_moment.asset_id)
         if not piece_asset.storage_key:
             raise CrosError(
                 "a piece of this clip was never stored",

@@ -4,6 +4,7 @@
     python -m cros.cli.clips --add-template name --spec t.json  # add or revise one
     python -m cros.cli.clips --from-moment <id> --template name # create a clip
     python -m cros.cli.clips --from-moments <id,id,id> --template name  # edit one
+    python -m cros.cli.clips --edit <campaign-id> --template name  # let the model cut
     python -m cros.cli.clips --advance <clip-id>                # render, then check
     python -m cros.cli.clips --plan <clip-id>                   # plan only, write nothing
     python -m cros.cli.clips --list                             # what is where
@@ -53,6 +54,10 @@ from cros.infrastructure.postgres.clips import clip_store
 from cros.infrastructure.postgres.models import Clip
 from cros.infrastructure.postgres.session import session_scope
 from cros.infrastructure.postgres.templates import template_store
+from cros.infrastructure.providers.wiring import (
+    build_llm_client,
+    configure_providers_from_settings,
+)
 from cros.infrastructure.storage.s3_storage import S3Storage
 from cros.infrastructure.video import FfmpegRenderer
 from cros.infrastructure.workers.clip_tasks import (
@@ -63,6 +68,7 @@ from cros.infrastructure.workers.clip_tasks import (
     preview_plan,
     reject_clip,
 )
+from cros.infrastructure.workers.edit_tasks import configure_editing, edit_campaign
 from cros.infrastructure.workers.pipeline import advance_clip
 
 
@@ -91,6 +97,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _plan(args.plan)
         if args.advance:
             return _advance(args.advance)
+        if args.edit:
+            return _edit(args.edit, args.template, args.seconds, args.angle, args.complete)
         if args.from_moments:
             return _from_moments(args.from_moments, args.template, args.parent, args.piece_seconds)
         return _from_moment(args.from_moment, args.template, args.parent)
@@ -108,6 +116,12 @@ def _parser() -> argparse.ArgumentParser:
     action.add_argument("--templates", action="store_true", help="list render templates")
     action.add_argument("--add-template", metavar="NAME", help="add or revise a template")
     action.add_argument("--from-moment", type=uuid.UUID, help="create a clip from a moment")
+    action.add_argument(
+        "--edit",
+        type=uuid.UUID,
+        metavar="CAMPAIGN",
+        help="read every transcript this campaign has and let the model choose the cuts",
+    )
     action.add_argument(
         "--from-moments",
         metavar="IDS",
@@ -128,6 +142,28 @@ def _parser() -> argparse.ArgumentParser:
         help="why - required for --reject, optional for --approve",
     )
     parser.add_argument("--template", help="template name, for --from-moment")
+    parser.add_argument(
+        "--complete",
+        action="store_true",
+        help=(
+            "for --edit: cut the whole offer rather than one point - one beat from "
+            "as many sources as the length allows, ordered so somebody who knows "
+            "nothing understands it by the end"
+        ),
+    )
+    parser.add_argument(
+        "--angle",
+        help=(
+            "what this clip is about, for --edit. The same footage supports several "
+            "shorts and the call is deterministic, so without an angle every run "
+            "returns the same edit."
+        ),
+    )
+    parser.add_argument(
+        "--seconds",
+        type=int,
+        help="ceiling for --edit; the model uses less when the material says so",
+    )
     parser.add_argument(
         "--piece-seconds",
         type=int,
@@ -208,6 +244,46 @@ def _from_moment(
     clip_id = create_clip(moment_id, template_name=template, parent_clip_id=parent)
     print(f"Clip {clip_id}")
     return _advance(clip_id)
+
+
+def _edit(
+    campaign_id: uuid.UUID,
+    template: str | None,
+    seconds: int | None,
+    angle: str | None,
+    coverage: bool,
+) -> int:
+    """Let the model read the footage and decide what the clip is.
+
+    Prints its reasoning before rendering anything. That order is the point:
+    the decision is the part worth disagreeing with, and it costs one model
+    call to read where a render costs minutes and produces something nobody
+    can argue with except by watching it.
+    """
+    if not template:
+        print("error: --edit needs --template NAME", file=sys.stderr)
+        return 1
+
+    result = edit_campaign(campaign_id, template_name=template, target_max_s=seconds, angle=angle)
+    print(f"Clip {result['clip_id']}")
+    print(f"{result['duration_s']}s in {result['pieces']} cuts")
+    print()
+    print(result["premise"])
+    print()
+    for index, cut in enumerate(result["cuts"], start=1):
+        print(f"{index}. [{cut['role']}] {cut['seconds']}")
+        print(f"   why: {cut['why']}")
+        print(f'   "{_clip_text(cut["text"])}"')
+    if result["caption"]:
+        print()
+        print("Caption:")
+        print(result["caption"])
+    print()
+    return _advance(uuid.UUID(result["clip_id"]))
+
+
+def _clip_text(text: str, limit: int = 160) -> str:
+    return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
 def _from_moments(
@@ -373,6 +449,13 @@ def _wire() -> None:
     of, and FFmpeg wherever the settings say it lives.
     """
     settings = get_settings()
+    # The editor's model as well as the renderer. ``--edit`` needs one and the
+    # other commands do not, but wiring it here rather than inside ``_edit``
+    # keeps one place that knows what this command runs against - and a machine
+    # with no key still gets a clear refusal from ``_require_llm`` rather than
+    # a surprise at the call.
+    configure_providers_from_settings(settings)
+    configure_editing(llm=build_llm_client(settings))
     configure_clips(
         renderer=FfmpegRenderer(
             storage=S3Storage(settings),

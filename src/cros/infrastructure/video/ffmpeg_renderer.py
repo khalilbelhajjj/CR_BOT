@@ -80,14 +80,26 @@ RENDERER_ID: Final[str] = "ffmpeg"
 _VIDEO_ENCODERS: Final[dict[str, str]] = {"h264": "libx264", "hevc": "libx265"}
 _AUDIO_ENCODERS: Final[dict[str, str]] = {"aac": "aac", "opus": "libopus"}
 
-#: Where burned text sits, as a y expression FFmpeg understands. The margins are
-#: a twentieth of the frame: closer than that and a phone's own interface - the
-#: caption bar, the like button - sits on top of it.
-_TEXT_Y: Final[dict[Position, str]] = {
-    Position.TOP: "h/20",
-    Position.CENTER: "(h-text_h)/2",
-    Position.BOTTOM: "h-text_h-h/20",
-}
+
+def _text_y(position: Position, policy: RenderPolicy) -> str:
+    """Where burned text sits, as a y expression FFmpeg understands.
+
+    **Inside the phone's safe area, not the frame's.** The margin used to be a
+    twentieth of the frame, and on a vertical short that is underneath the
+    caption stack on TikTok, the handle on Reels and the title on Shorts - so a
+    discount code the brief *requires* was burned into the file and covered on
+    every platform it was posted to. QC cannot catch that: the pixels are
+    there, correct, and unread.
+
+    The bands come from the render policy, set at the worst case of the three
+    platforms rather than an average, because one clip is posted to all of them.
+    """
+    if position is Position.TOP:
+        return f"h*{policy.output.safe_top_ratio}"
+    if position is Position.CENTER:
+        return "(h-text_h)/2"
+    return f"h-text_h-h*{policy.output.safe_bottom_ratio}"
+
 
 #: The same three places for an image overlay.
 _OVERLAY_XY: Final[dict[Position, tuple[str, str]]] = {
@@ -415,9 +427,7 @@ class FfmpegRenderer:
             # loudness target is the same one; only where it is applied moves.
             normalise = _first_normalise(plan)
             if normalise is not None:
-                segments.append(
-                    f"[acat]loudnorm=I={normalise.target_lufs}:TP=-1.5:LRA=11[anorm]"
-                )
+                segments.append(f"[acat]loudnorm=I={normalise.target_lufs}:TP=-1.5:LRA=11[anorm]")
                 audio_label = "[anorm]"
         else:
             segments.append(f"{joined}concat=n={count}:v=1:a=0[vcat]")
@@ -550,7 +560,7 @@ class FfmpegRenderer:
             f"fontsize={_font_points(op.font_size_ratio, plan.height)}:"
             f"fontcolor={_ffmpeg_colour(op.text_colour)}:"
             "x=(w-text_w)/2:"
-            f"y={_TEXT_Y[op.position]}"
+            f"y={_text_y(op.position, self._policy)}"
         )
 
     # --- Running and measuring ----------------------------------------------

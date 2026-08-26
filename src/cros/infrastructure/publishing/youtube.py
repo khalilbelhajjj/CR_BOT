@@ -331,12 +331,17 @@ def _title(request: PublishRequest) -> str:
 def _description(request: PublishRequest) -> str:
     """The caption as assembled upstream, capped.
 
-    Nothing is added and nothing is reordered. What the brief obliges - the
-    disclosure, the required hashtags, the mentions - is already in the caption
-    by the time it arrives here, and a transport that appended to it would be
-    changing a contractual text nobody reviewed.
+    ``full_caption`` rather than ``caption``: the hashtags and mentions the
+    brief obliges belong *in the description*, which is the caption a viewer
+    reads. They used to travel only in YouTube's ``tags`` field below - which is
+    metadata, invisible on the video, and not what a brief means by "MUST use
+    these hashtags". A person publishing the same clip by hand pasted them; CROS
+    publishing it did not, and nothing on the video showed the difference.
+
+    Nothing is reordered and nothing is invented: the assembly is the request's
+    own, shared with the assisted path so both post the same words.
     """
-    text = request.caption.strip()
+    text = request.full_caption().strip()
     if len(text) <= MAX_DESCRIPTION_CHARS:
         return text
     return text[: MAX_DESCRIPTION_CHARS - 1].rstrip()

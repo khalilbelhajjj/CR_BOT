@@ -243,13 +243,24 @@ class TestTitle:
 
 
 class TestDescriptionAndTags:
-    def test_the_caption_goes_through_unchanged(self) -> None:
-        """What the brief obliges is already in it; appending would change a
-        contractual text nobody reviewed."""
+    def test_the_description_carries_the_hashtags_the_brief_obliges(self) -> None:
+        """This used to assert the opposite, and the opposite was wrong.
+
+        The description posted ``caption`` alone and the hashtags went to
+        YouTube's ``tags`` field - metadata, invisible on the video, and not
+        what a brief means by "MUST use these hashtags". A person publishing
+        the same clip by hand pasted them, because the assisted package
+        assembled them; CROS publishing it did not, and nothing on the video
+        showed the difference. Both paths now post ``full_caption``.
+        """
         recorder = Recorder()
         request = _request()
         _publisher(recorder).publish(request)
-        assert recorder.metadata["snippet"]["description"] == request.caption.strip()
+
+        description = recorder.metadata["snippet"]["description"]
+        assert description == request.full_caption().strip()
+        for hashtag in request.hashtags:
+            assert hashtag in description
 
     def test_hashtags_become_tags_without_the_hash(self) -> None:
         recorder = Recorder()

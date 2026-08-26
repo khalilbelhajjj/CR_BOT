@@ -47,6 +47,34 @@ class PublishRequest:
         if not self.idempotency_key:
             raise ValueError("PublishRequest.idempotency_key is mandatory")
 
+    def full_caption(self) -> str:
+        """The words that go under this post, whoever posts it.
+
+        **One definition, because the two paths were posting different text.**
+        The assisted package assembled caption + mentions + hashtags for a human
+        to paste; the YouTube adapter posted ``caption`` alone and put the
+        hashtags in YouTube's ``tags`` field, which is invisible metadata and
+        not a caption. A brief that says "MUST use these hashtags" was therefore
+        satisfied when a person published and quietly unsatisfied when CROS did -
+        the failure being invisible on the video itself, which is the worst
+        place for it.
+
+        A required hashtag is a contractual obligation, not decoration: a
+        missing ``#ad`` is an undisclosed advertisement. Anything already
+        present in the caption is not repeated.
+        """
+        parts = [self.caption.strip()] if self.caption.strip() else []
+        existing = self.caption.lower()
+
+        for mention in self.mentions:
+            if mention.lower() not in existing:
+                parts.append(mention)
+        for hashtag in self.hashtags:
+            if hashtag.lower() not in existing:
+                parts.append(hashtag)
+
+        return " ".join(parts)
+
 
 @dataclass(frozen=True, slots=True)
 class PublishResult:

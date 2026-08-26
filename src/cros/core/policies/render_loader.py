@@ -60,12 +60,17 @@ class OutputBounds(BaseModel):
     #: The rate an assembled clip is normalised to, because its pieces come
     #: from files shot at different ones and a join needs a single answer.
     assembly_fps: Annotated[int, Field(gt=0)] = 30
+    #: How much of the frame the *phone's* interface covers, top and bottom, as
+    #: fractions of the height. Burned text inside these bands is in the file
+    #: and invisible to the viewer.
+    safe_top_ratio: Decimal = Decimal("0.12")
+    safe_bottom_ratio: Decimal = Decimal("0.22")
     crop_disclosure_ratio: Decimal
 
-    @field_validator("crop_disclosure_ratio", mode="before")
+    @field_validator("crop_disclosure_ratio", "safe_top_ratio", "safe_bottom_ratio", mode="before")
     @classmethod
     def _exact(cls, value: object) -> Decimal:
-        return _decimal(value, field="crop_disclosure_ratio")
+        return _decimal(value, field="ratio")
 
     def model_post_init(self, _context: object) -> None:
         if self.min_width > self.max_width or self.min_height > self.max_height:

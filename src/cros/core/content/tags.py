@@ -68,18 +68,38 @@ class TagPlan:
 
     @property
     def all_tags(self) -> tuple[str, ...]:
-        """What actually goes on the post, obligations first.
+        """What actually goes on the post, obligations first, each one a hashtag.
 
         Order matters downstream: the YouTube adapter spends a 500-character
         budget in the order it is given, so the required tags being first is
         what makes them the last to be dropped.
+
+        **The ``#`` is added here rather than trusted from the source.** A
+        brief writes ``#aixfunded`` and a model asked for tags returns
+        ``aitrading``; both are tags, and a caption that renders one as a
+        hashtag and the other as a bare word beside it looks like a mistake to
+        every viewer and counts as one to a platform. The adapters that want
+        the bare word - YouTube's ``tags`` field - strip it back off, which is
+        the direction that cannot lose information.
         """
-        return self.required + self.suggested
+        return tuple(as_hashtag(tag) for tag in self.required + self.suggested)
 
     @property
     def is_postable(self) -> bool:
         """False when the brief contradicted itself and nobody has settled it."""
         return not self.conflicts
+
+
+def as_hashtag(tag: str) -> str:
+    """``aitrading`` and ``#aitrading`` both become ``#aitrading``.
+
+    Presentation only. :func:`normalise` is still what comparison uses, and it
+    goes the other way.
+    """
+    stripped = tag.strip()
+    if not stripped:
+        return stripped
+    return stripped if stripped.startswith("#") else f"#{stripped}"
 
 
 def normalise(tag: str) -> str:
