@@ -13,6 +13,9 @@ and the answer is either "it is over budget" or "it is not stuck at all".
 what it prints is what a tick would act on. It also ignores
 ``CROS_SWEEPER_ENABLED``: being able to see what a sweeper *would* do is the
 main reason to look before turning one on.
+
+``--once`` wires the providers first, because a sweep runs the pipeline in
+*this* process rather than handing it to the worker. See :func:`_once`.
 """
 
 from __future__ import annotations
@@ -24,6 +27,7 @@ from collections.abc import Sequence
 from cros.core.clock import SystemClock
 from cros.core.config import Settings, get_settings
 from cros.core.errors import CrosError
+from cros.infrastructure.providers.wiring import configure_providers_from_settings
 from cros.infrastructure.workers.sweep_tasks import plan, sweep
 
 #: Lines per kind in a preview. Enough to see the shape, few enough to read.
@@ -70,6 +74,24 @@ def _plan(settings: Settings) -> int:
 
 
 def _once(settings: Settings) -> int:
+    """One tick, in this process - which is why the providers are wired here.
+
+    **Found by running it.** A sweep walks the campaign pipeline inline, and
+    the pipeline's second step needs a brief parser. The worker has one because
+    ``worker_process_init`` wires it; this command is a different process and
+    had nothing, so every tick moved a campaign one step and then stopped on
+    "No brief parser is configured" - and, worse, recorded a sweep *attempt*
+    against the campaign's budget on the way past. Three runs of a command that
+    could never have worked would have spent a campaign's three attempts.
+
+    Same family as the nine unregistered tasks and the source registry no
+    worker ever populated: the code is right, the process it runs in is not the
+    one that set it up. ``--dry-run`` deliberately does not wire anything - it
+    decides and touches nothing, and needs no provider to do it.
+    """
+    # Not fatal when it fails: a machine with no model key can still sweep the
+    # steps that need no model, which is most of the clip and asset machines.
+    configure_providers_from_settings(settings)
     result = sweep(settings=settings, clock=SystemClock())
     if not result["enabled"]:
         print(
@@ -94,9 +116,7 @@ def _parser() -> argparse.ArgumentParser:
         description="What the scheduled sweep would advance, and running one.",
     )
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument(
-        "--dry-run", action="store_true", help="decide and print; touch nothing"
-    )
+    mode.add_argument("--dry-run", action="store_true", help="decide and print; touch nothing")
     mode.add_argument("--once", action="store_true", help="run one tick now")
     return parser
 

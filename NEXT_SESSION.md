@@ -21,7 +21,13 @@ and reading a real one found what reading the code would not have:
   the phone, or sending the bot a video - and none of them needs a briefs
   folder, which is why the grant and the folder are configured apart.
 
-Counts after all of it: **1971 tests, no failures, no skips**; ruff and mypy
+* **the first brief to arrive by itself has been parsed.** `$1.25 per 1,000
+  views`, US audience, `#GoliWalmart`, TikTok / Reels / Shorts. It parked at
+  `REVIEW_REQUIRED` naming 12 clauses the schema could not represent, which is
+  the design working. Cost: **$0.054**. The footage link was in the brief all
+  along - `https://f.io/nzx3cW3p`, one of the 12.
+
+Counts after all of it: **1974 tests, no failures, no skips**; ruff and mypy
 clean on 179 source files.
 
 ---
@@ -607,6 +613,62 @@ nothing new costs nothing at all - `ingest_campaign` claims on
 text, and a duplicate returns before a row is written or a model is called. A
 genuinely new brief costs one parse, once. Six ticks an hour over an unchanged
 folder is six listings of somebody's own Drive and no LLM spend.
+
+### `cli.sweep --once` could never finish a sweep (found 2026-08-26)
+
+Turning the worker on to parse the first real brief found it, and it is the
+third of exactly the same shape in two sessions.
+
+A sweep walks the pipeline **inline, in whatever process called it**. The
+worker has a brief parser because `worker_process_init` wires one; the CLI is a
+different process and wired nothing. So `--once` advanced the campaign from
+`DISCOVERED` to `DEDUPED`, hit the parse step, and stopped on "No brief parser
+is configured" - reporting `moved 1, failed 1` and looking like a campaign
+problem.
+
+**Worse than failing: it spent budget on the way past.** `_run_one` records a
+`SWEEP_ATTEMPTED` row *before* it walks, deliberately, so a step that kills its
+worker cannot loop forever. Three runs of a command that could never have
+worked would have burned a campaign's three attempts in a day, and the fourth
+run - after the fix - would have refused it.
+
+`--once` now calls `configure_providers_from_settings` first; `--dry-run`
+deliberately still wires nothing, because it decides and touches nothing.
+Pinned by `tests/unit/test_cli_sweep.py`, which asserts on the *order of the
+two calls* rather than on an outcome - the defect is invisible to any test that
+stubs `sweep`.
+
+The family, now three deep: **nine tasks registered nowhere**, **a source
+registry no worker ever populated**, and **a CLI that wired no providers**.
+Each was correct code in a process that had not set it up, each was green in
+the suite, and each was found only by running the real thing.
+
+### The first brief that arrived by itself, parsed (2026-08-26)
+
+`Goli x 4FUN ClipFarm`, through the folder, through the shortcut, through the
+parser:
+
+| | |
+|---|---|
+| payout | `$1.25` per 1,000 views, `$1` minimum, `$500` max per video |
+| audience | US |
+| platforms | TikTok, Instagram Reels, YouTube Shorts |
+| required | `#GoliWalmart`, and a visible Goli segment in *your* cut |
+| forbidden | footage from anywhere but the official video, slop reposting, story boosting, botted engagement |
+| cost | **$0.054** - 6,322 in / 904 out on `claude-opus-5` |
+
+It parked at `REVIEW_REQUIRED` with **12 clauses the schema could not
+represent**, which is the parser refusing to guess rather than a failure: the
+`$500` cap is written "max per video" and the spec has only a per-creator cap,
+so it was copied verbatim instead of being coerced into the wrong field. The
+three `parser_warnings` name every reading it had to choose.
+
+**One of the 12 is the answer to "where is the footage?"** - `Download the
+video: https://f.io/nzx3cW3p`, sitting in the brief. Not Discord, not a Drive
+share.
+
+The exit is `--rerun`: a human reads the 12, decides they do not change what
+the campaign is worth, and every gate runs again on the same spec.
 
 ### Three ways footage now arrives
 
