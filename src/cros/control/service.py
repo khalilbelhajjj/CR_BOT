@@ -793,6 +793,36 @@ class ControlPlane:
             result["error"] = str(exc)
         return result
 
+    def submit_drive(
+        self, link: str, *, by_user_id: int, campaign_id: uuid.UUID | None = None
+    ) -> list[dict[str, Any]]:
+        """Pull source footage out of Drive and index what lands.
+
+        Run here rather than dispatched, for the reason an uploaded video is:
+        ingestion writes a temp file and the worker is a different container
+        with a different filesystem. The *indexing* after each file is
+        attempted the same way, and its failure is reported on the file rather
+        than raised - a folder of ten videos must not lose nine because the
+        machine that has the GPU is not this one.
+        """
+        self.authorise(by_user_id)
+        from cros.infrastructure.workers.asset_tasks import ingest_from_drive
+        from cros.infrastructure.workers.pipeline import advance_asset
+
+        outcomes = ingest_from_drive(link, campaign_id=campaign_id)
+        for outcome in outcomes:
+            asset_id = outcome.get("asset_id")
+            if not asset_id:
+                continue
+            try:
+                walk = advance_asset(uuid.UUID(str(asset_id)))
+                outcome["state"] = walk.finished_in
+                outcome["error"] = walk.error
+            except Exception as exc:  # pragma: no cover - the walk carries its own
+                logger.info("control.drive_walk_failed", asset_id=asset_id, error=str(exc))
+                outcome["error"] = str(exc)
+        return outcomes
+
     def send(self, text: str, buttons: Sequence[ActionButton] = ()) -> DeliveredMessage:
         """Deliver plain text - a queue summary, a status card, a refusal."""
         return self._notifier.send(OutboundMessage(text=text, buttons=tuple(buttons)))

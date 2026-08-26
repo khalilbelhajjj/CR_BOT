@@ -2,6 +2,7 @@
 
     python -m cros.cli.assets --file clip.mp4 --campaign <uuid>   # ingest a local file
     python -m cros.cli.assets --url https://example.com/talk.mp4  # ingest a link
+    python -m cros.cli.assets --drive <drive-link>                # a Drive file or folder
     python -m cros.cli.assets --list                              # what is where
     python -m cros.cli.assets --show <asset-id>                   # one asset and its moments
     python -m cros.cli.assets --advance <asset-id>                # carry it as far as it goes
@@ -52,6 +53,7 @@ from cros.infrastructure.storage.s3_storage import S3Storage
 from cros.infrastructure.workers.asset_tasks import (
     configure_content,
     ingest_asset_guarded,
+    ingest_from_drive,
     media_type_for,
     preview_moments,
     register_asset,
@@ -73,6 +75,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         _wire()
         if args.advance:
             return _advance(args.advance)
+        if args.drive:
+            return _from_drive(args)
         return _ingest(args)
     except CrosError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -87,6 +91,11 @@ def _parser() -> argparse.ArgumentParser:
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--file", type=Path, help="ingest a local media file")
     action.add_argument("--url", help="ingest an https media URL")
+    action.add_argument(
+        "--drive",
+        metavar="LINK",
+        help="ingest from a Drive link - one file, or every video in a folder",
+    )
     action.add_argument("--list", action="store_true", help="recent assets and their states")
     action.add_argument("--show", type=uuid.UUID, help="one asset, with its moments")
     action.add_argument("--advance", type=uuid.UUID, help="walk one asset as far as it can go")
@@ -107,6 +116,33 @@ def _parser() -> argparse.ArgumentParser:
 # =============================================================================
 # Actions
 # =============================================================================
+
+
+def _from_drive(args: argparse.Namespace) -> int:
+    """Pull source footage out of Drive and register it.
+
+    One line per file rather than a total: a folder download is minutes long
+    and an operator watching it needs to see which file is which, not a number
+    at the end.
+    """
+    campaign = uuid.UUID(str(args.campaign)) if args.campaign else None
+    outcomes = ingest_from_drive(args.drive, campaign_id=campaign, note=args.note or "")
+
+    stored = 0
+    for outcome in outcomes:
+        name = outcome.get("name")
+        if outcome.get("error"):
+            print(f"  skipped  {name}: {outcome['error']}")
+            continue
+        stored += 1
+        megabytes = int(outcome.get("bytes") or 0) / (1024 * 1024)
+        print(f"  stored   {name}  ({megabytes:.1f} MB)  asset {outcome['asset_id']}")
+
+    print(f"\n{stored} of {len(outcomes)} file(s) stored.")
+    for outcome in outcomes:
+        if outcome.get("asset_id"):
+            print(f"  python -m cros.cli.assets --advance {outcome['asset_id']}")
+    return 0 if stored else 1
 
 
 def _ingest(args: argparse.Namespace) -> int:

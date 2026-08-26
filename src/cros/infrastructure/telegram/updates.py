@@ -106,6 +106,36 @@ def _video_of(message: dict[str, Any]) -> _Video | None:
     return None
 
 
+def _drive_outcome(outcomes: list[dict[str, Any]]) -> str:
+    """One line per file, then what is left to do.
+
+    A total would hide the case that matters on a folder: some files stored and
+    some did not, and the operator needs to know which.
+    """
+    if not outcomes:
+        return "Nothing to take from that link."
+
+    lines: list[str] = []
+    pending: list[str] = []
+    for outcome in outcomes:
+        name = outcome.get("name")
+        asset_id = outcome.get("asset_id")
+        if not asset_id:
+            lines.append(f"skipped  {name}: {outcome.get('error')}")
+            continue
+        megabytes = int(outcome.get("bytes") or 0) / (1024 * 1024)
+        state = str(outcome.get("state") or "STORED")
+        lines.append(f"stored   {name}  {megabytes:.1f} MB  [{state}]")
+        if state != "INDEXED":
+            pending.append(str(asset_id))
+
+    if pending:
+        lines.append("")
+        lines.append("Not indexed yet - transcription runs on your machine, not in Docker:")
+        lines.extend(f"  python -m cros.cli.assets --advance {a}" for a in pending)
+    return "\n".join(lines)
+
+
 def _asset_outcome(result: dict[str, Any], *, size: int) -> str:
     """What to tell the operator once the upload has landed.
 
@@ -141,6 +171,9 @@ HELP = """CROS control plane.
 Send a video - just send it, no command. It is stored and indexed, and
              becomes the material clips are cut from. Caption it with a
              campaign id to attach it to that campaign.
+/drive <link> [campaign-id] - take the footage from a Google Drive link.
+             A file link takes that file; a folder link takes every video
+             in it. This is how most campaigns hand out their material.
 /queue     - campaigns waiting on a decision, best first
 /campaign <id> - one campaign in full, with its buttons
 /clips     - clips waiting to be watched, oldest first
@@ -383,6 +416,8 @@ class TelegramUpdates:
     ) -> None:
         if command in ("/start", "/help"):
             control.send(HELP)
+        elif command == "/drive":
+            self._ingest_drive(control, argument, user_id=user_id)
         elif command == "/brief":
             self._submit_brief(control, argument, user_id=user_id)
         elif command == "/queue":
@@ -540,6 +575,45 @@ class TelegramUpdates:
             f"{view.label} is now {view.health}. It will be considered for allocation.\n"
             "Press [RE-EVALUATE] on a parked campaign to try it again."
         )
+
+    def _ingest_drive(self, control: ControlPlane, argument: str, *, user_id: int) -> None:
+        """Take a Drive link and pull the footage behind it.
+
+        This is how source material arrives on most content-reward campaigns:
+        the organiser shares a folder and the operator has a link. A folder can
+        be gigabytes and minutes long, so the operator is told what is starting
+        before it starts - a bot that goes quiet for four minutes reads as a
+        bot that has crashed.
+        """
+        parts = argument.split()
+        if not parts:
+            control.send(
+                "Usage: /drive <link> [campaign-id]\n\n"
+                "Paste the Drive share link. A file link takes that file; a folder "
+                "link takes every video in it."
+            )
+            return
+
+        link = parts[0]
+        campaign_id: uuid.UUID | None = None
+        if len(parts) > 1:
+            try:
+                campaign_id = uuid.UUID(parts[1])
+            except ValueError:
+                control.send(
+                    f"{parts[1]!r} is not a campaign id. "
+                    "Send the link on its own, or with one."
+                )
+                return
+
+        control.send("Reading the Drive link - this can take a few minutes for a folder.")
+        try:
+            outcomes = control.submit_drive(link, by_user_id=user_id, campaign_id=campaign_id)
+        except CrosError as exc:
+            control.send(refusal_line(exc))
+            return
+
+        control.send(_drive_outcome(outcomes))
 
     def _receive_video(
         self,

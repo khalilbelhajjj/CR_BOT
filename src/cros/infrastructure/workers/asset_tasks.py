@@ -178,6 +178,91 @@ def _require_transcriber() -> TranscriptionClient:
 # =============================================================================
 
 
+def ingest_from_drive(
+    link: str,
+    *,
+    campaign_id: uuid.UUID | None = None,
+    note: str = "",
+    max_bytes: int | None = None,
+) -> list[dict[str, Any]]:
+    """Take a Drive link and turn what it points at into assets.
+
+    This is how source material actually arrives on the campaigns this system
+    is for: an organiser shares a folder, and the operator has a link. A folder
+    yields its videos and a file link yields that file, and each one becomes an
+    asset exactly as a local file would - the difference is only where the
+    bytes came from.
+
+    **Downloads are one at a time and reported per file.** A folder of footage
+    is gigabytes; failing the whole batch because the fourth file is a Google
+    Doc somebody dropped in would throw away three good downloads. Each entry
+    in the returned list carries either an ``asset_id`` or an ``error``.
+
+    ``max_bytes`` is the caller's ceiling, checked against Drive's own reported
+    size *before* the download. A file whose size Drive does not report is
+    downloaded, because "unknown" is not "too big" and refusing it would refuse
+    everything Drive generates.
+    """
+    from cros.core.config import get_settings
+    from cros.infrastructure.drive import GoogleDriveMedia, parse_drive_link
+
+    target = parse_drive_link(link)
+    folder_id, client_id, secret, refresh = get_settings().require_drive()
+    del folder_id  # the configured briefs folder is irrelevant here
+
+    outcomes: list[dict[str, Any]] = []
+    with GoogleDriveMedia(
+        client_id=client_id, client_secret=secret, refresh_token=refresh
+    ) as drive:
+        found = drive.resolve(target)
+        if not found:
+            raise CrosError(
+                "That Drive folder has no video in it",
+                remediation="Check the link, or point CROS straight at the file.",
+            )
+
+        for item in found:
+            if max_bytes is not None and item.size is not None and item.size > max_bytes:
+                outcomes.append(
+                    {"name": item.name, "error": f"{item.size // (1024 * 1024)} MB is over the cap"}
+                )
+                continue
+            try:
+                data = drive.bytes_of(item.file_id)
+                outcomes.append(
+                    _store_downloaded(
+                        data,
+                        media_type=item.mime_type,
+                        campaign_id=campaign_id,
+                        note=note or f"Google Drive: {item.name}",
+                        name=item.name,
+                    )
+                )
+            except CrosError as exc:
+                outcomes.append({"name": item.name, "error": str(exc)})
+    return outcomes
+
+
+def _store_downloaded(
+    data: bytes,
+    *,
+    media_type: str,
+    campaign_id: uuid.UUID | None,
+    note: str,
+    name: str,
+) -> dict[str, Any]:
+    """Register and store one downloaded file, and say what became of it."""
+    import tempfile
+    from pathlib import Path
+
+    asset_id = register_asset(media_type=media_type, campaign_id=campaign_id, note=note)
+    with tempfile.TemporaryDirectory(prefix="cros-drive-") as folder:
+        path = Path(folder) / "download.bin"
+        path.write_bytes(data)
+        result = ingest_asset(asset_id, local_path=path)
+    return {"name": name, "asset_id": str(asset_id), "bytes": len(data), **result}
+
+
 def register_asset(
     *,
     media_type: str,
