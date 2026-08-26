@@ -614,6 +614,40 @@ text, and a duplicate returns before a row is written or a model is called. A
 genuinely new brief costs one parse, once. Six ticks an hour over an unchanged
 folder is six listings of somebody's own Drive and no LLM spend.
 
+### The nine reviewable categories are gone (2026-08-26, the operator's call)
+
+`ethical_policy.yaml` is at **2.0** and holds eight categories, all `REJECT`.
+The nine `REVIEW_REQUIRED` ones - `medical_claims`, `financial_promises`,
+`crypto_assets`, `gambling`, `age_restricted_substances`, `political`,
+`impersonation`, `misinformation`, `minors_targeting` - were removed. They are
+in git history and restoring one is a copy-paste.
+
+**The reasoning is the same one that made the folder the allowlist.** Every one
+of those categories said "a human decides" - and by the time a brief reaches
+the gate, a human already has: it is in the folder because the operator went
+and put it there, having read it. The first real campaign made it concrete. A
+Goli gummies clipping brief matched `medical_claims` on the word *supplement*,
+parked, and was released in ten seconds - because of course it was. A gate
+whose every firing is released unread is not a safeguard, it is a keystroke.
+
+**What stayed, and this was not the operator's ask but is worth defending.**
+The eight `REJECT` categories are not "a human decides" - they are what no
+brief makes acceptable, and they exist for the case the file's own header
+names: a brief that is *hostile* rather than merely regulated. A brief is a
+stranger's text on its way to becoming a model prompt; the denylist runs before
+the model and cannot be argued out of a verdict by the text it is reading.
+Keeping it costs the operator nothing, because none of the eight will ever fire
+on a clipping brief they chose to download.
+
+The model layer is untouched and can still defer (`model_judgement`), which is
+a different mechanism from this file.
+
+**Eight integration tests went red, and they were right to.** They screened a
+brief against the *shipped* policy to test the release mechanism, so editing
+the policy broke tests of code nobody had touched. They now build their own
+one-category `EthicalPolicy` and inject it - a test that breaks when a policy
+is edited is testing the policy.
+
 ### `cli.sweep --once` could never finish a sweep (found 2026-08-26)
 
 Turning the worker on to parse the first real brief found it, and it is the

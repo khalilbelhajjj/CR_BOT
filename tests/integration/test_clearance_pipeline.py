@@ -25,6 +25,8 @@ from cros.core.domain.enums import CampaignState, Verdict
 from cros.core.domain.events import Actor, EventType
 from cros.core.domain.rules_spec import ContentConstraints, PayoutModel, PayoutTerms, RulesSpec
 from cros.core.errors import CrosError
+from cros.core.ethical.gate import EthicalGate
+from cros.core.policies.loader import EthicalPolicy, PolicyCategory
 from cros.infrastructure.fakes import FakeBriefParser, FakeLLMClient
 from cros.infrastructure.postgres import session as session_module
 from cros.infrastructure.postgres.ethical_reviews import gate_clearance_store
@@ -35,6 +37,34 @@ from cros.infrastructure.workers import campaign_tasks, guards
 from cros.infrastructure.workers.tasks import ingest_campaign
 
 pytestmark = pytest.mark.integration
+
+#: **The policy these tests screen against, and why it is not the shipped one.**
+#: What is under test is the *release mechanism* - that a deterministic finding
+#: can be cleared, that the clearance moves the campaign, that the second run
+#: of the gate reads it. None of that is a claim about which subjects CROS
+#: happens to refuse this month, and the shipped file is exactly the kind of
+#: thing an operator edits: when the nine REVIEW_REQUIRED categories were
+#: removed on 2026-08-26, eight tests of a mechanism nobody had touched went
+#: red. A test that breaks when a policy is edited is testing the policy.
+CLEARANCE_POLICY = EthicalPolicy(
+    policy_version="test-1.0",
+    content_digest="0" * 64,
+    categories=(
+        PolicyCategory(
+            id="crypto_assets",
+            label="Crypto assets and token promotion",
+            verdict=Verdict.REVIEW_REQUIRED,
+            rationale="A deferring category, which is what a release is for.",
+            patterns=[r"\b(crypto(currency)?|bitcoin|ethereum|altcoins?)\b", r"\b(nft|web3)\b"],
+        ),
+    ),
+)
+
+
+def _gate(llm: FakeLLMClient) -> EthicalGate:
+    """The real gate, over the policy above rather than the shipped one."""
+    return EthicalGate(llm, policy=CLEARANCE_POLICY)
+
 
 #: The brief that started all this: crypto appears once, as a prohibition.
 FORBIDS_CRYPTO = (
@@ -109,9 +139,11 @@ def _park_on_crypto(
     verdict: dict[str, Any] | None = None,
 ) -> uuid.UUID:
     """Drive a brief to the parked state the release is the answer to."""
+    llm = _llm(verdict or APPROVING_VERDICT)
     campaign_tasks.configure_providers(
-        llm=_llm(verdict or APPROVING_VERDICT),
+        llm=llm,
         parser=_parser(spec),
+        gate=_gate(llm),
     )
     result = ingest_campaign(
         source="test-source",
@@ -204,8 +236,9 @@ class TestReleasing:
         question, so the cached park is deliberately not reused.
         """
         campaign_id = _park_on_crypto(cleanup)
+        llm = _llm(APPROVING_VERDICT)
         campaign_tasks.configure_providers(
-            llm=_llm(APPROVING_VERDICT), parser=_parser(SPEC_WITHOUT_TAGS)
+            llm=llm, parser=_parser(SPEC_WITHOUT_TAGS), gate=_gate(llm)
         )
 
         campaign_tasks.clear_findings(
@@ -308,9 +341,8 @@ class TestWhatIsNotOffered:
         unpriceable = PARSED_SPEC.model_copy(
             update={"payout": PayoutTerms(model_type=PayoutModel.UNKNOWN)}
         )
-        campaign_tasks.configure_providers(
-            llm=_llm(APPROVING_VERDICT), parser=_parser(unpriceable)
-        )
+        llm = _llm(APPROVING_VERDICT)
+        campaign_tasks.configure_providers(llm=llm, parser=_parser(unpriceable), gate=_gate(llm))
         result = ingest_campaign(
             source="test-source",
             external_id=f"ext-{uuid.uuid4().hex[:12]}",
