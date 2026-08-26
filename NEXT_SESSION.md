@@ -1,5 +1,31 @@
 # Resume here
 
+**2026-08-26, third session: Drive stopped being a thing CROS could do and
+became a thing it does.** The grant is live and a real folder is being read -
+and reading a real one found what reading the code would not have:
+
+* **`drive.readonly`, and nothing wider.** Consented by
+  `khalilbelhadjj@gmail.com` and verified against the live API. It reuses the
+  YouTube desktop client - one application, two grants - so revoking CROS at
+  myaccount.google.com/permissions revokes both.
+* **a brief arrives as a shortcut, not as a document.** Nobody copies a file a
+  stranger shared with them. The transport follows the pointer and hands the
+  pure layer the *target*, so trust is the target owner's - the first real
+  folder now reports `adi@clipfarm.biz`, quarantined, instead of skipping the
+  only brief it had.
+* **`poll_source` had been registered and uncallable since M4.** The source
+  registry was only ever populated by the two CLIs, so the scheduled poll this
+  session added would have fired into "No campaign source is configured" every
+  ten minutes. Same family as the nine unregistered tasks; found the same way.
+* **footage now arrives three ways** - `cli.assets --drive <link>`, `/drive` on
+  the phone, or sending the bot a video - and none of them needs a briefs
+  folder, which is why the grant and the folder are configured apart.
+
+Counts after all of it: **1966 tests, no failures, no skips**; ruff and mypy
+clean on 179 source files.
+
+---
+
 **2026-08-25, second session: the first campaign reached `RECOMMENDED`, and
 getting it there found four production defects that no amount of reading would
 have.** They are written up under "The four walls" below. The short version:
@@ -292,7 +318,7 @@ exists.
 | 2 | One real channel, real KPIs, declared `HEALTHY` | Eligibility and allocation decide against an empty table. Inventing follower counts breaks the project's own rule. |
 | 3 | TikTok / YouTube developer access (Q2, Q4) | M6's automatic adapters, and nothing else. **Staying assisted forever is a legitimate answer.** |
 | 4 | Rotating the Telegram bot token | `httpx` logged it at INFO before that was fixed; unknown whether it was rotated. |
-| 5 | A Drive OAuth grant, or a brief mailbox, or neither | Either ingress, if you want briefs to arrive on their own. **Optional, unlike the rows above**: pasting a brief into Telegram reaches the same pipeline, so nothing else in CROS is blocked on this. `drive.readonly` is the only scope needed. |
+| 5 | ~~A Drive OAuth grant~~ | **Granted 2026-08-26**, `drive.readonly`, by `khalilbelhadjj@gmail.com`. It reuses the YouTube desktop client - same Cloud project, one application, two grants - so revoking CROS at myaccount.google.com/permissions revokes **both**. A brief *mailbox* is still unconfigured and still optional: pasting a brief into Telegram reaches the same pipeline. |
 
 ### Buildable now, in the order that pays
 
@@ -408,6 +434,7 @@ The operator's way in:
 .venv\Scripts\python.exe -m cros.cli.score --all --dry-run
 .venv\Scripts\python.exe -m cros.cli.inbox --check       # the brief mailbox
 .venv\Scripts\python.exe -m cros.cli.drive --check       # the brief folder on Drive
+.venv\Scripts\python.exe -m cros.cli.assets --drive LINK # footage from a shared link
 .venv\Scripts\python.exe -m cros.cli.assets --list
 .venv\Scripts\python.exe -m cros.cli.accounts --list      # the publishing channels
                                                           # (or /accounts on Telegram)
@@ -426,9 +453,141 @@ Shipped 2026-08-25, and it closes the last item on "buildable now". A folder the
 operator owns is polled read-only; every readable file in it becomes a campaign,
 carrying a verdict about who put it there.
 
+    python -m cros.cli.drive --authorize # one-time: consent, print the token
     python -m cros.cli.drive --check     # list the folder, download nothing
     python -m cros.cli.drive --dry-run   # what would be ingested, and its trust
     python -m cros.cli.drive --poll      # ingest it
+
+### The grant is not the folder, and they are configured apart
+
+Added 2026-08-26, and the distinction is the whole reason `--authorize` exists
+as its own command. Two different things read Drive:
+
+- **The brief folder**, polled. Needs the grant *and* `CROS_DRIVE_FOLDER_ID`.
+- **Source footage from a shared link**, which is how most content-reward
+  campaigns actually hand out their material. Needs the grant and nothing else:
+  the link says which folder.
+
+`require_drive_grant()` asks for the three credentials; `require_drive()` calls
+it and then additionally demands the folder. Before the split, ingesting footage
+from a link refused unless the operator had nominated a briefs folder they never
+intended to poll - and a configuration nobody means is one nobody maintains.
+
+The consent itself lives in `infrastructure/google/consent.py`, shared with
+`cros.cli.youtube --authorize`: the loopback flow is identical and only the
+scopes differ. It listens on one `127.0.0.1` port for exactly one redirect,
+checks the `state` it sent back against the one it made, and shuts the listener
+down. `prompt=consent` is not decoration - without it Google declines to issue a
+*refresh* token to a client the account has already approved, which is the
+single most confusing failure of this flow.
+
+**The extraction was the moment to test it, and it never had been.** It runs
+once per grant, by hand, so nothing else exercises it, and it is the only part
+of CROS that opens a listening socket. `tests/unit/test_google_consent.py`
+drives the real socket and the real handler with the browser replaced by a
+function that fetches the redirect URI, and it pins the three things that are
+silent when wrong: a code arriving without our `state` is refused (the listener
+is on loopback, so the state is all that stands between this process and a
+grant nobody asked it to hold); `access_type=offline` and `prompt=consent` are
+both sent (drop either and the flow succeeds, prints a token, and dies at the
+first refresh - days later, unattended); and no message from the exchange is
+repeated, because that request body carries the client secret.
+
+**Verified 2026-08-26** against the live API: `drive/v3/about` returned 200 and
+named `khalilbelhadjj@gmail.com`. Not verified: a real folder or file link
+end-to-end, which needs a link from a real campaign.
+
+### Shortcuts are followed, and a Sheet is read (2026-08-26)
+
+The first real brief folder made both gaps visible at once. The operator's
+folder held one item, `Goli x 4FUN ClipFarm`, and it was a **Drive shortcut**
+pointing at a Google Doc owned by `adi@clipfarm.biz`. That is not an edge case,
+it is the normal shape: nobody copies a campaign document a stranger shared with
+them, they drop a shortcut into their own folder.
+
+**Resolution happens in the transport, not the source.** `GoogleDriveFolder`
+follows the shortcut and yields a `DriveFile` describing the *target* - its id,
+type, size, link and above all its owner - so the pure layer never sees a
+shortcut and applies its type, size and trust rules to the document itself.
+That placement is the whole decision: a shortcut in the operator's folder is
+owned by *the operator* while the document behind it belongs to whoever wrote
+it, so trusting the shortcut's owner would stamp every stranger's brief as the
+operator's own work. The words are the target's, so the trust is the target's.
+The real folder now reports exactly that - `adi@clipfarm.biz`, quarantined.
+
+`DriveFile.via_shortcut` carries the pointer's name so the record says how the
+brief was reached, and `--check` prints it: the owner column stops being
+self-explanatory once the file is not actually in the folder.
+
+Two behaviours worth knowing rather than discovering:
+
+- **A target that cannot be opened is not an error.** The shortcut is yielded as
+  itself and refused by name ("check that the file it points to still exists"),
+  because a poll of twenty briefs must not fail on one unshared document.
+- **`since` filters on the shortcut's modifiedTime**, which is what the query
+  can see. A target edited in place without the shortcut being touched will not
+  resurface in an incremental poll. A full poll finds it, and content hashing
+  makes the re-read a recognised duplicate rather than a second campaign.
+
+**Google Sheets joined `READABLE_TYPES`**, exported as CSV through the same
+endpoint a Doc uses. It looks inconsistent beside a refused `.xlsx` and is not:
+the objection to `.xlsx` is to running a parser over a stranger's bytes, and
+here *Google* does the conversion. The limit is real and documented in
+`text_of`: export takes only the **first tab**, so a brief split across tabs
+arrives partial. Widening it means the Sheets API, a second scope and a second
+grant, for a shape briefs do not usually come in.
+
+### The folder is watched on a timer (2026-08-26), and the half that was missing
+
+`CROS_DISCOVERY_POLL_ENABLED` adds a `poll_briefs` entry to beat, every
+`CROS_DISCOVERY_POLL_INTERVAL_MINUTES`. Off by default, for the sweeper's
+reason: ingesting a brief nobody asked for is the first thing in CROS that
+happens without a human.
+
+**Adding the schedule line was not the work.** `poll_source` has been a
+registered task since M4 and *could never once have run in a worker*: the source
+registry is populated by `configure_discovery`, and until now its only callers
+were `cros.cli.drive` and `cros.cli.inbox`. A beat entry alone would have fired
+every ten minutes into "No campaign source is configured". So
+`configure_discovery_from_settings()` now runs in `configure_providers_from_settings`,
+which the worker calls at `worker_process_init`. This is the same family as the
+nine unregistered tasks: a task can be green in the suite, registered on the
+app, and still have no possible caller in production.
+
+Two guards came out of it, both in `test_celery_registration.py`:
+
+- **every beat entry must name a task that exists.** The first draft scheduled
+  `cros.default.poll_source`; the task is `cros.critical.poll_source`. That
+  would have failed silently, on a timer, forever.
+- **nothing is scheduled by default**, so "nothing moves except because a human
+  asked" stays a property rather than a default that drifted.
+
+**Only one source is polled**, because the registry holds one. Drive wins when
+both it and a mailbox are configured, and the choice is logged rather than made
+in silence.
+
+**What a tick costs, stated because the operator asked:** a poll that finds
+nothing new costs nothing at all - `ingest_campaign` claims on
+`(source, external_id)`, Drive's `external_id` is the content hash of the brief
+text, and a duplicate returns before a row is written or a model is called. A
+genuinely new brief costs one parse, once. Six ticks an hour over an unchanged
+folder is six listings of somebody's own Drive and no LLM spend.
+
+### Three ways footage now arrives
+
+    python -m cros.cli.assets --drive LINK   # a file, or every video in a folder
+    /drive <link> [campaign-id]              # the same, from the phone
+    (send a video to the bot)                # up to 20 MB, Telegram's own cap
+
+The Telegram paths run **in the control-plane process, not dispatched to a
+worker**. That is not an oversight: ingestion writes a temp file, and the worker
+is a different container with a different filesystem. The indexing walk after
+each file is attempted the same way and its failure is reported *on that file*
+rather than raised - a folder of ten videos must not lose nine because the
+machine holding the GPU is not this one.
+
+Transcription still runs on the host, so a file stored from Docker parks at
+`STORED` and the bot says so, naming the `--advance` command per asset.
 
 ### What was built
 
