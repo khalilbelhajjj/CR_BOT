@@ -104,9 +104,7 @@ def test_an_unpriceable_clip_is_refused_rather_than_waved_through() -> None:
     it means spending an unknown amount, which is the exact thing the ceilings
     exist to prevent.
     """
-    verdict = check_render_budget(
-        estimated=None, per_clip_ceiling=CEILING, remaining_today=PLENTY
-    )
+    verdict = check_render_budget(estimated=None, per_clip_ceiling=CEILING, remaining_today=PLENTY)
 
     assert not verdict.allowed
     assert verdict.code == "render_cost_unpriceable"

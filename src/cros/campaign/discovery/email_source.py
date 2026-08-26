@@ -236,8 +236,7 @@ class EmailIngestSource:
         if not results:
             return (
                 TrustLevel.QUARANTINED,
-                "The mailbox host stamped no Authentication-Results, so the sender "
-                "is unverified.",
+                "The mailbox host stamped no Authentication-Results, so the sender is unverified.",
             )
         if _DKIM_PASS.search(results):
             return (TrustLevel.VERIFIED, f"{sender} is allowlisted and DKIM passed.")

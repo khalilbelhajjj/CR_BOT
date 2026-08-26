@@ -35,9 +35,7 @@ pytestmark = pytest.mark.unit
         ("0", 0),
     ],
 )
-def test_a_count_is_read_through_whatever_grouping_was_typed(
-    typed: str, expected: int
-) -> None:
+def test_a_count_is_read_through_whatever_grouping_was_typed(typed: str, expected: int) -> None:
     """Thumbs type separators, and which one depends on the phone's locale.
 
     Zero is accepted and is not the same fact as no observation at all: a post
@@ -115,7 +113,7 @@ def test_a_post_url_is_taken_as_typed(typed: str) -> None:
     ],
 )
 def test_something_that_is_not_a_locatable_web_address_is_refused(typed: str) -> None:
-    """"Posted somewhere" is the one confirmation the publisher refuses.
+    """ "Posted somewhere" is the one confirmation the publisher refuses.
 
     The last case matters most in practice: a paste with words around it is a
     string that looks like a link to a person and resolves to nothing at all.

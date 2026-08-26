@@ -125,9 +125,7 @@ class TagSuggester:
             call = self._llm.complete(request)
         except ProviderError as exc:
             logger.warning("tagger.provider_failed", code=exc.code, error=str(exc))
-            return _free(
-                TagSuggestion(reason=f"The model could not be reached ({exc.code}).")
-            )
+            return _free(TagSuggestion(reason=f"The model could not be reached ({exc.code})."))
 
         if call.result.was_truncated:
             # A truncated JSON array can parse into a shorter valid one, which

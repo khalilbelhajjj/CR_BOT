@@ -46,6 +46,7 @@ from cros.core.ports.transcription import TranscriptionRequest
 from cros.core.ports.video import RenderRequest
 from cros.core.render.models import (
     BurnCaptions,
+    Cut,
     FitMode,
     Position,
     Reframe,
@@ -459,10 +460,14 @@ class TestMediaFetchContract:
 # =============================================================================
 
 _RENDER_PLAN = RenderPlan(
-    source_storage_key="assets/1/source",
+    cuts=(
+        Cut(
+            source_storage_key="assets/1/source",
+            start_s=Decimal("10.000"),
+            end_s=Decimal("40.000"),
+        ),
+    ),
     content_type=ContentType.CREATIVE_CLIP,
-    start_s=Decimal("10.000"),
-    end_s=Decimal("40.000"),
     width=1080,
     height=1920,
     fps=None,
@@ -892,9 +897,7 @@ class TestTelegramCallbackData:
         and nothing on screen to answer.
         """
         provider = _telegram_provider()
-        provider.send(
-            OutboundMessage(text="?", force_reply=True, input_placeholder="x" * 200)
-        )
+        provider.send(OutboundMessage(text="?", force_reply=True, input_placeholder="x" * 200))
 
         markup = provider.transport.calls[-1][1]["reply_markup"]
         assert len(markup["input_field_placeholder"]) == 64

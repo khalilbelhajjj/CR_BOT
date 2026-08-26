@@ -157,7 +157,7 @@ class TestFailureIsNeverApproval:
         ["APIConnectionError", "APITimeoutError", "RateLimitError", "InternalServerError"],
     )
     def test_transport_failures_are_unavailable_not_refusals(self, error_name: str) -> None:
-        """"Try again later" and "the answer is unusable" are different facts.
+        """ "Try again later" and "the answer is unusable" are different facts.
 
         Only the first is worth retrying, and neither is an approval.
         """
@@ -372,9 +372,14 @@ class TestTheSchemaIsReduced:
         came back 400 until this."""
         client = _client()
         client.complete(
-            _request(json_schema={"type": "object", "properties": {
-                "rate": {"type": "string", "pattern": r"^(?!^[-+.]*$)[+-]?0*\d*$"}
-            }})
+            _request(
+                json_schema={
+                    "type": "object",
+                    "properties": {
+                        "rate": {"type": "string", "pattern": r"^(?!^[-+.]*$)[+-]?0*\d*$"}
+                    },
+                }
+            )
         )
         sent = client._client.messages.calls[0]["output_config"]["format"]["schema"]
         assert "pattern" not in sent["properties"]["rate"]
@@ -384,9 +389,12 @@ class TestTheSchemaIsReduced:
         quietly weaken constraints that work."""
         client = _client()
         client.complete(
-            _request(json_schema={"type": "object", "properties": {
-                "code": {"type": "string", "pattern": "^[A-Z]{3}$"}
-            }})
+            _request(
+                json_schema={
+                    "type": "object",
+                    "properties": {"code": {"type": "string", "pattern": "^[A-Z]{3}$"}},
+                }
+            )
         )
         sent = client._client.messages.calls[0]["output_config"]["format"]["schema"]
         assert sent["properties"]["code"]["pattern"] == "^[A-Z]{3}$"
@@ -396,9 +404,12 @@ class TestTheSchemaIsReduced:
         integers - the second 400, hiding behind the first."""
         client = _client()
         client.complete(
-            _request(json_schema={"type": "object", "properties": {
-                "count": {"type": "integer", "minimum": 0, "maximum": 10}
-            }})
+            _request(
+                json_schema={
+                    "type": "object",
+                    "properties": {"count": {"type": "integer", "minimum": 0, "maximum": 10}},
+                }
+            )
         )
         sent = client._client.messages.calls[0]["output_config"]["format"]["schema"]
         assert sent["properties"]["count"] == {"type": "integer"}

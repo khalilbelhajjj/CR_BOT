@@ -57,6 +57,7 @@ from cros.core.ports.storage import StorageProvider
 from cros.core.ports.usage import Money, ProviderCall, Usage
 from cros.core.ports.video import RenderedClip, RenderRequest
 from cros.core.render.models import (
+    Assemble,
     BurnCaptions,
     CaptionCue,
     DrawText,
@@ -170,9 +171,14 @@ class FfmpegRenderer:
 
         with tempfile.TemporaryDirectory(prefix="cros-render-") as workspace:
             work = Path(workspace)
-            source = self._stage(plan.source_storage_key, work / f"source{_suffix(plan)}")
+            # One download per *distinct* file, not per cut: an edit that takes
+            # three pieces out of one video should not fetch it three times.
+            staged = {
+                key: self._stage(key, work / f"source{index}{_suffix(plan)}")
+                for index, key in enumerate(plan.sources)
+            }
             output = work / "clip.mp4"
-            argv = self._build_argv(request, source=source, output=output, work=work)
+            argv = self._build_argv(request, staged=staged, output=output, work=work)
 
             logger.info(
                 "ffmpeg.render.start",
@@ -216,9 +222,7 @@ class FfmpegRenderer:
             latency_ms=latency_ms,
         )
         return ProviderCall(
-            result=RenderedClip(
-                storage_key=stored.key, checksum_sha256=checksum, probe=probe
-            ),
+            result=RenderedClip(storage_key=stored.key, checksum_sha256=checksum, probe=probe),
             usage=Usage(
                 provider=RENDERER_ID,
                 category=CostCategory.COMPUTE,
@@ -252,34 +256,47 @@ class FfmpegRenderer:
         self,
         request: RenderRequest,
         *,
-        source: Path,
+        staged: dict[str, Path],
         output: Path,
         work: Path,
     ) -> list[str]:
         plan = request.plan
-        trim = _only_trim(plan)
         encode = self._policy.encode
 
         argv: list[str] = [self._ffmpeg, "-hide_banner", "-nostdin", "-y"]
         # Bit-exact: no encoder string, no encoding date in the container. Two
         # renders of one plan are then the same file, byte for byte.
         argv += ["-fflags", "+bitexact", "-flags:v", "+bitexact", "-flags:a", "+bitexact"]
-        # Before ``-i``: this is the fast seek, and it makes the output's
-        # timestamps start at zero.
-        argv += ["-ss", str(trim.start_s), "-t", str(plan.duration_s), "-i", str(source)]
 
-        watermark = _first_overlay(plan)
-        if watermark is not None:
-            argv += ["-i", str(self._stage(watermark.storage_key, work / "watermark"))]
+        if plan.assembled:
+            argv += self._assembly_args(request, staged=staged, work=work)
+        else:
+            trim = _only_trim(plan)
+            source = staged[plan.source_storage_key]
+            # Before ``-i``: this is the fast seek, and it makes the output's
+            # timestamps start at zero.
+            argv += ["-ss", str(trim.start_s), "-t", str(plan.duration_s), "-i", str(source)]
 
-        video_chain = self._video_chain(request, work=work)
-        if watermark is not None:
-            argv += ["-filter_complex", _overlay_graph(video_chain, watermark), "-map", "[out]"]
-            argv += ["-map", "0:a?"]
-        elif video_chain:
-            argv += ["-vf", video_chain]
+            watermark = _first_overlay(plan)
+            if watermark is not None:
+                argv += ["-i", str(self._stage(watermark.storage_key, work / "watermark"))]
 
-        audio = _first_normalise(plan)
+            video_chain = self._video_chain(request, work=work)
+            if watermark is not None:
+                argv += [
+                    "-filter_complex",
+                    _overlay_graph(video_chain, watermark),
+                    "-map",
+                    "[out]",
+                ]
+                argv += ["-map", "0:a?"]
+            elif video_chain:
+                argv += ["-vf", video_chain]
+
+        # Only for a single cut: an assembly normalises inside its own graph,
+        # because FFmpeg will not mix simple and complex filtering on one
+        # stream. See ``_assembly_args``.
+        audio = None if plan.assembled else _first_normalise(plan)
         if audio is not None:
             argv += ["-af", f"loudnorm=I={audio.target_lufs}:TP=-1.5:LRA=11"]
 
@@ -305,6 +322,146 @@ class FfmpegRenderer:
             argv += ["-r", str(plan.fps)]
         argv.append(str(output))
         return argv
+
+    def _assembly_args(
+        self, request: RenderRequest, *, staged: dict[str, Path], work: Path
+    ) -> list[str]:
+        """Inputs and the filter graph that joins the cuts into one clip.
+
+        **Every piece is brought to the output frame before it is joined**, not
+        after. ``concat`` refuses streams whose size, pixel format or sample
+        aspect differ, and the pieces of a real edit come from different files
+        shot differently - so the reframe the plan lists once is applied to each
+        piece here. Same result, and the only order that works.
+
+        **No fast seek.** The single-cut path puts ``-ss`` before ``-i`` because
+        it is quicker; here each piece is trimmed inside the graph instead. A
+        pre-input seek lands on the nearest keyframe, which is fine when the
+        whole output starts there and wrong when six pieces have to butt up
+        against each other exactly.
+
+        A piece keeps its own audio, so the graph concatenates ``v=1:a=1`` and
+        the joins are audible. That is stated in the plan's own disclosure
+        rather than hidden here.
+        """
+        plan = request.plan
+        reframe = next((op for op in plan.ops if isinstance(op, Reframe)), None)
+        if reframe is None:
+            raise ProviderError(
+                "An assembled plan must reframe, so its pieces can be joined",
+                renderer=RENDERER_ID,
+                output_key=request.output_key,
+                remediation="the planner adds a Reframe for every type but D_NO_MODIFICATION",
+            )
+        if _first_overlay(plan) is not None:
+            # An image overlay is a second input, and mixing that with N source
+            # inputs means index arithmetic nobody would get right twice. It is
+            # not needed by anything today, so it is refused rather than
+            # half-implemented.
+            raise ProviderError(
+                "An assembled clip cannot also carry an image watermark yet",
+                renderer=RENDERER_ID,
+                output_key=request.output_key,
+                remediation="use a text overlay, or render this one as a single cut",
+            )
+
+        rate = plan.fps
+        if rate is None:
+            raise ProviderError(
+                "An assembled plan must state a frame rate, so its pieces can be joined",
+                renderer=RENDERER_ID,
+                output_key=request.output_key,
+                remediation="the planner takes it from the template or the render policy",
+            )
+
+        index_of = {key: index for index, key in enumerate(plan.sources)}
+        argv: list[str] = []
+        for key in plan.sources:
+            argv += ["-i", str(staged[key])]
+
+        with_audio = plan.expects_audio
+        segments: list[str] = []
+        labels: list[str] = []
+        for position, cut in enumerate(plan.cuts):
+            stream = index_of[cut.source_storage_key]
+            # ``fps`` and ``format`` are not decoration. ``concat`` joins
+            # streams that agree on size, sample aspect, pixel format *and*
+            # frame rate, and pieces of a real edit come from files that agree
+            # on none of them. Every normalisation happens per piece, before
+            # the join, because after it there is nothing left to reconcile.
+            segments.append(
+                f"[{stream}:v]trim=start={cut.start_s}:end={cut.end_s},"
+                f"setpts=PTS-STARTPTS,"
+                f"{_reframe_filter(reframe)},"
+                f"fps={rate},format=yuv420p,setsar=1[v{position}]"
+            )
+            labels.append(f"[v{position}]")
+            if with_audio:
+                segments.append(
+                    f"[{stream}:a]atrim=start={cut.start_s}:end={cut.end_s},"
+                    f"asetpts=PTS-STARTPTS[a{position}]"
+                )
+                labels.append(f"[a{position}]")
+
+        count = len(plan.cuts)
+        joined = "".join(labels)
+        audio_label = "[acat]"
+        if with_audio:
+            segments.append(f"{joined}concat=n={count}:v=1:a=1[vcat][acat]")
+            # **Inside the graph, not as ``-af``.** FFmpeg refuses simple
+            # filtering on a stream that came out of a complex graph - "Simple
+            # and complex filtering cannot be used together for the same
+            # stream" - and the single-cut path's ``-af`` is exactly that. The
+            # loudness target is the same one; only where it is applied moves.
+            normalise = _first_normalise(plan)
+            if normalise is not None:
+                segments.append(
+                    f"[acat]loudnorm=I={normalise.target_lufs}:TP=-1.5:LRA=11[anorm]"
+                )
+                audio_label = "[anorm]"
+        else:
+            segments.append(f"{joined}concat=n={count}:v=1:a=0[vcat]")
+
+        # Everything the plan lists after the reframe - the fixed overlays -
+        # applies to the joined clip, which is what those operations describe:
+        # a code burned once in the corner, not once per piece.
+        tail = self._post_join_chain(request, work=work)
+        if tail:
+            segments.append(f"[vcat]{tail}[out]")
+            video_label = "[out]"
+        else:
+            video_label = "[vcat]"
+
+        argv += ["-filter_complex", ";".join(segments), "-map", video_label]
+        if with_audio:
+            argv += ["-map", audio_label]
+        return argv
+
+    def _post_join_chain(self, request: RenderRequest, *, work: Path) -> str:
+        """The filters that run after the pieces are joined.
+
+        The reframe is not among them - it ran per piece, because concat
+        demands it - and neither is the trim, which the graph performed. What
+        is left is the fixed text a template burns on, which belongs to the
+        finished clip.
+        """
+        filters: list[str] = []
+        for op in request.plan.ops:
+            if isinstance(op, Assemble | Reframe | Overlay | NormaliseAudio):
+                continue
+            if isinstance(op, DrawText):
+                filters.append(self._draw_text_filter(op, request.plan, work=work))
+            else:
+                raise ProviderError(
+                    "This operation cannot follow an assembly",
+                    renderer=RENDERER_ID,
+                    operation=getattr(op, "kind", type(op).__name__),
+                    remediation=(
+                        "burned captions are timed against one source and the planner "
+                        "refuses them on an assembly; nothing else should reach here"
+                    ),
+                )
+        return ",".join(filters)
 
     def _video_chain(self, request: RenderRequest, *, work: Path) -> str:
         """The ``-vf`` chain, in the order the plan lists its operations.
@@ -379,6 +536,16 @@ class FfmpegRenderer:
         return (
             "drawtext="
             f"fontfile={FONT_FILE}:"
+            # **Expansion off, and it is not optional.** drawtext otherwise
+            # reads ``%`` as the start of a ``%{...}`` expansion; the escape
+            # ``\%`` satisfies the *parser* and then fails at filter time with
+            # "Invalid argument", which is how "Get 20% off" - a required
+            # overlay from a real brief - produced a graph that parsed and
+            # rendered nothing. It also settles the question in the right
+            # direction: an overlay is fixed text a template states, so a
+            # template that wrote ``%{gmtime}`` should get those characters,
+            # not the clock.
+            "expansion=none:"
             f"text='{_escape_text(op.text)}':"
             f"fontsize={_font_points(op.font_size_ratio, plan.height)}:"
             f"fontcolor={_ffmpeg_colour(op.text_colour)}:"
@@ -566,9 +733,7 @@ def _ass(
         start = max(Decimal("0"), cue.start_s - offset_s)
         end = max(start, cue.end_s - offset_s)
         text = "\\N".join(_wrap(_ass_text(cue.text), per_line, op.max_lines))
-        lines.append(
-            f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},Default,,0,0,0,,{text}"
-        )
+        lines.append(f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},Default,,0,0,0,,{text}")
     return header + "\n".join(lines) + "\n"
 
 
@@ -652,6 +817,9 @@ def _escape_text(text: str) -> str:
         ("\\", r"\\"),
         ("'", r"\'"),
         (":", r"\:"),
+        # Left escaped even though ``expansion=none`` is now set on every
+        # drawtext: the escape is harmless there, and captions go through
+        # libass rather than drawtext, where it still matters.
         ("%", r"\%"),
         ("\n", " "),
     ):

@@ -122,9 +122,7 @@ def assemble(
     """
     forbidden_keys = {normalise(tag) for tag in forbidden if normalise(tag)}
 
-    conflicts = tuple(
-        tag for tag in _deduplicated(required) if normalise(tag) in forbidden_keys
-    )
+    conflicts = tuple(tag for tag in _deduplicated(required) if normalise(tag) in forbidden_keys)
     if conflicts:
         # Nothing else is computed. A partial plan built from a brief that
         # contradicts itself is a plan someone might post.

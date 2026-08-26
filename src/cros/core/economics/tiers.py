@@ -63,9 +63,7 @@ def revenue_at(tiers: tuple[PayoutTier, ...], basis: TierBasis, views: int) -> D
     return _per_unit(total)
 
 
-def break_even_views(
-    tiers: tuple[PayoutTier, ...], basis: TierBasis, cost: Decimal
-) -> int | None:
+def break_even_views(tiers: tuple[PayoutTier, ...], basis: TierBasis, cost: Decimal) -> int | None:
     """Fewest views at which the ladder covers ``cost``.
 
     ``None`` when no number of views ever does - every band paying zero, or an
@@ -130,9 +128,7 @@ def _break_even_whole(tiers: tuple[PayoutTier, ...], cost: Decimal) -> int | Non
     return best
 
 
-def effective_rate(
-    tiers: tuple[PayoutTier, ...], basis: TierBasis, views: int
-) -> Decimal | None:
+def effective_rate(tiers: tuple[PayoutTier, ...], basis: TierBasis, views: int) -> Decimal | None:
     """The per-thousand rate this ladder actually pays *by* ``views``.
 
     The blended figure, not the band's own rate: under a marginal ladder the

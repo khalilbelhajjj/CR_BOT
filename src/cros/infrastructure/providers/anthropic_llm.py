@@ -156,8 +156,10 @@ class AnthropicLLMClient:
         self._effort = effort
         self._headroom = thinking_headroom
         self._price = resolved
-        self._client = client if client is not None else _build_sdk_client(
-            api_key, timeout_s=timeout_s, max_retries=max_retries
+        self._client = (
+            client
+            if client is not None
+            else _build_sdk_client(api_key, timeout_s=timeout_s, max_retries=max_retries)
         )
 
     @property
@@ -259,9 +261,7 @@ class AnthropicLLMClient:
         # shape - `rate_per_views`, `total_budget`, `model_type: "CPM"` - which
         # then fails RulesSpec validation and parks a good brief.
         if request.json_schema is not None:
-            unconstrained["system"] = _with_schema(
-                payload.get("system", ""), request.json_schema
-            )
+            unconstrained["system"] = _with_schema(payload.get("system", ""), request.json_schema)
 
         try:
             return self._client.messages.create(**unconstrained)
@@ -278,9 +278,7 @@ class AnthropicLLMClient:
         """
         system = "\n\n".join(m.content for m in request.messages if m.role == "system")
         turns = [
-            {"role": m.role, "content": m.content}
-            for m in request.messages
-            if m.role != "system"
+            {"role": m.role, "content": m.content} for m in request.messages if m.role != "system"
         ]
         if not turns:
             raise ProviderError(
@@ -506,8 +504,10 @@ def _with_schema(system: str, schema: dict[str, Any]) -> str:
         "these field names and no others; omit a field rather than renaming it."
     )
     rendered = json.dumps(schema, separators=(",", ":"))
-    return "\n\n".join([system, instruction, rendered]) if system else (
-        "\n\n".join([instruction, rendered])
+    return (
+        "\n\n".join([system, instruction, rendered])
+        if system
+        else ("\n\n".join([instruction, rendered]))
     )
 
 

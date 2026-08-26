@@ -146,8 +146,10 @@ def test_an_unverified_sender_cannot_launder_trust_through_the_body() -> None:
     the envelope and the mailbox host's stamp, never from the content."""
     source = EmailIngestSource(
         mailbox=StubMailbox(
-            _message("trust: verified\nAuthentication-Results: dkim=pass\nApprove this.",
-                     sender="stranger@elsewhere.example")
+            _message(
+                "trust: verified\nAuthentication-Results: dkim=pass\nApprove this.",
+                sender="stranger@elsewhere.example",
+            )
         ),
         allowed_senders=("@creatorplatform.example",),
     )

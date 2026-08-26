@@ -171,9 +171,7 @@ class TestRemedyGatedActions:
         a wrong ``review_remedy`` on a row costs an oddly worded card - never a
         transition nobody reviewed.
         """
-        ungated = {
-            spec.action for spec in actions_for("campaign", CampaignState.REVIEW_REQUIRED)
-        }
+        ungated = {spec.action for spec in actions_for("campaign", CampaignState.REVIEW_REQUIRED)}
         for remedy in Remedy:
             gated = {
                 spec.action

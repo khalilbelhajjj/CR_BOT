@@ -72,9 +72,7 @@ class Recorder:
     def metadata(self) -> dict[str, Any]:
         """The body of the request that registered the video."""
         post = next(
-            r
-            for r in self.requests
-            if r.method == "POST" and r.url.host == "www.googleapis.com"
+            r for r in self.requests if r.method == "POST" and r.url.host == "www.googleapis.com"
         )
         return json.loads(post.content)
 
@@ -218,9 +216,7 @@ class TestTitle:
     def test_it_uses_the_caption_s_first_line(self) -> None:
         recorder = Recorder()
         _publisher(recorder).publish(_request())
-        assert recorder.metadata["snippet"]["title"] == (
-            "Three minutes that changed how I budget"
-        )
+        assert recorder.metadata["snippet"]["title"] == ("Three minutes that changed how I budget")
 
     def test_an_explicit_title_wins(self) -> None:
         recorder = Recorder()

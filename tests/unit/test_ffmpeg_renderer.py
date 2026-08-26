@@ -31,6 +31,7 @@ from cros.core.ports.video import RenderRequest
 from cros.core.render.models import (
     BurnCaptions,
     CaptionCue,
+    Cut,
     DrawText,
     FitMode,
     NormaliseAudio,
@@ -89,9 +90,7 @@ class StubRunner:
             if script.exists():
                 self.captions = script.read_text(encoding="utf-8")
         if "-show_streams" in argv:
-            return subprocess.CompletedProcess(
-                argv, 0, stdout=json.dumps(self._probe), stderr=""
-            )
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(self._probe), stderr="")
         if self._returncode == 0:
             # The real one writes the file; a renderer that did not check would
             # otherwise pass this suite and fail on the first real render.
@@ -133,10 +132,14 @@ def _plan(*ops: RenderOp, fps: int | None = None) -> RenderPlan:
         Reframe(width=1080, height=1920, fit=FitMode.CROP, background="#000000"),
     )
     return RenderPlan(
-        source_storage_key=SOURCE_KEY,
+        cuts=(
+            Cut(
+                source_storage_key=SOURCE_KEY,
+                start_s=Decimal("10.000"),
+                end_s=Decimal("40.000"),
+            ),
+        ),
         content_type=ContentType.CREATIVE_CLIP,
-        start_s=Decimal("10.000"),
-        end_s=Decimal("40.000"),
         width=1080,
         height=1920,
         fps=fps,
@@ -266,9 +269,7 @@ def test_a_pad_scales_down_then_pads_in_the_templates_colour(
     assert "color=0x101820" in chain
 
 
-def test_the_chain_follows_the_plans_order(
-    storage: InMemoryStorage, policy: RenderPolicy
-) -> None:
+def test_the_chain_follows_the_plans_order(storage: InMemoryStorage, policy: RenderPolicy) -> None:
     """A watermark sized against the output frame has to come after the reframe,
     and the plan already says so - this module does not re-decide it."""
     runner = StubRunner()
@@ -541,9 +542,7 @@ def test_fixed_text_with_a_font_reaches_drawtext(
 # =============================================================================
 
 
-def test_the_clip_is_stored_and_measured(
-    storage: InMemoryStorage, policy: RenderPolicy
-) -> None:
+def test_the_clip_is_stored_and_measured(storage: InMemoryStorage, policy: RenderPolicy) -> None:
     """What comes back is ffprobe's reading of the file, not the plan repeated:
     otherwise QC would be comparing a number with itself."""
     runner = StubRunner()

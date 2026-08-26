@@ -81,10 +81,7 @@ def cleanup(factory: sessionmaker[Session]) -> Iterator[list[uuid.UUID]]:
     session = factory()
     try:
         if created:
-            posts = [
-                row.id
-                for row in session.query(Post).filter(Post.clip_id.in_(created)).all()
-            ]
+            posts = [row.id for row in session.query(Post).filter(Post.clip_id.in_(created)).all()]
             ids = created + posts
             session.execute(delete(Metric).where(Metric.post_id.in_(ids)))
             session.execute(delete(Payout).where(Payout.campaign_id.in_(ids)))
@@ -292,9 +289,7 @@ class TestClaimingAndBeingPaid:
             credited_views=40_000,
         )
 
-        submission = measurement_tasks.submit_post(
-            post_id, actor=OPERATOR, submitted_views=50_000
-        )
+        submission = measurement_tasks.submit_post(post_id, actor=OPERATOR, submitted_views=50_000)
         outcome = measurement_tasks.record_submission_outcome(
             uuid.UUID(submission["submission_id"]),
             accepted=True,
@@ -338,9 +333,7 @@ class TestClaimingAndBeingPaid:
         )
         payout_id = uuid.UUID(outcome["payout_id"])
 
-        measurement_tasks.record_payment(
-            payout_id, amount=Money(Decimal("12.00")), actor=OPERATOR
-        )
+        measurement_tasks.record_payment(payout_id, amount=Money(Decimal("12.00")), actor=OPERATOR)
 
         payout = _row(factory, Payout, payout_id)
         assert payout.state == PayoutState.PARTIAL.value
@@ -368,19 +361,14 @@ class TestClaimingAndBeingPaid:
             submission_id, accepted=True, reason="Accepted.", actor=OPERATOR
         )
         payout_id = uuid.UUID(outcome["payout_id"])
-        measurement_tasks.record_payment(
-            payout_id, amount=Money(Decimal("1.00")), actor=OPERATOR
-        )
+        measurement_tasks.record_payment(payout_id, amount=Money(Decimal("1.00")), actor=OPERATOR)
 
         measurement_tasks.open_dispute(
             payout_id, reason="Credited views do not match the dashboard.", actor=OPERATOR
         )
 
         assert _row(factory, Payout, payout_id).state == PayoutState.DISPUTED.value
-        assert (
-            _row(factory, Submission, submission_id).state
-            == SubmissionState.DISPUTED.value
-        )
+        assert _row(factory, Submission, submission_id).state == SubmissionState.DISPUTED.value
 
     def test_submitting_twice_claims_once(
         self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]

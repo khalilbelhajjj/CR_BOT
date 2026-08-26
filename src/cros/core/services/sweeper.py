@@ -123,8 +123,7 @@ def decide(
                     candidate,
                     sweep=False,
                     reason=(
-                        f"already swept {candidate.attempts} times without moving; "
-                        "left for a human"
+                        f"already swept {candidate.attempts} times without moving; left for a human"
                     ),
                 )
             )

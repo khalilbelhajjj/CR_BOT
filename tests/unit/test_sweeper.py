@@ -25,9 +25,7 @@ NOW = datetime(2026, 8, 25, 12, 0, tzinfo=UTC)
 POLICY = SweepPolicy(stale_after=timedelta(minutes=15), max_attempts=3, batch_size=25)
 
 
-def _candidate(
-    state: str, *, minutes_ago: int = 60, attempts: int = 0
-) -> SweepCandidate:
+def _candidate(state: str, *, minutes_ago: int = 60, attempts: int = 0) -> SweepCandidate:
     return SweepCandidate(
         entity_id=uuid.uuid4(),
         state=state,
@@ -75,9 +73,7 @@ class TestWhatItWillNotTouch:
 
     def test_a_clip_waiting_to_be_watched_is_not_swept(self) -> None:
         """A machine cannot watch a video, and no timer changes that."""
-        [decision] = _decide(
-            _candidate(ClipState.VIDEO_REVIEW_REQUIRED), steps=CLIP_STEPS
-        )
+        [decision] = _decide(_candidate(ClipState.VIDEO_REVIEW_REQUIRED), steps=CLIP_STEPS)
 
         assert decision.sweep is False
 

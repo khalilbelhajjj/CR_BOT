@@ -52,6 +52,14 @@ class OutputBounds(BaseModel):
     max_fps: Annotated[int, Field(gt=0)]
     hard_min_duration_s: Annotated[int, Field(gt=0)]
     hard_max_duration_s: Annotated[int, Field(gt=0)]
+    #: The floor for one piece *inside* an assembled clip, where the two above
+    #: govern the finished clip. Separate because they answer different
+    #: questions: how long a post may run, and how short a cut may be before
+    #: the join is audible.
+    min_piece_duration_s: Annotated[int, Field(gt=0)] = 4
+    #: The rate an assembled clip is normalised to, because its pieces come
+    #: from files shot at different ones and a join needs a single answer.
+    assembly_fps: Annotated[int, Field(gt=0)] = 30
     crop_disclosure_ratio: Decimal
 
     @field_validator("crop_disclosure_ratio", mode="before")

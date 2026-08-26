@@ -105,8 +105,7 @@ def _print_package(result: dict[str, object]) -> None:
         for line in instructions:
             print(f"  {line}")
     print(
-        f"\nWhen it is up:\n"
-        f"  python -m cros.cli.publish --confirm {result['post_id']} --url <url>"
+        f"\nWhen it is up:\n  python -m cros.cli.publish --confirm {result['post_id']} --url <url>"
     )
 
 
@@ -116,9 +115,7 @@ def _prepare(args: argparse.Namespace) -> int:
         return 2
 
     _wire()
-    result = publish_tasks.prepare_publication(
-        uuid.UUID(args.prepare), uuid.UUID(args.account)
-    )
+    result = publish_tasks.prepare_publication(uuid.UUID(args.prepare), uuid.UUID(args.account))
 
     print(f"Post {result['post_id']} prepared.")
     _print_package(result)
@@ -133,9 +130,7 @@ def _publish(args: argparse.Namespace) -> int:
     path it is the worst kind of surprise.
     """
     _wire()
-    result = publish_tasks.publish_now_guarded(
-        uuid.UUID(args.publish), actor=Actor.human("cli")
-    )
+    result = publish_tasks.publish_now_guarded(uuid.UUID(args.publish), actor=Actor.human("cli"))
     print(f"Published: {result['url'] or result['external_post_id']}")
     print(f"  post {result['post_id']} is now {result['state']}.")
     print(

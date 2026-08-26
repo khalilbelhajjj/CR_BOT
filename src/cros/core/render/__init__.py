@@ -7,9 +7,11 @@ Neither one opens a file or shells out to anything.
 """
 
 from cros.core.render.models import (
+    Assemble,
     BurnCaptions,
     CaptionCue,
     CaptionSpec,
+    Cut,
     DrawText,
     FitMode,
     MediaProbe,
@@ -30,14 +32,16 @@ from cros.core.render.models import (
     WatermarkSpec,
     plan_from_payload,
 )
-from cros.core.render.planner import plan_clip
+from cros.core.render.planner import plan_assembly, plan_clip
 from cros.core.render.qc import CheckOutcome, QCCheck, QCReport, check_clip
 
 __all__ = [
+    "Assemble",
     "BurnCaptions",
     "CaptionCue",
     "CaptionSpec",
     "CheckOutcome",
+    "Cut",
     "DrawText",
     "FitMode",
     "MediaProbe",
@@ -59,6 +63,7 @@ __all__ = [
     "Trim",
     "WatermarkSpec",
     "check_clip",
+    "plan_assembly",
     "plan_clip",
     "plan_from_payload",
 ]

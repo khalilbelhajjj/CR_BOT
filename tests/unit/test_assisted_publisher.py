@@ -92,9 +92,7 @@ def test_required_hashtags_are_already_in_the_caption() -> None:
 
 
 def test_a_hashtag_already_written_into_the_caption_is_not_repeated() -> None:
-    package = _publisher().prepare_assisted(
-        _request(caption="Our new shoe #ad", hashtags=("#ad",))
-    )
+    package = _publisher().prepare_assisted(_request(caption="Our new shoe #ad", hashtags=("#ad",)))
 
     assert package.caption.count("#ad") == 1
 

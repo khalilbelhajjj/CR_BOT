@@ -298,6 +298,54 @@ class Span:
 
 
 @dataclass(frozen=True, slots=True)
+class Cut:
+    """One piece of one file, and the unit an assembled clip is built from.
+
+    A :class:`Span` says *when*; a cut says *when, out of what*. The difference
+    exists because an edited clip takes its pieces from more than one source,
+    and a plan that named its file once could only ever describe a single
+    continuous slice.
+
+    That limitation was not academic. A campaign brief the operator was working
+    from required "clean cuts, rearranged shots, and constant scene changes"
+    and prohibited "simply re-uploading raw footage" - and a one-span plan
+    produces exactly the thing prohibited, however carefully the span is
+    chosen.
+    """
+
+    source_storage_key: str
+    start_s: Decimal
+    end_s: Decimal
+
+    def __post_init__(self) -> None:
+        if not self.source_storage_key:
+            raise ValueError("a cut must name the file it comes from")
+        if self.start_s < 0:
+            raise ValueError(f"start_s must be >= 0, got {self.start_s}")
+        if self.end_s <= self.start_s:
+            raise ValueError(f"end_s ({self.end_s}) must be after start_s ({self.start_s})")
+
+    @property
+    def duration_s(self) -> Decimal:
+        return quantize_time(self.end_s - self.start_s)
+
+    def payload(self) -> dict[str, str]:
+        return {
+            "source_storage_key": self.source_storage_key,
+            "start_s": str(self.start_s),
+            "end_s": str(self.end_s),
+        }
+
+    @classmethod
+    def from_payload(cls, payload: dict[str, Any]) -> Cut:
+        return cls(
+            source_storage_key=str(payload["source_storage_key"]),
+            start_s=Decimal(str(payload["start_s"])),
+            end_s=Decimal(str(payload["end_s"])),
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class MediaProbe:
     """What was measured on a file that exists.
 
@@ -361,6 +409,41 @@ class Trim:
 
     def payload(self) -> dict[str, str]:
         return {"kind": self.kind, "start_s": str(self.start_s), "end_s": str(self.end_s)}
+
+
+@dataclass(frozen=True, slots=True)
+class Assemble:
+    """Join several cuts, in order, into one clip. Replaces :class:`Trim`.
+
+    Present only when there is real editing to do. A plan with one cut carries
+    a ``Trim``, because "assembled from one piece" is a claim about the clip
+    that is not true, and the audit reason a human reads should not make it.
+
+    **The cuts keep their audio.** The alternative - a visual montage over a
+    single continuous soundtrack - is what a human editor would reach for, and
+    it needs a separate audio spine this renderer does not have. So the pacing
+    here comes from how many pieces there are and how long each one runs, and
+    the planner refuses pieces too short to survive being heard: a two-second
+    chop out of the middle of a sentence is a scene change and a broken
+    sentence, and the second one is what a viewer notices.
+    """
+
+    cuts: tuple[Cut, ...]
+    kind: ClassVar[str] = "assemble"
+
+    def __post_init__(self) -> None:
+        if len(self.cuts) < 2:
+            raise ValueError(
+                f"an assembly joins at least two cuts, got {len(self.cuts)}; "
+                "a single span is a Trim"
+            )
+
+    @property
+    def duration_s(self) -> Decimal:
+        return quantize_time(sum((cut.duration_s for cut in self.cuts), Decimal(0)))
+
+    def payload(self) -> dict[str, Any]:
+        return {"kind": self.kind, "cuts": [cut.payload() for cut in self.cuts]}
 
 
 @dataclass(frozen=True, slots=True)
@@ -461,7 +544,7 @@ class NormaliseAudio:
 #: Everything a plan may contain. The renderer must handle each one or refuse
 #: the plan; a renderer that silently skipped an operation would produce a file
 #: that passes QC on duration and is missing the disclosure the brief required.
-RenderOp = Trim | Reframe | BurnCaptions | DrawText | Overlay | NormaliseAudio
+RenderOp = Trim | Assemble | Reframe | BurnCaptions | DrawText | Overlay | NormaliseAudio
 
 
 # =============================================================================
@@ -473,10 +556,14 @@ RenderOp = Trim | Reframe | BurnCaptions | DrawText | Overlay | NormaliseAudio
 class RenderPlan:
     """Exactly what to produce. Executable by a renderer, checkable by QC."""
 
-    source_storage_key: str
+    #: Every piece this clip is made of, in the order they play. One entry is
+    #: an ordinary trim; several are an edit. It is a field rather than a span
+    #: plus an optional extra list because "the first cut is special" would be
+    #: a lie about the thing being described - the pieces of an edited clip are
+    #: peers, and the file the first one happens to come from is not the file
+    #: the clip is "from".
+    cuts: tuple[Cut, ...]
     content_type: ContentType
-    start_s: Decimal
-    end_s: Decimal
     width: int
     height: int
     fps: int | None
@@ -494,14 +581,51 @@ class RenderPlan:
     expects_audio: bool = True
 
     def __post_init__(self) -> None:
-        if self.end_s <= self.start_s:
-            raise ValueError(f"end_s ({self.end_s}) must be after start_s ({self.start_s})")
-        if self.start_s < 0:
-            raise ValueError(f"start_s must be >= 0, got {self.start_s}")
+        if not self.cuts:
+            raise ValueError("a plan with no cuts produces nothing")
+
+    @property
+    def assembled(self) -> bool:
+        """Whether this clip is edited from several pieces rather than trimmed."""
+        return len(self.cuts) > 1
+
+    @property
+    def sources(self) -> tuple[str, ...]:
+        """Every distinct file this clip draws on, first use first.
+
+        Order matters and set() would lose it: the renderer opens one input per
+        source and the filter graph refers to them by index.
+        """
+        seen: list[str] = []
+        for cut in self.cuts:
+            if cut.source_storage_key not in seen:
+                seen.append(cut.source_storage_key)
+        return tuple(seen)
+
+    @property
+    def source_storage_key(self) -> str:
+        """The first file. Meaningful for a trim, a convenience for an edit."""
+        return self.cuts[0].source_storage_key
+
+    @property
+    def start_s(self) -> Decimal:
+        """Where the first cut begins in its own source."""
+        return self.cuts[0].start_s
+
+    @property
+    def end_s(self) -> Decimal:
+        """Where the first cut ends in its own source.
+
+        Deliberately *not* "where the clip ends": for an assembly there is no
+        such instant in any one source, and inventing one would put a number in
+        the audit trail that describes nothing. Use :attr:`duration_s`.
+        """
+        return self.cuts[0].end_s
 
     @property
     def duration_s(self) -> Decimal:
-        return quantize_time(self.end_s - self.start_s)
+        """The finished clip's length: every cut, added up."""
+        return quantize_time(sum((cut.duration_s for cut in self.cuts), Decimal(0)))
 
     @property
     def aspect_ratio(self) -> str:
@@ -513,6 +637,11 @@ class RenderPlan:
 
     def payload(self) -> dict[str, Any]:
         return {
+            "cuts": [cut.payload() for cut in self.cuts],
+            # Kept beside ``cuts`` and derived from it. Redundant on purpose:
+            # every stored plan written before assemblies existed carries these
+            # three and no ``cuts``, and a payload that reads the same in both
+            # directions is what lets one loader handle both.
             "source_storage_key": self.source_storage_key,
             "content_type": self.content_type.value,
             "start_s": str(self.start_s),
@@ -532,6 +661,12 @@ class RenderPlan:
     def describe(self) -> str:
         """One line naming what will be produced, for the audit reason."""
         operations = ", ".join(op.kind for op in self.ops)
+        if self.assembled:
+            return (
+                f"{self.duration_s}s at {self.width}x{self.height} ({self.aspect_ratio}) "
+                f"from {len(self.cuts)} cuts across {len(self.sources)} source(s): "
+                f"{operations}"
+            )
         return (
             f"{self.duration_s}s at {self.width}x{self.height} ({self.aspect_ratio}) "
             f"from {self.start_s}s: {operations}"
@@ -554,11 +689,25 @@ def plan_from_payload(payload: dict[str, Any]) -> RenderPlan:
     """
     try:
         ops = tuple(_op_from_payload(op) for op in payload["ops"])
+        # A plan stored before assemblies existed has no ``cuts``. It described
+        # one span of one file, which is exactly one cut, so it is read as one
+        # rather than rejected: QC has to be able to check a clip rendered last
+        # week against the plan that actually made it.
+        raw_cuts = payload.get("cuts")
+        cuts = (
+            tuple(Cut.from_payload(entry) for entry in raw_cuts)
+            if raw_cuts
+            else (
+                Cut(
+                    source_storage_key=str(payload["source_storage_key"]),
+                    start_s=Decimal(str(payload["start_s"])),
+                    end_s=Decimal(str(payload["end_s"])),
+                ),
+            )
+        )
         return RenderPlan(
-            source_storage_key=str(payload["source_storage_key"]),
+            cuts=cuts,
             content_type=ContentType(payload["content_type"]),
-            start_s=Decimal(str(payload["start_s"])),
-            end_s=Decimal(str(payload["end_s"])),
             width=int(payload["width"]),
             height=int(payload["height"]),
             fps=None if payload.get("fps") is None else int(payload["fps"]),
@@ -576,6 +725,8 @@ def _op_from_payload(payload: dict[str, Any]) -> RenderOp:
     kind = payload.get("kind")
     if kind == Trim.kind:
         return Trim(start_s=Decimal(payload["start_s"]), end_s=Decimal(payload["end_s"]))
+    if kind == Assemble.kind:
+        return Assemble(cuts=tuple(Cut.from_payload(cut) for cut in payload["cuts"]))
     if kind == Reframe.kind:
         return Reframe(
             width=int(payload["width"]),
@@ -659,4 +810,3 @@ class PlanResult:
         if not adjusted:
             return head + "."
         return f"{head}; adjusted: {'; '.join(factor.label for factor in adjusted)}."
-

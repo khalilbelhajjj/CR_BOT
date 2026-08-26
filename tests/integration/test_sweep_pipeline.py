@@ -173,16 +173,12 @@ class TestOneTick:
         """The whole point: a brief that arrived at 03:00 is scored by 03:10
         without anybody being asked twice."""
         campaign_tasks.configure_providers(
-            llm=FakeLLMClient(model_id="m").queue_json(
-                {"verdict": "APPROVE", "reasoning": "-"}
-            ),
+            llm=FakeLLMClient(model_id="m").queue_json({"verdict": "APPROVE", "reasoning": "-"}),
             parser=FakeBriefParser(spec_factory=lambda _: PARSED_SPEC),
         )
         campaign_id = _campaign(factory, cleanup, state=CampaignState.DEDUPED)
 
-        sweep_tasks.sweep(
-            settings=_settings(), clock=FrozenClock(NOW), kinds=_campaigns_only()
-        )
+        sweep_tasks.sweep(settings=_settings(), clock=FrozenClock(NOW), kinds=_campaigns_only())
 
         assert _state(factory, campaign_id) != CampaignState.DEDUPED.value
         assert _sweep_attempts(factory, campaign_id) == 1
@@ -197,9 +193,7 @@ class TestOneTick:
         ):
             campaign_id = _campaign(factory, cleanup, state=state)
 
-            sweep_tasks.sweep(
-                settings=_settings(), clock=FrozenClock(NOW), kinds=_campaigns_only()
-            )
+            sweep_tasks.sweep(settings=_settings(), clock=FrozenClock(NOW), kinds=_campaigns_only())
 
             assert _state(factory, campaign_id) == state.value
             assert _sweep_attempts(factory, campaign_id) == 0
@@ -271,9 +265,7 @@ class TestOneTick:
     ) -> None:
         campaign_id = _campaign(factory, cleanup, state=CampaignState.DEDUPED, minutes_ago=1)
 
-        sweep_tasks.sweep(
-            settings=_settings(), clock=FrozenClock(NOW), kinds=_campaigns_only()
-        )
+        sweep_tasks.sweep(settings=_settings(), clock=FrozenClock(NOW), kinds=_campaigns_only())
 
         assert _sweep_attempts(factory, campaign_id) == 0
 
@@ -290,9 +282,7 @@ class TestOneTick:
         switch = PostgresKillSwitch(session_factory=factory)
         switch.activate(reason="test halt", actor="tests")
         try:
-            sweep_tasks.sweep(
-                settings=_settings(), clock=FrozenClock(NOW), kinds=_campaigns_only()
-            )
+            sweep_tasks.sweep(settings=_settings(), clock=FrozenClock(NOW), kinds=_campaigns_only())
         finally:
             switch.deactivate(reason="test end", actor="tests")
 

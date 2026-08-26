@@ -644,9 +644,7 @@ def _acknowledged_factors(session: Session, campaign: Campaign) -> tuple[str, ..
         content_hash=campaign.content_hash,
         policy_version=_RISK_POLICY_VERSION,
     )
-    return tuple(
-        item[len(RISK_PREFIX) :] for item in released if item.startswith(RISK_PREFIX)
-    )
+    return tuple(item[len(RISK_PREFIX) :] for item in released if item.startswith(RISK_PREFIX))
 
 
 def _releasable_risk_factors(session: Session, campaign: Campaign) -> list[str]:

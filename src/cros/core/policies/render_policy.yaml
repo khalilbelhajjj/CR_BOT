@@ -60,6 +60,23 @@ output:
   hard_min_duration_s: 3
   hard_max_duration_s: 180
 
+  # The shortest piece an *assembled* clip may contain. Not a duplicate of the
+  # floor above: that one governs the finished clip, this one governs each cut
+  # inside it. Briefs that pay for editing ask for scene changes every 1.5-3s,
+  # and this is deliberately slower than that, because the pieces here keep
+  # their own audio. A cut shorter than this lands inside a spoken word, and a
+  # viewer hears the join before they see it. Chopping to the brief's tempo
+  # needs a separate audio spine under the montage, which this renderer does
+  # not have - so the honest floor is the one speech survives.
+  min_piece_duration_s: 4
+
+  # The frame rate an *assembled* clip is normalised to. Pieces of an edit come
+  # from files shot at different rates, and joining them needs one rate chosen
+  # for all of them - so it is chosen here, in the policy, rather than invented
+  # by the renderer where nobody would find it. 30 is what every short-form
+  # platform serves; a template that states its own fps still wins.
+  assembly_fps: 30
+
   # How much of the frame a CROP may remove before it is worth saying so. 16:9
   # into 9:16 discards about 72% of the width, which is normal and still worth
   # disclosing, because it is where a speaker walks out of frame.

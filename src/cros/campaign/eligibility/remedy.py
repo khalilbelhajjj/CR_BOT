@@ -81,9 +81,10 @@ class ChannelSpec:
     @property
     def is_unconstrained(self) -> bool:
         """True when the brief pins nothing down about the channel to make."""
-        return not any(
-            (self.platforms, self.niches, self.countries, self.languages)
-        ) and self.max_followers is None
+        return (
+            not any((self.platforms, self.niches, self.countries, self.languages))
+            and self.max_followers is None
+        )
 
     def lines(self) -> list[str]:
         """The channel to create, one requirement per line.

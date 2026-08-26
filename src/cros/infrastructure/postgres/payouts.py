@@ -105,18 +105,20 @@ class PayoutStore:
         return row
 
     def for_submission(self, session: Session, submission_id: uuid.UUID) -> Payout | None:
-        return session.execute(
-            select(Payout)
-            .where(Payout.submission_id == submission_id)
-            .order_by(Payout.created_at)
-        ).scalars().first()
+        return (
+            session.execute(
+                select(Payout)
+                .where(Payout.submission_id == submission_id)
+                .order_by(Payout.created_at)
+            )
+            .scalars()
+            .first()
+        )
 
     def for_campaign(self, session: Session, campaign_id: uuid.UUID) -> list[Payout]:
         return list(
             session.execute(
-                select(Payout)
-                .where(Payout.campaign_id == campaign_id)
-                .order_by(Payout.created_at)
+                select(Payout).where(Payout.campaign_id == campaign_id).order_by(Payout.created_at)
             )
             .scalars()
             .all()

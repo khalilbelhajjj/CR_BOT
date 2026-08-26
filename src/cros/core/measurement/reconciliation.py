@@ -258,9 +258,7 @@ def _view_notes(outcome: PostOutcome, totals: _Totals) -> None:
     )
 
 
-def _unsubmitted(
-    outcome: PostOutcome, totals: _Totals, now: datetime, grace_days: int
-) -> None:
+def _unsubmitted(outcome: PostOutcome, totals: _Totals, now: datetime, grace_days: int) -> None:
     """Live, and never claimed. The one failure that costs money silently."""
     if outcome.published_at is None:
         return

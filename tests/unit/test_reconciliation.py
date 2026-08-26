@@ -43,9 +43,7 @@ def _codes(outcomes: tuple[PostOutcome, ...]) -> list[str]:
 
 class TestMoney:
     def test_paid_what_was_owed_is_settled(self) -> None:
-        result = reconcile(
-            CAMPAIGN, (_outcome(paid=Money(Decimal("10.00"))),), now=NOW
-        )
+        result = reconcile(CAMPAIGN, (_outcome(paid=Money(Decimal("10.00"))),), now=NOW)
 
         assert [f.code for f in result.findings] == ["matched"]
         assert result.is_settled
@@ -180,17 +178,11 @@ class TestViews:
 
     def test_crediting_more_than_we_saw_says_nothing(self) -> None:
         assert _codes(
-            (
-                _outcome(
-                    observed_views=1_000, credited_views=1_200, paid=Money(Decimal("10.00"))
-                ),
-            )
+            (_outcome(observed_views=1_000, credited_views=1_200, paid=Money(Decimal("10.00"))),)
         ) == ["matched"]
 
     def test_an_unmeasured_post_produces_no_view_finding(self) -> None:
-        outcome = _outcome(
-            observed_views=None, credited_views=None, paid=Money(Decimal("10.00"))
-        )
+        outcome = _outcome(observed_views=None, credited_views=None, paid=Money(Decimal("10.00")))
 
         assert _codes((outcome,)) == ["matched"]
 

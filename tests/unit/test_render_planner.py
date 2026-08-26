@@ -370,7 +370,7 @@ def test_the_template_may_tighten_the_ceiling_further(policy: RenderPolicy) -> N
 def test_a_clip_below_the_floor_is_refused_and_the_floor_is_attributed(
     policy: RenderPolicy,
 ) -> None:
-    """"Below the 15s floor" is a fact. "Below the 15s floor the brief set" is
+    """ "Below the 15s floor" is a fact. "Below the 15s floor the brief set" is
     something a human can go and change."""
     result = _plan(
         policy,
@@ -452,9 +452,7 @@ def test_a_crop_says_how_much_of_the_frame_it_discards(policy: RenderPolicy) -> 
     result = _plan(policy, template=_template(fit=FitMode.CROP))
 
     assert result.plan is not None
-    disclosure = next(
-        factor for factor in result.factors if factor.code == "crop_discards_frame"
-    )
+    disclosure = next(factor for factor in result.factors if factor.code == "crop_discards_frame")
     assert "68%" in disclosure.label
 
 

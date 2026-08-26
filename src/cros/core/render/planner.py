@@ -25,6 +25,7 @@ source material at all and gets its own path.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -34,7 +35,9 @@ from cros.core.domain.enums import ContentType
 from cros.core.domain.rules_spec import ContentConstraints, ModificationPolicy
 from cros.core.policies.render_loader import RenderPolicy
 from cros.core.render.models import (
+    Assemble,
     BurnCaptions,
+    Cut,
     DrawText,
     FitMode,
     NormaliseAudio,
@@ -122,10 +125,8 @@ def plan_clip(
     _disclose(source, template, constraints, factors)
 
     plan = RenderPlan(
-        source_storage_key=source.storage_key,
+        cuts=(Cut(source_storage_key=source.storage_key, start_s=start_s, end_s=end_s),),
         content_type=template.content_type,
-        start_s=start_s,
-        end_s=end_s,
         width=template.width,
         height=template.height,
         fps=template.fps,
@@ -136,6 +137,229 @@ def plan_clip(
         # ``None`` means nobody has probed the source, and an unknown is not a
         # no: a clip from an unprobed file is still expected to have sound.
         expects_audio=source.has_audio is not False,
+    )
+    return PlanResult(plan, tuple(factors), policy.version_tag, now)
+
+
+def plan_assembly(
+    *,
+    pieces: Sequence[tuple[SourceMedia, Span]],
+    template: TemplateSpec,
+    template_name: str,
+    template_version: int,
+    constraints: ContentConstraints | None,
+    policy: RenderPolicy,
+    now: datetime,
+) -> PlanResult:
+    """Decide what to edit together, or refuse and say why.
+
+    The multi-piece counterpart to :func:`plan_clip`, and it exists because a
+    one-span plan can only produce the thing a clipping brief calls *lazy
+    re-uploading*: a continuous slice of somebody else's video with a caption
+    burned on. Briefs that pay for editing say so - "clean cuts, rearranged
+    shots, constant scene changes" - and no amount of choosing the span better
+    turns one slice into that.
+
+    Every rule :func:`plan_clip` applies still applies, and applies to the
+    *finished* clip: the duration floor and ceiling are checked against the
+    total, not against each piece. Three refusals are this function's own:
+
+    * **fewer than two pieces.** One piece is a trim, and :func:`plan_clip`
+      already plans one honestly. Calling something an assembly because the
+      caller asked for an assembly would put a false claim in the audit trail.
+    * **a piece shorter than the policy's floor for one.** The pacing a brief
+      asks for is real, but a chop out of the middle of a sentence is a scene
+      change *and* a broken sentence - and the audio is what a viewer notices.
+      Pieces here keep their own sound, so each has to survive being heard.
+    * **burned captions.** The cues are timed against one source's timeline and
+      an assembly has none; re-timing them across the joins is a real feature
+      and pretending otherwise would burn a sentence over the wrong shot.
+    """
+    factors: list[PlanFactor] = []
+
+    if len(pieces) < 2:
+        return PlanResult(
+            None,
+            (
+                PlanFactor(
+                    code="not_an_assembly",
+                    label=f"{len(pieces)} piece(s) is not an edit",
+                    impact=PlanImpact.REFUSAL,
+                    detail=(
+                        "An assembly joins at least two pieces. One span is a trim and "
+                        "plan_clip plans it; calling it an edit would claim work that "
+                        "was not done."
+                    ),
+                ),
+            ),
+            policy.version_tag,
+            now,
+        )
+
+    if template.captions.enabled:
+        return PlanResult(
+            None,
+            (
+                PlanFactor(
+                    code="captions_across_an_assembly",
+                    label="Burned captions cannot follow an edit",
+                    impact=PlanImpact.REFUSAL,
+                    detail=(
+                        "Caption cues are timed against one source's clock, and an "
+                        "assembled clip has no single clock. Re-timing them across the "
+                        "joins is its own feature; without it the words would be burned "
+                        "over the wrong shots. Use a template with captions off - source "
+                        "footage that already carries subtitles needs none anyway."
+                    ),
+                ),
+            ),
+            policy.version_tag,
+            now,
+        )
+
+    first_source = pieces[0][0]
+    early = _refuse_early(
+        span=pieces[0][1],
+        source=first_source,
+        template=template,
+        constraints=constraints,
+        policy=policy,
+    )
+    if early is not None:
+        return PlanResult(None, (early,), policy.version_tag, now)
+
+    cuts: list[Cut] = []
+    for index, (source, span) in enumerate(pieces, start=1):
+        bounded = _span(span, source, factors)
+        if bounded is None:
+            return PlanResult(None, tuple(factors), policy.version_tag, now)
+        start_s, end_s = bounded
+        piece_duration = quantize_time(end_s - start_s)
+        if piece_duration < policy.output.min_piece_duration_s:
+            factors.append(
+                PlanFactor(
+                    code="piece_too_short",
+                    label=f"Piece {index} runs {piece_duration}s",
+                    impact=PlanImpact.REFUSAL,
+                    detail=(
+                        f"The shortest piece an edit may contain is "
+                        f"{policy.output.min_piece_duration_s}s. Below that the cut lands "
+                        "inside a spoken word, and a viewer hears the join before they "
+                        "see it."
+                    ),
+                )
+            )
+            return PlanResult(None, tuple(factors), policy.version_tag, now)
+        cuts.append(Cut(source_storage_key=source.storage_key, start_s=start_s, end_s=end_s))
+
+    total = quantize_time(sum((cut.duration_s for cut in cuts), Decimal(0)))
+    bounds = _duration_bounds(constraints, template, policy)
+
+    if total > bounds.maximum:
+        # Dropped whole, from the end, rather than shortened: trimming the last
+        # piece mid-sentence to hit a ceiling would reintroduce exactly the join
+        # the floor above exists to prevent.
+        kept: list[Cut] = []
+        running = Decimal(0)
+        for cut in cuts:
+            if running + cut.duration_s > bounds.maximum:
+                break
+            kept.append(cut)
+            running = quantize_time(running + cut.duration_s)
+        factors.append(
+            PlanFactor(
+                code="pieces_dropped_for_ceiling",
+                label=f"Kept {len(kept)} of {len(cuts)} pieces",
+                impact=PlanImpact.ADJUSTMENT,
+                detail=(
+                    f"The pieces total {total}s against a {bounds.maximum}s ceiling "
+                    f"({bounds.maximum_source}). Whole pieces were dropped from the end "
+                    "rather than the last one shortened, so every remaining cut still "
+                    "ends where it was meant to."
+                ),
+            )
+        )
+        cuts, total = kept, running
+
+    if len(cuts) < 2:
+        factors.append(
+            PlanFactor(
+                code="nothing_left_to_assemble",
+                label="The ceiling leaves fewer than two pieces",
+                impact=PlanImpact.REFUSAL,
+                detail=(
+                    f"A {bounds.maximum}s ceiling cannot hold two of these pieces. "
+                    "Shorter pieces, or a template with a higher ceiling."
+                ),
+            )
+        )
+        return PlanResult(None, tuple(factors), policy.version_tag, now)
+
+    if total < bounds.minimum:
+        factors.append(
+            PlanFactor(
+                code="too_short_after_bounds",
+                label=f"{total}s is below the {bounds.minimum}s floor",
+                impact=PlanImpact.REFUSAL,
+                detail=(
+                    f"The pieces total {total}s and the shortest acceptable clip is "
+                    f"{bounds.minimum}s ({bounds.minimum_source}). Add another piece."
+                ),
+            )
+        )
+        return PlanResult(None, tuple(factors), policy.version_tag, now)
+
+    _check_geometry(template, policy, constraints, factors)
+    _check_brief_requirements(template, constraints, factors)
+    if any(factor.impact is PlanImpact.REFUSAL for factor in factors):
+        return PlanResult(None, tuple(factors), policy.version_tag, now)
+
+    # The trim the single-span path puts first is replaced by the assembly, and
+    # everything after it - reframe, overlays, watermark, audio - is identical:
+    # those operate on the finished frame, which does not care how many pieces
+    # produced it.
+    tail = _operations(
+        start_s=cuts[0].start_s,
+        end_s=cuts[0].end_s,
+        source=first_source,
+        template=template,
+        policy=policy,
+        factors=factors,
+    )
+    ops: tuple[RenderOp, ...] = (
+        Assemble(cuts=tuple(cuts)),
+        *(op for op in tail if not isinstance(op, Trim)),
+    )
+
+    _disclose(first_source, template, constraints, factors)
+    factors.append(
+        PlanFactor(
+            code="assembled_from_pieces",
+            label=f"{len(cuts)} cuts across {len({c.source_storage_key for c in cuts})} source(s)",
+            impact=PlanImpact.DISCLOSURE,
+            detail=(
+                "Each piece keeps its own audio, so the joins are audible as well as "
+                "visible. That is the honest form of an edit built from spoken footage: "
+                "the alternative, a silent montage over one soundtrack, needs an audio "
+                "spine this renderer does not have."
+            ),
+        )
+    )
+
+    plan = RenderPlan(
+        cuts=tuple(cuts),
+        content_type=template.content_type,
+        width=template.width,
+        height=template.height,
+        # Stated rather than left to the source, and only here: the pieces come
+        # from files shot at different rates and a join needs one answer. The
+        # template's own choice wins when it made one.
+        fps=template.fps or policy.output.assembly_fps,
+        ops=ops,
+        template_name=template_name,
+        template_version=template_version,
+        renderer_version=policy.renderer_version,
+        expects_audio=all(source.has_audio is not False for source, _ in pieces),
     )
     return PlanResult(plan, tuple(factors), policy.version_tag, now)
 

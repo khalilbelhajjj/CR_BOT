@@ -145,12 +145,8 @@ def prepare_publication(clip_id: uuid.UUID, account_id: uuid.UUID) -> dict[str, 
         key = publish_key(clip_id, account_id, platform)
         existing = post_store.find_by_key(session, key)
         if existing is not None:
-            logger.info(
-                "publish.already_prepared", clip_id=str(clip_id), post_id=str(existing.id)
-            )
-            return _prepared(
-                existing, _package(session, publisher, clip, account, existing)
-            )
+            logger.info("publish.already_prepared", clip_id=str(clip_id), post_id=str(existing.id))
+            return _prepared(existing, _package(session, publisher, clip, account, existing))
 
         _require_clip_state(clip, ClipState.HUMAN_APPROVED)
         if clip.storage_key is None:
@@ -277,8 +273,7 @@ def publish_now(post_id: uuid.UUID, *, actor: Actor) -> dict[str, Any]:
             raise CrosError(
                 f"{platform} has no automatic publisher on this machine",
                 remediation=(
-                    "Hand it to a human instead: "
-                    f"python -m cros.cli.publish --package {post_id}"
+                    f"Hand it to a human instead: python -m cros.cli.publish --package {post_id}"
                 ),
                 entity_type="post",
                 entity_id=str(post_id),
@@ -334,9 +329,7 @@ def publish_now(post_id: uuid.UUID, *, actor: Actor) -> dict[str, Any]:
 
         post = post_store.get(session, post_id)
         url = result.url or ""
-        post_store.record_live(
-            session, post, url=url, external_post_id=result.external_post_id
-        )
+        post_store.record_live(session, post, url=url, external_post_id=result.external_post_id)
         transition_service.transition(
             session,
             entity_type="post",
@@ -455,8 +448,7 @@ def record_failure(post_id: uuid.UUID, *, reason: str, actor: Actor) -> dict[str
     """
     if not reason.strip():
         raise CrosError(
-            "a publication failure needs a reason; nothing else records what "
-            "stopped it",
+            "a publication failure needs a reason; nothing else records what stopped it",
             entity_type="post",
             entity_id=str(post_id),
         )

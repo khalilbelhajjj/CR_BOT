@@ -524,6 +524,16 @@ class Clip(Base):
     #: A plan means whatever the renderer that executed it does with it, so two
     #: clips from one plan under different renderers are not the same clip.
     renderer_version: Mapped[str | None] = mapped_column(String(32))
+    #: The pieces an *edited* clip is cut from, in the order they play: each
+    #: entry is ``{moment_id, start_s, end_s}``. NULL is an ordinary trim, fully
+    #: described by ``moment_id``, which for an edit points at the first piece
+    #: so de-duplication, QC and the audit trail all go on working unchanged.
+    #:
+    #: The span is stored rather than only the moment id because they are not
+    #: the same length: a moment is 20-60s because the detector looks for a
+    #: self-contained passage, and a piece of an edit is a few seconds because
+    #: several have to fit in one post.
+    assembled_from: Mapped[list[dict[str, str]] | None] = mapped_column(JSONB)
 
     created_at: Mapped[datetime] = created_at_column()
     updated_at: Mapped[datetime] = updated_at_column()

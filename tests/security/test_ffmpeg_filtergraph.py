@@ -28,6 +28,7 @@ from cros.core.ports.video import RenderRequest
 from cros.core.render.models import (
     BurnCaptions,
     CaptionCue,
+    Cut,
     DrawText,
     Position,
     RenderOp,
@@ -91,10 +92,14 @@ def _storage() -> InMemoryStorage:
 
 def _plan(*ops: RenderOp) -> RenderPlan:
     return RenderPlan(
-        source_storage_key=SOURCE_KEY,
+        cuts=(
+            Cut(
+                source_storage_key=SOURCE_KEY,
+                start_s=Decimal("10.000"),
+                end_s=Decimal("40.000"),
+            ),
+        ),
         content_type=ContentType.CREATIVE_CLIP,
-        start_s=Decimal("10.000"),
-        end_s=Decimal("40.000"),
         width=1080,
         height=1920,
         fps=None,

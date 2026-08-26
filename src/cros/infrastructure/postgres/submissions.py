@@ -79,9 +79,15 @@ class SubmissionStore:
         return row
 
     def for_post(self, session: Session, post_id: uuid.UUID) -> Submission | None:
-        return session.execute(
-            select(Submission).where(Submission.post_id == post_id).order_by(Submission.created_at)
-        ).scalars().first()
+        return (
+            session.execute(
+                select(Submission)
+                .where(Submission.post_id == post_id)
+                .order_by(Submission.created_at)
+            )
+            .scalars()
+            .first()
+        )
 
     def for_campaign(self, session: Session, campaign_id: uuid.UUID) -> list[Submission]:
         return list(

@@ -236,11 +236,11 @@ class TestFailingClosed:
         assert "required format" in (result.reason or "")
 
     def test_an_empty_list_is_an_answer_and_carries_a_reason(self) -> None:
-        """"No tags" and "no tags because the clip is eleven words" are
+        """ "No tags" and "no tags because the clip is eleven words" are
         different facts, and only one is actionable."""
-        result = TagSuggester(StubLLM(json.dumps({"tags": []}))).suggest(
-            transcript=TRANSCRIPT
-        ).result
+        result = (
+            TagSuggester(StubLLM(json.dumps({"tags": []}))).suggest(transcript=TRANSCRIPT).result
+        )
 
         assert result.is_empty
         assert result.reason is not None

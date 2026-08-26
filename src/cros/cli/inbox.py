@@ -65,8 +65,7 @@ def _source() -> EmailIngestSource:
     allowed = sorted(settings.email_allowed_senders)
     if not allowed:
         print(
-            "warning: CROS_EMAIL_ALLOWED_SENDERS is empty, so every brief will "
-            "arrive quarantined.",
+            "warning: CROS_EMAIL_ALLOWED_SENDERS is empty, so every brief will arrive quarantined.",
             file=sys.stderr,
         )
     return EmailIngestSource(

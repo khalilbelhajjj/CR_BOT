@@ -142,7 +142,7 @@ def _removed(args: argparse.Namespace) -> int:
     print(
         f"Account {result['account_id']} is now QUARANTINE and will not be allocated work.\n"
         "Release it by hand when you know why:  python -m cros.cli.accounts --health "
-        f"{result['account_id']} --state HEALTHY --reason \"...\""
+        f'{result["account_id"]} --state HEALTHY --reason "..."'
     )
     return 0
 
@@ -162,8 +162,8 @@ def _submit(args: argparse.Namespace) -> int:
     print(f"Submission {result['submission_id']} recorded as {result['state']}.")
     print(
         f"\nWhen the campaign answers:\n"
-        f"  python -m cros.cli.measure --accepted {result['submission_id']} --reason \"...\"\n"
-        f"  python -m cros.cli.measure --rejected {result['submission_id']} --reason \"...\""
+        f'  python -m cros.cli.measure --accepted {result["submission_id"]} --reason "..."\n'
+        f'  python -m cros.cli.measure --rejected {result["submission_id"]} --reason "..."'
     )
     return 0
 
@@ -227,7 +227,7 @@ def _paid(args: argparse.Namespace) -> int:
         print(
             f"  Expected {result['expected_amount']} {result['currency']}, "
             f"received {result['amount']}.\n"
-            f"  Dispute it with:  --dispute {result['payout_id']} --reason \"...\""
+            f'  Dispute it with:  --dispute {result["payout_id"]} --reason "..."'
         )
     return 0
 

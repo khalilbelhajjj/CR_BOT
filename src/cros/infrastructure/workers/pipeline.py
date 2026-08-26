@@ -426,9 +426,7 @@ def risk_context_for(campaign_id: uuid.UUID) -> RiskContext:
         )
 
     available = tuple(
-        dict.fromkeys(
-            row.platform for row in rows if AccountHealth(row.health).allows_publication
-        )
+        dict.fromkeys(row.platform for row in rows if AccountHealth(row.health).allows_publication)
     )
     targets = resolve_targets(available, tuple(allowed))
     quarantined = sum(

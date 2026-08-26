@@ -107,10 +107,7 @@ class PostStore:
     def in_state(self, session: Session, state: PostState, *, limit: int = 50) -> list[Post]:
         return list(
             session.execute(
-                select(Post)
-                .where(Post.state == state.value)
-                .order_by(Post.created_at)
-                .limit(limit)
+                select(Post).where(Post.state == state.value).order_by(Post.created_at).limit(limit)
             )
             .scalars()
             .all()
@@ -118,9 +115,7 @@ class PostStore:
 
     def for_clip(self, session: Session, clip_id: uuid.UUID) -> list[Post]:
         return list(
-            session.execute(
-                select(Post).where(Post.clip_id == clip_id).order_by(Post.created_at)
-            )
+            session.execute(select(Post).where(Post.clip_id == clip_id).order_by(Post.created_at))
             .scalars()
             .all()
         )

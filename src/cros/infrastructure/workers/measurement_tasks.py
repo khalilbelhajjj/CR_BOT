@@ -103,10 +103,7 @@ def record_observation(
     typed nothing, and recording it would put a row into the history that
     lowers every median computed from it.
     """
-    if all(
-        value is None
-        for value in (views, likes, comments, shares, saves, credited_views)
-    ):
+    if all(value is None for value in (views, likes, comments, shares, saves, credited_views)):
         raise CrosError(
             "an observation needs at least one number; an empty one is not a "
             "measurement of a quiet post",
@@ -418,9 +415,7 @@ def record_payment(
             external_id=external_id,
         )
 
-        short = (
-            expected is not None and (expected.amount - amount.amount) > tolerance
-        )
+        short = expected is not None and (expected.amount - amount.amount) > tolerance
         target = PayoutState.PARTIAL if short else PayoutState.RECEIVED
         transition_service.transition(
             session,
@@ -443,9 +438,7 @@ def record_payment(
     return snapshot
 
 
-def record_missing_payment(
-    payout_id: uuid.UUID, *, reason: str, actor: Actor
-) -> dict[str, Any]:
+def record_missing_payment(payout_id: uuid.UUID, *, reason: str, actor: Actor) -> dict[str, Any]:
     """The wait is over and nothing came.
 
     A separate verb from a zero payment on purpose: "they paid 0.00" and "the
@@ -581,9 +574,7 @@ def reconcile_campaign(campaign_id: uuid.UUID, *, now: datetime | None = None) -
                     paid = payout_store.money_of(payout)
 
             if rules is None:
-                expected = ExpectedPayout(
-                    None, "no parsed brief is on file for this campaign"
-                )
+                expected = ExpectedPayout(None, "no parsed brief is on file for this campaign")
             else:
                 expected = expected_for_post(
                     rules.payout,

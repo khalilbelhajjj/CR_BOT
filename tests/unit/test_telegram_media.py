@@ -107,9 +107,7 @@ class TestTheKeyboardSurvivesTheUpload:
         api = RecordingApi()
         button = ActionButton(action_id=uuid.uuid4(), label="Approve")
 
-        _provider(api).send(
-            OutboundMessage(text="t", media_bytes=b"x", buttons=(button,))
-        )
+        _provider(api).send(OutboundMessage(text="t", media_bytes=b"x", buttons=(button,)))
 
         _method, data, _files = api.uploads[0]
         markup = json.loads(data["reply_markup"])

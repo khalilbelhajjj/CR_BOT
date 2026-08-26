@@ -3,6 +3,7 @@
     python -m cros.cli.clips --templates                        # what can be made
     python -m cros.cli.clips --add-template name --spec t.json  # add or revise one
     python -m cros.cli.clips --from-moment <id> --template name # create a clip
+    python -m cros.cli.clips --from-moments <id,id,id> --template name  # edit one
     python -m cros.cli.clips --advance <clip-id>                # render, then check
     python -m cros.cli.clips --plan <clip-id>                   # plan only, write nothing
     python -m cros.cli.clips --list                             # what is where
@@ -57,6 +58,7 @@ from cros.infrastructure.video import FfmpegRenderer
 from cros.infrastructure.workers.clip_tasks import (
     approve_clip_guarded,
     configure_clips,
+    create_assembly,
     create_clip,
     preview_plan,
     reject_clip,
@@ -89,6 +91,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _plan(args.plan)
         if args.advance:
             return _advance(args.advance)
+        if args.from_moments:
+            return _from_moments(args.from_moments, args.template, args.parent, args.piece_seconds)
         return _from_moment(args.from_moment, args.template, args.parent)
     except CrosError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -104,6 +108,11 @@ def _parser() -> argparse.ArgumentParser:
     action.add_argument("--templates", action="store_true", help="list render templates")
     action.add_argument("--add-template", metavar="NAME", help="add or revise a template")
     action.add_argument("--from-moment", type=uuid.UUID, help="create a clip from a moment")
+    action.add_argument(
+        "--from-moments",
+        metavar="IDS",
+        help="edit one clip from several moments, comma-separated, in playing order",
+    )
     action.add_argument("--advance", type=uuid.UUID, help="render and check one clip")
     action.add_argument("--plan", type=uuid.UUID, help="plan one clip, rendering nothing")
     action.add_argument("--list", action="store_true", help="recent clips and their states")
@@ -119,6 +128,15 @@ def _parser() -> argparse.ArgumentParser:
         help="why - required for --reject, optional for --approve",
     )
     parser.add_argument("--template", help="template name, for --from-moment")
+    parser.add_argument(
+        "--piece-seconds",
+        type=int,
+        help=(
+            "how long to take from each moment, for --from-moments. A moment is "
+            "20-60s because the detector looks for a whole passage; a piece of an "
+            "edit is a few seconds because several have to fit in one post."
+        ),
+    )
     parser.add_argument(
         "--parent",
         type=uuid.UUID,
@@ -189,6 +207,37 @@ def _from_moment(
         return 1
     clip_id = create_clip(moment_id, template_name=template, parent_clip_id=parent)
     print(f"Clip {clip_id}")
+    return _advance(clip_id)
+
+
+def _from_moments(
+    raw: str,
+    template: str | None,
+    parent: uuid.UUID | None,
+    piece_seconds: int | None,
+) -> int:
+    """One clip edited from several moments, in the order they are given.
+
+    The order is not sorted or scored here, and that is deliberate: which shot
+    opens and which follows is an editorial decision, and the command's job is
+    to carry it, not to second-guess it.
+    """
+    if not template:
+        print("error: --from-moments needs --template NAME", file=sys.stderr)
+        return 1
+    try:
+        moment_ids = [uuid.UUID(part.strip()) for part in raw.split(",") if part.strip()]
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    clip_id = create_assembly(
+        moment_ids,
+        template_name=template,
+        piece_seconds=piece_seconds,
+        parent_clip_id=parent,
+    )
+    print(f"Clip {clip_id} - edited from {len(moment_ids)} moments")
     return _advance(clip_id)
 
 

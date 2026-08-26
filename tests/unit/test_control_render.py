@@ -157,7 +157,7 @@ def test_sub_cent_costs_keep_their_precision() -> None:
 
 
 class TestTheCardTellsTheOperatorWhatToDo:
-    """"No eligible accounts" is true and useless.
+    """ "No eligible accounts" is true and useless.
 
     A card that reports a failure without naming the next step is a dead end
     with a scroll bar. These tests hold the wording that replaces it.
@@ -446,9 +446,7 @@ def test_a_card_with_a_video_does_not_explain_its_absence() -> None:
 def test_an_unmeasured_file_says_nothing_was_measured() -> None:
     """Rather than printing a line of blanks and dashes. A clip with no
     measurements is unusual enough that the card should name the fact."""
-    card = clip_card(
-        _clip_view(duration_s=None, width=None, height=None, size_bytes=None)
-    )
+    card = clip_card(_clip_view(duration_s=None, width=None, height=None, size_bytes=None))
 
     assert "File: nothing was measured." in card
 

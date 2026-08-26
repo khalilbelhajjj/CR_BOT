@@ -550,9 +550,7 @@ def _brief_view_floor(payout: PayoutTerms, revenue: Money | None, work: _Working
         if first > 0:
             floors.append((first, "the first rung of the ladder"))
         if payout.minimum_payout is not None:
-            implied = tier_break_even(
-                payout.tiers, payout.tier_basis, payout.minimum_payout
-            )
+            implied = tier_break_even(payout.tiers, payout.tier_basis, payout.minimum_payout)
             if implied is not None:
                 floors.append((implied, f"the {payout.minimum_payout} minimum payout"))
     elif payout.minimum_payout is not None and revenue is not None and not revenue.is_zero:

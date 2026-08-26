@@ -34,6 +34,7 @@ would produce a file nobody asked for.
 from __future__ import annotations
 
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from typing import Any, Final
@@ -58,6 +59,7 @@ from cros.core.render import (
     Span,
     TemplateSpec,
     check_clip,
+    plan_assembly,
     plan_clip,
     plan_from_payload,
 )
@@ -89,9 +91,7 @@ _renderer: VideoRenderer | None = None
 _clock: Clock = SystemClock()
 
 
-def configure_clips(
-    *, renderer: VideoRenderer | None = None, clock: Clock | None = None
-) -> None:
+def configure_clips(*, renderer: VideoRenderer | None = None, clock: Clock | None = None) -> None:
     """Inject the providers the clip pipeline runs against."""
     global _renderer, _clock
     if renderer is not None:
@@ -188,6 +188,86 @@ def create_clip(
         return clip.id
 
 
+def create_assembly(
+    moment_ids: Sequence[uuid.UUID],
+    *,
+    template_name: str,
+    template_version: int | None = None,
+    piece_seconds: int | None = None,
+    parent_clip_id: uuid.UUID | None = None,
+) -> uuid.UUID:
+    """Create a clip edited from several moments, and return its id.
+
+    The multi-piece counterpart to :func:`create_clip`. The moments play in the
+    order given - the caller's ordering is an editorial decision and nothing
+    here re-sorts it - and they may come from different assets, which is the
+    point: a clip that cuts between two speakers is the thing a brief means by
+    "rearranged shots".
+
+    **Never deduplicated against an existing clip.** ``find_existing`` matches
+    on one moment, one template and one renderer, and the same three moments in
+    a different order are a different clip. Asking for an edit is asking for
+    this edit.
+    """
+    if len(moment_ids) < 2:
+        raise CrosError(
+            "an edited clip is cut from at least two moments",
+            remediation="pass more moments, or use create_clip for a single span",
+            moments=len(moment_ids),
+        )
+
+    policy = load_render_policy()
+    with session_scope() as session:
+        moments = [_moment(session, moment_id) for moment_id in moment_ids]
+        first = moments[0]
+        asset = asset_store.get(session, first.asset_id)
+        template = template_store.by_name(session, template_name, version=template_version)
+        spec = template_store.spec_of(template)
+
+        # The *spans*, not just the moment ids. A moment is 20-60s because the
+        # detector looks for a self-contained passage; a piece of an edit is a
+        # few seconds because six of them have to fit inside one post. Storing
+        # the span makes the clip say what it is actually made of, and lets the
+        # same moment appear twice at different lengths.
+        pieces: list[dict[str, str]] = []
+        for moment in moments:
+            start = quantize_time(Decimal(str(moment.start_s)))
+            end = quantize_time(Decimal(str(moment.end_s)))
+            if piece_seconds is not None:
+                # From the moment's own start, which is where the detector found
+                # a pause - so the piece opens on a sentence rather than inside
+                # one. Trimming from the end instead would open mid-word.
+                end = min(end, quantize_time(start + Decimal(piece_seconds)))
+            pieces.append({"moment_id": str(moment.id), "start_s": str(start), "end_s": str(end)})
+
+        assets = {moment.asset_id for moment in moments}
+        clip = clip_store.create(
+            session,
+            content_type=spec.content_type,
+            campaign_id=asset.campaign_id,
+            asset_id=asset.id,
+            # The first piece, so de-duplication, QC and the audit trail all go
+            # on referring to something real. The list below says the rest.
+            moment_id=first.id,
+            assembled_from=pieces,
+            template_id=template.id,
+            parent_clip_id=parent_clip_id,
+            renderer_version=policy.renderer_version,
+            reason=(
+                f"Edited from {len(moments)} moments across {len(assets)} source(s) "
+                f"under {template.name} v{template.version}."
+            ),
+        )
+        logger.info(
+            "clip.assembly_created",
+            clip_id=str(clip.id),
+            pieces=len(moments),
+            sources=len(assets),
+            template=f"{template.name} v{template.version}",
+        )
+        return clip.id
+
+
 # =============================================================================
 # 2. Generate
 # =============================================================================
@@ -211,16 +291,33 @@ def generate_clip(clip_id: uuid.UUID) -> dict[str, Any]:
 
     # Outside the transaction: probing and encoding, neither holding a lock.
     source = _measure_source(renderer, inputs.source)
-    result = plan_clip(
-        span=inputs.span,
-        source=source,
-        template=inputs.spec,
-        template_name=inputs.template_name,
-        template_version=inputs.template_version,
-        constraints=inputs.constraints,
-        policy=policy,
-        now=_clock.now(),
-    )
+    if inputs.pieces:
+        # Each piece is probed, not just the first: an edit joins files that
+        # were shot differently, and a plan made against one file's geometry
+        # would be a plan made against a guess for all the others.
+        measured = tuple(
+            (_measure_source(renderer, piece_source), span) for piece_source, span in inputs.pieces
+        )
+        result = plan_assembly(
+            pieces=measured,
+            template=inputs.spec,
+            template_name=inputs.template_name,
+            template_version=inputs.template_version,
+            constraints=inputs.constraints,
+            policy=policy,
+            now=_clock.now(),
+        )
+    else:
+        result = plan_clip(
+            span=inputs.span,
+            source=source,
+            template=inputs.spec,
+            template_name=inputs.template_name,
+            template_version=inputs.template_version,
+            constraints=inputs.constraints,
+            policy=policy,
+            now=_clock.now(),
+        )
 
     if result.plan is None:
         return _refuse(clip_id, result, source)
@@ -370,8 +467,7 @@ def qc_clip(clip_id: uuid.UUID) -> dict[str, Any]:
         plan = plan_from_payload(plan_payload["plan"])
     except (KeyError, TypeError, ValueError) as exc:
         raise CrosError(
-            "the stored render plan cannot be read back, so nothing can be checked "
-            "against it",
+            "the stored render plan cannot be read back, so nothing can be checked against it",
             entity_type="clip",
             entity_id=str(clip_id),
             detail=str(exc),
@@ -387,9 +483,7 @@ def qc_clip(clip_id: uuid.UUID) -> dict[str, Any]:
             session,
             entity_type="clip",
             entity_id=clip_id,
-            to_state=(
-                ClipState.VIDEO_REVIEW_REQUIRED if report.passed else ClipState.QC_FAILED
-            ),
+            to_state=(ClipState.VIDEO_REVIEW_REQUIRED if report.passed else ClipState.QC_FAILED),
             expected_from=ClipState.QC_PENDING,
             actor=_SYSTEM,
             reason=report.explain(),
@@ -523,6 +617,9 @@ class _Inputs:
     template_version: int
     constraints: ContentConstraints | None
     captions: tuple[CaptionCue, ...]
+    #: The pieces of an edited clip, in playing order, when there are several.
+    #: Empty for an ordinary trim, which ``source`` and ``span`` describe.
+    pieces: tuple[tuple[SourceMedia, Span], ...] = ()
 
 
 def _gather(session: Session, clip: Clip) -> _Inputs:
@@ -561,6 +658,31 @@ def _gather(session: Session, clip: Clip) -> _Inputs:
             content_type=spec.content_type.value,
         )
 
+    pieces: list[tuple[SourceMedia, Span]] = []
+    for entry in clip.assembled_from or ():
+        piece_moment = _moment(session, uuid.UUID(str(entry["moment_id"])))
+        piece_asset = asset_store.get(session, piece_moment.asset_id)
+        if not piece_asset.storage_key:
+            raise CrosError(
+                "a piece of this clip was never stored",
+                entity_type="clip",
+                entity_id=str(clip.id),
+                asset_id=str(piece_asset.id),
+            )
+        pieces.append(
+            (
+                SourceMedia(
+                    storage_key=piece_asset.storage_key,
+                    duration_s=_source_duration(piece_asset),
+                    media_type=piece_asset.media_type,
+                ),
+                Span(
+                    start_s=Decimal(str(entry["start_s"])),
+                    end_s=Decimal(str(entry["end_s"])),
+                ),
+            )
+        )
+
     return _Inputs(
         asset_id=asset.id,
         source=SourceMedia(
@@ -576,6 +698,7 @@ def _gather(session: Session, clip: Clip) -> _Inputs:
         template_version=template.version,
         constraints=_constraints_for(session, asset),
         captions=_cues(session, asset.id, span),
+        pieces=tuple(pieces),
     )
 
 
@@ -590,9 +713,7 @@ def _measure_source(renderer: VideoRenderer, source: SourceMedia) -> SourceMedia
     try:
         probe = renderer.probe(source.storage_key).result
     except CrosError as exc:
-        logger.warning(
-            "clip.source_probe_failed", storage_key=source.storage_key, error=str(exc)
-        )
+        logger.warning("clip.source_probe_failed", storage_key=source.storage_key, error=str(exc))
         return source
     return replace(
         source,
@@ -614,9 +735,7 @@ def _source_duration(asset: Asset) -> Decimal:
     return Decimal(str(asset.duration_s))
 
 
-def _cues(
-    session: Session, asset_id: uuid.UUID, span: Span | None
-) -> tuple[CaptionCue, ...]:
+def _cues(session: Session, asset_id: uuid.UUID, span: Span | None) -> tuple[CaptionCue, ...]:
     """The transcript segments that overlap the span, as caption cues.
 
     Read whether or not the template burns captions: the read is cheap, the

@@ -53,9 +53,7 @@ class RiskContext:
     quarantined_accounts: int = 0
 
 
-def resolve_targets(
-    available: tuple[str, ...], allowed: tuple[str, ...]
-) -> tuple[str, ...]:
+def resolve_targets(available: tuple[str, ...], allowed: tuple[str, ...]) -> tuple[str, ...]:
     """Which platforms this campaign would actually be posted on.
 
     Pure, and separate from :func:`assess`, because it is the one part of the
@@ -84,9 +82,7 @@ def resolve_targets(
     """
     if not allowed:
         return available
-    permitted = tuple(
-        platform for platform in available if permits_platform(allowed, platform)
-    )
+    permitted = tuple(platform for platform in available if permits_platform(allowed, platform))
     return permitted or available
 
 

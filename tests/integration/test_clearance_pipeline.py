@@ -308,9 +308,7 @@ class TestReleasing:
         so a clearance keyed on a different content hash does not apply.
         """
         campaign_id = _park_on_crypto(cleanup)
-        campaign_tasks.clear_findings(
-            campaign_id, reason="Checked.", actor=Actor.human("42")
-        )
+        campaign_tasks.clear_findings(campaign_id, reason="Checked.", actor=Actor.human("42"))
 
         session = factory()
         try:

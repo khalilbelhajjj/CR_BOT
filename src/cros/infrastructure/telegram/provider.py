@@ -116,20 +116,20 @@ class TelegramNotificationProvider:
     def _send_media(self, message: OutboundMessage) -> DeliveredMessage:
         """A video with its caption - M6's video review, wired up now.
 
-Two ways, and the first is preferred.
+        Two ways, and the first is preferred.
 
-        **The bytes, uploaded.** Telegram accepts the file itself on a
-        multipart request, which works no matter where the object store lives.
-        This is the path that matters on a self-hosted deployment: the bucket
-        is on loopback, so a presigned URL is one Telegram's servers cannot
-        resolve - and the operator was handed a card with no video and nothing
-        saying why. Bot uploads are capped at 50 MB, which every clip this
-        system cuts is far below.
+                **The bytes, uploaded.** Telegram accepts the file itself on a
+                multipart request, which works no matter where the object store lives.
+                This is the path that matters on a self-hosted deployment: the bucket
+                is on loopback, so a presigned URL is one Telegram's servers cannot
+                resolve - and the operator was handed a card with no video and nothing
+                saying why. Bot uploads are capped at 50 MB, which every clip this
+                system cuts is far below.
 
-        **A URL, fetched by Telegram.** Kept for a deployment whose object
-        store *is* publicly reachable, where handing off the fetch avoids
-        pushing the bytes through this process twice. Nothing here makes a
-        bucket public to earn that.
+                **A URL, fetched by Telegram.** Kept for a deployment whose object
+                store *is* publicly reachable, where handing off the fetch avoids
+                pushing the bytes through this process twice. Nothing here makes a
+                bucket public to earn that.
         """
         if message.media_bytes is not None:
             result = self._api.upload(

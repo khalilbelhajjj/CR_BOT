@@ -147,9 +147,7 @@ def _apply_clauses(
         amount = Decimal(0)
 
     if payout.per_creator_cap is not None and amount > payout.per_creator_cap:
-        adjustments.append(
-            f"capped at the brief's per-creator maximum of {payout.per_creator_cap}"
-        )
+        adjustments.append(f"capped at the brief's per-creator maximum of {payout.per_creator_cap}")
         amount = payout.per_creator_cap
 
     return amount, tuple(adjustments)

@@ -15,7 +15,7 @@ import pytest
 
 from cros.core.domain.enums import ContentType
 from cros.core.policies import RenderPolicy, load_render_policy
-from cros.core.render.models import RenderPlan, Trim
+from cros.core.render.models import Cut, RenderPlan, Trim
 from cros.core.render.qc import CheckOutcome, MediaProbe, QCReport, check_clip
 
 pytestmark = pytest.mark.unit
@@ -31,10 +31,14 @@ def policy() -> RenderPolicy:
 def _plan(*, fps: int | None = None, expects_audio: bool = True) -> RenderPlan:
     return RenderPlan(
         expects_audio=expects_audio,
-        source_storage_key="assets/1/source",
+        cuts=(
+            Cut(
+                source_storage_key="assets/1/source",
+                start_s=Decimal("10.000"),
+                end_s=Decimal("40.000"),
+            ),
+        ),
         content_type=ContentType.CREATIVE_CLIP,
-        start_s=Decimal("10.000"),
-        end_s=Decimal("40.000"),
         width=1080,
         height=1920,
         fps=fps,
@@ -87,7 +91,7 @@ def test_a_file_that_matches_its_plan_passes(policy: RenderPolicy) -> None:
 
 
 def test_every_check_carries_both_numbers_even_when_it_passed(policy: RenderPolicy) -> None:
-    """"duration_within_tolerance: FAILED" sends someone to the logs. "expected
+    """ "duration_within_tolerance: FAILED" sends someone to the logs. "expected
     30.000s, observed 12.480s" ends the investigation."""
     for check in _report(policy).checks:
         assert check.expected
@@ -264,6 +268,4 @@ def test_a_failure_explains_itself_with_both_numbers(policy: RenderPolicy) -> No
 def test_a_probe_of_an_impossible_file_is_refused() -> None:
     """A prober that reported a negative duration did not probe anything."""
     with pytest.raises(ValueError, match="duration_s"):
-        MediaProbe(
-            duration_s=Decimal("-1"), width=1080, height=1920, size_bytes=10, has_audio=True
-        )
+        MediaProbe(duration_s=Decimal("-1"), width=1080, height=1920, size_bytes=10, has_audio=True)

@@ -278,9 +278,7 @@ def test_a_moment_becomes_a_reviewable_clip(
     storage, _renderer = wired
     _asset_id, moment_id = _asset_with_moment(factory, cleanup, storage, renderer=_renderer)
 
-    clip_id = clip_tasks.create_clip(
-        moment_id, template_name=_template_name(factory, template)
-    )
+    clip_id = clip_tasks.create_clip(moment_id, template_name=_template_name(factory, template))
     walk = pipeline.advance_clip(clip_id)
 
     assert walk.visited == (
@@ -309,9 +307,7 @@ def test_the_plan_that_ran_is_on_the_row(
     storage, _renderer = wired
     _asset_id, moment_id = _asset_with_moment(factory, cleanup, storage, renderer=_renderer)
 
-    clip_id = clip_tasks.create_clip(
-        moment_id, template_name=_template_name(factory, template)
-    )
+    clip_id = clip_tasks.create_clip(moment_id, template_name=_template_name(factory, template))
     pipeline.advance_clip(clip_id)
 
     clip = _clip(factory, clip_id)
@@ -335,9 +331,7 @@ def test_every_step_leaves_an_event_that_explains_itself(
 ) -> None:
     storage, _renderer = wired
     _asset_id, moment_id = _asset_with_moment(factory, cleanup, storage, renderer=_renderer)
-    clip_id = clip_tasks.create_clip(
-        moment_id, template_name=_template_name(factory, template)
-    )
+    clip_id = clip_tasks.create_clip(moment_id, template_name=_template_name(factory, template))
 
     pipeline.advance_clip(clip_id)
 
@@ -369,17 +363,13 @@ def test_the_render_is_booked_against_the_clip(
     hosted renderer would bill for."""
     storage, _renderer = wired
     _asset_id, moment_id = _asset_with_moment(factory, cleanup, storage, renderer=_renderer)
-    clip_id = clip_tasks.create_clip(
-        moment_id, template_name=_template_name(factory, template)
-    )
+    clip_id = clip_tasks.create_clip(moment_id, template_name=_template_name(factory, template))
 
     pipeline.advance_clip(clip_id)
 
     session = factory()
     try:
-        costs = list(
-            session.execute(select(Cost).where(Cost.clip_id == clip_id)).scalars().all()
-        )
+        costs = list(session.execute(select(Cost).where(Cost.clip_id == clip_id)).scalars().all())
     finally:
         session.close()
     assert len(costs) == 1
@@ -440,19 +430,15 @@ def test_a_refused_plan_leaves_the_clip_where_it_is_and_says_why(
     template: uuid.UUID,
     wired: tuple[InMemoryStorage, FakeVideoRenderer],
 ) -> None:
-    """"The brief does not accept 9:16" is fixed by choosing another template
+    """ "The brief does not accept 9:16" is fixed by choosing another template
     and re-driving this clip - not by throwing it away. So the clip keeps its
     state, and the reasons land on the row."""
     storage, _renderer = wired
-    campaign_id = _campaign(
-        factory, ContentConstraints(allowed_aspect_ratios=("16:9",))
-    )
+    campaign_id = _campaign(factory, ContentConstraints(allowed_aspect_ratios=("16:9",)))
     _asset_id, moment_id = _asset_with_moment(
         factory, cleanup, storage, renderer=_renderer, campaign_id=campaign_id
     )
-    clip_id = clip_tasks.create_clip(
-        moment_id, template_name=_template_name(factory, template)
-    )
+    clip_id = clip_tasks.create_clip(moment_id, template_name=_template_name(factory, template))
 
     walk = pipeline.advance_clip(clip_id)
 
@@ -462,8 +448,7 @@ def test_a_refused_plan_leaves_the_clip_where_it_is_and_says_why(
     assert clip.render_plan is not None
     assert clip.render_plan["plan"] is None
     assert any(
-        factor["code"] == "aspect_ratio_not_allowed"
-        for factor in clip.render_plan["factors"]
+        factor["code"] == "aspect_ratio_not_allowed" for factor in clip.render_plan["factors"]
     )
 
     session = factory()
@@ -543,9 +528,7 @@ def test_a_clip_over_the_per_clip_ceiling_encodes_nothing(
         "load_economic_policy",
         lambda: real.model_copy(
             update={
-                "budgets": real.budgets.model_copy(
-                    update={"max_cost_per_clip": Decimal("0.0001")}
-                )
+                "budgets": real.budgets.model_copy(update={"max_cost_per_clip": Decimal("0.0001")})
             }
         ),
     )
@@ -584,9 +567,7 @@ def test_a_clip_whose_file_does_not_match_its_plan_fails_qc(
     clip_tasks.configure_clips(renderer=renderer)
     try:
         _asset_id, moment_id = _asset_with_moment(factory, cleanup, storage, renderer=renderer)
-        clip_id = clip_tasks.create_clip(
-            moment_id, template_name=_template_name(factory, template)
-        )
+        clip_id = clip_tasks.create_clip(moment_id, template_name=_template_name(factory, template))
 
         walk = pipeline.advance_clip(clip_id)
 
@@ -610,9 +591,7 @@ def test_qc_checks_the_stored_plan_rather_than_a_fresh_one(
     nothing ever executed."""
     storage, _renderer = wired
     _asset_id, moment_id = _asset_with_moment(factory, cleanup, storage, renderer=_renderer)
-    clip_id = clip_tasks.create_clip(
-        moment_id, template_name=_template_name(factory, template)
-    )
+    clip_id = clip_tasks.create_clip(moment_id, template_name=_template_name(factory, template))
     clip_tasks.generate_clip(clip_id)
 
     # The stored plan is edited to something the file does not satisfy. If QC
@@ -644,9 +623,7 @@ def test_the_kill_switch_stops_the_clip_pipeline(
 ) -> None:
     storage, _renderer = wired
     _asset_id, moment_id = _asset_with_moment(factory, cleanup, storage, renderer=_renderer)
-    clip_id = clip_tasks.create_clip(
-        moment_id, template_name=_template_name(factory, template)
-    )
+    clip_id = clip_tasks.create_clip(moment_id, template_name=_template_name(factory, template))
 
     switch = PostgresKillSwitch(session_factory=factory)
     switch.activate(reason="integration test", actor="tests")
@@ -667,9 +644,7 @@ def test_a_pipeline_with_no_renderer_refuses_at_the_step_that_needs_one(
 ) -> None:
     storage, _renderer = wired
     _asset_id, moment_id = _asset_with_moment(factory, cleanup, storage, renderer=_renderer)
-    clip_id = clip_tasks.create_clip(
-        moment_id, template_name=_template_name(factory, template)
-    )
+    clip_id = clip_tasks.create_clip(moment_id, template_name=_template_name(factory, template))
     clip_tasks.reset_clips()
 
     with pytest.raises(CrosError, match="renderer"):
@@ -847,7 +822,7 @@ def test_a_decision_names_who_made_it(
     template: uuid.UUID,
     wired: tuple[InMemoryStorage, FakeVideoRenderer],
 ) -> None:
-    """"Why is this clip approved?" has to have an answer with a person in it.
+    """ "Why is this clip approved?" has to have an answer with a person in it.
 
     ``VIDEO_APPROVED`` and ``VIDEO_REJECTED`` were reserved in M0's vocabulary
     and unused until now; a decision recorded as a bare STATE_TRANSITIONED
@@ -952,24 +927,20 @@ def test_a_template_is_versioned_rather_than_edited(
         first = template_store.create(
             session,
             name=name,
-            spec=TemplateSpec(
-                content_type=ContentType.DIRECT_CLIP, width=1080, height=1920
-            ),
+            spec=TemplateSpec(content_type=ContentType.DIRECT_CLIP, width=1080, height=1920),
         )
         second = template_store.create(
             session,
             name=name,
-            spec=TemplateSpec(
-                content_type=ContentType.DIRECT_CLIP, width=1080, height=1080
-            ),
+            spec=TemplateSpec(content_type=ContentType.DIRECT_CLIP, width=1080, height=1080),
         )
         session.commit()
 
         assert (first.version, second.version) == (1, 2)
         assert template_store.by_name(session, name).version == 2
-        assert template_store.spec_of(
-            template_store.by_name(session, name, version=1)
-        ).height == 1920
+        assert (
+            template_store.spec_of(template_store.by_name(session, name, version=1)).height == 1920
+        )
     finally:
         session.execute(delete(Template).where(Template.name == name))
         session.commit()
@@ -988,9 +959,7 @@ def test_a_stored_template_that_no_longer_validates_is_refused(
         row = template_store.create(
             session,
             name=name,
-            spec=TemplateSpec(
-                content_type=ContentType.DIRECT_CLIP, width=1080, height=1920
-            ),
+            spec=TemplateSpec(content_type=ContentType.DIRECT_CLIP, width=1080, height=1920),
         )
         row.spec = {"content_type": "B_CREATIVE_CLIP", "width": 1080}  # no height
         session.commit()

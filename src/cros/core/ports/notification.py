@@ -66,9 +66,7 @@ class OutboundMessage:
         so a message asking for both would silently lose one of them - and the
         half that survives decides whether the operator can answer at all."""
         if self.force_reply and self.buttons:
-            raise ValueError(
-                "OutboundMessage cannot both offer buttons and ask for a reply"
-            )
+            raise ValueError("OutboundMessage cannot both offer buttons and ask for a reply")
 
 
 @dataclass(frozen=True, slots=True)

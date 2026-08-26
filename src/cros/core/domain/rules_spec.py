@@ -137,8 +137,7 @@ class PayoutTerms(BaseModel):
         thresholds = [tier.min_views for tier in self.tiers]
         if thresholds != sorted(thresholds) or len(set(thresholds)) != len(thresholds):
             raise ValueError(
-                "payout tiers must be strictly ascending by min_views, "
-                f"got {thresholds}"
+                f"payout tiers must be strictly ascending by min_views, got {thresholds}"
             )
         return self
 

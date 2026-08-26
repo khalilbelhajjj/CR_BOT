@@ -23,6 +23,7 @@ Nothing here commits. The caller's ``session_scope`` owns the transaction.
 from __future__ import annotations
 
 import uuid
+from collections.abc import Sequence
 from typing import Any
 
 from sqlalchemy import select
@@ -45,6 +46,7 @@ class ClipStore:
         template_id: uuid.UUID | None = None,
         parent_clip_id: uuid.UUID | None = None,
         renderer_version: str | None = None,
+        assembled_from: Sequence[dict[str, str]] | None = None,
         reason: str | None = None,
     ) -> Clip:
         """Create a clip in ``MOMENT_DETECTED``. Does not commit.
@@ -63,6 +65,9 @@ class ClipStore:
             campaign_id=campaign_id,
             asset_id=asset_id,
             moment_id=moment_id,
+            # NULL for a trim, a list for an edit. Stored as strings because
+            # that is what JSONB holds; the caller reads them back as UUIDs.
+            assembled_from=list(assembled_from) if assembled_from else None,
             template_id=template_id,
             parent_clip_id=parent_clip_id,
             content_type=content_type.value,
@@ -153,10 +158,7 @@ class ClipStore:
     def in_state(self, session: Session, state: ClipState, *, limit: int = 50) -> list[Clip]:
         return list(
             session.execute(
-                select(Clip)
-                .where(Clip.state == state.value)
-                .order_by(Clip.created_at)
-                .limit(limit)
+                select(Clip).where(Clip.state == state.value).order_by(Clip.created_at).limit(limit)
             )
             .scalars()
             .all()
@@ -173,9 +175,7 @@ class ClipStore:
 
     def for_asset(self, session: Session, asset_id: uuid.UUID) -> list[Clip]:
         return list(
-            session.execute(
-                select(Clip).where(Clip.asset_id == asset_id).order_by(Clip.created_at)
-            )
+            session.execute(select(Clip).where(Clip.asset_id == asset_id).order_by(Clip.created_at))
             .scalars()
             .all()
         )

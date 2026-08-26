@@ -252,9 +252,7 @@ def test_a_flat_payout_may_not_carry_a_ladder() -> None:
 def test_a_ladder_with_a_basis_is_quantified_without_a_flat_rate() -> None:
     """The rungs *are* the rate. Requiring ``rate`` as well would keep every
     tiered brief unquantified, which is the gap this closes."""
-    terms = PayoutTerms(
-        model_type=PayoutModel.TIERED, tiers=LADDER, tier_basis=TierBasis.MARGINAL
-    )
+    terms = PayoutTerms(model_type=PayoutModel.TIERED, tiers=LADDER, tier_basis=TierBasis.MARGINAL)
 
     assert terms.is_quantified
     assert terms.rate is None
@@ -275,6 +273,4 @@ def test_a_tiered_brief_with_no_rungs_is_not_quantified() -> None:
 def test_a_ladder_does_not_make_other_models_quantified() -> None:
     """The change must not have loosened anything for the flat models."""
     assert not PayoutTerms(model_type=PayoutModel.PER_THOUSAND_VIEWS).is_quantified
-    assert PayoutTerms(
-        model_type=PayoutModel.PER_THOUSAND_VIEWS, rate=Decimal("2")
-    ).is_quantified
+    assert PayoutTerms(model_type=PayoutModel.PER_THOUSAND_VIEWS, rate=Decimal("2")).is_quantified

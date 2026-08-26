@@ -85,9 +85,7 @@ class TemplateStore:
         else:
             statement = statement.where(Template.is_active.is_(True))
         row = (
-            session.execute(statement.order_by(Template.version.desc()).limit(1))
-            .scalars()
-            .first()
+            session.execute(statement.order_by(Template.version.desc()).limit(1)).scalars().first()
         )
         if row is None:
             raise CrosError(

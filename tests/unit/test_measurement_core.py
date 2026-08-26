@@ -169,9 +169,7 @@ class TestExpectedPayout:
         assert any("below the brief's minimum" in note for note in result.adjustments)
 
     def test_the_per_creator_cap_is_a_ceiling_on_the_arithmetic(self) -> None:
-        result = expected_for_post(
-            _terms(per_creator_cap=Decimal("20")), credited_views=1_000_000
-        )
+        result = expected_for_post(_terms(per_creator_cap=Decimal("20")), credited_views=1_000_000)
 
         assert result.amount is not None
         assert result.amount.amount == Decimal("20.00")
@@ -181,9 +179,7 @@ class TestExpectedPayout:
         """It withholds payment until a *balance* is reached, which is a fact
         about the campaign rather than about this post. Folding it in here would
         turn one small post into a permanent shortfall in the reconciliation."""
-        result = expected_for_post(
-            _terms(minimum_payout=Decimal("50")), credited_views=10_000
-        )
+        result = expected_for_post(_terms(minimum_payout=Decimal("50")), credited_views=10_000)
 
         assert result.amount is not None
         assert result.amount.amount == Decimal("5.00")
