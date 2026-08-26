@@ -20,7 +20,12 @@ from datetime import UTC, datetime
 import httpx
 import pytest
 
-from cros.campaign.discovery.drive_source import GOOGLE_DOC, DriveFile
+from cros.campaign.discovery.drive_source import (
+    GOOGLE_DOC,
+    GOOGLE_SHEET,
+    GOOGLE_SHORTCUT,
+    DriveFile,
+)
 from cros.core.clock import FrozenClock
 from cros.core.errors import ProviderError, ProviderUnavailableError
 from cros.infrastructure.drive import SCOPE, GoogleDriveFolder
@@ -47,9 +52,17 @@ _ENTRY = {
 class Recorder:
     """Answers Drive, and remembers exactly what it was asked."""
 
-    def __init__(self, *responses: httpx.Response, listing: dict | None = None) -> None:
+    def __init__(
+        self,
+        *responses: httpx.Response,
+        listing: dict | None = None,
+        targets: dict[str, dict] | None = None,
+    ) -> None:
         self._queued = list(responses)
         self._listing = listing if listing is not None else {"files": [_ENTRY]}
+        #: Metadata by file id, for the single-file fetch a shortcut triggers.
+        #: Absent means the fetch 404s, which is what an unshared target does.
+        self._targets = targets or {}
         self.requests: list[httpx.Request] = []
 
     def handle(self, request: httpx.Request) -> httpx.Response:
@@ -62,7 +75,24 @@ class Recorder:
             return self._queued.pop(0)
         if request.url.path.endswith("/files"):
             return httpx.Response(200, json=self._listing)
+        if self._targets and "alt" not in request.url.params:
+            file_id = request.url.path.rsplit("/", 1)[-1]
+            target = self._targets.get(file_id)
+            if target is None:
+                return httpx.Response(404, json={"error": {"message": "File not found"}})
+            return httpx.Response(200, json=target)
         return httpx.Response(200, text="the brief text")
+
+    @property
+    def metadata_fetches(self) -> list[httpx.Request]:
+        return [
+            r
+            for r in self.requests
+            if r.url.host == "www.googleapis.com"
+            and "/drive/v3/files/" in r.url.path
+            and "alt" not in r.url.params
+            and not r.url.path.endswith("/export")
+        ]
 
     @property
     def listings(self) -> list[httpx.Request]:
@@ -317,3 +347,103 @@ def test_a_folder_id_that_could_alter_the_query_is_refused() -> None:
     """
     with pytest.raises(ProviderError):
         _folder(Recorder(), folder_id="FOLDER' in parents or '")
+
+
+# =============================================================================
+# Shortcuts, which is how a shared brief actually reaches somebody's folder
+# =============================================================================
+
+_SHORTCUT = {
+    "id": "1SHORT",
+    "name": "Goli x ClipFarm",
+    "mimeType": GOOGLE_SHORTCUT,
+    "modifiedTime": "2026-08-25T08:00:00.000Z",
+    "owners": [{"emailAddress": "operator@studio.example"}],
+    "shortcutDetails": {"targetId": "1TARGET", "targetMimeType": GOOGLE_DOC},
+}
+
+_TARGET = {
+    "id": "1TARGET",
+    "name": "Goli x ClipFarm",
+    "mimeType": GOOGLE_DOC,
+    "modifiedTime": "2026-08-20T08:00:00.000Z",
+    "owners": [{"emailAddress": "Adi@ClipFarm.Biz"}],
+    "webViewLink": "https://docs.google.com/document/d/1TARGET",
+}
+
+
+def _with_shortcut(**targets: dict) -> Recorder:
+    return Recorder(listing={"files": [_SHORTCUT]}, targets=dict(targets) or {"1TARGET": _TARGET})
+
+
+class TestShortcuts:
+    def test_the_yielded_file_is_the_target_not_the_pointer(self) -> None:
+        """Everything downstream decides from type, size and owner. Describing
+        the shortcut would mean deciding about a pointer."""
+        recorder = _with_shortcut()
+
+        file = next(iter(_folder(recorder).files()))
+
+        assert file.file_id == "1TARGET"
+        assert file.mime_type == GOOGLE_DOC
+        assert file.web_link == "https://docs.google.com/document/d/1TARGET"
+
+    def test_the_owner_is_the_targets_owner(self) -> None:
+        """The reason this resolution belongs in the adapter. A shortcut in the
+        operator's folder is owned by the operator while the document behind it
+        belongs to whoever wrote it - trusting the shortcut's owner would mark
+        every stranger's brief as the operator's own work."""
+        recorder = _with_shortcut()
+
+        file = next(iter(_folder(recorder).files()))
+
+        assert file.owner == "adi@clipfarm.biz"
+
+    def test_arriving_through_a_shortcut_is_recorded(self) -> None:
+        recorder = _with_shortcut()
+
+        file = next(iter(_folder(recorder).files()))
+
+        assert file.via_shortcut == "Goli x ClipFarm"
+
+    def test_the_shortcuts_own_modified_time_is_kept(self) -> None:
+        """``since`` filtered on the shortcut, so the window and the rows it
+        produced have to agree about what was in it."""
+        recorder = _with_shortcut()
+
+        file = next(iter(_folder(recorder).files()))
+
+        assert file.modified_at == datetime(2026, 8, 25, 8, 0, tzinfo=UTC)
+
+    def test_an_unreadable_target_yields_the_shortcut_rather_than_raising(self) -> None:
+        """A poll of twenty briefs must not fail because one points at a
+        document somebody stopped sharing. The source refuses it by name."""
+        recorder = Recorder(listing={"files": [_SHORTCUT]}, targets={"1OTHER": _TARGET})
+
+        file = next(iter(_folder(recorder).files()))
+
+        assert file.file_id == "1SHORT"
+        assert file.mime_type == GOOGLE_SHORTCUT
+
+    def test_an_ordinary_file_costs_no_extra_request(self) -> None:
+        """Only a shortcut is resolved. Fetching metadata per file would double
+        the request count against somebody's Drive for nothing."""
+        recorder = Recorder(targets={"1AbC": _TARGET})
+
+        list(_folder(recorder).files())
+
+        assert recorder.metadata_fetches == []
+
+
+class TestSheets:
+    def test_a_sheet_is_exported_as_csv(self) -> None:
+        """A Sheet has no bytes of its own either, and Google does the
+        conversion - so no spreadsheet parser runs in this process."""
+        recorder = Recorder()
+        folder = _folder(recorder)
+
+        folder.text_of(DriveFile(file_id="1AbC", name="rates", mime_type=GOOGLE_SHEET))
+
+        fetch = recorder.requests[-1]
+        assert fetch.url.path == "/drive/v3/files/1AbC/export"
+        assert fetch.url.params["mimeType"] == "text/csv"

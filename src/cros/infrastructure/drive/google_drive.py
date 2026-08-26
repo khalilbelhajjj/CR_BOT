@@ -34,13 +34,19 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any, Final
 from urllib.parse import quote
 
 import httpx
 
-from cros.campaign.discovery.drive_source import GOOGLE_DOC, DriveFile
+from cros.campaign.discovery.drive_source import (
+    GOOGLE_DOC,
+    GOOGLE_SHEET,
+    GOOGLE_SHORTCUT,
+    DriveFile,
+)
 from cros.core.clock import Clock, SystemClock
 from cros.core.errors import ProviderError, ProviderUnavailableError
 from cros.core.logging import get_logger
@@ -70,10 +76,24 @@ _FOLDER_ID: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9_-]{1,128}")
 #: else: no permissions, no parents, no thumbnails. ``fields`` is not an
 #: optimisation here, it is the request being specific about what it wants to
 #: know about somebody's files.
-_FIELDS: Final[str] = (
-    "nextPageToken,files(id,name,mimeType,modifiedTime,size,"
-    "owners(emailAddress),lastModifyingUser(emailAddress),webViewLink)"
+_FILE_FIELDS: Final[str] = (
+    "id,name,mimeType,modifiedTime,size,"
+    "owners(emailAddress),lastModifyingUser(emailAddress),webViewLink,"
+    "shortcutDetails(targetId,targetMimeType)"
 )
+
+_FIELDS: Final[str] = f"nextPageToken,files({_FILE_FIELDS})"
+
+#: What a native document is exported *as*. A Doc has no bytes of its own and a
+#: Sheet has none either, so for both of these "download the file" is an error
+#: rather than a download, and the export format is a decision rather than a
+#: default. CSV for a Sheet because a brief is prose and a table of values is
+#: the closest honest rendering of one - and because Google does the conversion,
+#: so no spreadsheet parser runs here.
+_EXPORT_AS: Final[dict[str, str]] = {
+    GOOGLE_DOC: "text/plain",
+    GOOGLE_SHEET: "text/csv",
+}
 
 
 class GoogleDriveFolder:
@@ -136,6 +156,21 @@ class GoogleDriveFolder:
         Shared drives are included. The source handles a file with no owner
         explicitly - it quarantines it - so excluding them here would replace a
         visible "nobody can say who put this here" with silence.
+
+        **Shortcuts are followed**, and what is yielded describes the *target*:
+        its type, its size and above all its owner. That last one is the reason
+        the resolution belongs here rather than in the source. A shortcut in the
+        operator's folder is owned by the operator while the document behind it
+        belongs to whoever wrote it, so trusting the shortcut's owner would
+        mark every stranger's brief as the operator's own work. The words are
+        the target's, so the trust is the target's.
+
+        One consequence to know: ``since`` filters on the *shortcut's*
+        modifiedTime, because that is what the query can see. A target edited
+        in place without the shortcut being touched will not resurface in an
+        incremental poll. A full poll finds it, and content hashing means
+        re-reading costs a duplicate that is recognised rather than a duplicate
+        campaign.
         """
         query = f"'{self._folder_id}' in parents and trashed = false"
         if since is not None:
@@ -162,7 +197,7 @@ class GoogleDriveFolder:
             for entry in page:
                 if yielded >= self._batch:
                     break
-                yield _to_file(entry)
+                yield self._resolved(entry)
                 yielded += 1
             page_token = body.get("nextPageToken")
             if not page_token:
@@ -170,17 +205,73 @@ class GoogleDriveFolder:
 
         logger.info("drive.listed", folder_id=self._folder_id, found=yielded)
 
-    def text_of(self, file: DriveFile) -> str:
-        """The file's text: exported for a native Doc, downloaded otherwise.
+    def _resolved(self, entry: dict[str, Any]) -> DriveFile:
+        """A listing entry, following it if it is a shortcut.
 
-        A Doc has no bytes of its own, so asking for its content with
+        A target that cannot be read is *not* an error here. The shortcut is
+        returned as itself and the source refuses it by name, because a poll of
+        twenty briefs must not fail because one of them points at a document
+        somebody stopped sharing.
+        """
+        if entry.get("mimeType") != GOOGLE_SHORTCUT:
+            return _to_file(entry)
+
+        target_id = (entry.get("shortcutDetails") or {}).get("targetId")
+        shortcut = _to_file(entry)
+        if not target_id:
+            return shortcut
+
+        try:
+            target = self._get_json(
+                f"{DRIVE_API}/files/{quote(str(target_id), safe='')}",
+                {"fields": _FILE_FIELDS, "supportsAllDrives": "true"},
+            )
+        except ProviderError as exc:
+            logger.warning(
+                "drive.shortcut_unresolved",
+                file_id=shortcut.file_id,
+                name=shortcut.name,
+                target_id=target_id,
+                error=str(exc),
+            )
+            return shortcut
+
+        resolved = _to_file(target)
+        logger.info(
+            "drive.shortcut_followed",
+            shortcut_id=shortcut.file_id,
+            file_id=resolved.file_id,
+            name=resolved.name,
+            mime_type=resolved.mime_type,
+            owner=resolved.owner,
+        )
+        # The shortcut's own modifiedTime is what ``since`` filtered on, so it
+        # is what stays: replacing it with the target's would make an
+        # incremental poll's window disagree with the rows it produced.
+        return replace(
+            resolved,
+            modified_at=shortcut.modified_at or resolved.modified_at,
+            via_shortcut=shortcut.name,
+        )
+
+    def text_of(self, file: DriveFile) -> str:
+        """The file's text: exported for a native document, downloaded otherwise.
+
+        A Doc or a Sheet has no bytes of its own, so asking for its content with
         ``alt=media`` is an error rather than a download - the two endpoints are
         genuinely different operations and the MIME type is what chooses.
+
+        A Sheet exports as CSV, and only its **first tab**: that is what Drive's
+        export does, and there is no parameter to widen it. A brief split across
+        tabs therefore arrives partial. Worth knowing rather than worth
+        preventing - the alternative is the Sheets API, a second scope, and a
+        second grant, for a shape briefs do not usually come in.
         """
         file_id = quote(file.file_id, safe="")
-        if file.mime_type == GOOGLE_DOC:
+        export_as = _EXPORT_AS.get(file.mime_type)
+        if export_as is not None:
             url = f"{DRIVE_API}/files/{file_id}/export"
-            params: dict[str, str] = {"mimeType": "text/plain"}
+            params: dict[str, str] = {"mimeType": export_as}
         else:
             url = f"{DRIVE_API}/files/{file_id}"
             params = {"alt": "media", "supportsAllDrives": "true"}

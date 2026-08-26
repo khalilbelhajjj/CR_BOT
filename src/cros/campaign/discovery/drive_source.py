@@ -76,6 +76,12 @@ logger = get_logger(__name__)
 #: Google's own MIME type for a native Doc. It has no bytes to download - it is
 #: exported - which is why it is named here rather than handled as text.
 GOOGLE_DOC: Final[str] = "application/vnd.google-apps.document"
+GOOGLE_SHEET: Final[str] = "application/vnd.google-apps.spreadsheet"
+
+#: A pointer, not a brief. The reader resolves these to whatever they point
+#: at before this layer sees them, so one arriving here means the target could
+#: not be read - and that is a different failure from an unsupported type.
+GOOGLE_SHORTCUT: Final[str] = "application/vnd.google-apps.shortcut"
 
 #: A folder is not an unreadable brief, it is not a brief at all. Skipped
 #: quietly, where an unreadable *file* is skipped loudly: somebody probably
@@ -90,9 +96,15 @@ GOOGLE_FOLDER: Final[str] = "application/vnd.google-apps.folder"
 #: most of it" is not a good enough reason to take that on. An unreadable file
 #: is a five-second fix for the operator (open it, save as text) and is named
 #: in the log so they know to make it.
+#:
+#: A Sheet is on the list and a .xlsx is not, which looks inconsistent and is
+#: not: a Sheet is converted to CSV by *Google*, through the same export
+#: endpoint a Doc uses, so nothing in this process decodes it. The objection
+#: above is to running a parser over a stranger's bytes, not to spreadsheets.
 READABLE_TYPES: Final[frozenset[str]] = frozenset(
     {
         GOOGLE_DOC,
+        GOOGLE_SHEET,
         "text/plain",
         "text/markdown",
         "text/x-markdown",
@@ -125,6 +137,11 @@ class DriveFile:
     owner: str | None = None
     last_modifier: str | None = None
     web_link: str | None = None
+    #: The name of the shortcut this file was reached through, when it was not
+    #: in the folder itself. Provenance, not decoration: the operator put a
+    #: pointer in their folder and CROS followed it out, and the record of a
+    #: brief should say so rather than imply the file was sitting there.
+    via_shortcut: str | None = None
 
 
 class DriveFolderReader(Protocol):
@@ -233,10 +250,21 @@ class DriveIngestSource:
         """
         if file.mime_type == GOOGLE_FOLDER:
             return "it is a folder, not a brief"
+        if file.mime_type == GOOGLE_SHORTCUT:
+            # The reader resolves shortcuts. One that survives to here points at
+            # something it could not open - almost always a file that was
+            # unshared or trashed after the shortcut was made - and saying
+            # "unsupported type" about it would send the operator to fix the
+            # wrong thing.
+            return (
+                "it is a shortcut whose target could not be opened; check that the "
+                "file it points to still exists and is still shared with you"
+            )
         if file.mime_type not in READABLE_TYPES:
             return (
-                f"CROS reads plain text, Markdown and Google Docs; {file.mime_type} is "
-                "none of those. Save it as text and it will be picked up."
+                f"CROS reads plain text, Markdown, Google Docs and Google Sheets; "
+                f"{file.mime_type} is none of those. Save it as text and it will be "
+                "picked up."
             )
         if file.size_bytes is not None and file.size_bytes > self._max_file_bytes:
             return (
@@ -263,6 +291,8 @@ class DriveIngestSource:
             "file_name": file.name,
             "mime_type": file.mime_type,
         }
+        if file.via_shortcut:
+            metadata["via_shortcut"] = file.via_shortcut
         if file.modified_at is not None:
             # The version this text came from. With the content hash as the
             # external id, an edited brief becomes a second campaign; this is

@@ -20,6 +20,8 @@ from cros.campaign.discovery import DriveFile, DriveIngestSource, TrustLevel
 from cros.campaign.discovery.drive_source import (
     GOOGLE_DOC,
     GOOGLE_FOLDER,
+    GOOGLE_SHEET,
+    GOOGLE_SHORTCUT,
     MAX_FILE_BYTES,
 )
 from cros.campaign.discovery.trust import MAX_BRIEF_CHARS
@@ -67,6 +69,7 @@ def _file(
     size_bytes: int | None = 512,
     modified_at: datetime | None = MODIFIED,
     web_link: str | None = "https://docs.google.com/document/d/1AbC",
+    via_shortcut: str | None = None,
 ) -> DriveFile:
     return DriveFile(
         file_id=file_id,
@@ -77,6 +80,7 @@ def _file(
         owner=owner,
         last_modifier=last_modifier,
         web_link=web_link,
+        via_shortcut=via_shortcut,
     )
 
 
@@ -375,3 +379,47 @@ class TestThePort:
         from cros.core.ports.campaign_source import CampaignSource
 
         assert isinstance(_source(StubFolder()), CampaignSource)
+
+
+# =============================================================================
+# What arrives through a shortcut, and what a Sheet is
+# =============================================================================
+
+
+class TestSheetsAndShortcuts:
+    def test_a_sheet_is_read(self) -> None:
+        """On the list where a .xlsx is not, and the difference is who decodes
+        it: Google exports a Sheet to CSV, so nothing here parses a spreadsheet.
+        The objection to .xlsx is to running a parser over a stranger's bytes."""
+        folder = StubFolder(_file(mime_type=GOOGLE_SHEET, size_bytes=None))
+
+        assert len(_source(folder).fetch()) == 1
+
+    def test_a_shortcut_that_reached_this_layer_had_an_unopenable_target(self) -> None:
+        """The reader resolves shortcuts, so one arriving here is not an
+        unsupported type - it is a pointer at something that could not be
+        opened, and saying "unsupported type" sends the operator to fix the
+        wrong thing."""
+        source = _source(StubFolder())
+
+        reason = source.unreadable_reason(_file(mime_type=GOOGLE_SHORTCUT))
+
+        assert reason is not None
+        assert "still shared with you" in reason
+        assert "Save it as text" not in reason
+
+    def test_how_a_brief_arrived_is_recorded_on_it(self) -> None:
+        """Provenance. The operator put a pointer in their folder and CROS
+        followed it out of that folder; the record should say so rather than
+        imply the file was sitting there."""
+        folder = StubFolder(_file(mime_type=GOOGLE_DOC, via_shortcut="Goli x ClipFarm"))
+
+        campaign = _source(folder).fetch()[0]
+
+        assert campaign.metadata["via_shortcut"] == "Goli x ClipFarm"
+
+    def test_a_brief_that_was_not_a_shortcut_says_nothing_about_one(self) -> None:
+        """Absent rather than empty: "" would read as a shortcut with no name."""
+        campaign = _source(StubFolder(_file())).fetch()[0]
+
+        assert "via_shortcut" not in campaign.metadata
