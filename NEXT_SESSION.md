@@ -529,6 +529,34 @@ The real folder now reports exactly that - `adi@clipfarm.biz`, quarantined.
 brief was reached, and `--check` prints it: the owner column stops being
 self-explanatory once the file is not actually in the folder.
 
+### A bare topic word terminally rejected a whole agency (2026-08-26)
+
+`ethical_policy.yaml` is at **2.1**: `(nsfw|xxx)` is gone from
+`adult_content`.
+
+It rejected a BitLife clipping brief whose only mention of the word was **"No
+NSFW content"**, in the brief's own list of prohibitions. The brief forbade the
+thing and was refused for naming it - into `REJECTED_ETHICAL`, which is
+terminal and which no human can release.
+
+**Not an occasional false positive: a systematic one.** Every brief this
+operator receives from Clipping Culture carries that line, so the pattern
+refused the entire source. SEGA and BitLife both, and every future campaign
+from them.
+
+The file's own header already warns that an unanchored fragment is expensive
+because REJECT is terminal. The lesson here is narrower than "anchor better":
+**a bare topic word cannot tell promotion from prohibition, and briefs discuss
+prohibitions constantly.** So a bare topic word does not belong in the
+deterministic layer at all. What is left in that category names things being
+*offered* - a site, a service, a product - and a brief that genuinely promotes
+adult content still trips one of them.
+
+This is the second time in one session that the deterministic layer fired on a
+brief that was *forbidding* the subject; the first, in the shipped tests, is
+the "do not use #crypto" brief the clearance mechanism exists for. That one
+parks and can be released. This one could not.
+
 ### A channel posts in more than one niche (2026-08-26)
 
 `accounts.niche` held one string; `accounts.niches` is a JSONB list, and the

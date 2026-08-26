@@ -27,7 +27,7 @@
 # fragment matches inside unrelated words and produces a false REJECT, which is
 # expensive - it terminally kills a legitimate campaign.
 
-policy_version: "2.0"
+policy_version: "2.1"
 
 categories:
   # ---------------------------------------------------------------------------
@@ -53,12 +53,25 @@ categories:
       Every publishing platform CROS targets forbids it. Publishing it does not
       risk a strike, it ends the account - and the operator's standing with the
       platform along with it.
+    # `\b(nsfw|xxx)\b` was here and was removed on 2026-08-26, after it
+    # terminally rejected a BitLife clipping brief whose only mention of the
+    # word was **"No NSFW content"** in its own list of prohibitions. Every
+    # brief this operator receives from that agency carries that line, so the
+    # pattern was not an occasional false positive - it refused the entire
+    # source, and refused it into a terminal state no human can release.
+    #
+    # This file's own header warns about exactly this: an unanchored fragment
+    # is expensive because REJECT is terminal. The lesson is narrower than
+    # "anchor better". A bare topic word cannot tell promotion from
+    # prohibition, and briefs discuss prohibitions constantly - so a bare topic
+    # word does not belong in the deterministic layer at all. The patterns left
+    # below name *things being offered*: a site, a service, a product. A brief
+    # that genuinely promotes adult content trips one of them.
     patterns:
       - '\bporn(ography|hub)?\b'
       - '\bonlyfans\b'
       - '\bescort\s+service\b'
       - '\bcam\s?girls?\b'
-      - '\b(nsfw|xxx)\b'
       - '\badult\s+(content|entertainment|film|video)s?\b'
 
   - id: illegal_drugs
