@@ -200,6 +200,20 @@ def _check(account_id: uuid.UUID) -> int:
 # =============================================================================
 
 
+def _niches(raw: str | None) -> tuple[str, ...] | None:
+    """``gaming,crypto,finance`` as the list the gate intersects against.
+
+    ``None`` when the flag was not passed, which the store reads as "not
+    supplied on this run" rather than "clear it" - so refreshing a follower
+    count cannot wipe what the channel posts. An *empty* string is a different
+    instruction and is honoured as one: it declares the channel posts in none
+    of them, which is an answer rather than an absence.
+    """
+    if raw is None:
+        return None
+    return tuple(part.strip() for part in raw.split(",") if part.strip())
+
+
 def _fields(args: argparse.Namespace) -> dict[str, object]:
     """The optional account facts, mapped onto column names.
 
@@ -208,7 +222,7 @@ def _fields(args: argparse.Namespace) -> dict[str, object]:
     """
     return {
         "followers": args.followers,
-        "niche": args.niche,
+        "niches": _niches(args.niche),
         "primary_country": args.country,
         "primary_language": args.language,
         "platform_created_at": _created(args.created),
@@ -242,7 +256,7 @@ def _line(row: Account) -> str:
     followers = "-" if row.followers is None else f"{row.followers:,}"
     return (
         f"{row.id}  {row.platform}:{row.handle}  health={row.health}  "
-        f"followers={followers}  niche={row.niche or '-'}  "
+        f"followers={followers}  niches={', '.join(row.niches) if row.niches else '-'}  "
         f"country={row.primary_country or '-'}  language={row.primary_language or '-'}"
     )
 
@@ -264,7 +278,10 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--platform", help="tiktok, youtube, instagram, ...")
     parser.add_argument("--handle", help="the @handle on that platform")
     parser.add_argument("--name", help="display name")
-    parser.add_argument("--niche", help="the niche the channel posts in")
+    parser.add_argument(
+        "--niche",
+        help="the niches the channel posts in, comma-separated: gaming,crypto,finance",
+    )
     parser.add_argument("--country", help="ISO 3166-1 alpha-2, e.g. FR")
     parser.add_argument("--language", help="e.g. fr")
     parser.add_argument("--followers", type=int, help="current follower count")

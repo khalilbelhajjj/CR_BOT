@@ -529,6 +529,46 @@ The real folder now reports exactly that - `adi@clipfarm.biz`, quarantined.
 brief was reached, and `--check` prints it: the owner column stops being
 self-explanatory once the file is not actually in the folder.
 
+### A channel posts in more than one niche (2026-08-26)
+
+`accounts.niche` held one string; `accounts.niches` is a JSONB list, and the
+eligibility check is now an **intersection**: a channel qualifies if *any* niche
+it declares is one the brief accepts.
+
+The one column was wrong about the thing it described. A clipper's page is
+routinely gaming *and* crypto *and* finance - the operator's words for theirs
+were "polyvalente, plusieurs niches" - and one column can only state that
+wrongly or not at all. It stated it not at all: the account sat at
+`niche_unknown` and every brief naming a niche refused it. **The AiXFunded
+campaign was blocked on exactly this and on nothing else.**
+
+`--niche gaming,crypto,ai,finance` at a terminal, `niches=gaming,crypto` from
+Telegram. NULL still means nobody has established what the channel posts, which
+is why the gate says "not established" rather than "does not match"; `[]` means
+the operator answered "none of them", which is a refusal.
+
+The migration carries the existing single value across rather than dropping it,
+and its downgrade keeps the first - lossy by nature, because the column being
+restored can hold one.
+
+### A file taken from Drive was refused for having no extension (2026-08-26)
+
+Every video CROS downloaded from Drive was written to a temporary file called
+`download.bin`, and `ingest_asset` identifies media **by extension**. So the
+bytes arrived, the file was written, and then the ingest refused its own
+download: *"Unrecognised media file extension"*. `cli.assets --drive` had never
+once worked on a folder of footage, and the cost of finding out was four
+complete downloads, because the refusal comes after the transfer.
+
+`_suffix_for` names the file from what Drive already said about it - the file's
+own name first, because an operator's `.mov` is a fact about the bytes while a
+MIME type is a label, then the MIME type. Neither is *trusted*: the extension
+only has to be one CROS knows, and what the file actually is stays FFmpeg's
+answer to give.
+
+**Verified against the real thing**: six SEGA trailer files, 776 MB, 6 of 6
+stored. It is the first footage to reach the object store from Drive.
+
 ### A brief is usually a link, not a file in a folder (2026-08-26)
 
     python -m cros.cli.drive --brief <google-doc-link>

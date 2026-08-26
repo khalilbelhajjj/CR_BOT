@@ -184,7 +184,8 @@ Send a video - just send it, no command. It is stored and indexed, and
 /post <id> - one post in full, with its buttons
 /accounts  - the publishing channels, and what each cannot yet answer
 /link <platform> <handle> [k=v ...] - link a channel. k=v may be
-             followers, niche, country, language, name, max_posts_per_day
+             followers, niches, country, language, name, max_posts_per_day
+             (niches takes several: niches=gaming,crypto,finance)
 /healthy <account-id> <reason> - declare a channel fit to publish.
              The reason is recorded and is not optional.
 /status    - kill switch, and what is where
@@ -209,7 +210,10 @@ about."""
 #: while the person who supplied the number waits for it to work.
 _LINK_FIELDS: dict[str, str] = {
     "followers": "followers",
-    "niche": "niche",
+    # Plural on purpose, and comma-separated: a clipper's page is routinely
+    # several niches at once, and a phone is exactly where somebody types
+    # ``niches=gaming,crypto`` rather than opening a terminal to fix it.
+    "niches": "niches",
     "country": "primary_country",
     "language": "primary_language",
     "name": "display_name",
@@ -218,6 +222,9 @@ _LINK_FIELDS: dict[str, str] = {
 
 #: The two that are counts rather than words.
 _LINK_INTS = frozenset({"followers", "max_posts_per_day"})
+
+#: The one that is a list rather than a word.
+_LINK_LISTS = frozenset({"niches"})
 
 
 def _link_fields(pairs: list[str]) -> dict[str, object]:
@@ -229,6 +236,11 @@ def _link_fields(pairs: list[str]) -> dict[str, object]:
             raise ValueError(f"Could not read {pair!r}; expected key=value.")
         if key not in _LINK_FIELDS:
             raise ValueError(f"Unknown field {key!r}.")
+        if key in _LINK_LISTS:
+            fields[_LINK_FIELDS[key]] = tuple(
+                part.strip() for part in value.split(",") if part.strip()
+            )
+            continue
         if key in _LINK_INTS:
             try:
                 fields[_LINK_FIELDS[key]] = int(value)
@@ -474,9 +486,7 @@ class TelegramUpdates:
         for view in views:
             control.present_clip(view.clip_id)
 
-    def _send_publish_queue(
-        self, control: ControlPlane, argument: str, *, user_id: int
-    ) -> None:
+    def _send_publish_queue(self, control: ControlPlane, argument: str, *, user_id: int) -> None:
         """What publication is waiting on, or one clip's channel choice.
 
         With an argument it is the choice card for that clip, which is the
@@ -525,7 +535,7 @@ class TelegramUpdates:
         control.present_clip(clip_id, to_user_id=user_id)
 
     def _link(self, control: ControlPlane, argument: str, *, user_id: int) -> None:
-        """``/link tiktok @handle niche=fitness country=FR``.
+        """``/link tiktok @handle niches=gaming,crypto country=FR``.
 
         Positional platform and handle, then ``key=value`` for the optional
         facts. Unknown keys are refused rather than dropped: a typo silently
@@ -547,9 +557,7 @@ class TelegramUpdates:
             control.send(f"{exc}\nOptional keys: {', '.join(sorted(_LINK_FIELDS))}")
             return
 
-        view = control.link_account(
-            platform=platform, handle=handle, by_user_id=user_id, **fields
-        )
+        view = control.link_account(platform=platform, handle=handle, by_user_id=user_id, **fields)
         control.send(linked_line(view))
 
     def _assert_health(self, control: ControlPlane, argument: str, *, user_id: int) -> None:
@@ -601,8 +609,7 @@ class TelegramUpdates:
                 campaign_id = uuid.UUID(parts[1])
             except ValueError:
                 control.send(
-                    f"{parts[1]!r} is not a campaign id. "
-                    "Send the link on its own, or with one."
+                    f"{parts[1]!r} is not a campaign id. Send the link on its own, or with one."
                 )
                 return
 

@@ -158,7 +158,7 @@ def healthy_account(factory: sessionmaker[Session]) -> Iterator[uuid.UUID]:
             handle=f"@pipeline-test-{uuid.uuid4().hex[:8]}",
             health=AccountHealth.HEALTHY.value,
             followers=50_000,
-            niche="fitness",
+            niches=["fitness"],
             primary_country="FR",
             primary_language="fr",
             platform_created_at=datetime(2023, 1, 1, tzinfo=UTC),

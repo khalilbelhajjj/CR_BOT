@@ -349,9 +349,7 @@ class ControlPlane:
         that has been waiting since Tuesday is the one to look at.
         """
         with session_scope() as session:
-            rows = clip_store.in_state(
-                session, ClipState.VIDEO_REVIEW_REQUIRED, limit=limit
-            )
+            rows = clip_store.in_state(session, ClipState.VIDEO_REVIEW_REQUIRED, limit=limit)
             return [self._clip_view(session, row) for row in rows]
 
     def clip(self, clip_id: uuid.UUID) -> ClipView:
@@ -441,9 +439,7 @@ class ControlPlane:
             )
             return self._account_view(row)
 
-    def assert_health(
-        self, account_id: uuid.UUID, *, reason: str, by_user_id: int
-    ) -> AccountView:
+    def assert_health(self, account_id: uuid.UUID, *, reason: str, by_user_id: int) -> AccountView:
         """Declare a channel fit to publish. The reason is not optional.
 
         ``UNKNOWN`` blocks allocation (SPEC 49), so this is the act that makes a
@@ -670,9 +666,7 @@ class ControlPlane:
                     self._actions.attach_message(session, button.action_id, delivered)
         return delivered
 
-    def _channel_choices(
-        self, session: Session, clip_id: uuid.UUID
-    ) -> list[ChannelChoice]:
+    def _channel_choices(self, session: Session, clip_id: uuid.UUID) -> list[ChannelChoice]:
         """Every publishable channel, and what this campaign's brief says about it.
 
         The brief's requirements are recomputed here rather than read back from
@@ -776,9 +770,7 @@ class ControlPlane:
         not an exception that loses the upload.
         """
         self.authorise(by_user_id)
-        result = self._media.submit(
-            data, media_type=media_type, note=note, campaign_id=campaign_id
-        )
+        result = self._media.submit(data, media_type=media_type, note=note, campaign_id=campaign_id)
         asset_id = uuid.UUID(str(result["asset_id"]))
 
         try:
@@ -882,9 +874,7 @@ class ControlPlane:
         self.authorise(by_user_id)
 
         with session_scope() as session:
-            pending = self._actions.find_prompt(
-                session, chat_id=chat_id, message_id=message_id
-            )
+            pending = self._actions.find_prompt(session, chat_id=chat_id, message_id=message_id)
         if pending is None:
             return None
 
@@ -936,9 +926,7 @@ class ControlPlane:
             self._advance(outcome.entity_id)
         return outcome
 
-    def _ask(
-        self, session: Session, consumed: ConsumedAction, prompt: PromptSpec
-    ) -> PressOutcome:
+    def _ask(self, session: Session, consumed: ConsumedAction, prompt: PromptSpec) -> PressOutcome:
         """Mint the question. Nothing is moved and nothing is recorded yet.
 
         The state is checked *now*, before the question goes out, so an operator
@@ -1191,9 +1179,7 @@ class ControlPlane:
         try:
             self.present_post(post_id, to_user_id=to_user_id)
         except Exception as exc:
-            logger.warning(
-                "control.follow_card_failed", post_id=str(post_id), error=str(exc)
-            )
+            logger.warning("control.follow_card_failed", post_id=str(post_id), error=str(exc))
 
     def _spec_of(self, consumed: ConsumedAction) -> ActionSpec:
         """The action the token names, checked against the token it came from.
@@ -1415,9 +1401,7 @@ class ControlPlane:
             to_state=spec.target_state,
             message=message,
             delivered=consumed.delivered,
-            follow_with_post=(
-                None if prepared is None else uuid.UUID(str(prepared["post_id"]))
-            ),
+            follow_with_post=(None if prepared is None else uuid.UUID(str(prepared["post_id"]))),
         )
 
     def _prepare(self, consumed: ConsumedAction) -> dict[str, Any]:
@@ -1639,9 +1623,7 @@ class ControlPlane:
         try:
             return self._storage.presigned_url(storage_key)
         except Exception as exc:
-            logger.warning(
-                "control.presign_failed", clip_id=str(clip_id), error=str(exc)
-            )
+            logger.warning("control.presign_failed", clip_id=str(clip_id), error=str(exc))
             return None
 
     def _post_view(self, session: Session, row: Post) -> PostView:
@@ -1654,9 +1636,7 @@ class ControlPlane:
         what the card is for.
         """
         account = session.get(Account, row.account_id)
-        campaign = (
-            session.get(Campaign, row.campaign_id) if row.campaign_id is not None else None
-        )
+        campaign = session.get(Campaign, row.campaign_id) if row.campaign_id is not None else None
         latest = metric_store.latest_for(session, row.id)
         observations = int(
             session.execute(
@@ -1683,9 +1663,7 @@ class ControlPlane:
             published_at=ensure_utc(row.published_at) if row.published_at else None,
             state_reason=row.state_reason,
             last_views=latest.views if latest is not None else None,
-            last_observed_at=(
-                ensure_utc(latest.observed_at) if latest is not None else None
-            ),
+            last_observed_at=(ensure_utc(latest.observed_at) if latest is not None else None),
             observations=observations,
         )
 
@@ -1707,7 +1685,7 @@ class ControlPlane:
             allocatable=health.allows_allocation,
             unestablished=unestablished,
             followers=row.followers,
-            niche=row.niche,
+            niches=tuple(row.niches) if row.niches else (),
         )
 
     @staticmethod

@@ -124,9 +124,7 @@ def cleanup(factory: sessionmaker[Session]) -> Iterator[list[uuid.UUID]]:
             session.execute(delete(Metric).where(Metric.post_id.in_(created)))
             session.execute(
                 delete(Post).where(
-                    Post.id.in_(created)
-                    | Post.clip_id.in_(created)
-                    | Post.account_id.in_(created)
+                    Post.id.in_(created) | Post.clip_id.in_(created) | Post.account_id.in_(created)
                 )
             )
             session.execute(delete(Clip).where(Clip.id.in_(created)))
@@ -303,7 +301,7 @@ def _account_row(
     created: list[uuid.UUID],
     *,
     health: AccountHealth = AccountHealth.HEALTHY,
-    niche: str | None = None,
+    niches: list[str] | None = None,
 ) -> uuid.UUID:
     session = factory()
     try:
@@ -312,7 +310,7 @@ def _account_row(
             handle=f"@ctl-{uuid.uuid4().hex[:8]}",
             health=health.value,
             health_changed_at=NOW,
-            niche=niche,
+            niches=niches,
         )
         session.add(account)
         session.commit()
@@ -498,11 +496,13 @@ def _clip_state(factory: sessionmaker[Session], clip_id: uuid.UUID) -> str:
 def _clip_reason(factory: sessionmaker[Session], clip_id: uuid.UUID) -> str:
     session = factory()
     try:
-        row = session.execute(
-            select(Event)
-            .where(Event.entity_id == clip_id)
-            .order_by(Event.occurred_at.desc())
-        ).scalars().first()
+        row = (
+            session.execute(
+                select(Event).where(Event.entity_id == clip_id).order_by(Event.occurred_at.desc())
+            )
+            .scalars()
+            .first()
+        )
         assert row is not None
         return str(row.reason)
     finally:
@@ -544,21 +544,19 @@ class TestLinkingAChannel:
         linked.append(handle)
 
         view = control.link_account(
-            platform="tiktok", handle=handle, by_user_id=OPERATOR, niche="fitness"
+            platform="tiktok", handle=handle, by_user_id=OPERATOR, niches=("fitness",)
         )
 
         assert view.label == f"tiktok:{handle}"
-        assert view.niche == "fitness"
+        assert view.niches == ("fitness",)
         session = factory()
         try:
             row = session.get(Account, view.account_id)
-            assert row is not None and row.niche == "fitness"
+            assert row is not None and row.niches == ["fitness"]
         finally:
             session.close()
 
-    def test_linking_never_grants_health(
-        self, control: ControlPlane, linked: list[str]
-    ) -> None:
+    def test_linking_never_grants_health(self, control: ControlPlane, linked: list[str]) -> None:
         """The invariant the whole command is shaped around.
 
         ``UNKNOWN`` blocks allocation (SPEC 49). If linking could arrive at
@@ -940,9 +938,7 @@ class TestRemedyDrivenButtons:
             remedy=Remedy.NEW_CHANNEL,
         )
         control.present(campaign_id, to_user_id=OPERATOR)
-        button = next(
-            b for b in notifier.last.buttons if b.label == "RE-EVALUATE"
-        )
+        button = next(b for b in notifier.last.buttons if b.label == "RE-EVALUATE")
 
         outcome = control.press(button.action_id, by_user_id=OPERATOR)
 
@@ -1538,9 +1534,7 @@ def _press_question(
 ) -> int:
     """Show the post, press one of its questions, return where it was asked."""
     control.present_post(post_id, to_user_id=OPERATOR)
-    offered = {
-        button.label: button.action_id for button in notifier.last.buttons
-    }
+    offered = {button.label: button.action_id for button in notifier.last.buttons}
     spec = prompt_for(action)
     assert spec is not None
     control.press(offered[spec.label], by_user_id=OPERATOR)
@@ -1903,9 +1897,7 @@ def _card_message(factory: sessionmaker[Session], entity_id: uuid.UUID) -> int:
     session = factory()
     try:
         rows = (
-            session.execute(
-                select(TelegramAction).where(TelegramAction.entity_id == entity_id)
-            )
+            session.execute(select(TelegramAction).where(TelegramAction.entity_id == entity_id))
             .scalars()
             .all()
         )
@@ -2067,8 +2059,8 @@ class TestTheBriefNarrowsTheChoice:
             factory, cleanup, state=ClipState.HUMAN_APPROVED, campaign_id=campaign_id
         )
         _attach_media(factory, clip_id)
-        _account_row(factory, cleanup, niche="fitness")
-        fits = _account_row(factory, cleanup, niche="cooking")
+        _account_row(factory, cleanup, niches=["fitness"])
+        fits = _account_row(factory, cleanup, niches=["cooking"])
 
         post_control.present_publish_choice(clip_id, to_user_id=OPERATOR)
 
@@ -2095,8 +2087,8 @@ class TestTheBriefNarrowsTheChoice:
             factory, cleanup, state=ClipState.HUMAN_APPROVED, campaign_id=campaign_id
         )
         _attach_media(factory, clip_id)
-        _account_row(factory, cleanup, niche="fitness")
-        _account_row(factory, cleanup, niche="cooking")
+        _account_row(factory, cleanup, niches=["fitness"])
+        _account_row(factory, cleanup, niches=["cooking"])
 
         post_control.present_publish_choice(clip_id, to_user_id=OPERATOR)
 
@@ -2123,7 +2115,7 @@ class TestTheBriefNarrowsTheChoice:
             factory, cleanup, state=ClipState.HUMAN_APPROVED, campaign_id=campaign_id
         )
         _attach_media(factory, clip_id)
-        _account_row(factory, cleanup, niche="fitness")
+        _account_row(factory, cleanup, niches=["fitness"])
 
         post_control.present_publish_choice(clip_id, to_user_id=OPERATOR)
 
@@ -2141,8 +2133,8 @@ class TestTheBriefNarrowsTheChoice:
         """No brief, no requirement, nothing to fail."""
         clip_id = _clip_row(factory, cleanup, state=ClipState.HUMAN_APPROVED)
         _attach_media(factory, clip_id)
-        _account_row(factory, cleanup, niche="fitness")
-        _account_row(factory, cleanup, niche=None)
+        _account_row(factory, cleanup, niches=["fitness"])
+        _account_row(factory, cleanup, niches=None)
 
         post_control.present_publish_choice(clip_id, to_user_id=OPERATOR)
 
@@ -2169,7 +2161,7 @@ class TestTheBriefNarrowsTheChoice:
             factory, cleanup, state=ClipState.HUMAN_APPROVED, campaign_id=campaign_id
         )
         _attach_media(factory, clip_id)
-        _account_row(factory, cleanup, health=AccountHealth.UNKNOWN, niche="cooking")
+        _account_row(factory, cleanup, health=AccountHealth.UNKNOWN, niches=["cooking"])
 
         post_control.present_publish_choice(clip_id, to_user_id=OPERATOR)
 

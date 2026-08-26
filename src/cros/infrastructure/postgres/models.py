@@ -558,7 +558,12 @@ class Account(Base):
     health_changed_at: Mapped[datetime | None] = timestamp_column()
 
     followers: Mapped[int | None] = mapped_column(BigInteger)
-    niche: Mapped[str | None] = mapped_column(String(128))
+    #: Every niche this channel posts in, because a clipper's channel is
+    #: routinely several. NULL means nobody has established what it posts - the
+    #: state a newly linked account is in, and why the gate says "not
+    #: established" rather than "does not match". ``[]`` means the operator was
+    #: asked and answered "none", which is a refusal rather than an absence.
+    niches: Mapped[list[str] | None] = mapped_column(JSONB)
     primary_country: Mapped[str | None] = mapped_column(String(2))
     primary_language: Mapped[str | None] = mapped_column(String(16))
     platform_created_at: Mapped[datetime | None] = timestamp_column()

@@ -204,7 +204,7 @@ def _account(
     created: list[uuid.UUID],
     *,
     health: AccountHealth = AccountHealth.HEALTHY,
-    niche: str | None = "cooking",
+    niches: tuple[str, ...] | None = ("cooking",),
 ) -> uuid.UUID:
     session = factory()
     try:
@@ -213,7 +213,7 @@ def _account(
             handle=f"@pub-{uuid.uuid4().hex[:8]}",
             health=health.value,
             health_changed_at=NOW,
-            niche=niche,
+            niches=list(niches) if niches is not None else None,
             followers=10_000,
         )
         session.add(account)
@@ -253,7 +253,7 @@ class TestTheBriefsOwnRequirements:
             factory, cleanup, AudienceRequirements(niches=("cooking",))
         )
         clip_id = _approved_clip(factory, cleanup, campaign_id=campaign_id)
-        account_id = _account(factory, cleanup, niche="fitness")
+        account_id = _account(factory, cleanup, niches=("fitness",))
 
         with pytest.raises(CrosError) as raised:
             publish_tasks.prepare_publication(clip_id, account_id)
@@ -296,7 +296,7 @@ class TestTheBriefsOwnRequirements:
             factory, cleanup, AudienceRequirements(niches=("cooking",))
         )
         clip_id = _approved_clip(factory, cleanup, campaign_id=campaign_id)
-        account_id = _account(factory, cleanup, niche=None)
+        account_id = _account(factory, cleanup, niches=None)
 
         with pytest.raises(CrosError) as raised:
             publish_tasks.prepare_publication(clip_id, account_id)
@@ -310,7 +310,7 @@ class TestTheBriefsOwnRequirements:
             factory, cleanup, AudienceRequirements(niches=("cooking",))
         )
         clip_id = _approved_clip(factory, cleanup, campaign_id=campaign_id)
-        account_id = _account(factory, cleanup, niche="cooking")
+        account_id = _account(factory, cleanup, niches=("cooking",))
 
         result = publish_tasks.prepare_publication(clip_id, account_id)
 
@@ -326,7 +326,7 @@ class TestTheBriefsOwnRequirements:
         requirement, so there is nothing to fail.
         """
         clip_id = _approved_clip(factory, cleanup)
-        account_id = _account(factory, cleanup, niche="anything at all")
+        account_id = _account(factory, cleanup, niches=("anything at all",))
 
         result = publish_tasks.prepare_publication(clip_id, account_id)
 
@@ -345,9 +345,7 @@ class TestTheBriefsOwnRequirements:
             factory, cleanup, AudienceRequirements(niches=("cooking",))
         )
         clip_id = _approved_clip(factory, cleanup, campaign_id=campaign_id)
-        account_id = _account(
-            factory, cleanup, health=AccountHealth.WATCH, niche="cooking"
-        )
+        account_id = _account(factory, cleanup, health=AccountHealth.WATCH, niches=("cooking",))
 
         result = publish_tasks.prepare_publication(clip_id, account_id)
 
@@ -504,9 +502,7 @@ class TestPreparing:
         with pytest.raises(CrosError, match="may not be published as"):
             publish_tasks.prepare_publication(clip_id, account_id)
 
-        assert (
-            _state(factory, Post, uuid.UUID(first["post_id"])) == PostState.PENDING.value
-        )
+        assert _state(factory, Post, uuid.UUID(first["post_id"])) == PostState.PENDING.value
 
     def test_a_platform_with_no_publisher_refuses_rather_than_guessing(
         self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
@@ -593,9 +589,7 @@ class TestConfirming:
         )
 
         assert _state(factory, Clip, clip_id) == ClipState.PUBLISH_FAILED.value
-        assert (
-            _state(factory, Post, uuid.UUID(prepared["post_id"])) == PostState.FAILED.value
-        )
+        assert _state(factory, Post, uuid.UUID(prepared["post_id"])) == PostState.FAILED.value
 
     def test_a_failure_without_a_reason_is_refused(
         self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]

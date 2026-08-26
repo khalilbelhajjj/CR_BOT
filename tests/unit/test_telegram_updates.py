@@ -132,7 +132,6 @@ class StubControl:
             message="Approve: a campaign\nRECOMMENDED -> MANUAL_JOIN_REQUIRED",
         )
 
-
     def reply(
         self, *, chat_id: int, message_id: int, text: str, by_user_id: int
     ) -> ReplyOutcome | None:
@@ -155,9 +154,7 @@ class StubControl:
 class StubApi:
     """Answers getUpdates from a script and records everything else."""
 
-    def __init__(
-        self, *batches: list[dict[str, Any]], file_bytes: bytes = b""
-    ) -> None:
+    def __init__(self, *batches: list[dict[str, Any]], file_bytes: bytes = b"") -> None:
         self._batches = list(batches)
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.downloaded: list[str] = []
@@ -406,9 +403,17 @@ def test_the_memory_offset_never_rewinds() -> None:
 
 
 def test_link_fields_map_onto_the_account_columns() -> None:
-    fields = _link_fields(["niche=fitness", "country=FR", "followers=1240"])
+    fields = _link_fields(["niches=fitness", "country=FR", "followers=1240"])
 
-    assert fields == {"niche": "fitness", "primary_country": "FR", "followers": 1240}
+    assert fields == {"niches": ("fitness",), "primary_country": "FR", "followers": 1240}
+
+
+def test_several_niches_can_be_named_at_once() -> None:
+    """A clipper's page is routinely gaming *and* crypto *and* finance, and a
+    phone is exactly where somebody says so rather than opening a terminal."""
+    fields = _link_fields(["niches=gaming, crypto ,finance"])
+
+    assert fields == {"niches": ("gaming", "crypto", "finance")}
 
 
 def test_an_unknown_link_field_is_refused_rather_than_dropped() -> None:
@@ -654,9 +659,7 @@ def test_a_video_sent_as_a_file_still_counts() -> None:
 
 def test_a_document_that_is_not_a_video_is_ignored() -> None:
     control = StubControl()
-    api = StubApi(
-        [_video_message(kind="document", mime="application/pdf")], file_bytes=b"%PDF"
-    )
+    api = StubApi([_video_message(kind="document", mime="application/pdf")], file_bytes=b"%PDF")
 
     _updates(api, control).poll_once()
 

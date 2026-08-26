@@ -31,7 +31,11 @@ class AccountKPI:
     platform: str
     health: AccountHealth = AccountHealth.UNKNOWN
     followers: int | None = None
-    niche: str | None = None
+    #: Every niche the channel posts in, or ``None`` when nobody has
+    #: established what it posts. A brief matches on *any* of them: a
+    #: clipper's page is routinely gaming and crypto and finance, and a
+    #: brief asking for finance does not mind the rest.
+    niches: tuple[str, ...] | None = None
     country: str | None = None
     language: str | None = None
     account_age_days: int | None = None

@@ -257,10 +257,42 @@ def _store_downloaded(
 
     asset_id = register_asset(media_type=media_type, campaign_id=campaign_id, note=note)
     with tempfile.TemporaryDirectory(prefix="cros-drive-") as folder:
-        path = Path(folder) / "download.bin"
+        # **The suffix is not cosmetic and this line was a real defect.** The
+        # temporary file was called ``download.bin``, and ``ingest_asset``
+        # identifies media by extension - so every file taken from Drive was
+        # downloaded in full, written to disk, and then refused for having no
+        # recognised extension. It cost four downloads to find, because the
+        # refusal comes after the bytes.
+        path = Path(folder) / f"download{_suffix_for(name, media_type)}"
         path.write_bytes(data)
         result = ingest_asset(asset_id, local_path=path)
     return {"name": name, "asset_id": str(asset_id), "bytes": len(data), **result}
+
+
+def _suffix_for(name: str, media_type: str) -> str:
+    """The container extension to write this download under.
+
+    Drive is asked for a file's ``name`` and its ``mimeType`` and both are
+    usable, so both are tried: the name first, because an operator's ``.mov``
+    is a fact about the bytes while a MIME type is a label Drive applied, and
+    the two disagree often enough to matter.
+
+    Neither is *trusted* - the extension only has to be one CROS knows, and
+    what the file actually is remains FFmpeg's answer to give. An unrecognised
+    pair still raises, in ``media_type_for``, which is where an operator who
+    handed over a ``.pages`` file should be told so.
+    """
+    from pathlib import PurePosixPath
+
+    suffix = PurePosixPath(name).suffix.lower()
+    if suffix in MEDIA_TYPES:
+        return suffix
+    for known, mime in MEDIA_TYPES.items():
+        if mime == media_type:
+            return known
+    # Neither says anything CROS knows: keep the original behaviour, which is
+    # to be refused by name a moment later rather than guessed at here.
+    return suffix or ".bin"
 
 
 def register_asset(

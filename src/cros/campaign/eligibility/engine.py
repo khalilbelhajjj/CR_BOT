@@ -113,8 +113,7 @@ def check(rules: RulesSpec, accounts: Sequence[AccountKPI]) -> EligibilityResult
     # new account would qualify for has not reached a conclusion yet.
     verdict = Verdict.REVIEW_REQUIRED if remedy.is_actionable else Verdict.REJECT
     reason = (
-        f"None of the {len(accounts)} account(s) meet the brief's requirements. "
-        f"{remedy.explain()}"
+        f"None of the {len(accounts)} account(s) meet the brief's requirements. {remedy.explain()}"
     )
 
     logger.info(
@@ -258,16 +257,21 @@ def _brief_failure(rules: RulesSpec, account: AccountKPI) -> tuple[str, str] | N
             )
 
     if audience.niches:
-        if account.niche is None:
+        if account.niches is None:
             return (
                 "niche_unknown",
                 f"The brief requires {', '.join(audience.niches)} and this account's "
-                "niche is not established.",
+                "niches are not established.",
             )
-        if account.niche.lower() not in {n.lower() for n in audience.niches}:
+        # Any, not all. A channel that posts gaming *and* finance qualifies for
+        # a brief asking for finance: the brief cares that the audience is
+        # there, not that nothing else is.
+        wanted = {n.lower() for n in audience.niches}
+        if not any(niche.lower() in wanted for niche in account.niches):
+            declared = ", ".join(account.niches) or "none"
             return (
                 "niche_not_allowed",
-                f"Account niche {account.niche} is not in {', '.join(audience.niches)}.",
+                f"Account niches ({declared}) include none of {', '.join(audience.niches)}.",
             )
 
     return None

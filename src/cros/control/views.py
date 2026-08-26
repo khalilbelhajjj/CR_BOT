@@ -113,7 +113,7 @@ class AccountView:
     #: established. Empty means every testable field is filled in.
     unestablished: tuple[str, ...] = ()
     followers: int | None = None
-    niche: str | None = None
+    niches: tuple[str, ...] = ()
 
     @property
     def label(self) -> str:

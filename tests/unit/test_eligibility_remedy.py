@@ -38,7 +38,7 @@ def _account(**overrides: object) -> AccountKPI:
         "platform": "tiktok",
         "health": AccountHealth.HEALTHY,
         "followers": 50_000,
-        "niche": "fitness",
+        "niches": ("fitness",),
         "country": "FR",
         "language": "fr",
         "account_age_days": 400,
@@ -187,7 +187,7 @@ class TestRemedyRouting:
         assert result.remedy_code is Remedy.NEW_CHANNEL
 
     def test_an_unknown_metric_parks_rather_than_rejects(self) -> None:
-        result = check(_spec(niches=("fitness",)), [_account(niche=None)])
+        result = check(_spec(niches=("fitness",)), [_account(niches=None)])
         assert result.verdict is Verdict.REVIEW_REQUIRED
         assert result.remedy_code is Remedy.RESOLVE_UNKNOWNS
 

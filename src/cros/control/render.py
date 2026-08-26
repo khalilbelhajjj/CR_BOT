@@ -239,13 +239,12 @@ def accounts_card(views: list[AccountView]) -> str:
         lines.append(f"{view.label}  [{view.health}]")
         if not view.allocatable:
             lines.append(
-                f"  Health is {view.health}: fails every brief before any "
-                "requirement is read."
+                f"  Health is {view.health}: fails every brief before any requirement is read."
             )
         if view.followers is not None:
             lines.append(f"  followers {view.followers:,}")
-        if view.niche:
-            lines.append(f"  niche {view.niche}")
+        if view.niches:
+            lines.append(f"  niches {', '.join(view.niches)}")
         if view.unestablished:
             lines.append(f"  not established: {', '.join(view.unestablished)}")
         lines.append(f"  id {view.account_id}")
@@ -341,10 +340,7 @@ def _measurement_line(view: PostView, now: datetime) -> str:
 
     ago = view.measured_days_ago(now)
     when = "today" if ago == 0 else f"{ago}d ago"
-    return (
-        f"Last seen at {view.last_views:,} views "
-        f"({when}, {view.observations} observation(s))."
-    )
+    return f"Last seen at {view.last_views:,} views ({when}, {view.observations} observation(s))."
 
 
 def publish_queue_summary(clips: list[ClipView], posts: list[PostView]) -> str:
@@ -390,10 +386,7 @@ def live_queue_summary(views: list[PostView], now: datetime) -> str:
     opened contributes none however old it is.
     """
     if not views:
-        return (
-            "No posts are live.\n"
-            "A post appears here once you confirm it went up, from /publish."
-        )
+        return "No posts are live.\nA post appears here once you confirm it went up, from /publish."
 
     never = sum(1 for view in views if view.last_views is None)
     lines = [f"{len(views)} live post(s):"]
@@ -402,9 +395,7 @@ def live_queue_summary(views: list[PostView], now: datetime) -> str:
         age = view.age_days(now)
         if age is not None:
             parts.append(f"{age}d old")
-        parts.append(
-            "never measured" if view.last_views is None else f"{view.last_views:,} views"
-        )
+        parts.append("never measured" if view.last_views is None else f"{view.last_views:,} views")
         lines.append("- " + "  ".join(parts))
 
     if never:

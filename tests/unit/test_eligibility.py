@@ -32,7 +32,7 @@ def _account(**overrides: object) -> AccountKPI:
         "platform": "tiktok",
         "health": AccountHealth.HEALTHY,
         "followers": 50_000,
-        "niche": "fitness",
+        "niches": ("fitness",),
         "country": "FR",
         "language": "fr",
         "account_age_days": 400,
@@ -64,7 +64,7 @@ class TestUnstatedRequirements:
     def test_a_silent_brief_accepts_an_account_with_unknown_metrics(self) -> None:
         """No requirement means no value is needed to satisfy it."""
         blank = _account(
-            followers=None, niche=None, country=None, language=None, account_age_days=None
+            followers=None, niches=None, country=None, language=None, account_age_days=None
         )
         assert check(RulesSpec(), [blank]).verdict is Verdict.APPROVE
 
@@ -90,7 +90,7 @@ class TestStatedRequirements:
             ({"min_account_age_days": 30}, "account_age_days", "account_age_days_unknown"),
             ({"countries": ("FR",)}, "country", "country_unknown"),
             ({"languages": ("fr",)}, "language", "language_unknown"),
-            ({"niches": ("fitness",)}, "niche", "niche_unknown"),
+            ({"niches": ("fitness",)}, "niches", "niche_unknown"),
             (
                 {"min_engagement_rate": Decimal("0.01")},
                 "engagement_rate",
@@ -237,7 +237,7 @@ class TestFailsBrief:
             account_id=uuid.uuid4(),
             platform="tiktok",
             health=AccountHealth.HEALTHY,
-            niche="fitness",
+            niches=("fitness",),
         )
 
         rejection = fails_brief(rules, account)

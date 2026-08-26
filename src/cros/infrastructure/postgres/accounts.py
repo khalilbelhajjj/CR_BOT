@@ -41,7 +41,7 @@ from cros.infrastructure.postgres.models import Account
 #: exactly one place to be wired in.
 MUTABLE_FIELDS: tuple[str, ...] = (
     "followers",
-    "niche",
+    "niches",
     "primary_country",
     "primary_language",
     "platform_created_at",
@@ -60,7 +60,7 @@ MUTABLE_FIELDS: tuple[str, ...] = (
 TESTABLE_FIELDS: tuple[tuple[str, str], ...] = (
     ("platform", "platform"),
     ("followers", "followers"),
-    ("niche", "niche"),
+    ("niche", "niches"),
     ("country", "primary_country"),
     ("language", "primary_language"),
     ("account age", "platform_created_at"),
@@ -237,7 +237,7 @@ class AccountStore:
             "handle": row.handle,
             "health": row.health,
             "followers": row.followers,
-            "niche": row.niche,
+            "niches": list(row.niches) if row.niches is not None else None,
             "country": row.primary_country,
             "language": row.primary_language,
             "platform_created_at": _jsonable(row.platform_created_at),
@@ -271,7 +271,7 @@ def account_kpi(row: Account, now: datetime) -> AccountKPI:
         platform=row.platform,
         health=AccountHealth(row.health),
         followers=row.followers,
-        niche=row.niche,
+        niches=tuple(row.niches) if row.niches is not None else None,
         country=row.primary_country,
         language=row.primary_language,
         account_age_days=age_days,
