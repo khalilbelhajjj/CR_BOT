@@ -423,3 +423,68 @@ class TestSheetsAndShortcuts:
         campaign = _source(StubFolder(_file())).fetch()[0]
 
         assert "via_shortcut" not in campaign.metadata
+
+
+# =============================================================================
+# When the folder is the allowlist
+# =============================================================================
+
+
+class TestTheFolderAsTheAllowlist:
+    """The operator's own rule, and the reason it is not the default.
+
+    A campaign document is written by whoever runs the campaign, so on a
+    content-reward platform *every* brief is a stranger's - and the operator
+    still went and filed it in their own folder, which is the act of vouching
+    for it. With ``trust_folder_contents`` that act is the check, and the
+    allowlist becomes unnecessary rather than wrong.
+
+    It is off by default because it is a claim about the folder's *write*
+    access, which nothing here can see.
+    """
+
+    def test_a_strangers_brief_in_the_operators_folder_is_trusted(self) -> None:
+        source = _source(StubFolder(), trust_folder_contents=True)
+
+        trust, why = source.trust_of(_file(owner="adi@clipfarm.biz"))
+
+        assert trust == TrustLevel.VERIFIED
+        assert "adi@clipfarm.biz" in why, "trusted must never mean unattributed"
+
+    def test_a_shortcut_out_of_the_folder_is_trusted_too(self) -> None:
+        """The normal shape: nobody copies a document a stranger shared, they
+        file a pointer to it."""
+        source = _source(StubFolder(), trust_folder_contents=True)
+
+        trust, why = source.trust_of(
+            _file(owner="adi@clipfarm.biz", via_shortcut="Goli x ClipFarm")
+        )
+
+        assert trust == TrustLevel.VERIFIED
+        assert "shortcut" in why
+
+    def test_an_empty_allowlist_stops_meaning_quarantine_everything(self) -> None:
+        """The one interaction worth pinning: the allowlist is *replaced*, not
+        consulted first, or the rule would only work for people who had already
+        configured the thing it exists to make unnecessary."""
+        source = _source(StubFolder(), allowed_contributors=(), trust_folder_contents=True)
+
+        trust, _ = source.trust_of(_file(owner="adi@clipfarm.biz"))
+
+        assert trust == TrustLevel.VERIFIED
+
+    def test_a_file_drive_names_nobody_for_is_still_trusted_and_says_so(self) -> None:
+        """A shared drive reports no owner. Under this rule that changes
+        nothing about the verdict - it was still filed here - but the reason
+        must not silently claim an author."""
+        source = _source(StubFolder(), trust_folder_contents=True)
+
+        trust, why = source.trust_of(_file(owner=None, last_modifier=None))
+
+        assert trust == TrustLevel.VERIFIED
+        assert "names nobody" in why
+
+    def test_off_by_default_it_quarantines_the_same_stranger(self) -> None:
+        trust, _ = _source(StubFolder()).trust_of(_file(owner="adi@clipfarm.biz"))
+
+        assert trust == TrustLevel.QUARANTINED

@@ -161,6 +161,22 @@ class DriveFolderReader(Protocol):
         ...
 
 
+def _filed_by_the_operator(file: DriveFile) -> str:
+    """Why a file in the operator's own folder is trusted, naming its author.
+
+    The author is not the point of the verdict and is the point of the
+    sentence: an operator reading a trusted brief should still be able to see
+    that a stranger wrote it, because that is what they will want to know when
+    the brief turns out to say something odd.
+    """
+    author = file.owner or file.last_modifier
+    if file.via_shortcut and author:
+        return f"It is in the operator's own folder, filed there as a shortcut. {author} wrote it."
+    if author:
+        return f"It is in the operator's own folder. {author} wrote it."
+    return "It is in the operator's own folder, and Drive names nobody for it."
+
+
 class DriveIngestSource:
     """Campaign briefs from a Drive folder the operator owns.
 
@@ -172,11 +188,20 @@ class DriveIngestSource:
         *,
         folder: DriveFolderReader,
         allowed_contributors: Sequence[str] = (),
+        trust_folder_contents: bool = False,
         source_id: str = "drive",
         max_file_bytes: int = MAX_FILE_BYTES,
         clock: Clock | None = None,
     ) -> None:
         self._folder = folder
+        #: **The folder itself is the allowlist.** The operator's answer to
+        #: "who wrote this?", which is that it does not matter: a brief only
+        #: reaches this folder because they put it there, and filing it is the
+        #: act of vouching for it. It is off by default because it is only true
+        #: of a folder nobody else can write to, and CROS cannot check that -
+        #: a folder shared with edit rights turns this into "anyone I collaborate
+        #: with can pre-trust a brief".
+        self._trust_folder = trust_folder_contents
         #: Accounts and domains briefs may come from. A domain is written with
         #: its leading "@". Empty means nothing is pre-trusted, which is the
         #: safe default and makes every file arrive quarantined - visibly,
@@ -339,7 +364,16 @@ class DriveIngestSource:
         one for anything that has been touched since it was created, so its
         absence is what an untouched file looks like, and the owner's own
         authorship is then the whole story.
+
+        **All of that is skipped when the folder is the allowlist.** With
+        ``trust_folder_contents``, who wrote the words stops being the question
+        and who filed them becomes it - and the answer is the operator, for
+        every file, or it would not be in their folder. The author is still
+        named in the reason, because "trusted" should never mean "unattributed".
         """
+        if self._trust_folder:
+            return (TrustLevel.VERIFIED, _filed_by_the_operator(file))
+
         if not self._allowed:
             return (
                 TrustLevel.QUARANTINED,

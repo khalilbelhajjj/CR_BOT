@@ -134,13 +134,18 @@ def _folder() -> GoogleDriveFolder:
 def _source(folder: GoogleDriveFolder) -> DriveIngestSource:
     settings = get_settings()
     allowed = sorted(settings.drive_allowed_contributors)
-    if not allowed:
+    trust_folder = settings.drive_trust_folder_contents
+    if not allowed and not trust_folder:
         print(
             "warning: CROS_DRIVE_ALLOWED_CONTRIBUTORS is empty, so every brief will "
             "arrive quarantined.",
             file=sys.stderr,
         )
-    return DriveIngestSource(folder=folder, allowed_contributors=allowed)
+    return DriveIngestSource(
+        folder=folder,
+        allowed_contributors=allowed,
+        trust_folder_contents=trust_folder,
+    )
 
 
 def _check(folder: GoogleDriveFolder, source: DriveIngestSource) -> int:
@@ -154,10 +159,17 @@ def _check(folder: GoogleDriveFolder, source: DriveIngestSource) -> int:
     files = list(folder.files())
     print(f"Folder     {settings.drive_folder_id}")
     print(f"Files      {len(files)}")
-    print(
-        "Allowlist  "
-        f"{sorted(settings.drive_allowed_contributors) or '(empty - all quarantined)'}"
-    )
+    if settings.drive_trust_folder_contents:
+        # Printing the allowlist here would be worse than printing nothing: it
+        # is still configured, it is no longer consulted, and an operator
+        # reading it would draw exactly the wrong conclusion about why a file
+        # came back verified.
+        print("Trust      everything in this folder (CROS_DRIVE_TRUST_FOLDER_CONTENTS)")
+    else:
+        print(
+            f"Allowlist  "
+            f"{sorted(settings.drive_allowed_contributors) or '(empty - all quarantined)'}"
+        )
     if not files:
         return 0
 

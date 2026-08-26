@@ -21,7 +21,7 @@ and reading a real one found what reading the code would not have:
   the phone, or sending the bot a video - and none of them needs a briefs
   folder, which is why the grant and the folder are configured apart.
 
-Counts after all of it: **1966 tests, no failures, no skips**; ruff and mypy
+Counts after all of it: **1971 tests, no failures, no skips**; ruff and mypy
 clean on 179 source files.
 
 ---
@@ -522,6 +522,37 @@ The real folder now reports exactly that - `adi@clipfarm.biz`, quarantined.
 `DriveFile.via_shortcut` carries the pointer's name so the record says how the
 brief was reached, and `--check` prints it: the owner column stops being
 self-explanatory once the file is not actually in the folder.
+
+### The folder is the allowlist, when the operator says so (2026-08-26)
+
+`CROS_DRIVE_TRUST_FOLDER_CONTENTS=true` and every readable file in the briefs
+folder arrives **verified**, whoever owns it. That is the operator's own rule,
+and it was right: on a content-reward platform *every* brief is a stranger's -
+the organiser writes it - so an owner allowlist quarantines the entire normal
+case and pre-trusts nothing but the operator's own notes to themselves. What
+actually distinguishes a brief worth reading is that the operator went and
+filed it in their folder. Filing it **is** the vouching.
+
+Set on this machine, where the folder is not shared with edit rights. Off by
+default, because that last clause is a claim about the folder's write access
+and nothing in CROS can see it: share the folder with an editor and this
+becomes "anyone I collaborate with can pre-trust a brief".
+
+The author is still fetched, still recorded and still shown - `--check` now
+says *"It is in the operator's own folder, filed there as a shortcut.
+adi@clipfarm.biz wrote it."* **Trusted must never mean unattributed**, and the
+distinction matters most exactly when a brief turns out to say something odd.
+
+`--check` stops printing the allowlist while this is on, because it is still
+configured, no longer consulted, and reading it would answer the wrong
+question.
+
+**What it does not change:** quarantine never blocked anything. A quarantined
+brief walks the same pipeline and reaches the same human carrying a note. This
+rule changes the note, not the path - which is also why the ClipFarm campaign
+already in the database still reads `quarantined` in its `extra`: it was
+ingested before the rule existed, and re-polling recognises it as a duplicate
+rather than re-deciding it.
 
 Two behaviours worth knowing rather than discovering:
 

@@ -186,6 +186,7 @@ def configure_discovery_from_settings(settings: Settings | None = None) -> str |
                     refresh_token=refresh,
                 ),
                 allowed_contributors=sorted(resolved.drive_allowed_contributors),
+                trust_folder_contents=resolved.drive_trust_folder_contents,
             )
         )
         if resolved.imap_host:
@@ -200,6 +201,7 @@ def configure_discovery_from_settings(settings: Settings | None = None) -> str |
             source="drive",
             folder_id=folder_id,
             allowlisted=len(resolved.drive_allowed_contributors),
+            trusts_folder=resolved.drive_trust_folder_contents,
         )
         return "drive"
 

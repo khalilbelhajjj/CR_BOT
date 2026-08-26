@@ -132,8 +132,7 @@ class Settings(BaseSettings):
         key = self.anthropic_api_key.get_secret_value()
         if not key:
             raise ConfigurationError(
-                "No language model is configured, so briefs cannot be parsed or "
-                "ethically reviewed",
+                "No language model is configured, so briefs cannot be parsed or ethically reviewed",
                 remediation="set CROS_ANTHROPIC_API_KEY",
             )
         return key
@@ -204,6 +203,16 @@ class Settings(BaseSettings):
     #: quarantined - visible, rather than silently accepted because it happened
     #: to be in the folder.
     drive_allowed_contributors: Annotated[frozenset[str], NoDecode] = frozenset()
+    #: **The folder is the allowlist.** True says what the operator means when
+    #: they say "anything I put in my own Drive folder is trusted": a brief gets
+    #: into that folder only because they filed it there, and filing it is the
+    #: act of vouching for it - whoever originally wrote the document. It makes
+    #: the allowlist above unnecessary rather than wrong.
+    #:
+    #: Off by default because it is only true of a folder nobody else can write
+    #: to, and nothing here can check that. Share the folder with edit rights
+    #: and this becomes "anyone I collaborate with can pre-trust a brief".
+    drive_trust_folder_contents: bool = False
 
     def require_drive_grant(self) -> tuple[str, str, str]:
         """Client id, secret and refresh token for Drive, or refuse.
