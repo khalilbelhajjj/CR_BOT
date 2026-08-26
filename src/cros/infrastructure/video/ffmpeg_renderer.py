@@ -401,12 +401,22 @@ class FfmpegRenderer:
             # frame rate, and pieces of a real edit come from files that agree
             # on none of them. Every normalisation happens per piece, before
             # the join, because after it there is nothing left to reconcile.
+            # Trim and pace first, then reframe, then agree on pixel format.
+            # The reframe is its own set of chains because a blurred fill needs
+            # the stream in two places at once, which a linear chain cannot do.
             segments.append(
                 f"[{stream}:v]trim=start={cut.start_s}:end={cut.end_s},"
-                f"setpts=PTS-STARTPTS,"
-                f"{_reframe_filter(reframe)},"
-                f"fps={rate},format=yuv420p,setsar=1[v{position}]"
+                f"setpts=PTS-STARTPTS,fps={rate}[t{position}]"
             )
+            segments.extend(
+                _reframe_chains(
+                    reframe,
+                    source=f"t{position}",
+                    sink=f"r{position}",
+                    sigma=self._policy.output.blur_fill_sigma,
+                )
+            )
+            segments.append(f"[r{position}]format=yuv420p,setsar=1[v{position}]")
             labels.append(f"[v{position}]")
             if with_audio:
                 segments.append(
@@ -651,7 +661,18 @@ class FfmpegRenderer:
 
 
 def _reframe_filter(op: Reframe) -> str:
-    """Scale then crop, or scale then pad. Never scale alone: that distorts."""
+    """Scale then crop, or scale then pad. Never scale alone: that distorts.
+
+    Linear, so it composes inside any chain. :attr:`FitMode.BLUR` cannot be
+    expressed this way - it needs the stream in two places at once - and has
+    :func:`_reframe_chains` instead.
+    """
+    if op.fit is FitMode.BLUR:
+        raise ProviderError(
+            "A blurred fill is a graph, not a filter chain",
+            renderer=RENDERER_ID,
+            remediation="build it with _reframe_chains",
+        )
     if op.fit is FitMode.CROP:
         return (
             f"scale={op.width}:{op.height}:force_original_aspect_ratio=increase,"
@@ -661,6 +682,36 @@ def _reframe_filter(op: Reframe) -> str:
         f"scale={op.width}:{op.height}:force_original_aspect_ratio=decrease,"
         f"pad={op.width}:{op.height}:(ow-iw)/2:(oh-ih)/2:color={_ffmpeg_colour(op.background)}"
     )
+
+
+def _reframe_chains(op: Reframe, *, source: str, sink: str, sigma: int) -> list[str]:
+    """Reframing as one or more labelled chains, whatever the fit mode.
+
+    For ``CROP`` and ``PAD`` this is the linear filter above wrapped in labels.
+    For ``BLUR`` it is the four-chain graph that makes the mode possible: the
+    stream is split, one copy is scaled *up* to fill the frame and blurred into
+    a background, the other is scaled *down* so all of it is visible, and the
+    second is laid over the first.
+
+    ``sigma`` is deliberately large. A lightly blurred background reads as a
+    second video the viewer keeps trying to watch; a heavy one reads as colour,
+    which is the whole point of putting it there.
+    """
+    if op.fit is not FitMode.BLUR:
+        return [f"[{source}]{_reframe_filter(op)}[{sink}]"]
+
+    return [
+        f"[{source}]split=2[{sink}_bg][{sink}_fg]",
+        (
+            f"[{sink}_bg]scale={op.width}:{op.height}:force_original_aspect_ratio=increase,"
+            f"crop={op.width}:{op.height},gblur=sigma={sigma}[{sink}_bgb]"
+        ),
+        (
+            f"[{sink}_fg]scale={op.width}:{op.height}:"
+            f"force_original_aspect_ratio=decrease[{sink}_fgs]"
+        ),
+        f"[{sink}_bgb][{sink}_fgs]overlay=(W-w)/2:(H-h)/2[{sink}]",
+    ]
 
 
 def _overlay_graph(video_chain: str, watermark: Overlay) -> str:

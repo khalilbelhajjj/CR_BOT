@@ -63,6 +63,10 @@ class OutputBounds(BaseModel):
     #: How much of the frame the *phone's* interface covers, top and bottom, as
     #: fractions of the height. Burned text inside these bands is in the file
     #: and invisible to the viewer.
+    #: How hard the background is blurred behind a ``BLUR`` fill. Large on
+    #: purpose: a lightly blurred background reads as a second video the viewer
+    #: keeps trying to watch, and a heavy one reads as colour.
+    blur_fill_sigma: Annotated[int, Field(gt=0)] = 24
     safe_top_ratio: Decimal = Decimal("0.12")
     safe_bottom_ratio: Decimal = Decimal("0.22")
     crop_disclosure_ratio: Decimal

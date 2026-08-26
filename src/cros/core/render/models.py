@@ -55,6 +55,19 @@ class FitMode(StrEnum):
     #: Frame filled, edges lost. The usual choice for 16:9 into 9:16, and the
     #: reason ``safe_area_ratio`` exists in the policy.
     CROP = "CROP"
+    #: **Both, and it is what the other two are each half of.** The source is
+    #: scaled to *fill* the frame, blurred, and used as the background; the
+    #: whole unclipped source is laid over it. Nothing is lost and no black bar
+    #: appears.
+    #:
+    #: It exists because the first two were tried on real footage and both were
+    #: wrong in opposite directions. ``CROP`` on a 16:9 screen recording
+    #: discards about 68% of the width - the operator's word for it was
+    #: "catastrophique" - and ``PAD`` keeps everything and leaves the picture a
+    #: small strip in the middle of a phone screen, which was "petite et ne
+    #: couvre pas toute la fenetre". This is what an editor reaches for instead,
+    #: and it is why every short-form template ships it.
+    BLUR = "BLUR"
 
 
 class Position(StrEnum):
