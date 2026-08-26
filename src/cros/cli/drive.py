@@ -45,11 +45,13 @@ from cros.core.config import get_settings
 from cros.core.errors import ConfigurationError, CrosError
 from cros.infrastructure.drive import GoogleDriveFolder
 from cros.infrastructure.drive.google_drive import SCOPE
+from cros.infrastructure.drive.links import parse_drive_link
 from cros.infrastructure.google.consent import announce, grant
 from cros.infrastructure.workers.discovery_tasks import (
     configure_discovery,
     poll_source_guarded,
 )
+from cros.infrastructure.workers.tasks import ingest_campaign
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -58,6 +60,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         # Before ``_folder()``, which needs the grant this is here to produce.
         if args.authorize:
             return _authorize()
+        # Also before it, and for the reason ``--authorize`` is: a brief named
+        # by link says which document to read, so demanding a folder to poll
+        # would be demanding a setting this command has no use for.
+        if args.brief:
+            return _brief(args.brief)
         folder = _folder()
         source = _source(folder)
         if args.check:
@@ -78,6 +85,9 @@ def _parser() -> argparse.ArgumentParser:
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument(
         "--authorize", action="store_true", help="consent in a browser, print the refresh token"
+    )
+    action.add_argument(
+        "--brief", metavar="LINK", help="ingest one brief from a Drive document link"
     )
     action.add_argument("--check", action="store_true", help="list the folder, ingest nothing")
     action.add_argument("--poll", action="store_true", help="ingest what is in the folder")
@@ -118,6 +128,70 @@ def _authorize() -> int:
         ),
     )
     announce("CROS_DRIVE_REFRESH_TOKEN", refresh)
+    return 0
+
+
+def _brief(link: str) -> int:
+    """Read one Drive document and ingest it as a campaign.
+
+    **The folder was never where most briefs are.** A content-reward platform
+    puts its rules in one Doc and links it from the campaign page; the operator
+    reading that page has a URL. Before this, the only ways in were a folder
+    they had curated by hand, a mailbox, or pasting the text into Telegram -
+    and the first of those meant filing a shortcut before anything could be
+    read. This is the brief-shaped twin of ``cli.assets --drive``, which
+    already took *footage* from a link for exactly the same reason.
+
+    The same rules apply as in a poll - type, size cap, trust - because the
+    same source object decides them. What differs is that a refusal is raised
+    rather than logged and skipped: the operator named this file, so silence
+    would be the wrong answer.
+    """
+    parsed = parse_drive_link(link)
+    if parsed.is_folder:
+        raise CrosError(
+            "That link points at a folder, not a document",
+            remediation=(
+                "a brief is one document; to poll a folder of briefs set "
+                "CROS_DRIVE_FOLDER_ID and use --poll, and to take footage out of a "
+                "folder use: python -m cros.cli.assets --drive <link>"
+            ),
+        )
+
+    client_id, client_secret, refresh_token = get_settings().require_drive_grant()
+    folder = GoogleDriveFolder(
+        # No folder is involved: the link says which document to read. See
+        # ``GoogleDriveFolder.files``, which is the only method that minds.
+        folder_id="",
+        client_id=client_id,
+        client_secret=client_secret,
+        refresh_token=refresh_token,
+    )
+    source = _source(folder)
+
+    file = folder.file_by_id(parsed.id)
+    campaign = source.campaign_of(file)
+    result = ingest_campaign(
+        source=campaign.source,
+        external_id=campaign.external_id,
+        title=campaign.title,
+        raw_brief=campaign.raw_brief,
+        url=campaign.url,
+        advertiser=campaign.advertiser,
+        extra=dict(campaign.metadata),
+    )
+
+    trust = campaign.metadata.get("trust", "")
+    print(f"{_marker(None, trust)}{campaign.title}")
+    print(f"    {file.mime_type}  {_owner_of(file)}")
+    print(f"    {len(campaign.raw_brief)} chars, {trust}")
+    if result["created"]:
+        print(f"\nIngested {result['campaign_id']}")
+    else:
+        # Not a failure and worth saying plainly: the brief is claimed on the
+        # hash of its own text, so re-reading an unchanged document finds the
+        # campaign that is already there rather than making a second one.
+        print(f"\nAlready known: {result['campaign_id']} carries this exact text.")
     return 0
 
 

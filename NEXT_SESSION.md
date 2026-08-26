@@ -529,6 +529,36 @@ The real folder now reports exactly that - `adi@clipfarm.biz`, quarantined.
 brief was reached, and `--check` prints it: the owner column stops being
 self-explanatory once the file is not actually in the folder.
 
+### A brief is usually a link, not a file in a folder (2026-08-26)
+
+    python -m cros.cli.drive --brief <google-doc-link>
+
+The second real campaign arrived and there was no brief in the folder at all:
+the operator had a shared folder of **11 .mp4 files** and a Whop page whose
+"Content Requirements" was a `docs.google.com` link. That is the normal shape.
+A content-reward platform writes its rules once, shares the Doc with anybody
+holding the link, and links it from the campaign page - so the operator reading
+that page has a URL, and there is nothing to poll.
+
+Before this the only ways in were a folder they had curated, a mailbox, or
+pasting the text into Telegram. The first meant filing a shortcut before
+anything could be read, which is a step with no purpose except to satisfy the
+shape of the ingress. This is the brief-shaped twin of `cli.assets --drive`,
+which already took *footage* from a link for exactly the same reason.
+
+Three small pieces:
+
+- **`GoogleDriveFolder.file_by_id`** - one file, no listing. Shortcuts are
+  followed here too, so a link to a pointer behaves like a link to the
+  document.
+- **`DriveIngestSource.campaign_of`** - the same type, size and trust rules
+  `fetch` applies, over one named file. It **raises** where a poll skips: a
+  poll must not fail nineteen briefs on the twentieth, but a file the operator
+  named by hand and got silence about is worse than an error.
+- **An empty `folder_id` is now allowed**, and only `files()` minds. The guard
+  did not weaken, it moved to the one method that builds a query - the same
+  split as `require_drive_grant` / `require_drive`, one layer down.
+
 ### The folder is the allowlist, when the operator says so (2026-08-26)
 
 `CROS_DRIVE_TRUST_FOLDER_CONTENTS=true` and every readable file in the briefs

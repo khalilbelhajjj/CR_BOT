@@ -300,6 +300,27 @@ class DriveIngestSource:
 
     # --- Turning a file into a campaign -------------------------------------
 
+    def campaign_of(self, file: DriveFile) -> RawCampaign:
+        """One named file as a campaign, or a refusal saying why not.
+
+        The single-brief counterpart to :meth:`fetch`, and it exists because
+        the folder is not where most briefs are. A content-reward platform
+        links its rules document from the campaign page - one Doc, shared with
+        anybody holding the link - so the operator reading that page has a URL
+        and nothing to poll.
+
+        Every rule :meth:`fetch` applies still applies: the type, the size cap
+        and the trust verdict are computed the same way over the same metadata.
+        The only difference is who chose the file. Where a poll *skips* what it
+        cannot read - nineteen good briefs must not fail on the twentieth -
+        this raises, because a file the operator named by hand and got silence
+        about is a worse outcome than an error.
+        """
+        reason = self.unreadable_reason(file)
+        if reason is not None:
+            raise ProviderError(f"CROS will not read {file.name!r}", reason=reason)
+        return self._to_campaign(file)
+
     def _to_campaign(self, file: DriveFile) -> RawCampaign:
         text = _truncate(self._folder.text_of(file))
         if not text.strip():

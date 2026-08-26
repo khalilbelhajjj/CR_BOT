@@ -111,9 +111,11 @@ class GoogleDriveFolder:
         client: httpx.Client | None = None,
         clock: Clock | None = None,
     ) -> None:
-        if not folder_id:
-            raise ProviderError("No Drive folder id was given; refusing to start")
-        if not _FOLDER_ID.fullmatch(folder_id):
+        # Empty is allowed, and only listing minds. This is the same split as
+        # ``require_drive_grant`` / ``require_drive`` one layer down: reading a
+        # named document needs the grant, and a folder to poll is an extra ask
+        # that only polling makes. ``files()`` refuses without one.
+        if folder_id and not _FOLDER_ID.fullmatch(folder_id):
             # The id is interpolated into a query string, and Drive's query
             # language quotes with `'`. This is operator-supplied config rather
             # than anything a stranger can reach, so the check is a backstop -
@@ -172,6 +174,15 @@ class GoogleDriveFolder:
         re-reading costs a duplicate that is recognised rather than a duplicate
         campaign.
         """
+        if not self._folder_id:
+            raise ProviderError(
+                "No Drive folder is configured to poll",
+                remediation=(
+                    "set CROS_DRIVE_FOLDER_ID to the id in the folder's URL; reading a "
+                    "single brief or a folder of footage by link needs no such setting"
+                ),
+            )
+
         query = f"'{self._folder_id}' in parents and trashed = false"
         if since is not None:
             # RFC 3339, which is what Drive's query language wants. Unlike
@@ -204,6 +215,24 @@ class GoogleDriveFolder:
                 break
 
         logger.info("drive.listed", folder_id=self._folder_id, found=yielded)
+
+    def file_by_id(self, file_id: str) -> DriveFile:
+        """One file, by id, with no folder involved.
+
+        **The folder is not where briefs come from most of the time.** A
+        content-reward platform links its rules document from the campaign page
+        - one Doc, shared with anybody holding the link - and an operator
+        reading that page has a URL, not a folder they have curated. Polling
+        cannot see it and there is nothing to poll.
+
+        Shortcuts are followed here for the reason they are followed in a
+        listing, so a link to a pointer behaves like a link to the document.
+        """
+        entry = self._get_json(
+            f"{DRIVE_API}/files/{quote(file_id, safe='')}",
+            {"fields": _FILE_FIELDS, "supportsAllDrives": "true"},
+        )
+        return self._resolved(entry)
 
     def _resolved(self, entry: dict[str, Any]) -> DriveFile:
         """A listing entry, following it if it is a shortcut.

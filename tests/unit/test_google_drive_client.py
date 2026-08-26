@@ -334,9 +334,20 @@ class TestFailures:
         assert not isinstance(caught.value, ProviderUnavailableError)
         assert "File not found" in str(caught.value)
 
-    def test_an_empty_folder_id_is_refused_at_construction(self) -> None:
-        with pytest.raises(ProviderError):
-            _folder(Recorder(), folder_id="")
+    def test_an_empty_folder_id_is_refused_when_something_tries_to_list(self) -> None:
+        """It used to be refused at construction, and the refusal moved.
+
+        Reading one document by link needs the grant and no folder at all, so a
+        client built for that must not be required to name one. The guard did
+        not weaken - it moved to the only method that minds - and the message
+        now says which setting is missing rather than "refusing to start".
+        """
+        folder = _folder(Recorder(), folder_id="")
+
+        with pytest.raises(ProviderError) as caught:
+            list(folder.files())
+
+        assert "CROS_DRIVE_FOLDER_ID" in str(caught.value)
 
 
 def test_a_folder_id_that_could_alter_the_query_is_refused() -> None:

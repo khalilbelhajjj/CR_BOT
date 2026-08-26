@@ -26,6 +26,7 @@ from cros.campaign.discovery.drive_source import (
 )
 from cros.campaign.discovery.trust import MAX_BRIEF_CHARS
 from cros.core.clock import FrozenClock
+from cros.core.errors import ProviderError
 
 pytestmark = pytest.mark.unit
 
@@ -488,3 +489,59 @@ class TestTheFolderAsTheAllowlist:
         trust, _ = _source(StubFolder()).trust_of(_file(owner="adi@clipfarm.biz"))
 
         assert trust == TrustLevel.QUARANTINED
+
+
+# =============================================================================
+# One brief, named by link, with no folder in sight
+# =============================================================================
+
+
+class TestABriefNamedByHand:
+    """``campaign_of`` - the single-document counterpart to ``fetch``.
+
+    It exists because the folder is not where most briefs are: a content-reward
+    platform links its rules from the campaign page, so the operator has a URL
+    and nothing to poll. The rules are deliberately the same ones - same source
+    object, same type and size caps, same trust verdict - and only the failure
+    mode differs.
+    """
+
+    def test_it_is_the_same_campaign_a_poll_would_have_made(self) -> None:
+        file = _file(mime_type=GOOGLE_DOC)
+        source = _source(StubFolder(file))
+
+        named = source.campaign_of(file)
+        polled = source.fetch()[0]
+
+        assert named.external_id == polled.external_id
+        assert named.raw_brief == polled.raw_brief
+        assert named.metadata["trust"] == polled.metadata["trust"]
+
+    def test_a_file_it_will_not_read_raises_instead_of_being_skipped(self) -> None:
+        """The difference from a poll, and the whole reason this is separate.
+
+        A poll skips what it cannot read, because nineteen good briefs must not
+        fail on the twentieth. Here the operator named one file: silence about
+        it would be a worse answer than an error.
+        """
+        source = _source(StubFolder())
+
+        with pytest.raises(ProviderError) as raised:
+            source.campaign_of(_file(mime_type="application/pdf"))
+
+        assert "will not read" in str(raised.value)
+
+    def test_the_refusal_carries_the_reason_a_listing_would_have_printed(self) -> None:
+        source = _source(StubFolder())
+
+        with pytest.raises(ProviderError) as raised:
+            source.campaign_of(_file(mime_type=GOOGLE_FOLDER))
+
+        assert "folder" in str(raised.value)
+
+    def test_an_empty_document_is_refused_rather_than_ingested_blank(self) -> None:
+        file = _file(mime_type=GOOGLE_DOC)
+        source = _source(StubFolder(file, text="   \n  "))
+
+        with pytest.raises(ProviderError):
+            source.campaign_of(file)
