@@ -140,6 +140,55 @@ class YouTubePublisher:
     def platform(self) -> str:
         return PLATFORM
 
+    def owner_channel(self) -> tuple[str, str]:
+        """Which channel this grant actually opens: ``(channel_id, title)``.
+
+        **The check nothing was doing.** The publisher uploads to whatever
+        channel the refresh token belongs to, and CROS records the upload
+        against whichever account row carries ``platform="youtube"``. With one
+        channel those are the same thing by luck. With two they are the same
+        thing by assumption, and the failure is silent: the video appears on
+        one channel while the audit trail, the campaign submission and the
+        operator all say the other.
+
+        One quota unit, and the answer is what
+        :func:`~cros.core.accounts.capabilities.capabilities_of` compares
+        against ``accounts.external_id``.
+        """
+        try:
+            response = self._client.get(
+                f"{API_URL}/channels",
+                params={"part": "snippet", "mine": "true"},
+                headers=self._grant.authorization(),
+            )
+        except httpx.HTTPError as exc:
+            raise ProviderUnavailableError(
+                "YouTube channel lookup failed",
+                platform=PLATFORM,
+                error_type=type(exc).__name__,
+            ) from None
+
+        if response.status_code >= 400:
+            raise ProviderError(
+                "YouTube refused the channel lookup",
+                platform=PLATFORM,
+                status=response.status_code,
+                remediation="the grant may no longer cover any channel",
+            )
+
+        items = response.json().get("items") or []
+        if not items:
+            raise ProviderError(
+                "This grant opens no channel",
+                platform=PLATFORM,
+                remediation=(
+                    "the account it was issued for has no YouTube channel; "
+                    "create one and re-issue the grant"
+                ),
+            )
+        first = items[0]
+        return str(first.get("id") or ""), str((first.get("snippet") or {}).get("title") or "")
+
     def capability(self) -> PublishMode:
         """``OFFICIAL_API``: a documented endpoint, reached with a real grant.
 

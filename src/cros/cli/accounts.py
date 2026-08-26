@@ -37,6 +37,7 @@ import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime
 
+from cros.core.config import Settings, get_settings
 from cros.core.domain.enums import AccountHealth
 from cros.core.domain.events import Actor
 from cros.core.errors import CrosError
@@ -58,6 +59,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _health(args.health, args)
         if args.check:
             return _check(args.check)
+        if args.verify:
+            return _verify(args.verify)
     except CrosError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
@@ -158,6 +161,88 @@ def _list() -> int:
         allocatable = sum(1 for row in rows if AccountHealth(row.health).allows_allocation)
         print(f"\n{allocatable} of {len(rows)} may be allocated work.")
     return 0
+
+
+def _verify(account_id: uuid.UUID) -> int:
+    """Ask the platform who the credential belongs to, and write it down.
+
+    **The check nothing was doing.** The publisher uploads to whatever channel
+    the refresh token opens; CROS records the upload against whichever account
+    row carries that platform. With one channel linked those coincide by luck.
+    With two they coincide by assumption, and the failure is silent - the video
+    lands on one channel while the audit trail and the campaign submission both
+    say the other.
+
+    Writing the platform's own id onto the account turns that assumption into
+    something checkable, and from then on a disagreement refuses rather than
+    publishes.
+    """
+    settings = get_settings()
+    with session_scope() as session:
+        row = account_store.get(session, account_id)
+        platform, recorded = row.platform, row.external_id
+
+    owner_id, owner_name = _credential_owner(platform, settings)
+    if owner_id is None:
+        print(f"error: nothing here can verify a {platform} account", file=sys.stderr)
+        print("  no credential for it is configured, so there is nothing to check against.")
+        return 1
+
+    print(f"The stored {platform} credential opens:  {owner_id}  ({owner_name})")
+
+    if recorded and recorded != owner_id:
+        # Not overwritten. The recorded id is what CROS believed this account
+        # was, and replacing it silently would erase the evidence of the
+        # disagreement instead of surfacing it.
+        print(file=sys.stderr)
+        print(f"This account is recorded as {recorded}.", file=sys.stderr)
+        print(
+            "They disagree, so nothing was changed. Either the credential belongs",
+            file=sys.stderr,
+        )
+        print(
+            "to another channel, or this is the wrong account row - and publishing",
+            file=sys.stderr,
+        )
+        print(
+            "would have gone to the credential's channel while saying it went here.",
+            file=sys.stderr,
+        )
+        return 1
+
+    if recorded == owner_id:
+        print()
+        print("Already verified: the account and the credential agree.")
+        return 0
+
+    with session_scope() as session:
+        account_store.update(session, account_id, actor=Actor.human("cli"), external_id=owner_id)
+    print()
+    print(f"Recorded on the account. {platform} actions will check it from now on.")
+    return 0
+
+
+def _credential_owner(platform: str, settings: Settings) -> tuple[str | None, str]:
+    """Who the stored credential for this platform belongs to.
+
+    One platform answers today. TikTok and Instagram hold no credential at all,
+    so there is nothing to verify - and saying so is the honest answer rather
+    than a failure.
+    """
+    if platform != "youtube" or not settings.youtube_refresh_token.get_secret_value():
+        return None, ""
+
+    from cros.infrastructure.publishing.youtube import YouTubePublisher
+    from cros.infrastructure.storage.s3_storage import S3Storage
+
+    publisher = YouTubePublisher(
+        storage=S3Storage(settings),
+        client_id=settings.youtube_client_id,
+        client_secret=settings.youtube_client_secret.get_secret_value(),
+        refresh_token=settings.youtube_refresh_token.get_secret_value(),
+        privacy_status=settings.youtube_privacy_status,
+    )
+    return publisher.owner_channel()
 
 
 def _check(account_id: uuid.UUID) -> int:
@@ -273,6 +358,12 @@ def _parser() -> argparse.ArgumentParser:
     mode.add_argument("--health", type=uuid.UUID, metavar="ID", help="assert an account's health")
     mode.add_argument(
         "--check", type=uuid.UUID, metavar="ID", help="what a brief could test, and what it finds"
+    )
+    mode.add_argument(
+        "--verify",
+        type=uuid.UUID,
+        metavar="ID",
+        help="ask the platform which account the stored credential opens, and record it",
     )
 
     parser.add_argument("--platform", help="tiktok, youtube, instagram, ...")

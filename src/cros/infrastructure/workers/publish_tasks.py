@@ -224,6 +224,7 @@ def publication_package(post_id: uuid.UUID) -> dict[str, Any]:
         # a post goes up from a channel nobody may post from.
         _require_publishable(account)
         publisher = _require_publisher(post.platform)
+        _require_credential_matches(account, publisher)
         return _prepared(post, _package(session, publisher, clip, account, post))
 
 
@@ -631,6 +632,50 @@ def _caption(constraints: ContentConstraints | None) -> str:
         if text and text.strip()
     ]
     return " ".join(part.strip() for part in parts)
+
+
+def _require_credential_matches(account: Any, publisher: Any) -> None:
+    """Refuse to upload as an account the credential does not open.
+
+    **Checked here and not at preparation**, because preparing is writing a row
+    and uploading is putting a video on somebody's channel. Only the second one
+    is irreversible.
+
+    Silent when either side is unknown, and that is the conservative half. Every
+    account CROS has today carries no ``external_id``, so refusing on absence
+    would stop a working system to prevent a failure that has not happened. It
+    refuses only on a *disagreement*, which is the case where uploading would
+    put the video on one channel while the audit trail, the campaign submission
+    and the operator all name another.
+
+    Run ``cros.cli.accounts --verify <id>`` to turn the unknown into a check.
+    """
+    recorded = getattr(account, "external_id", None)
+    owner_of = getattr(publisher, "owner_channel", None)
+    if not recorded or not callable(owner_of):
+        return
+
+    try:
+        owner_id, _title = owner_of()
+    except CrosError as exc:
+        # An unreachable platform is not evidence of a mismatch. The upload
+        # below will fail on its own and say so in its own terms.
+        logger.warning("publish.owner_check_unavailable", error=str(exc))
+        return
+
+    if owner_id != recorded:
+        raise CrosError(
+            "the stored credential does not open this account",
+            entity_type="account",
+            entity_id=str(account.id),
+            credential_opens=owner_id,
+            account_is=recorded,
+            remediation=(
+                "publishing would put the video on the credential's channel while "
+                "recording it against this one; re-issue the grant for this account, "
+                "or publish as the account the grant belongs to"
+            ),
+        )
 
 
 def _require_publishable(account: Any) -> None:
