@@ -327,6 +327,24 @@ class Settings(BaseSettings):
     #: - a brief is claimed on the hash of its own text, so re-reading an
     #: unchanged file is recognised before anything is parsed - and a poll that
     #: finds a genuinely new brief costs one parse, once.
+    # --- Measuring what was published --------------------------------------
+    #: How often a live post is measured, as minutes after publication.
+    #: Comma-separated. Dense early because a short's fate is decided in its
+    #: first day, sparse afterwards because a settled post settles slowly.
+    #: Empty falls back to the default in ``core.measurement.cadence``.
+    measurement_offsets_minutes: str = "10,30,60,180,360,720,1440,2880,10080"
+    #: **Off by default, like every other timer here**, and that took a
+    #: decision. Reading a counter that is already public acts on nothing, so
+    #: the argument for switching it on by default is strong - but "nothing is
+    #: scheduled unless a human asked" is a *tested property* of this system,
+    #: not an accident, and a measurement sweep is still a process that wakes
+    #: up and talks to Google without being asked. It costs one quota unit per
+    #: fifty posts, so an operator who wants it should say so once.
+    measurement_enabled: bool = False
+    #: Minutes between sweeps. The sweep itself decides which posts are due, so
+    #: this only bounds how late an offset can be honoured.
+    measurement_interval_minutes: Annotated[int, Field(ge=1, le=1440)] = 10
+
     discovery_poll_enabled: bool = False
     #: Minutes between polls. Ten is not a performance number: it is short
     #: enough that dropping a brief in the folder feels immediate and long

@@ -38,9 +38,11 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from cros.core.clock import Clock, SystemClock
+from cros.core.config import get_settings
 from cros.core.domain.enums import (
     AccountHealth,
     EvidenceSource,
@@ -53,27 +55,44 @@ from cros.core.domain.rules_spec import RulesSpec
 from cros.core.economics.payouts import ExpectedPayout, expected_for_post
 from cros.core.errors import CrosError
 from cros.core.logging import get_logger
+from cros.core.measurement.cadence import (
+    DEFAULT_OFFSETS_MINUTES,
+    is_due,
+    parse_offsets,
+)
 from cros.core.measurement.reconciliation import (
     DEFAULT_TOLERANCE,
     PostOutcome,
     Reconciliation,
     reconcile,
 )
-from cros.core.ports.measurement import MetricSnapshot
+from cros.core.ports.measurement import MetricSnapshot, MetricsProvider
 from cros.core.ports.usage import Money
 from cros.core.services.idempotency import expected_payout_key, submission_key
 from cros.infrastructure.postgres.accounts import account_store
 from cros.infrastructure.postgres.audit import audit_log
 from cros.infrastructure.postgres.campaign_rules import campaign_rules_store
 from cros.infrastructure.postgres.metrics import metric_store
-from cros.infrastructure.postgres.models import Campaign, Payout, Post, Submission
+from cros.infrastructure.postgres.models import (
+    Campaign,
+    Metric,
+    Payout,
+    Post,
+    Submission,
+)
 from cros.infrastructure.postgres.payouts import payout_store
 from cros.infrastructure.postgres.posts import post_store
 from cros.infrastructure.postgres.session import session_scope
 from cros.infrastructure.postgres.submissions import submission_store
 from cros.infrastructure.postgres.transitions import transition_service
+from cros.infrastructure.workers.celery_app import celery_app
 
 logger = get_logger(__name__)
+
+#: Who an automatic observation is recorded as. Distinct from a human's
+#: entry on purpose: the audit trail should say which numbers were read by
+#: a machine from an API and which were typed by a person off a screen.
+_AUTOMATIC = Actor.system("metrics_collector")
 
 _clock: Clock = SystemClock()
 
@@ -95,6 +114,7 @@ def record_observation(
     shares: int | None = None,
     saves: int | None = None,
     credited_views: int | None = None,
+    raw: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Write down what a post shows right now.
 
@@ -137,6 +157,11 @@ def record_observation(
                 shares=shares,
                 saves=saves,
                 credited_views=credited_views,
+                # What the source said, kept verbatim. It is how a reader finds
+                # out months later that a post with five views was *private* -
+                # a fact no counter carries and one that changes what the five
+                # means entirely.
+                raw=raw or {},
             ),
         )
         audit_log.record(
@@ -721,3 +746,190 @@ __all__ = [
     "submit_post",
     "utc_now",
 ]
+
+
+# =============================================================================
+# Automatic collection
+# =============================================================================
+
+_metrics_providers: dict[str, MetricsProvider] = {}
+
+
+def configure_metrics(*providers: MetricsProvider) -> None:
+    """Declare which platforms can be measured without a human.
+
+    One provider per platform, last registration wins. Absent, a platform's
+    posts are simply not swept - which is the honest behaviour, because the
+    alternative is a sweep that logs a refusal per post per hour forever.
+    """
+    for provider in providers:
+        _metrics_providers[provider.platform] = provider
+
+
+def reset_metrics_providers() -> None:
+    _metrics_providers.clear()
+
+
+def collect_metrics(*, now: datetime | None = None) -> dict[str, Any]:
+    """Measure every live post that is due, on the platforms that allow it.
+
+    **The whole point of Phase 2**, and the reason the ``metrics`` table held
+    one row after three publications: nothing had ever read a number by itself.
+
+    Three properties, each of which is a way this could otherwise corrupt the
+    record it exists to build:
+
+    * **Due-ness is decided from the observations themselves**
+      (:mod:`cros.core.measurement.cadence`), not from a cursor. The record is
+      the source of truth about what has been recorded.
+    * **A catch-up records one observation, not nine.** A post published a week
+      ago on a machine that was off does not get a week of manufactured
+      history; it gets what it looks like now.
+    * **A platform with no automatic provider is skipped silently.** TikTok and
+      Instagram expose nothing to an ordinary account, and a sweep that logged
+      that hourly would bury the failures that matter.
+    """
+    at = now or _clock.now()
+    offsets = _measurement_offsets()
+
+    with session_scope() as session:
+        due = _due_posts(session, at=at, offsets=offsets)
+
+    if not due:
+        logger.info("metrics.sweep_idle", platforms=sorted(_metrics_providers))
+        return {"due": 0, "observed": 0, "failed": 0, "platforms": {}}
+
+    observed = 0
+    failed = 0
+    per_platform: dict[str, int] = {}
+    for platform, posts in due.items():
+        provider = _metrics_providers.get(platform)
+        if provider is None or not provider.supports_automatic_collection():
+            continue
+        try:
+            snapshots = _snapshots_from(provider, posts)
+        except CrosError as exc:
+            # One platform being unavailable must not lose the others. The
+            # posts stay due and the next sweep tries again.
+            failed += len(posts)
+            logger.warning(
+                "metrics.platform_failed",
+                platform=platform,
+                posts=len(posts),
+                error=str(exc),
+            )
+            continue
+
+        for snapshot in snapshots:
+            try:
+                _store_snapshot(snapshot)
+                observed += 1
+            except CrosError as exc:
+                failed += 1
+                logger.warning(
+                    "metrics.observation_rejected",
+                    post_id=str(snapshot.post_id),
+                    error=str(exc),
+                )
+        per_platform[platform] = len(snapshots)
+
+    logger.info(
+        "metrics.sweep_done",
+        due=sum(len(posts) for posts in due.values()),
+        observed=observed,
+        failed=failed,
+    )
+    return {
+        "due": sum(len(posts) for posts in due.values()),
+        "observed": observed,
+        "failed": failed,
+        "platforms": per_platform,
+    }
+
+
+def _due_posts(
+    session: Session, *, at: datetime, offsets: tuple[int, ...]
+) -> dict[str, list[tuple[uuid.UUID, str]]]:
+    """Live posts whose next measurement moment has passed, by platform."""
+    rows = (
+        session.execute(
+            select(Post).where(Post.state == PostState.LIVE.value).order_by(Post.published_at)
+        )
+        .scalars()
+        .all()
+    )
+
+    due: dict[str, list[tuple[uuid.UUID, str]]] = {}
+    for post in rows:
+        if not post.external_post_id or post.published_at is None:
+            continue
+        observed = [
+            row.observed_at
+            for row in session.execute(select(Metric).where(Metric.post_id == post.id)).scalars()
+        ]
+        if not is_due(
+            published_at=post.published_at,
+            now=at,
+            observed_at=observed,
+            offsets_minutes=offsets,
+        ):
+            continue
+        due.setdefault(post.platform, []).append((post.id, post.external_post_id))
+    return due
+
+
+def _snapshots_from(
+    provider: MetricsProvider, posts: list[tuple[uuid.UUID, str]]
+) -> list[MetricSnapshot]:
+    """Ask the provider for every due post, in as few calls as it supports."""
+    batch = getattr(provider, "fetch_many", None)
+    if callable(batch):
+        return list(batch(posts).result)
+    return [provider.fetch(post_id, external).result for post_id, external in posts]
+
+
+def _store_snapshot(snapshot: MetricSnapshot) -> None:
+    """Write one observation through the same door a human's goes through.
+
+    Deliberately ``record_observation`` rather than a direct insert: it is what
+    validates that the post is live, that the observation does not predate it,
+    and that at least one counter is present. An automatic source gets no
+    exemption from the checks a typed number gets.
+    """
+    record_observation(
+        snapshot.post_id,
+        actor=_AUTOMATIC,
+        evidence_source=snapshot.evidence_source,
+        observed_at=snapshot.observed_at,
+        views=snapshot.views,
+        likes=snapshot.likes,
+        comments=snapshot.comments,
+        shares=snapshot.shares,
+        saves=snapshot.saves,
+        credited_views=snapshot.credited_views,
+        raw=dict(snapshot.raw),
+    )
+
+
+def _measurement_offsets() -> tuple[int, ...]:
+    raw = get_settings().measurement_offsets_minutes.strip()
+    if not raw:
+        return DEFAULT_OFFSETS_MINUTES
+    try:
+        return parse_offsets(raw)
+    except ValueError as exc:
+        # A bad schedule falls back to the default rather than stopping the
+        # sweep: the alternative is a typo silently ending all measurement.
+        logger.warning("metrics.bad_schedule", error=str(exc), using="default offsets")
+        return DEFAULT_OFFSETS_MINUTES
+
+
+@celery_app.task(name="cros.default.collect_metrics")
+def collect_metrics_task() -> dict[str, Any]:
+    """Not a critical task: reading a public counter changes nothing.
+
+    The kill switch stops work that acts on the world. Measuring what already
+    happened is exactly what an operator still wants while everything else is
+    stopped - it is how they find out whether stopping was the right call.
+    """
+    return collect_metrics()

@@ -126,6 +126,19 @@ def _beat_schedule(settings: Settings) -> dict[str, dict[str, Any]]:
             # queued behind the one still running.
             "options": {"expires": settings.sweeper_interval_minutes * 60},
         }
+    # **On unless switched off, unlike the two beside it.** Reading a counter
+    # that is already public changes nothing in the world; the other two act.
+    # It is also the only entry whose absence silently costs something later:
+    # expected value has refused to compute since M2 for want of observations,
+    # and observations only exist if something goes and reads them.
+    if settings.measurement_enabled:
+        minutes = settings.measurement_interval_minutes
+        schedule["collect_metrics"] = {
+            "task": "cros.default.collect_metrics",
+            "schedule": timedelta(minutes=minutes),
+            "options": {"expires": minutes * 60},
+        }
+
     # Gated on a source existing as well as on the switch. A timer that fires
     # into "No campaign source is configured" every ten minutes is a fault
     # report nobody reads, and the absence of the entry is the honest way to

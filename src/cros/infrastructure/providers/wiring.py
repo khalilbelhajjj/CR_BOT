@@ -228,6 +228,43 @@ def configure_discovery_from_settings(settings: Settings | None = None) -> str |
     return None
 
 
+def configure_metrics_from_settings(settings: Settings | None = None) -> tuple[str, ...]:
+    """Wire every platform whose numbers CROS may read by itself.
+
+    Returns the platforms wired. Today that is YouTube and only YouTube - not
+    a limit of effort but of what an ordinary account is given: TikTok and
+    Instagram publish no equivalent, so their posts stay measured by hand and
+    the sweep skips them rather than logging a refusal per post per hour.
+
+    Not raising when the grant is missing matches the model client above: a
+    machine with no YouTube credentials should still run everything else.
+    """
+    resolved = settings or get_settings()
+    from cros.infrastructure.measurement.youtube import YouTubeMetrics
+    from cros.infrastructure.workers import measurement_tasks
+
+    client_id = resolved.youtube_client_id
+    client_secret = resolved.youtube_client_secret.get_secret_value()
+    refresh_token = resolved.youtube_refresh_token.get_secret_value()
+    if not (client_id and client_secret and refresh_token):
+        logger.info(
+            "metrics.no_automatic_source",
+            reason="no YouTube grant on this machine",
+            consequence="every post is measured by hand",
+        )
+        return ()
+
+    measurement_tasks.configure_metrics(
+        YouTubeMetrics(
+            client_id=client_id,
+            client_secret=client_secret,
+            refresh_token=refresh_token,
+        )
+    )
+    logger.info("metrics.configured", platforms=["youtube"])
+    return ("youtube",)
+
+
 def configure_providers_from_settings(
     settings: Settings | None = None, *, strict: bool = False
 ) -> bool:
@@ -247,6 +284,7 @@ def configure_providers_from_settings(
 
     resolved = settings or get_settings()
     configure_publishing_from_settings(resolved)
+    configure_metrics_from_settings(resolved)
     # Before the model, and outside its try: a worker with no API key still
     # ingests briefs perfectly well - it simply cannot parse them afterwards.
     configure_discovery_from_settings(resolved)
