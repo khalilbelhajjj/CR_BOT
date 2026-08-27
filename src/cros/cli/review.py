@@ -77,9 +77,11 @@ from sqlalchemy import select
 from cros.core.control import ControlAction
 from cros.core.domain.enums import CampaignState
 from cros.core.domain.events import Actor
+from cros.core.domain.rules_spec import RulesSpec
 from cros.core.errors import CrosError
 from cros.core.ethical import MODEL_JUDGEMENT
 from cros.core.risk import RISK_PREFIX
+from cros.infrastructure.postgres.campaign_rules import campaign_rules_store
 from cros.infrastructure.postgres.models import Campaign
 from cros.infrastructure.postgres.session import session_scope
 from cros.infrastructure.providers.wiring import configure_providers_from_settings
@@ -167,10 +169,15 @@ def _show(campaign_id: uuid.UUID) -> int:
                 "campaign not found", entity_type="campaign", entity_id=str(campaign_id)
             )
         title, state, reason = campaign.title, campaign.state, campaign.state_reason or ""
+        rules_row = campaign_rules_store.current(session, campaign_id)
+        spec = None if rules_row is None else campaign_rules_store.spec_of(rules_row)
 
     print(f"{campaign_id}\n  {title}\n  state: {state}")
     if reason:
         print(f"  why:   {reason}")
+
+    if spec is not None:
+        _print_spec_gaps(spec)
 
     if state != CampaignState.REVIEW_REQUIRED:
         print("\nNot parked, so there is nothing to release.")
@@ -190,6 +197,31 @@ def _show(campaign_id: uuid.UUID) -> int:
         print(f"  - {finding}    {_explain(finding)}")
     print(f'\n  python -m cros.cli.review --clear {campaign_id} --reason "what you checked"')
     return 0
+
+
+def _print_spec_gaps(spec: RulesSpec) -> None:
+    """The brief's own sentences that the schema has no field for.
+
+    The reason line above says how many there are. A count is not something a
+    person can weigh, and this command exists to be where the weighing happens:
+    ``--rerun`` means "I read these and they do not change what the campaign is
+    worth", which was until now a claim about text nothing had shown anybody.
+
+    Unclipped: these are quoted for a decision and a terminal is where the room
+    is. The warnings follow because they are the other half of the same answer -
+    a clause the parser did map but was unsure of is not what parked the
+    campaign, and is exactly what somebody releasing it wants to have seen.
+    """
+    if spec.unparsed_clauses:
+        print(f"\n{len(spec.unparsed_clauses)} clause(s) not mapped onto the spec.")
+        print("Nothing in CROS enforces these. They are the brief's own words:")
+        for clause in spec.unparsed_clauses:
+            print(f"  - {' '.join(clause.split())}")
+
+    if spec.parser_warnings:
+        print(f"\n{len(spec.parser_warnings)} thing(s) the parser mapped and was unsure of:")
+        for warning in spec.parser_warnings:
+            print(f"  - {' '.join(warning.split())}")
 
 
 # =============================================================================

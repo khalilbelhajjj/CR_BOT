@@ -49,6 +49,11 @@ from cros.core.services.sweep_report import SweepWorkReport
 #: Kept short: Telegram truncates a message at 4096 characters, and a card that
 #: needs scrolling is a card whose buttons are off screen.
 _MAX_REASON = 300
+#: What one message may carry, under Telegram's 4096 with room to spare. The
+#: margin is for the header a continuation gets and for the entity encoding
+#: making a character cost more than one; a message over the limit is not
+#: truncated by Telegram, it is rejected, and the operator sees nothing at all.
+_MAX_MESSAGE = 3500
 #: Campaigns shown in a sweep card. Enough to see where the work went,
 #: few enough that a phone does not scroll for a minute.
 _SWEEP_LINES = 6
@@ -130,6 +135,17 @@ _NO_PUBLISHABLE_ACCOUNT = (
 )
 
 
+#: What the clause message leads with. Says "still bind" rather than "were not
+#: understood": the parser failing to map a sentence changes nothing about
+#: whether the advertiser will pay on it, and an operator who reads these as
+#: parser noise is the failure mode this whole message exists to prevent.
+_CLAUSE_HEADER = (
+    "{count} clause(s) in this brief could not be mapped onto the spec.\n"
+    "CROS is not enforcing them anywhere. They are the brief's own words and\n"
+    "they still bind - releasing the campaign is a claim to have read them:"
+)
+
+
 def campaign_card(view: CampaignView, now: datetime) -> str:
     """One campaign, everything needed to approve or reject it."""
     lines = [view.title]
@@ -165,6 +181,71 @@ def campaign_card(view: CampaignView, now: datetime) -> str:
     lines.append("")
     lines.append(f"id {view.campaign_id}")
     return "\n".join(lines)
+
+
+def unparsed_clause_messages(view: CampaignView) -> tuple[str, ...]:
+    """The clauses the parser could not map, verbatim, split to fit.
+
+    Its own message rather than a section of the card, and that is deliberate.
+    A card is read from the top and pressed at the bottom; sixteen clauses
+    between the two would push every button off the screen, which is the reason
+    ``_MAX_REASON`` exists. So these arrive *above* the card: the thing that has
+    to be read before deciding comes before the thing that decides.
+
+    Verbatim, and un-clipped. Everywhere else in this module a long string is
+    passed through ``_clip`` because the detail is a nicety beside a decision
+    already made. Here the detail *is* the decision - "MUST add link in bio",
+    "REQUIRED FOR PAYOUT ONLY IF YOUR VIDEO REACHES 100K+ VIEWS" - and half a
+    clause is worse than none, because a half-read obligation still reads like
+    a whole one. Splitting across messages is what a limit costs; dropping the
+    ends of sentences is what it must not.
+
+    Empty when there are none, so the caller sends nothing rather than a
+    message announcing that there is nothing to say.
+    """
+    if not view.unparsed_clauses:
+        return ()
+
+    bullets = [f"- {' '.join(clause.split())}" for clause in view.unparsed_clauses]
+    pages = _paginate(bullets, budget=_MAX_MESSAGE - len(_CLAUSE_HEADER) - 32)
+    total = len(pages)
+    return tuple(
+        "\n".join(
+            [
+                _CLAUSE_HEADER.format(count=len(view.unparsed_clauses))
+                if index == 0
+                else f"...continued ({index + 1} of {total}):",
+                "",
+                *page,
+            ]
+        )
+        for index, page in enumerate(pages)
+    )
+
+
+def _paginate(bullets: list[str], *, budget: int) -> list[list[str]]:
+    """Group lines into pages no longer than ``budget``, keeping each whole.
+
+    A bullet longer than a whole page is the one case a split is unavoidable,
+    and it gets a page to itself rather than being dropped: the message is then
+    over budget by whatever that clause is over it, and a brief with a single
+    3,500-character sentence is a brief nobody was going to read on a phone
+    anyway. Clipping it here would be this function quietly re-introducing the
+    thing the caller's docstring promises not to do.
+    """
+    pages: list[list[str]] = []
+    current: list[str] = []
+    used = 0
+    for bullet in bullets:
+        cost = len(bullet) + 1
+        if current and used + cost > budget:
+            pages.append(current)
+            current, used = [], 0
+        current.append(bullet)
+        used += cost
+    if current:
+        pages.append(current)
+    return pages
 
 
 def clip_card(view: ClipView) -> str:

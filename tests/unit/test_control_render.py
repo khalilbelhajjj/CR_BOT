@@ -28,6 +28,7 @@ from cros.control.render import (
     score_lines,
     status_card,
     sweep_card,
+    unparsed_clause_messages,
     waiting_card,
 )
 from cros.control.views import CampaignView, ClipView, PostView, StatusView
@@ -100,6 +101,69 @@ def _view(**overrides: object) -> CampaignView:
     }
     defaults.update(overrides)
     return CampaignView(**defaults)  # type: ignore[arg-type]
+
+
+# =============================================================================
+# The clauses nothing enforces, which is why somebody has to read them
+# =============================================================================
+
+
+_CLAUSES = (
+    "MUST add link in bio: https://example.test/register?ref=AF527550",
+    "Required overlay text on reel: 20% OFF CODE: AF527550",
+    "PINNED COMMENT - required for payout only if your video reaches 100K+ views",
+)
+
+
+def test_a_brief_with_nothing_unmapped_sends_no_message() -> None:
+    """Not an empty message saying so. Silence is the correct all-clear here."""
+    assert unparsed_clause_messages(_view()) == ()
+
+
+def test_every_clause_arrives_whole() -> None:
+    """The count was already on the card. What was missing was the words."""
+    pages = unparsed_clause_messages(_view(unparsed_clauses=_CLAUSES))
+    body = "\n".join(pages)
+    for clause in _CLAUSES:
+        assert clause in body
+
+
+def test_the_message_says_that_nothing_enforces_them() -> None:
+    """An operator who reads these as parser noise releases them unread."""
+    page = unparsed_clause_messages(_view(unparsed_clauses=_CLAUSES))[0]
+    assert "3 clause(s)" in page
+    assert "not enforcing" in page
+    assert "still bind" in page
+
+
+def test_a_long_brief_is_split_rather_than_truncated() -> None:
+    """Telegram rejects an over-long message; it does not shorten it.
+
+    So the failure this guards against is not an unreadable card, it is a card
+    that never arrives - and an operator deciding on the clauses they were
+    shown, which would be none of them.
+    """
+    clauses = tuple(f"Clause {index}: " + " ".join(["obligation"] * 40) for index in range(30))
+    pages = unparsed_clause_messages(_view(unparsed_clauses=clauses))
+
+    assert len(pages) > 1
+    assert all(len(page) <= 4096 for page in pages)
+    body = "\n".join(pages)
+    for clause in clauses:
+        assert clause in body
+
+
+def test_a_continuation_says_it_is_one() -> None:
+    clauses = tuple(f"Clause {index}: " + " ".join(["obligation"] * 40) for index in range(30))
+    pages = unparsed_clause_messages(_view(unparsed_clauses=clauses))
+    assert "continued (2 of " in pages[1]
+
+
+def test_a_single_clause_longer_than_a_message_is_kept_whole() -> None:
+    """Over budget on purpose. Half an obligation still reads like a whole one."""
+    monster = "MUST " + "x" * 5000
+    (page,) = unparsed_clause_messages(_view(unparsed_clauses=(monster,)))
+    assert monster in page
 
 
 # =============================================================================

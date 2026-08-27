@@ -1204,6 +1204,35 @@ changes that.
 releases it. Both are also on Telegram, where the reason is asked as a question
 because a button carries no free text.
 
+### The clauses the parser could not map are shown, not counted
+
+A release is a claim to have read something. Until 2026-08-27 there was nothing
+to read: a parked campaign said *"the parsed spec is incomplete: 16 clause(s)
+could not be parsed"* and stopped there, on the card and at the terminal alike.
+The clauses themselves had been on file since the parse — `unparsed_clauses` is
+a column of the stored spec, verbatim, because the prompt asks for them
+verbatim — and no surface ever printed one.
+
+What they turned out to contain is the argument for the change. On the first
+real brief they were: a link that MUST be in the channel bio, an overlay text
+the video MUST carry, a minimum length of 20 seconds, and a pinned comment
+carrying a referral code that is **required for payout** above 100K views.
+Those are not parser debris. They are the conditions the money is paid under,
+and CROS enforces none of them — which is exactly why the person deciding has
+to see them.
+
+They arrive **above** the card rather than on it. A card is read at the top and
+pressed at the bottom; sixteen clauses in between would push every button off
+the screen, which is the reason cards clip their reason text in the first
+place. So the obligations come first, in their own message, split across
+several when a brief is long enough to exceed what Telegram will accept — split
+rather than shortened, because half an obligation still reads like a whole one.
+
+`--show` prints them at a terminal too, with the parser's own warnings
+underneath: a clause it *did* map but was unsure of is not what parked the
+campaign, and is the other half of what somebody releasing it wants to have
+seen.
+
 ### Idempotency keys are derived, never generated
 
 A random key protects nothing, because a retry generates a different one. Keys
@@ -1349,7 +1378,7 @@ On Windows, `scripts\check.ps1` runs all of it — ruff, mypy and the full suite
 against the right database — and `-Setup` creates and migrates `cros_test` the
 first time.
 
-Current state: **1902 tests, no failures and no skips with PostgreSQL; 97% branch
+Current state: **2235 tests, no failures and no skips with PostgreSQL; 97% branch
 coverage on `cros.core` against a 90% gate.**
 
 | Marker | What it proves |

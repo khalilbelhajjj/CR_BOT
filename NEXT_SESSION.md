@@ -1,5 +1,73 @@
 # Resume here
 
+**2026-08-27, twelfth session: phase 12 - the campaigns waiting on a decision
+were waiting on a number, and the words were on file the whole time.**
+
+Eight campaigns have been sitting at a human gate since 2026-08-25. Seven of
+them are parked for the same reason, and it reads like parser noise:
+
+    The parsed spec is incomplete: 16 clause(s) could not be parsed.
+
+That sentence is everything the operator was ever shown - on the card and at the
+terminal. The clauses themselves have been in `rules_spec.unparsed_clauses`
+since the parse, verbatim, because `prompt.py` asks for them verbatim and says
+why: *"that list is how a human learns there was something the schema had no
+field for."* Nothing printed one. `cli.review`'s own module docstring has said
+"a human reads the ones it listed" since M1, describing a surface that did not
+exist.
+
+**What FundingPips' sixteen actually were.** A link that MUST be in the channel
+bio. An overlay text the video MUST carry - `20% OFF CODE: AF527550`. A minimum
+of 20 seconds per post. A pinned comment carrying the referral code, *required
+for payout* above 100K views. These are not clauses the parser fumbled; they
+are the conditions the money is paid under, and CROS enforces none of them. The
+operator was being asked to approve them by their cardinality.
+
+* **Verbatim and un-clipped.** Every other long string in `render.py` goes
+  through `_clip`, because elsewhere the detail is a nicety beside a decision
+  already taken. Here the detail *is* the decision, and half an obligation
+  still reads like a whole one.
+* **Above the card, never on it.** A card is read at the top and pressed at the
+  bottom; sixteen clauses in between push every button off the screen - the
+  same reason `_MAX_REASON` exists. So `present()` sends the clauses first and
+  the card after, and there is no window in which the buttons are live and the
+  obligations have not arrived.
+* **Split, not shortened, when a brief is long.** Telegram *rejects* a message
+  over 4096 rather than truncating it, so the failure being guarded against is
+  not an unreadable card - it is a card that never arrives, and an operator
+  deciding on the clauses they were shown, which would be none of them.
+  `_paginate` keeps each bullet whole; a single clause longer than a page gets
+  a page to itself and goes over budget on purpose.
+* **The terminal gets the parser warnings too, the phone does not.** Not an
+  oversight and not laziness. `ACKNOWLEDGEABLE_FACTORS` is `{"unparsed_clauses"}`
+  - a warning is the parser's footnote on a decision it *did* make, it parks
+  nothing and no button releases it. It is context at a terminal and length on
+  a phone.
+* **`_view` reads the stored spec once.** It was already fetching it inside
+  `_spec_deadline`; a second lookup for the clauses would be the same row read
+  twice per card and ten times per `/queue`. `_spec_deadline` now takes the
+  spec instead of finding it.
+
+Counts: **2235 tests, exit 0**; ruff and mypy clean on 197 source files.
+`docker compose build control && up -d control` done - a Telegram-visible change
+is not live until the image is rebuilt, which this file has said since phase 6.
+
+**What this does not do.** It does not enforce a single one of those clauses. A
+campaign released with `--rerun` still produces clips with no overlay text, and
+publishes to a channel whose bio CROS has never read. That is the honest next
+thing on this thread, and it is larger than a display change: the schema would
+need somewhere to *put* an obligation it cannot model, and the render planner
+and the publisher would each need to be told to refuse rather than proceed.
+Showing them is what makes the decision real; enforcing them is what would make
+it unnecessary.
+
+**Next.** Unchanged: the calibrated EV, waiting on matured observations. The
+oldest post matures 2026-09-01 and is still private on YouTube. Before that:
+`/waiting` still says 8 campaigns, 21 clips, 1 unwatchable post - the constraint
+is an afternoon of the operator's, not a missing feature.
+
+---
+
 **2026-08-27, eleventh session: phase 11 - the phone could answer every
 question and never asked one.**
 

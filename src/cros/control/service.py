@@ -64,6 +64,7 @@ from cros.control.render import (
     publish_choice_card,
     refusal_line,
     rejected_answer_line,
+    unparsed_clause_messages,
 )
 from cros.control.views import (
     AccountView,
@@ -96,6 +97,7 @@ from cros.core.domain.enums import (
     Remedy,
 )
 from cros.core.domain.events import Actor, EntityType, EventType
+from cros.core.domain.rules_spec import RulesSpec
 from cros.core.errors import (
     ActionStateMismatchError,
     CrosError,
@@ -629,6 +631,14 @@ class ControlPlane:
                 for spec in specs
                 if spec.terminal
             )
+
+        # Above the card, never on it: the clauses can run to a page and the
+        # card's buttons have to stay under the operator's thumb. Sent before
+        # the tokens would expire and before anything is pressable, so there is
+        # no window in which the decision is offered and the obligations have
+        # not arrived.
+        for page in unparsed_clause_messages(view):
+            self._notifier.send(OutboundMessage(text=page))
 
         message = OutboundMessage(
             text=campaign_card(view, self._clock.now()),
@@ -1817,8 +1827,16 @@ class ControlPlane:
         The score is rehydrated into the domain object rather than read column
         by column, so the card and the CLI describe a campaign with the same
         code.
+
+        The spec is fetched once and two things are read off it. It used to be
+        fetched inside the deadline helper, which was fine while the deadline
+        was the only thing the card wanted from it; a second lookup for the
+        clauses would be the same row read twice per card and ten times per
+        queue.
         """
         score_row = score_store.current(session, row.id)
+        rules_row = campaign_rules_store.current(session, row.id)
+        spec = None if rules_row is None else campaign_rules_store.spec_of(rules_row)
         return CampaignView(
             campaign_id=row.id,
             title=row.title,
@@ -1827,12 +1845,13 @@ class ControlPlane:
             url=row.url,
             state_reason=row.state_reason,
             score=None if score_row is None else score_store.score_of(score_row),
-            ends_at=row.ends_at or _spec_deadline(session, row.id),
+            ends_at=row.ends_at or _spec_deadline(spec),
             remedy=None if row.review_remedy is None else Remedy(row.review_remedy),
+            unparsed_clauses=() if spec is None else spec.unparsed_clauses,
         )
 
 
-def _spec_deadline(session: Session, campaign_id: uuid.UUID) -> datetime | None:
+def _spec_deadline(spec: RulesSpec | None) -> datetime | None:
     """The campaign row's end date is authoritative; this is the fallback.
 
     ``PublicationRules.ends_at`` is a free-text string as the parser found it,
@@ -1845,10 +1864,9 @@ def _spec_deadline(session: Session, campaign_id: uuid.UUID) -> datetime | None:
     everywhere else in CROS: "closes on the 1st" is up to 26 hours wide, and a
     countdown built on it would be confidently wrong rather than absent.
     """
-    row = campaign_rules_store.current(session, campaign_id)
-    if row is None:
+    if spec is None:
         return None
-    raw = campaign_rules_store.spec_of(row).publication.ends_at
+    raw = spec.publication.ends_at
     if not raw:
         return None
     try:

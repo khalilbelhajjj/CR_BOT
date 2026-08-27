@@ -289,6 +289,31 @@ def _demanding_campaign(
     return campaign_id
 
 
+def _partly_parsed_campaign(
+    factory: sessionmaker[Session],
+    created: list[uuid.UUID],
+    clauses: tuple[str, ...],
+) -> uuid.UUID:
+    """A campaign whose brief said things the schema has no field for."""
+    campaign_id = _campaign(factory, created, state=CampaignState.REVIEW_REQUIRED)
+    session = factory()
+    try:
+        campaign_rules_store.save(
+            session,
+            campaign_id=campaign_id,
+            result=ParseResult(
+                rules=RulesSpec(advertiser="Acme", summary="x", unparsed_clauses=clauses),
+                parser_version="test-parser",
+                model_id=None,
+                content_hash=uuid.uuid4().hex,
+            ),
+        )
+        session.commit()
+    finally:
+        session.close()
+    return campaign_id
+
+
 def _handle_of(factory: sessionmaker[Session], account_id: uuid.UUID) -> str:
     session = factory()
     try:
@@ -1070,6 +1095,46 @@ class TestPresenting:
         campaign_id = _campaign(factory, cleanup, state=CampaignState.SCORING)
         control.present(campaign_id)
         assert notifier.last.buttons == ()
+
+    def test_unmapped_clauses_arrive_before_the_card_that_decides_on_them(
+        self,
+        control: ControlPlane,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """The order is the whole point.
+
+        A card is read from the top and pressed at the bottom. Clauses sent
+        after it would sit under the buttons, where an operator who has already
+        decided will not scroll - and these are the obligations the decision is
+        about.
+        """
+        campaign_id = _partly_parsed_campaign(
+            factory,
+            cleanup,
+            ("MUST add link in bio: https://example.test/r?ref=AF1", "20% OFF CODE: AF1"),
+        )
+        control.present(campaign_id, to_user_id=OPERATOR)
+
+        assert len(notifier.sent) == 2
+        clauses, card = notifier.sent
+        assert "MUST add link in bio" in clauses.text
+        assert "20% OFF CODE: AF1" in clauses.text
+        assert clauses.buttons == ()
+        assert str(campaign_id) in card.text
+
+    def test_a_fully_mapped_brief_sends_only_the_card(
+        self,
+        control: ControlPlane,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """Nothing unmapped is the ordinary case and gets no extra message."""
+        campaign_id = _partly_parsed_campaign(factory, cleanup, ())
+        control.present(campaign_id, to_user_id=OPERATOR)
+        assert len(notifier.sent) == 1
 
     def test_issuing_a_token_is_audited(
         self,

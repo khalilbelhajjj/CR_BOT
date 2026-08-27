@@ -40,6 +40,16 @@ class CampaignView:
     #: gate that parked it knew (SPEC 17). Drives both a headline on the card
     #: and which buttons the card gets.
     remedy: Remedy | None = None
+    #: The brief's own sentences that the parser could not map onto the schema,
+    #: verbatim. Empty is the ordinary case and means the spec covers the whole
+    #: brief - it does not mean the brief was simple.
+    #:
+    #: Verbatim, and that is the point: the count of them is already on the
+    #: card in ``state_reason``, and a count is what the operator was being
+    #: asked to approve before this field existed. These are obligations - a
+    #: link in a bio, an overlay, a pinned comment the payout depends on - and
+    #: releasing them is a claim to have read them.
+    unparsed_clauses: tuple[str, ...] = ()
 
     def days_left(self, now: datetime) -> int | None:
         """Whole days until the campaign window closes, floor zero.
