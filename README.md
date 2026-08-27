@@ -1302,6 +1302,44 @@ zoom on `CROP` or `PAD` is refused where the template is written rather than
 ignored at render time — one mode already fills the frame and the other exists
 to lose nothing.
 
+### A line limit is not a limit on what is said
+
+Burned captions dropped every word past the template's line count, and the
+docstring defending it argued about the box while the words paid for it. At a
+6.2% font the frame allows 16 characters a line, so two lines hold 32; real
+transcript segments average 71 and reach 123. Measured over six of them, **35%
+of the characters reached the screen**.
+
+A segment too long for one screen now becomes successive screens sharing the
+segment's own time window, split by character count rather than evenly — speech
+is roughly uniform in characters per second, so a page carrying twice the text
+earns twice the time. Nothing is on screen while the next sentence plays, and
+nothing is thrown away.
+
+The transcript was never the problem, which is worth stating because it was the
+first suspect: 143.8s of audio, 27 segments, 93% covered, no gap over 1.5
+seconds. What Whisper gets wrong is accuracy — "Annex generation" for "a next
+generation" — and that is a different fix.
+
+### Some footage arrives with its words already in the picture
+
+Burning captions over it puts two sets on one frame, and the second disagrees
+with the first: it comes from a transcript of the same speech rather than from
+the same person. No probe can detect this — burned subtitles are pixels — so it
+is recorded once, by a person, on the asset:
+
+```bash
+python -m cros.cli.assets --subtitled <asset-id>
+```
+
+It is a property of the file rather than of the template, because a template is
+used across many assets and is right about most of them. Captions are **left
+off, never refused**: the clip is publishable with the words the footage has,
+and the plan discloses the decision as `source_carries_subtitles`. On an edit
+they come off only when every piece carries its own — a montage mixing subtitled
+and clean footage keeps them, and the cue builder omits the subtitled pieces, so
+the words appear exactly where they are missing.
+
 ### An advertiser's brief is not cp1252
 
 The CLI prints briefs, and briefs are written in word processors: en dashes,
@@ -1461,7 +1499,7 @@ On Windows, `scripts\check.ps1` runs all of it — ruff, mypy and the full suite
 against the right database — and `-Setup` creates and migrates `cros_test` the
 first time.
 
-Current state: **2270 tests, no failures and no skips with PostgreSQL; 97% branch
+Current state: **2277 tests, no failures and no skips with PostgreSQL; 97% branch
 coverage on `cros.core` against a 90% gate.**
 
 | Marker | What it proves |

@@ -1,5 +1,72 @@
 # Resume here
 
+**2026-08-27, sixteenth session: phase 16 - the transcript was not losing the
+words, the renderer was throwing away 65% of them.**
+
+The operator reported that captions carry half of what is said - "il entend une
+phrase et laisse l'autre" - and blamed the transcription. Measured against a
+real transcript, that is not where it was happening.
+
+**The transcript is fine.** Asset `01a03e69`: 143.8s of audio, 27 segments
+covering 133.5s - **93%**, with no gap over 1.5 seconds anywhere. faster-whisper
+`medium` is hearing the material. What it gets wrong is *accuracy*, not
+coverage: "AIXfunded is Annex generation" for "a next generation" is a
+mishearing, a different problem with a different fix, and not this one.
+
+**`_wrap` dropped everything past the template's line limit.** Its docstring
+argued the case - a caption overflowing its box covers the speaker's face - and
+the argument was about the box while the cost was paid by the words. At the
+template's 6.2% font the frame heuristic allows 16 characters a line, so two
+lines hold **32 characters**; the segments above average 71 and run to 123. Over
+six real segments:
+
+    before   167 of 472 characters on screen   35%
+    after    472 of 472                       100%
+
+`_pages` turns a segment too long for one screen into successive screens that
+share **the segment's own time window**, split by character count rather than
+evenly - speech is roughly uniform in characters per second, so a page carrying
+twice the text earns twice the time. Boundaries accumulate as exact fractions,
+so the last page ends precisely where the cue does and nothing is on screen
+while the next sentence plays. The line limit is a limit on what is visible at
+once, which was never the same thing as a limit on what is said.
+
+**And footage that already carries subtitles no longer gets a second set.**
+Some source material arrives with its words in the picture. Burning ours over it
+puts two captions on one frame, and the second *disagrees* with the first,
+because it comes from a transcript of the same speech rather than from the same
+person - the frame that showed this had "AIXfunded is Annex generation" sitting
+on top of "AIXfunded is a next generation".
+
+Nothing can detect it: burned subtitles are pixels and no probe tells them from
+any other pixels. So it is `assets.carries_subtitles`, recorded by a person
+once, respected by every clip cut afterwards:
+
+    python -m cros.cli.assets --subtitled <asset-id>
+    python -m cros.cli.assets --not-subtitled <asset-id>
+
+* **A property of the file, not of the template.** A template is used across
+  many assets and is right about most of them.
+* **Left off, never refused.** The clip is publishable with the words the
+  footage already has, and everything else the template does is unaffected. The
+  plan says so: `source_carries_subtitles`, a disclosure.
+* **Per piece on an edit.** Captions come off only when *every* piece carries
+  its own; a montage mixing subtitled and clean footage keeps them, and the cue
+  builder leaves the subtitled pieces out - so the words appear exactly where
+  they are missing and nowhere else.
+
+Counts: **2277 tests, exit 0**; ruff and mypy clean on 198 source files.
+Migration `c8d3a1f60e27`, applied to `cros` and `cros_test`. **No clip was
+rendered and no model was called this session** - the operator asked for the
+code and not for another demonstration.
+
+**Next, unchanged and now cheaper to say.** The 70-second five-cut render from
+phase 15. A hook card in the first 1-3 seconds. Word-level caption timing, which
+needs `word_timestamps` from faster-whisper and is the only item here that costs
+a re-transcription.
+
+---
+
 **2026-08-27, fifteenth session: phase 15 - "50% of the video I don't see" was
 arithmetic, not an opinion, and BLUR had never worked on a single cut at all.**
 

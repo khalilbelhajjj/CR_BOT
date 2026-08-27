@@ -515,6 +515,86 @@ def test_an_overlay_that_already_fits_keeps_the_size_it_asked_for(
     assert "fontsize=72:" in runner.chain()
 
 
+def test_a_long_segment_keeps_every_word_across_several_screens(
+    storage: InMemoryStorage, policy: RenderPolicy
+) -> None:
+    """It used to keep two lines and throw the rest of the sentence away.
+
+    At 26 characters over two lines a cue holds about 52; a transcript segment
+    is routinely three times that, so the clip heard one half of every sentence
+    and burned nothing of the other.
+    """
+    said = (
+        "The maximum daily drawdown is three percent while the maximum overall "
+        "drawdown is six percent and they do not use the same calculation basis"
+    )
+    runner = StubRunner()
+
+    _render(
+        storage,
+        policy,
+        runner,
+        plan=_plan(
+            Trim(start_s=Decimal("0"), end_s=Decimal("30.000")),
+            BurnCaptions(
+                position=Position.BOTTOM,
+                font_size_ratio=Decimal("0.062"),
+                max_chars_per_line=26,
+                max_lines=2,
+                box_colour="#000000",
+                text_colour="#FFFFFF",
+            ),
+        ),
+        captions=(CaptionCue(Decimal("0"), Decimal("9.000"), said),),
+    )
+
+    assert runner.captions is not None
+    burned = " ".join(
+        line.split(",,0,0,0,,")[1].replace("\\N", " ")
+        for line in runner.captions.splitlines()
+        if line.startswith("Dialogue:")
+    )
+    for word in said.split():
+        assert word in burned
+
+
+def test_the_screens_share_the_window_the_words_were_spoken_in(
+    storage: InMemoryStorage, policy: RenderPolicy
+) -> None:
+    """Sequential inside the cue, not overlapping and not spilling past it: a
+    caption still on screen while the next sentence plays is the defect the old
+    dropping behaviour was avoiding, and it is avoided here too."""
+    runner = StubRunner()
+
+    _render(
+        storage,
+        policy,
+        runner,
+        plan=_plan(
+            Trim(start_s=Decimal("0"), end_s=Decimal("30.000")),
+            BurnCaptions(
+                position=Position.BOTTOM,
+                font_size_ratio=Decimal("0.062"),
+                max_chars_per_line=26,
+                max_lines=2,
+                box_colour="#000000",
+                text_colour="#FFFFFF",
+            ),
+        ),
+        captions=(
+            CaptionCue(Decimal("0"), Decimal("8.000"), "one two three four five " * 6),
+        ),
+    )
+
+    assert runner.captions is not None
+    dialogue = [
+        line for line in runner.captions.splitlines() if line.startswith("Dialogue:")
+    ]
+    assert len(dialogue) > 1
+    assert dialogue[0].startswith("Dialogue: 0,0:00:00.00,")
+    assert ",0:00:08.00," in dialogue[-1]
+
+
 def test_captions_sit_above_the_platforms_own_interface(
     storage: InMemoryStorage, policy: RenderPolicy
 ) -> None:

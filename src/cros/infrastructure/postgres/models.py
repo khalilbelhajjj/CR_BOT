@@ -463,6 +463,12 @@ class Asset(Base):
     duration_s: Mapped[float | None] = mapped_column(Float)
     width: Mapped[int | None] = mapped_column(Integer)
     height: Mapped[int | None] = mapped_column(Integer)
+    #: The footage already has its words in the picture, so a template's own
+    #: captions are left off rather than burned over them. Not detectable from
+    #: a container - burned subtitles are pixels - so a person records it.
+    carries_subtitles: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
 
     state: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     state_reason: Mapped[str | None] = mapped_column(Text)

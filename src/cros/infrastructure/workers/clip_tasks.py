@@ -694,11 +694,17 @@ def _gather(session: Session, clip: Clip) -> _Inputs:
                     storage_key=piece_asset.storage_key,
                     duration_s=_source_duration(piece_asset),
                     media_type=piece_asset.media_type,
+                    carries_subtitles=piece_asset.carries_subtitles,
                 ),
                 piece_span,
             )
         )
-        piece_cues.append((_cues(session, piece_asset.id, piece_span), piece_span))
+        piece_cues.append(
+            (
+                () if piece_asset.carries_subtitles else _cues(session, piece_asset.id, piece_span),
+                piece_span,
+            )
+        )
 
     return _Inputs(
         asset_id=asset.id,
@@ -708,6 +714,7 @@ def _gather(session: Session, clip: Clip) -> _Inputs:
             # A source with no duration at all cannot be planned against.
             duration_s=_source_duration(asset),
             media_type=asset.media_type,
+            carries_subtitles=asset.carries_subtitles,
         ),
         span=span,
         spec=spec,
@@ -718,7 +725,11 @@ def _gather(session: Session, clip: Clip) -> _Inputs:
         # clock and every one of them re-timed onto the finished clip's; a trim
         # has one source and its cues are rebased by the renderer against the
         # trim. Never both - a clip is one shape or the other.
-        captions=retime(piece_cues) if piece_cues else _cues(session, asset.id, span),
+        captions=(
+            retime(piece_cues)
+            if piece_cues
+            else () if asset.carries_subtitles else _cues(session, asset.id, span)
+        ),
         pieces=tuple(pieces),
     )
 
@@ -763,6 +774,11 @@ def _cues(session: Session, asset_id: uuid.UUID, span: Span | None) -> tuple[Cap
     template may change between planning and rendering, and a renderer asked to
     burn captions with no cues refuses rather than producing a silent-looking
     clip.
+
+    Footage that carries its own subtitles yields none, and the caller checks
+    that rather than this function: for a single cut the planner has already
+    dropped the caption operation, and for an edit the decision is per piece -
+    a montage mixing subtitled and clean footage captions the clean half only.
     """
     row = transcript_store.current(session, asset_id)
     if row is None or span is None:

@@ -309,6 +309,11 @@ def plan_assembly(
         template=template,
         policy=policy,
         factors=factors,
+        # **Every** piece, not the first one and not any of them. A montage that
+        # mixes subtitled footage with clean footage still needs captions, or
+        # the clean half is silent; the cue builder leaves the subtitled pieces
+        # out, so the words appear exactly where they are missing.
+        carries_subtitles=all(piece.carries_subtitles for piece, _ in pieces),
     )
     ops: tuple[RenderOp, ...] = (
         Assemble(cuts=tuple(cuts)),
@@ -684,6 +689,7 @@ def _operations(
     template: TemplateSpec,
     policy: RenderPolicy,
     factors: list[PlanFactor],
+    carries_subtitles: bool | None = None,
 ) -> tuple[RenderOp, ...]:
     """The steps, in the order the renderer must apply them.
 
@@ -708,7 +714,26 @@ def _operations(
         )
     )
 
-    if template.captions.enabled:
+    subtitled = source.carries_subtitles if carries_subtitles is None else carries_subtitles
+    if template.captions.enabled and subtitled:
+        # Left off rather than refused. The template is not wrong - it is right
+        # about every other file it will ever be used on - and the clip is
+        # perfectly publishable with the words the footage already carries.
+        factors.append(
+            PlanFactor(
+                code="source_carries_subtitles",
+                label="The footage has subtitles of its own; ours are left off",
+                impact=PlanImpact.DISCLOSURE,
+                detail=(
+                    "Burning captions over material that already carries them puts two "
+                    "sets of words on one frame - and the second set is a smaller, "
+                    "differently-worded copy of the first, because it comes from a "
+                    "transcript of the same speech rather than from the same person. "
+                    "The template's other work is unaffected."
+                ),
+            )
+        )
+    elif template.captions.enabled:
         ops.append(
             BurnCaptions(
                 position=template.captions.position,

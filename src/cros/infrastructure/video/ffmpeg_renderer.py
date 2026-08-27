@@ -910,8 +910,14 @@ def _ass(
     for cue in cues:
         start = max(Decimal("0"), cue.start_s - offset_s)
         end = max(start, cue.end_s - offset_s)
-        text = "\\N".join(_wrap(_ass_text(cue.text), per_line, op.max_lines))
-        lines.append(f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},Default,,0,0,0,,{text}")
+        for page_start, page_end, page in _pages(
+            _wrap(_ass_text(cue.text), per_line), op.max_lines, start=start, end=end
+        ):
+            text = "\\N".join(page)
+            lines.append(
+                f"Dialogue: 0,{_ass_time(page_start)},{_ass_time(page_end)},"
+                f"Default,,0,0,0,,{text}"
+            )
     return header + "\n".join(lines) + "\n"
 
 
@@ -976,28 +982,68 @@ def _ass_text(text: str) -> str:
     return text.replace("{", "(").replace("}", ")").replace("\n", " ")
 
 
-def _wrap(text: str, width: int, max_lines: int) -> list[str]:
-    """Greedy wrap, then drop what does not fit.
+def _wrap(text: str, width: int) -> list[str]:
+    """Greedy wrap into lines of at most ``width`` characters. Nothing is lost.
 
-    Dropping rather than shrinking: a caption that overflows its box covers the
-    speaker's face, and a caption in a font nobody chose is a different defect
-    from a caption that is one line short.
+    It used to stop at the template's line limit and **drop the rest of the
+    sentence**, on the argument that a caption overflowing its box covers the
+    speaker's face. The argument was about the box and the cost was paid by the
+    words: at 26 characters over two lines a cue holds about 52, a transcript
+    segment is routinely three times that, and the operator's description of
+    the result was that it hears one sentence and leaves the other. The line
+    limit is a limit on what is on screen *at once*, which is
+    :func:`_pages`'s job, not a limit on what is said.
     """
     lines: list[str] = []
     current = ""
     for word in text.split():
         candidate = f"{current} {word}".strip()
-        if len(candidate) <= width:
+        if len(candidate) <= width or not current:
             current = candidate
             continue
-        if current:
-            lines.append(current)
-        current = word
-        if len(lines) == max_lines:
-            break
-    if current and len(lines) < max_lines:
         lines.append(current)
-    return lines[:max_lines] or [text[:width]]
+        current = word
+    if current:
+        lines.append(current)
+    return lines or [text]
+
+
+def _pages(
+    lines: list[str], max_lines: int, *, start: Decimal, end: Decimal
+) -> list[tuple[Decimal, Decimal, list[str]]]:
+    """One cue's lines as successive screens, sharing the cue's own window.
+
+    A segment too long for one screen becomes several that play in sequence
+    inside the time the words were actually spoken - so every word appears, and
+    none of them appears while something else is being said.
+
+    The window is split **by character count, not evenly**. Speech is roughly
+    uniform in characters per second, so a page carrying twice the text earns
+    twice the time; equal shares would leave a full screen up for the same
+    moment as a three-word one. Boundaries are accumulated as exact fractions of
+    the whole so the last page ends precisely at ``end`` rather than at the sum
+    of five roundings.
+    """
+    if not lines:
+        return []
+
+    pages = [lines[index : index + max_lines] for index in range(0, len(lines), max_lines)]
+    if len(pages) == 1:
+        return [(start, end, pages[0])]
+
+    weights = [max(1, sum(len(line) for line in page)) for page in pages]
+    total = sum(weights)
+    span = end - start
+
+    timed: list[tuple[Decimal, Decimal, list[str]]] = []
+    consumed = 0
+    cursor = start
+    for page, weight in zip(pages, weights, strict=True):
+        consumed += weight
+        boundary = end if consumed == total else start + span * Decimal(consumed) / Decimal(total)
+        timed.append((cursor, boundary, page))
+        cursor = boundary
+    return timed
 
 
 def _ass_time(seconds: Decimal) -> str:

@@ -301,6 +301,16 @@ class SourceMedia:
     width: int | None = None
     height: int | None = None
     has_audio: bool | None = None
+    #: True when the footage already has subtitles burned into its pixels.
+    #:
+    #: Nothing can read this off a container - burned text is picture, not a
+    #: track - so it is a fact somebody records about the file, and it defaults
+    #: to False because that is what most footage is. It matters because a
+    #: template that burns captions over material that already carries them
+    #: produces two sets of words on one frame, one of them a smaller,
+    #: differently-worded copy of the other. The planner leaves its own captions
+    #: off rather than adding the second set.
+    carries_subtitles: bool = False
 
     def __post_init__(self) -> None:
         if self.duration_s <= 0:

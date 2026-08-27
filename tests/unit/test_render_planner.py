@@ -692,3 +692,87 @@ def test_a_zoom_without_a_fill_is_refused_where_it_is_written() -> None:
     either is a template asking for something the renderer will not do."""
     with pytest.raises(ValueError, match="only meaningful with fit=BLUR"):
         _template(fit=FitMode.CROP, fill_zoom=Decimal("1.8"))
+
+
+# =============================================================================
+# Footage that already has its words in the picture
+# =============================================================================
+
+
+def test_captions_are_left_off_footage_that_already_carries_them(
+    policy: RenderPolicy,
+) -> None:
+    """Two sets of words on one frame, and the second disagrees with the first:
+    it comes from a transcript of the same speech, not from the same person."""
+    result = _plan(
+        policy,
+        source=_source(carries_subtitles=True),
+        template=_template(captions={"enabled": True}),
+    )
+
+    assert result.plan is not None
+    assert not result.plan.has("burn_captions")
+    assert "source_carries_subtitles" in _codes(result, PlanImpact.DISCLOSURE)
+
+
+def test_the_rest_of_the_template_still_applies(policy: RenderPolicy) -> None:
+    """Left off, not refused: the template is right about every other file."""
+    result = _plan(
+        policy,
+        source=_source(carries_subtitles=True),
+        template=_template(captions={"enabled": True}),
+    )
+
+    assert result.plan is not None
+    assert result.plan.has("reframe")
+    assert not result.refused
+
+
+def test_clean_footage_is_captioned_as_before(policy: RenderPolicy) -> None:
+    result = _plan(policy, template=_template(captions={"enabled": True}))
+
+    assert result.plan is not None
+    assert result.plan.has("burn_captions")
+    assert "source_carries_subtitles" not in _codes(result, PlanImpact.DISCLOSURE)
+
+
+def test_an_edit_keeps_captions_unless_every_piece_carries_its_own(
+    policy: RenderPolicy,
+) -> None:
+    """A montage mixing subtitled and clean footage still needs captions, or the
+    clean half plays silent. The cue builder leaves the subtitled pieces out."""
+    result = plan_assembly(
+        pieces=[
+            (_source(carries_subtitles=True), Span(start_s=Decimal("0"), end_s=Decimal("8"))),
+            (_source(), Span(start_s=Decimal("40"), end_s=Decimal("50"))),
+        ],
+        template=_template(captions={"enabled": True}),
+        template_name="an-edit",
+        template_version=1,
+        constraints=None,
+        policy=policy,
+        now=NOW,
+    )
+
+    assert result.plan is not None
+    assert result.plan.has("burn_captions")
+
+
+def test_an_edit_of_wholly_subtitled_footage_leaves_captions_off(
+    policy: RenderPolicy,
+) -> None:
+    result = plan_assembly(
+        pieces=[
+            (_source(carries_subtitles=True), Span(start_s=Decimal("0"), end_s=Decimal("8"))),
+            (_source(carries_subtitles=True), Span(start_s=Decimal("40"), end_s=Decimal("50"))),
+        ],
+        template=_template(captions={"enabled": True}),
+        template_name="an-edit",
+        template_version=1,
+        constraints=None,
+        policy=policy,
+        now=NOW,
+    )
+
+    assert result.plan is not None
+    assert not result.plan.has("burn_captions")

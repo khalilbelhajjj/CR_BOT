@@ -68,6 +68,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _show(args.show)
         if args.preview:
             return _preview(args.preview)
+        if args.subtitled:
+            return _set_subtitled(args.subtitled, carries=True)
+        if args.not_subtitled:
+            return _set_subtitled(args.not_subtitled, carries=False)
 
         _wire()
         if args.advance:
@@ -98,6 +102,21 @@ def _parser() -> argparse.ArgumentParser:
     action.add_argument("--advance", type=uuid.UUID, help="walk one asset as far as it can go")
     action.add_argument(
         "--preview", type=uuid.UUID, help="re-run the detector on one asset, writing nothing"
+    )
+    action.add_argument(
+        "--subtitled",
+        type=uuid.UUID,
+        metavar="ASSET_ID",
+        help=(
+            "record that this footage already has subtitles burned into it, so "
+            "templates leave their own captions off; --not-subtitled undoes it"
+        ),
+    )
+    action.add_argument(
+        "--not-subtitled",
+        type=uuid.UUID,
+        metavar="ASSET_ID",
+        help="record that this footage carries no subtitles of its own",
     )
 
     parser.add_argument("--campaign", type=uuid.UUID, help="the campaign this asset is for")
@@ -248,6 +267,29 @@ def _list() -> int:
     return 0
 
 
+def _set_subtitled(asset_id: uuid.UUID, *, carries: bool) -> int:
+    """Record whether the footage already has its words in the picture.
+
+    A person, because nothing else can tell. Burned subtitles are pixels, and no
+    probe distinguishes them from any other pixels - so this is one look at the
+    file, recorded once, and respected by every clip cut from it afterwards.
+
+    It changes no clip that already exists. A plan records what it decided at
+    the time it decided it, and re-planning is what ``--advance`` does.
+    """
+    with session_scope() as session:
+        asset = asset_store.get(session, asset_id)
+        asset.carries_subtitles = carries
+        session.commit()
+
+    if carries:
+        print(f"{asset_id} already carries subtitles; templates will leave theirs off.")
+    else:
+        print(f"{asset_id} carries no subtitles; templates burn their own.")
+    print("Clips already cut keep the plan they were cut with.")
+    return 0
+
+
 def _show(asset_id: uuid.UUID) -> int:
     with session_scope() as session:
         asset = asset_store.get(session, asset_id)
@@ -258,6 +300,8 @@ def _show(asset_id: uuid.UUID) -> int:
         print(f"Campaign   {asset.campaign_id or '-'}")
         print(f"Storage    {asset.storage_key or '-'}")
         print(f"Checksum   {asset.checksum_sha256 or '-'}")
+        if asset.carries_subtitles:
+            print("Subtitles  burned into the footage; templates leave their own off")
 
         transcript = transcript_store.current(session, asset_id)
         if transcript is None:
