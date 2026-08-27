@@ -21,7 +21,7 @@ from collections.abc import Iterator
 from datetime import UTC, datetime
 
 import pytest
-from sqlalchemy import Engine, delete
+from sqlalchemy import Engine, delete, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from cros.core.domain.enums import (
@@ -29,9 +29,10 @@ from cros.core.domain.enums import (
     CampaignState,
     ClipState,
     PostState,
+    PostVisibility,
     PublishMode,
 )
-from cros.core.domain.events import Actor
+from cros.core.domain.events import Actor, EventType
 from cros.core.domain.rules_spec import (
     AudienceRequirements,
     ContentConstraints,
@@ -43,7 +44,8 @@ from cros.infrastructure.fakes import FakeOfficialPublisher, InMemoryStorage
 from cros.infrastructure.postgres import session as session_module
 from cros.infrastructure.postgres.campaign_rules import campaign_rules_store
 from cros.infrastructure.postgres.kill_switch import PostgresKillSwitch
-from cros.infrastructure.postgres.models import Account, Campaign, Clip, Post
+from cros.infrastructure.postgres.metrics import metric_store
+from cros.infrastructure.postgres.models import Account, Campaign, Clip, Event, Metric, Post
 from cros.infrastructure.postgres.posts import post_store
 from cros.infrastructure.publishing import AssistedPublisher
 from cros.infrastructure.workers import guards, publish_tasks
@@ -761,6 +763,64 @@ class TestPublishingItAutomatically:
         assert len(publisher.published) == 1
         assert _state(factory, Post, post_id) == PostState.LIVE.value
         assert _state(factory, Clip, clip_id) == ClipState.PUBLISHED.value
+
+    def test_the_first_reading_is_taken_at_publication_not_at_the_first_sweep(
+        self,
+        wired: InMemoryStorage,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """The platform answers the upload with what it did, and that answer is
+        an observation like any other.
+
+        Waiting for the metrics sweep to find out costs whatever the cadence's
+        first offset is - and on the post this was found on, nobody looked for
+        three days.
+        """
+        publisher = FakeOfficialPublisher("tiktok", visibility=PostVisibility.PRIVATE)
+        publish_tasks.configure_publishers(publisher)
+        clip_id = _approved_clip(factory, cleanup)
+        account_id = _account(factory, cleanup)
+        post_id = uuid.UUID(publish_tasks.prepare_publication(clip_id, account_id)["post_id"])
+
+        result = publish_tasks.publish_now(post_id, actor=Actor.human("tests"))
+
+        assert result["visibility"] == "private"
+        session = factory()
+        try:
+            assert metric_store.latest_visibility(session, post_id) is PostVisibility.PRIVATE
+            events = [
+                row.event_type
+                for row in session.execute(
+                    select(Event).where(Event.entity_id == post_id)
+                ).scalars()
+            ]
+        finally:
+            session.close()
+        assert EventType.POST_NOT_REACHABLE.value in events
+
+    def test_a_platform_that_says_nothing_about_the_audience_records_nothing(
+        self,
+        wired: InMemoryStorage,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """An observation with nothing in it is not a measurement of a quiet
+        post, and "the platform did not say" is not a reading."""
+        self._official(wired)
+        clip_id = _approved_clip(factory, cleanup)
+        account_id = _account(factory, cleanup)
+        post_id = uuid.UUID(publish_tasks.prepare_publication(clip_id, account_id)["post_id"])
+
+        result = publish_tasks.publish_now(post_id, actor=Actor.human("tests"))
+
+        assert result["visibility"] is None
+        session = factory()
+        try:
+            assert metric_store.latest_visibility(session, post_id) is None
+            assert session.execute(select(Metric).where(Metric.post_id == post_id)).first() is None
+        finally:
+            session.close()
 
     def test_the_row_is_claimed_before_the_upload(
         self,

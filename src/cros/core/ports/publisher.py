@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from typing import Protocol, runtime_checkable
 from uuid import UUID
 
-from cros.core.domain.enums import PublishMode
+from cros.core.domain.enums import PostVisibility, PublishMode
 from cros.core.ports.usage import ProviderCall
 
 
@@ -84,6 +84,13 @@ class PublishResult:
     url: str | None
     mode: PublishMode
     published: bool
+    #: What the platform said the audience *is*, read back from its own answer
+    #: to the upload - never what CROS asked for. The two can differ: an
+    #: unaudited API client's uploads are locked to private by YouTube, and by
+    #: TikTok, whatever the request said. ``None`` when the platform's answer
+    #: does not carry it, which includes every assisted publication, where
+    #: there is no answer to read.
+    visibility: PostVisibility | None = None
 
 
 @dataclass(frozen=True, slots=True)

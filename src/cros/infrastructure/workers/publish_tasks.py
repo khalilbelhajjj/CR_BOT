@@ -39,7 +39,13 @@ from cros.campaign.eligibility import fails_brief
 from cros.core.clock import SystemClock
 from cros.core.content.tagger import TagSuggester
 from cros.core.content.tags import TagPlan, assemble
-from cros.core.domain.enums import AccountHealth, ClipState, PostState, PublishMode
+from cros.core.domain.enums import (
+    AccountHealth,
+    ClipState,
+    EvidenceSource,
+    PostState,
+    PublishMode,
+)
 from cros.core.domain.events import Actor, EventType
 from cros.core.domain.rules_spec import ContentConstraints
 from cros.core.errors import CrosError
@@ -54,6 +60,7 @@ from cros.infrastructure.postgres.models import Moment, Post
 from cros.infrastructure.postgres.posts import post_store
 from cros.infrastructure.postgres.session import session_scope
 from cros.infrastructure.postgres.transitions import transition_service
+from cros.infrastructure.workers import measurement_tasks
 from cros.infrastructure.workers.celery_app import celery_app
 from cros.infrastructure.workers.guards import critical_task
 
@@ -354,6 +361,21 @@ def publish_now(post_id: uuid.UUID, *, actor: Actor) -> dict[str, Any]:
         )
         clip_id = post.clip_id
 
+    # The first reading, taken at publication rather than at the first sweep.
+    # Outside the transaction above on purpose: it goes through
+    # ``record_observation``, the same door every other reading uses, so it
+    # gets the same checks - the post must be live, and the reading must not
+    # predate it. Both are true here by construction, and asserting them
+    # anyway is cheaper than a second path that could stop being true.
+    if result.visibility is not None:
+        measurement_tasks.record_observation(
+            post_id,
+            actor=actor,
+            evidence_source=EvidenceSource.OFFICIAL_API,
+            visibility=result.visibility,
+            raw=dict(call.raw),
+        )
+
     logger.info(
         "publish.published",
         post_id=str(post_id),
@@ -369,6 +391,11 @@ def publish_now(post_id: uuid.UUID, *, actor: Actor) -> dict[str, Any]:
         "state": PostState.LIVE.value,
         "url": url,
         "external_post_id": result.external_post_id,
+        # What the platform said, or ``None`` where it said nothing. Not the
+        # configured request: the caller reports this to a person, and telling
+        # them what was asked for when the answer is on hand is how the first
+        # post spent three days private without anybody knowing.
+        "visibility": result.visibility.value.lower() if result.visibility else None,
     }
 
 

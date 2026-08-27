@@ -51,7 +51,7 @@ from cros.core.ports.publisher import (
 )
 from cros.core.ports.storage import StorageProvider
 from cros.core.ports.usage import Money, ProviderCall, Usage
-from cros.infrastructure.google import GoogleOAuth
+from cros.infrastructure.google import GoogleOAuth, read_privacy_status
 from cros.infrastructure.publishing.assisted import AssistedPublisher
 
 logger = get_logger(__name__)
@@ -226,11 +226,27 @@ class YouTubePublisher:
                 clip_id=str(request.clip_id),
             )
 
+        # What YouTube *did*, not what was asked for. The two can differ and the
+        # difference is expensive: an unaudited API client's uploads are locked
+        # to private, unappealably, and a CROS that recorded its own request as
+        # the outcome would call that post LIVE and measure it for days before
+        # anybody found out. Which is exactly what happened to the first one.
+        granted = read_privacy_status((video.get("status") or {}).get("privacyStatus"))
+        if granted is not None and granted.value.lower() != self._privacy_status:
+            logger.warning(
+                "youtube.privacy_overridden",
+                clip_id=str(request.clip_id),
+                video_id=video_id,
+                requested=self._privacy_status,
+                granted=granted.value.lower(),
+                consequence=("the post is recorded as YouTube left it, not as it was asked for"),
+            )
+
         logger.info(
             "youtube.published",
             clip_id=str(request.clip_id),
             video_id=video_id,
-            privacy=self._privacy_status,
+            privacy=granted.value.lower() if granted else self._privacy_status,
             bytes=stat.size_bytes,
         )
         result = PublishResult(
@@ -242,6 +258,7 @@ class YouTubePublisher:
             url=f"https://www.youtube.com/shorts/{video_id}",
             mode=PublishMode.OFFICIAL_API,
             published=True,
+            visibility=granted,
         )
         return ProviderCall(
             result=result,
@@ -255,7 +272,12 @@ class YouTubePublisher:
                 units={"quota_units": UPLOAD_QUOTA_UNITS, "bytes": stat.size_bytes},
                 provider_request_id=video_id,
             ),
-            raw={"privacy_status": self._privacy_status},
+            # Both, because a disagreement between them is the fact worth
+            # keeping: one is a request and the other is what happened to it.
+            raw={
+                "requested_privacy_status": self._privacy_status,
+                "privacy_status": (video.get("status") or {}).get("privacyStatus"),
+            },
         )
 
     def _begin(self, snippet: dict[str, Any], *, size_bytes: int) -> str:

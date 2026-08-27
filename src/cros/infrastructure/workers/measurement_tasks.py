@@ -120,15 +120,24 @@ def record_observation(
 ) -> dict[str, Any]:
     """Write down what a post shows right now.
 
-    At least one counter is required. An observation with nothing in it is not
-    a measurement of a quiet post - it is a person having opened the app and
-    typed nothing, and recording it would put a row into the history that
-    lowers every median computed from it.
+    At least one counter **or an audience** is required. An observation with
+    nothing in it is not a measurement of a quiet post - it is a person having
+    opened the app and typed nothing, and recording it would put a row into the
+    history that lowers every median computed from it.
+
+    An audience on its own does count, and that is not a loosening of the rule
+    but the same rule applied honestly: "YouTube says this is private" is a
+    fact read off the platform, it is the fact that decides whether any counter
+    on this post means anything, and it is what a publication has to report
+    before a single view exists.
     """
-    if all(value is None for value in (views, likes, comments, shares, saves, credited_views)):
+    if all(
+        value is None
+        for value in (views, likes, comments, shares, saves, credited_views, visibility)
+    ):
         raise CrosError(
-            "an observation needs at least one number; an empty one is not a "
-            "measurement of a quiet post",
+            "an observation needs at least one number, or the audience; an empty "
+            "one is not a measurement of a quiet post",
             entity_type="post",
             entity_id=str(post_id),
         )

@@ -128,10 +128,15 @@ def _live() -> int:
 
 
 def _observe(args: argparse.Namespace) -> int:
-    if args.views is None and args.credited is None and args.likes is None:
+    if (
+        args.views is None
+        and args.credited is None
+        and args.likes is None
+        and args.visibility is None
+    ):
         print(
-            "error: --observe needs at least one number (--views, --credited, --likes...).\n"
-            "An empty observation is not a measurement of a quiet post.",
+            "error: --observe needs at least one number (--views, --credited, --likes...)\n"
+            "or --visibility. An empty observation is not a measurement of a quiet post.",
             file=sys.stderr,
         )
         return 2

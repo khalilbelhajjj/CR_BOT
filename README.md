@@ -740,12 +740,34 @@ but a clip a human already posted is *already public*, and refusing to write
 that down would leave CROS's picture of the world wrong in the one direction
 that matters.
 
-**Automatic publication is not here**, and that is the blocked half of M6. No
-TikTok or YouTube developer access has been granted, so no adapter is written;
-when access lands it goes behind the same `Publisher` port these commands
-already call, and the commands do not change. Both platforms lock unaudited API
-output to private — YouTube's unappealably — so the first real upload will be a
-throwaway on a test account.
+**Automatic publication is live on YouTube**, behind the same `Publisher` port
+these commands already call — `--publish <post-id>` uploads, and the commands
+did not change. TikTok and Instagram have no developer access and stay
+assisted, which is a legitimate permanent answer.
+
+**What the platform did with the upload is read back from its own answer, never
+assumed from the config.** `CROS_YOUTUBE_PRIVACY_STATUS` is a request, and an
+unaudited API client's uploads are locked to private whatever it says —
+YouTube's unappealably. So the response's `status.privacyStatus` becomes the
+post's first observation, at publication, before a single view exists:
+
+```
+  PRIVATE - what the platform did with it, not what was asked
+  for. It earns nothing until you change it there, and it stays out of the
+  view history until a reading says otherwise.
+```
+
+That reading goes in through `record_observation`, the same door every other
+one uses, so it is checked the same way and it fires the same
+`POST_NOT_REACHABLE` event. **An audience on its own counts as an
+observation** — the rule that an empty one is refused is about a person who
+opened the app and typed nothing, and "the platform says this is private" is a
+fact read off the platform. A platform whose answer says nothing about the
+audience records nothing, because that is not a reading either.
+
+This exists because the first post CROS ever published went up private under
+the old default and spent three days `LIVE` in the database at five views while
+nothing said so. The answer was in the upload response the whole time.
 
 ### 9. Measure what it did — and get paid
 

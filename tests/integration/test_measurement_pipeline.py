@@ -245,6 +245,32 @@ class TestObserving:
                 post_id, actor=OPERATOR, evidence_source=EvidenceSource.HUMAN_ENTRY
             )
 
+    def test_an_audience_on_its_own_is_a_measurement(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        """Not a loosening of the rule above but the same rule applied honestly.
+
+        "The platform says this is private" is a fact read off the platform,
+        it is what decides whether any counter on this post means anything, and
+        it is all there is to report at the moment of publication - before a
+        single view exists.
+        """
+        post_id = _live_post(factory, cleanup, campaign_id=None)
+
+        result = measurement_tasks.record_observation(
+            post_id,
+            actor=OPERATOR,
+            evidence_source=EvidenceSource.OFFICIAL_API,
+            visibility=PostVisibility.PRIVATE,
+        )
+
+        assert result["views"] is None
+        session = factory()
+        try:
+            assert metric_store.latest_visibility(session, post_id) is PostVisibility.PRIVATE
+        finally:
+            session.close()
+
     def test_an_observation_cannot_predate_the_post(
         self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
     ) -> None:

@@ -16,7 +16,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from uuid import UUID
 
-from cros.core.domain.enums import CostCategory, EvidenceSource, PublishMode
+from cros.core.domain.enums import CostCategory, EvidenceSource, PostVisibility, PublishMode
 from cros.core.errors import ProviderUnavailableError, UnsupportedCapabilityError
 from cros.core.ports.measurement import MetricSnapshot, PayoutRecord
 from cros.core.ports.notification import DeliveredMessage, OutboundMessage
@@ -83,7 +83,21 @@ class _BasePublisher:
 
 
 class FakeOfficialPublisher(_BasePublisher):
-    """A platform with a working, authorised API."""
+    """A platform with a working, authorised API.
+
+    ``visibility`` is what this platform *does* with an upload, which is not
+    necessarily what it was asked for - real ones override it, and ``None``
+    stands for a platform whose answer says nothing about the audience.
+    """
+
+    def __init__(
+        self,
+        platform: str = "fake-platform",
+        *,
+        visibility: PostVisibility | None = None,
+    ) -> None:
+        super().__init__(platform)
+        self._visibility = visibility
 
     def capability(self) -> PublishMode:
         return PublishMode.OFFICIAL_API
@@ -102,6 +116,7 @@ class FakeOfficialPublisher(_BasePublisher):
             url=f"https://example.invalid/{self._platform}/{len(self.published)}",
             mode=PublishMode.OFFICIAL_API,
             published=True,
+            visibility=self._visibility,
         )
         self._by_key[request.idempotency_key] = result
         return ProviderCall(

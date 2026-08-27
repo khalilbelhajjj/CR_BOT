@@ -27,7 +27,7 @@ from uuid import uuid4
 import httpx
 import pytest
 
-from cros.core.domain.enums import PublishMode
+from cros.core.domain.enums import PostVisibility, PublishMode
 from cros.core.errors import ProviderError, ProviderUnavailableError
 from cros.core.ports.publisher import Publisher, PublishRequest
 from cros.infrastructure.fakes.storage import InMemoryStorage
@@ -373,3 +373,54 @@ class TestThePort:
 
     def test_it_satisfies_the_publisher_protocol(self) -> None:
         assert isinstance(_publisher(Recorder()), Publisher)
+
+
+class TestWhatYouTubeDidWithIt:
+    """The upload's answer, not the upload's request.
+
+    An unaudited API client's videos are locked to private whatever the request
+    said, unappealably - so a publisher that recorded its own configuration as
+    the outcome would call the post LIVE and measure it for days before anybody
+    found out. Which is what happened to the first post CROS ever made.
+    """
+
+    def _sent(self, privacy: str | None) -> Any:
+        body: dict[str, Any] = {"id": "vid_123"}
+        if privacy is not None:
+            body["status"] = {"privacyStatus": privacy}
+        return httpx.Response(200, json=body)
+
+    def test_the_audience_comes_from_the_answer(self) -> None:
+        recorder = Recorder(send=self._sent("public"))
+
+        call = _publisher(recorder, privacy_status="public").publish(_request())
+
+        assert call.result.visibility is PostVisibility.PUBLIC
+
+    def test_a_platform_that_overrode_the_request_is_believed(self) -> None:
+        recorder = Recorder(send=self._sent("private"))
+
+        call = _publisher(recorder, privacy_status="public").publish(_request())
+
+        assert call.result.visibility is PostVisibility.PRIVATE
+        assert recorder.metadata["status"]["privacyStatus"] == "public"
+
+    def test_both_the_request_and_the_answer_are_kept(self) -> None:
+        """The disagreement is the fact worth keeping: one is what was asked
+        for and the other is what happened to it."""
+        recorder = Recorder(send=self._sent("private"))
+
+        call = _publisher(recorder, privacy_status="public").publish(_request())
+
+        assert call.raw["requested_privacy_status"] == "public"
+        assert call.raw["privacy_status"] == "private"
+
+    def test_an_answer_that_says_nothing_claims_nothing(self) -> None:
+        """No status in the response is not a licence to fall back on the
+        configured value, which is the assumption this whole thing replaces."""
+        recorder = Recorder(send=self._sent(None))
+
+        call = _publisher(recorder, privacy_status="public").publish(_request())
+
+        assert call.result.visibility is None
+        assert call.raw["requested_privacy_status"] == "public"

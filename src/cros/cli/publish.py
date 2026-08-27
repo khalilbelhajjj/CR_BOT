@@ -136,12 +136,33 @@ def _publish(args: argparse.Namespace) -> int:
     result = publish_tasks.publish_now_guarded(uuid.UUID(args.publish), actor=Actor.human("cli"))
     print(f"Published: {result['url'] or result['external_post_id']}")
     print(f"  post {result['post_id']} is now {result['state']}.")
-    print(
-        "\n  Privacy is whatever CROS_YOUTUBE_PRIVACY_STATUS says, and it defaults to\n"
-        "  private - which earns nothing, deliberately: a video that is up by\n"
-        "  accident cannot be un-seen."
-    )
+    _print_audience(result.get("visibility"))
     return 0
+
+
+def _print_audience(visibility: object) -> None:
+    """What the platform did with it, not what was configured.
+
+    This used to print the configured value and a paragraph about what that
+    setting defaults to. That is a statement about a file. The platform's own
+    answer is on hand, and it can differ: an unaudited API client's uploads are
+    locked to private whatever the request said, and the first post CROS ever
+    made was private for three days while nothing said so.
+    """
+    if visibility is None:
+        print(
+            "\n  The platform did not say who can see it. Look, and record what you\n"
+            "  find:  python -m cros.cli.measure --observe <post-id> --visibility ..."
+        )
+        return
+    if visibility == "public":
+        print("\n  Public, as asked.")
+        return
+    print(
+        f"\n  {str(visibility).upper()} - what the platform did with it, not what was asked\n"
+        "  for. It earns nothing until you change it there, and it stays out of the\n"
+        "  view history until a reading says otherwise."
+    )
 
 
 def _confirm(args: argparse.Namespace) -> int:

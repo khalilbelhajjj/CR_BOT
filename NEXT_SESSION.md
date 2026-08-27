@@ -1,5 +1,60 @@
 # Resume here
 
+**2026-08-27, tenth session: phase 10 - the answer had been in the upload
+response the whole time.**
+
+Phase 9 made a private post visible to the operator on the next *sweep*. This
+takes the same reading at the moment of publication, from the platform's own
+answer to the upload, which is where it was available all along.
+
+    requested   CROS_YOUTUBE_PRIVACY_STATUS=public     a setting in a file
+    granted     video["status"]["privacyStatus"]        what YouTube did with it
+
+**They can differ, and the difference is the expensive one.** An unaudited API
+client's uploads are locked to private whatever the request said - YouTube's
+unappealably, and it is written down in this file two milestones back. The
+publisher was recording `self._privacy_status`: what it *asked for*, as though
+it were an outcome. Same family as every "wired nothing" defect - shipped,
+correct, unit-tested, and answering a question nobody had put to the world.
+
+* **`PublishResult.visibility`** is read from the response, never from the
+  config, and `raw` keeps both under `requested_privacy_status` and
+  `privacy_status` so a disagreement is legible afterwards.
+* **A response that says nothing claims nothing.** No `status` in the body is
+  not a licence to fall back on the configured value - that fallback *is* the
+  assumption being replaced.
+* **The reading goes in through `record_observation`**, the same door a typed
+  number uses, so it gets the same checks and fires the same
+  `POST_NOT_REACHABLE`. The operator learns in seconds instead of days.
+* **An audience on its own is now a measurement**, and that is not a loosening
+  of "an empty observation is refused". That rule is about a person who opened
+  the app and typed nothing. "The platform says this is private" is a fact read
+  off the platform, it decides whether any later counter on this post means
+  anything, and at publication it is the only thing there is to report.
+* **`read_privacy_status` is shared** by the publisher and the collector, in
+  `infrastructure/google/privacy.py`. Two copies of one vocabulary is one copy
+  that gets a value added to it and one that does not - and these two adapters
+  answering the same question differently is precisely the bug.
+* **`cli.publish` stopped explaining the setting.** It used to print a
+  paragraph about what `CROS_YOUTUBE_PRIVACY_STATUS` defaults to, which is a
+  statement about a file. It now prints what happened.
+
+Counts: **2198 tests, exit 0**; ruff and mypy clean on 194 source files. No
+migration - phase 9's column is the one this writes to.
+
+**Not verified against a real upload, and deliberately not.** Publishing a
+video to prove a code path is real work on the real world; the read path was
+re-checked against the live API instead (`private`, `public`, `public`, still
+parsed correctly through the shared mapping). The next genuine publication is
+the verification, and it will now say what YouTube did with it on the line
+after the URL.
+
+**Next.** Still the calibrated EV, still waiting on matured observations. The
+oldest post matures 2026-09-01 and is still private on YouTube - the one thing
+in this whole chain CROS cannot do for itself.
+
+---
+
 **2026-08-27, ninth session: phase 9 - the first post CROS ever published had
 been private on YouTube for three days, and nothing had asked.**
 
