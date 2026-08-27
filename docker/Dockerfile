@@ -56,8 +56,13 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONPATH=/app/src \
     PATH="/opt/venv/bin:$PATH"
 
+# fonts-dejavu-core is named explicitly rather than left to arrive with ffmpeg.
+# Burned text needs a .ttf by path, and a transitive dependency is a path that
+# can move without anything here changing - which shows up as a clip parked
+# with "the configured font cannot be read" rather than as a build failure.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ffmpeg \
+        fonts-dejavu-core \
         libpq5 \
         postgresql-client \
         curl \

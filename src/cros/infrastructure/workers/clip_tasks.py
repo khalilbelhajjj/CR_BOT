@@ -62,6 +62,7 @@ from cros.core.render import (
     plan_assembly,
     plan_clip,
     plan_from_payload,
+    retime,
 )
 from cros.infrastructure.postgres.assets import asset_store
 from cros.infrastructure.postgres.campaign_rules import campaign_rules_store
@@ -662,6 +663,9 @@ def _gather(session: Session, clip: Clip) -> _Inputs:
         )
 
     pieces: list[tuple[SourceMedia, Span]] = []
+    #: Each piece's cues, on its *own* source's clock, paired with the span
+    #: being taken. ``retime`` turns the list into one timeline below.
+    piece_cues: list[tuple[tuple[CaptionCue, ...], Span]] = []
     for entry in clip.assembled_from or ():
         # Two shapes, one meaning. A piece chosen from a detected moment names
         # the moment; a piece chosen by the editor names the asset directly,
@@ -680,6 +684,10 @@ def _gather(session: Session, clip: Clip) -> _Inputs:
                 entity_id=str(clip.id),
                 asset_id=str(piece_asset.id),
             )
+        piece_span = Span(
+            start_s=Decimal(str(entry["start_s"])),
+            end_s=Decimal(str(entry["end_s"])),
+        )
         pieces.append(
             (
                 SourceMedia(
@@ -687,12 +695,10 @@ def _gather(session: Session, clip: Clip) -> _Inputs:
                     duration_s=_source_duration(piece_asset),
                     media_type=piece_asset.media_type,
                 ),
-                Span(
-                    start_s=Decimal(str(entry["start_s"])),
-                    end_s=Decimal(str(entry["end_s"])),
-                ),
+                piece_span,
             )
         )
+        piece_cues.append((_cues(session, piece_asset.id, piece_span), piece_span))
 
     return _Inputs(
         asset_id=asset.id,
@@ -708,7 +714,11 @@ def _gather(session: Session, clip: Clip) -> _Inputs:
         template_name=template.name,
         template_version=template.version,
         constraints=_constraints_for(session, asset),
-        captions=_cues(session, asset.id, span),
+        # An edit's captions come from its pieces, each on its own source's
+        # clock and every one of them re-timed onto the finished clip's; a trim
+        # has one source and its cues are rebased by the renderer against the
+        # trim. Never both - a clip is one shape or the other.
+        captions=retime(piece_cues) if piece_cues else _cues(session, asset.id, span),
         pieces=tuple(pieces),
     )
 

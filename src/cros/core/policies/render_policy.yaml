@@ -29,12 +29,12 @@
 # a plausible name attached to that question would be the most expensive kind of
 # fabrication: one that looks like it replaces the human review it cannot.
 
-policy_version: "1.0"
+policy_version: "1.1"
 
 # Recorded on every clip and on every render plan. Change it whenever the output
 # bytes change, including when an encode setting below changes: two renders that
 # disagree must not claim to be the same renderer.
-renderer_version: "ffmpeg-1.0"
+renderer_version: "ffmpeg-1.1"
 
 # =============================================================================
 # Output frame
@@ -88,13 +88,20 @@ output:
   # Fractions of the frame height, measured from each edge. The values are the
   # worst case of the three platforms rather than an average, because the point
   # is that one clip is posted to all of them.
+  safe_top_ratio: "0.12"
+  safe_bottom_ratio: "0.22"
+
   # How hard the background is blurred behind a BLUR fill. Large on purpose: a
   # lightly blurred background reads as a second video the viewer keeps trying
   # to watch, and a heavy one reads as colour.
-  blur_fill_sigma: 24
-
-  safe_top_ratio: "0.12"
-  safe_bottom_ratio: "0.22"
+  #
+  # Raised from 24 to 48 on 2026-08-27 after looking at a real frame. At 24 the
+  # background of a screen recording was still legible - headings, nav items,
+  # the disclaimer - so the frame carried the same words twice, once sharp and
+  # once ghosted, and the eye went to the wrong one. The number was never wrong
+  # in principle; it had only ever been checked against footage of a face,
+  # where 24 is plenty, and a page of text is the case that needs more.
+  blur_fill_sigma: 48
 
   # How much of the frame a CROP may remove before it is worth saying so. 16:9
   # into 9:16 discards about 72% of the width, which is normal and still worth

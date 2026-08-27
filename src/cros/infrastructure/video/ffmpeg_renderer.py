@@ -101,6 +101,23 @@ def _text_y(position: Position, policy: RenderPolicy) -> str:
     return f"h-text_h-h*{policy.output.safe_bottom_ratio}"
 
 
+def _caption_margin(position: Position, height: int, policy: RenderPolicy) -> int:
+    """How far a burned caption sits from the edge it is aligned to.
+
+    The same safe bands ``_text_y`` uses, and for the same reason: a caption
+    inside them is in the file and under the platform's own interface. libass
+    measures ``MarginV`` from whichever edge the alignment names, so one value
+    serves top and bottom; ``CENTER`` is aligned to neither and the margin is
+    ignored, which is why it gets the frame-relative fallback rather than a
+    band it has no edge for.
+    """
+    if position is Position.TOP:
+        return max(1, int(height * policy.output.safe_top_ratio))
+    if position is Position.BOTTOM:
+        return max(1, int(height * policy.output.safe_bottom_ratio))
+    return max(1, height // 16)
+
+
 #: The same three places for an image overlay.
 _OVERLAY_XY: Final[dict[Position, tuple[str, str]]] = {
     Position.TOP: ("(W-w)/2", "H/20"),
@@ -462,14 +479,24 @@ class FfmpegRenderer:
 
         The reframe is not among them - it ran per piece, because concat
         demands it - and neither is the trim, which the graph performed. What
-        is left is the fixed text a template burns on, which belongs to the
-        finished clip.
+        is left belongs to the finished clip: the fixed text a template burns
+        on, and the captions.
+
+        Captions are here rather than refused as of 2026-08-27. They run after
+        the join for the reason they could not run before it: their cues are
+        timed against the *finished* clip, which is the only clock that exists
+        once four cuts from two files are one video. The caller does that
+        arithmetic in ``cros.core.render.captions``; what reaches this point is
+        already on the right timeline, which is why the same filter serves both
+        shapes of clip.
         """
         filters: list[str] = []
         for op in request.plan.ops:
             if isinstance(op, Assemble | Reframe | Overlay | NormaliseAudio):
                 continue
-            if isinstance(op, DrawText):
+            if isinstance(op, BurnCaptions):
+                filters.append(self._captions_filter(op, request, work=work))
+            elif isinstance(op, DrawText):
                 filters.append(self._draw_text_filter(op, request.plan, work=work))
             else:
                 raise ProviderError(
@@ -477,8 +504,8 @@ class FfmpegRenderer:
                     renderer=RENDERER_ID,
                     operation=getattr(op, "kind", type(op).__name__),
                     remediation=(
-                        "burned captions are timed against one source and the planner "
-                        "refuses them on an assembly; nothing else should reach here"
+                        "the union of operations is closed and every member of it is "
+                        "handled above or before the join; nothing should reach here"
                     ),
                 )
         return ",".join(filters)
@@ -515,7 +542,14 @@ class FfmpegRenderer:
                 output_key=request.output_key,
                 remediation="pass the transcript cues covering the clip's span",
             )
-        start = _only_trim(request.plan).start_s
+        # A trim's cues arrive on the *source's* clock and have to be rebased
+        # onto the cut. An assembly's arrive already on the finished clip's,
+        # because only the caller knows the order its pieces play in and it did
+        # the arithmetic there (``cros.core.render.captions``). Subtracting a
+        # trim start that does not exist is why this is a branch and not a
+        # default of zero: the plan says which of the two this is.
+        trim = next((op for op in request.plan.ops if isinstance(op, Trim)), None)
+        start = trim.start_s if trim is not None else Decimal("0")
         (work / CAPTIONS_FILE).write_text(
             _ass(
                 request.captions,
@@ -524,6 +558,7 @@ class FfmpegRenderer:
                 width=request.plan.width,
                 height=request.plan.height,
                 font_name=self._caption_font,
+                margin_v=_caption_margin(op.position, request.plan.height, self._policy),
             ),
             encoding="utf-8",
         )
@@ -553,6 +588,9 @@ class FfmpegRenderer:
                     font_path=self._font_path,
                     error=str(exc),
                 ) from exc
+        points = _fitted_points(
+            op.text, asked=_font_points(op.font_size_ratio, plan.height), width=plan.width
+        )
         return (
             "drawtext="
             f"fontfile={FONT_FILE}:"
@@ -567,8 +605,19 @@ class FfmpegRenderer:
             # not the clock.
             "expansion=none:"
             f"text='{_escape_text(op.text)}':"
-            f"fontsize={_font_points(op.font_size_ratio, plan.height)}:"
+            f"fontsize={points}:"
             f"fontcolor={_ffmpeg_colour(op.text_colour)}:"
+            # **An outline, always, and its colour is derived rather than
+            # configured.** A template names one colour for its text and cannot
+            # name the colour of the footage underneath it, which changes every
+            # frame. The first real render put white on the blurred white of a
+            # screen recording: the required discount code was in the file, at
+            # the right size, in the safe band, and invisible - the same defect
+            # as burning it under the platform's own interface, arrived at from
+            # the other direction. Captions never had it because a caption
+            # draws an opaque box; ``drawtext`` had neither box nor border.
+            f"borderw={max(2, points // 12)}:"
+            f"bordercolor={_contrast_colour(op.text_colour)}:"
             "x=(w-text_w)/2:"
             f"y={_text_y(op.position, self._policy)}"
         )
@@ -734,6 +783,7 @@ def _ass(
     width: int,
     height: int,
     font_name: str,
+    margin_v: int,
 ) -> str:
     """The cues as an ASS script, written rather than converted.
 
@@ -754,10 +804,17 @@ def _ass(
     Times are rebased onto the clip. The transcript's times are the source's,
     and a caption file with source timestamps puts every line on screen minutes
     after the words were said.
+
+    ``margin_v`` is the caller's because it comes from the render policy's safe
+    bands, and this function has no policy. It used to be a sixteenth of the
+    height computed here - which is *inside* the band the platform's own
+    interface covers, so the burned line CROS was most confident about sat
+    underneath TikTok's caption stack. ``drawtext`` had already been moved out
+    of that band; libass had not, and the two disagreed about where the bottom
+    of a frame is.
     """
     size = _font_points(op.font_size_ratio, height)
     side_margin = max(1, width // 20)
-    bottom_margin = max(1, height // 16)
     header = (
         "[Script Info]\n"
         "ScriptType: v4.00+\n"
@@ -781,7 +838,7 @@ def _ass(
         # "Outline" value is its padding: at zero, libass draws no box at all
         # and the text is white on whatever happens to be behind it.
         f"{_ass_colour(op.box_colour)},0,0,0,0,100,100,0,0,3,{max(1, size // 10)},0,"
-        f"{_ASS_ALIGNMENT[op.position]},{side_margin},{side_margin},{bottom_margin},1\n"
+        f"{_ASS_ALIGNMENT[op.position]},{side_margin},{side_margin},{margin_v},1\n"
         "\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
@@ -796,6 +853,47 @@ def _ass(
         text = "\\N".join(_wrap(_ass_text(cue.text), per_line, op.max_lines))
         lines.append(f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},Default,,0,0,0,,{text}")
     return header + "\n".join(lines) + "\n"
+
+
+#: Average glyph advance of a bold sans, as a fraction of the point size.
+#: Measured rather than looked up: the required overlay was rendered in the
+#: container's own DejaVu Sans Bold at 40, 44, 48, 52 and 56 points on a
+#: 1080-wide frame, and its thirty characters reached the edges at 56 - which is
+#: 36 pixels each, or 0.64 of the size. The textbook 0.5 describes a regular
+#: face and is what let the first fix through still clipped.
+_AVERAGE_ADVANCE: Final[Decimal] = Decimal("0.64")
+
+#: How much of the frame width burned text may occupy, leaving a margin at both
+#: ends so a centred line does not touch the edges it is centred between.
+_USABLE_WIDTH: Final[Decimal] = Decimal("0.92")
+
+
+def _fitted_points(text: str, *, asked: int, width: int) -> int:
+    """The template's font size, or the largest one this string fits at.
+
+    ``drawtext`` draws one unwrapped line and clips whatever runs off the frame,
+    silently and at both ends because the line is centred. A template asking for
+    3.8% of a 1920 height gets 73 points, and "Get 20% off use Code: 07968189"
+    at 73 points is 1,300 pixels wide on a 1,080-wide clip: the first real
+    render lost "Ge" from the front and "89" from the back of a discount code
+    the brief requires. A code missing two digits is worse than no code, because
+    it looks usable.
+
+    Shrinking rather than wrapping, and rather than refusing. A fixed overlay is
+    one line by construction - it is a code, a handle, a disclosure - so the
+    second line has nowhere to go; and refusing a render over a font size would
+    park a clip for something the renderer can simply do.
+
+    ``_AVERAGE_ADVANCE`` is **measured, not assumed**, and that is the whole
+    reason this function needed a second attempt: the half-the-point-size figure
+    :func:`_characters_per_line` uses is the textbook one for regular Latin
+    text, the first version of this borrowed it, and the code was still clipped
+    - short by exactly the difference between a regular face and the bold one a
+    caption is set in.
+    """
+    usable = Decimal(width) * _USABLE_WIDTH
+    span = max(Decimal("1"), Decimal(len(text)) * _AVERAGE_ADVANCE)
+    return max(8, min(asked, int(usable / span)))
 
 
 def _characters_per_line(*, width: int, side_margin: int, size: int, ceiling: int) -> int:
@@ -857,6 +955,24 @@ def _font_points(ratio: Decimal, height: int) -> int:
 def _ffmpeg_colour(value: str) -> str:
     """``#RRGGBB`` as FFmpeg's ``0xRRGGBB``."""
     return "0x" + value.lstrip("#")
+
+
+def _contrast_colour(value: str) -> str:
+    """Black behind light text, white behind dark text.
+
+    Derived from the text's own luminance rather than asked of the template,
+    because the thing an outline has to contrast with is not the text - it is
+    whatever the footage is doing behind it, which nothing knows in advance.
+    Outlining light text in black and dark text in white is legible over both,
+    which is the property that matters.
+
+    Rec. 601 coefficients: the point is which side of mid-grey the colour sits
+    on, and any of the standard weightings answers that the same way.
+    """
+    rgb = value.lstrip("#")
+    red, green, blue = (int(rgb[index : index + 2], 16) for index in (0, 2, 4))
+    luminance = 0.299 * red + 0.587 * green + 0.114 * blue
+    return "black" if luminance > 127 else "white"
 
 
 def _ass_colour(value: str) -> str:

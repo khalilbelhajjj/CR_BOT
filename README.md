@@ -1249,6 +1249,33 @@ produces clips with no overlay text and publishes to a channel whose bio CROS
 has never read. Showing the obligations is what makes the decision real;
 enforcing them would need the schema to hold a requirement it could not parse.
 
+### Six ways burned text can be in the file and not on the screen
+
+QC answers "is this the file we planned" and has never claimed to answer "is
+this any good". Between those two questions sits a class of defect that passes
+every check and is obvious in a single frame, and on 2026-08-27 six of them were
+found by pulling frames out of real clips and looking at them:
+
+| What was wrong | Why nothing caught it |
+|---|---|
+| An edit could carry **no captions at all** — refused by the planner | The refusal was correct about the clock and wrong about the conclusion |
+| The blurred background was still **legible** | A blur strength checked against a face, never against a page of text |
+| Captions sat **under TikTok's own interface** | `drawtext` used the policy's safe bands; libass used a sixteenth of the frame |
+| The discount code was **white on white** | A template names its text colour and cannot name the footage's |
+| The code was **missing two digits** | `drawtext` draws one unwrapped centred line and clips both ends |
+| Containers **refused every render that burns text** | `.env` names a Windows font path; a Linux image has no such file |
+
+The fixes share a shape. An outline colour is *derived* from the text's own
+luminance rather than configured, because what it has to contrast with is the
+footage. A font size is *reduced to fit* rather than trusted, against a
+per-character advance that was **measured** — the real string rendered at five
+sizes in the container's own bold face, reaching the frame edges at 56 points,
+which is 0.64 of the size and not the textbook 0.5 that let the first attempt
+through still clipped. And captions now follow an edit: each piece plays for
+exactly as long as its span, so re-timing cues onto the finished clip is
+arithmetic, done in `cros.core.render.captions`, with cues clipped at a join
+because the audio is too.
+
 ### An advertiser's brief is not cp1252
 
 The CLI prints briefs, and briefs are written in word processors: en dashes,
@@ -1408,7 +1435,7 @@ On Windows, `scripts\check.ps1` runs all of it — ruff, mypy and the full suite
 against the right database — and `-Setup` creates and migrates `cros_test` the
 first time.
 
-Current state: **2244 tests, no failures and no skips with PostgreSQL; 97% branch
+Current state: **2264 tests, no failures and no skips with PostgreSQL; 97% branch
 coverage on `cros.core` against a 90% gate.**
 
 | Marker | What it proves |

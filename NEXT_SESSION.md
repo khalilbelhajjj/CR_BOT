@@ -1,5 +1,94 @@
 # Resume here
 
+**2026-08-27, fourteenth session: phase 14 - the montage was the format the
+campaign pays for, and CROS shipped it with no words, an unreadable background
+and a discount code missing two digits.**
+
+The operator said the editing was still bad. Rather than argue about taste,
+three frames were pulled out of real clips and looked at. Every fault below was
+visible in them and invisible to QC, which checks that a file is the file that
+was planned and has never claimed to check whether it is any good.
+
+**1. An edit could not carry captions, by design, and the design was wrong.**
+`plan_assembly` refused `burn_captions` outright: cues are timed against one
+source's clock and an assembly has none. True, and the conclusion did not
+follow. What it produced was a montage with no words on platforms that autoplay
+muted - and the montage is the only shape that satisfies AiXFunded's *"MUST Edit
+Actively: clean cuts, rearranged shots, constant scene changes"*. Every clip cut
+for the campaign that pays the most came out that way.
+
+`cros.core.render.captions.retime` does the arithmetic, which is arithmetic and
+not a guess: a piece plays for exactly as long as its span, so anything inside
+piece *i* lands at its offset into that span plus the duration of every piece
+before it. Cues are **clipped at a join rather than dropped**, because a piece
+keeps its own audio - half a sentence is genuinely what the viewer hears, and
+captioning the other half would subtitle a file that does not contain it.
+Slivers under 0.4s are dropped: there is one at every cut and they read as a
+rendering fault.
+
+**2. The background was legible, so the frame carried the same words twice.**
+`blur_fill_sigma` 24 -> 48. The number had only ever been checked against
+footage of a face, where 24 is plenty; a page of text ghosts straight through
+it.
+
+**3. Captions sat under the platform's own interface.** `drawtext` was moved
+into the policy's safe bands months ago. libass never was - `MarginV` was a
+sixteenth of the frame, computed in the renderer, which on a 1920 frame is 120px
+against a `safe_bottom_ratio` of 0.22. The two disagreed about where the bottom
+of a frame is, and the caption CROS was most confident about was the one under
+TikTok's caption stack.
+
+**4. White text on a white background.** The required code was in the file, at
+the right size, in the safe band, and invisible against a blurred screen
+recording. `drawtext` had neither box nor border; captions never had the bug
+because they draw an opaque box. Every burned string now gets an outline whose
+colour is **derived from the text's own luminance** - black behind light text,
+white behind dark - because the thing an outline must contrast with is the
+footage, which no template knows in advance.
+
+**5. And the code was still missing two digits.** `drawtext` draws one
+unwrapped centred line and clips both ends. "Get 20% off use Code: 07968189" at
+the template's 3.8% of 1920 is 72 points and about 1,300px wide on a 1,080px
+clip: `Ge` off the front, `89` off the back. **A code missing two digits is
+worse than no code, because it looks usable.** `_fitted_points` shrinks to fit -
+and the first version of it was *still wrong*, because it borrowed the
+textbook half-the-point-size advance that `_characters_per_line` uses. That
+figure describes a regular face. The overlay is set in a bold one. The constant
+is now **measured**: the real string was rendered in the container's own
+DejaVu Sans Bold at 40/44/48/52/56pt on a 1080 frame, and it reached the edges
+at 56 - 0.64 of the point size, not 0.5.
+
+**6. Every containerised render that burned text was failing.**
+`CROS_FFMPEG_FONT_PATH` in `.env` is `C:/Windows/Fonts/arial.ttf`, which is
+right for the host CLIs and absent from a Linux image, so the render refused and
+the clip parked with a Windows path in the message. Compose now sets the
+container path on the base *and again on the worker* - a service that declares
+its own `environment` replaces the anchor's rather than merging with it - and
+the Dockerfile installs `fonts-dejavu-core` by name instead of inheriting it
+from ffmpeg.
+
+**What actually came out.** `aixfunded-edit` v4 - BLUR fill, captions on at
+6.2% of the height, 26 characters a line, overlay moved to TOP so it does not
+fight them. One clip cut end to end afterwards: 35.7s, 4 cuts across 2 sources,
+HOOK / SUBSTANCE / TURN / PAYOFF, captions readable, code complete. The
+model-driven edit was never the weak part - the *rendering* was.
+
+Counts: **2264 tests, exit 0**; ruff and mypy clean on 198 source files.
+`renderer_version` -> `ffmpeg-1.1`, `policy_version` -> 1.1: the bytes changed.
+
+**What is still not built, in the order it is worth building.** A hook card in
+the first 1-3 seconds, which the brief demands and nothing does. Word-level
+caption timing, which needs `word_timestamps` out of faster-whisper. A punch-in
+or slow zoom, so a 16:9 slide is not static for eight seconds. And the one no
+render op fixes: the source footage already carries its own burned subtitles, so
+CROS's caption sits above a smaller duplicate of itself.
+
+**Next.** Unchanged: the calibrated EV. Correction to the date this file has
+carried since phase 9 - the oldest post is **private and will never count**, so
+maturity is **2026-09-02**, when the two public posts turn seven days old.
+
+---
+
 **2026-08-27, thirteenth session: phase 13 - an obligation read on Tuesday is
 not an obligation met on Thursday, and the command that showed them died on the
 second brief it met.**
@@ -12,9 +101,15 @@ hour.
 campaign with twenty-one rendered clips waiting - has fifteen of them, and they
 include *"Required overlay text on reel: CODE: 07968189"*, *"MUST add link in
 bio"*, *"Maximum Cap: $100 per eligible video"* and a pinned comment that is
-**required for payout** above 100K views. None of the twenty-one clips carries
-that overlay. The approval card that showed those clauses was read two days ago;
-the minute they can actually be honoured is the minute after a post goes up.
+**required for payout** above 100K views. The approval card that showed those
+clauses was read two days ago; the minute several of them can actually be
+honoured is the minute after a post goes up.
+
+*(Corrected 2026-08-27: this entry first claimed none of the twenty-one clips
+carried the code overlay. All twenty-one do - `aixfunded-vertical` and
+`aixfunded-edit` both burn a `draw_text` op, checked against every render plan.
+The overlay clause is one an operator already answered by building a template;
+the bio link and the pinned comment are the ones nothing answers.)*
 
 * **Part of the package, not a second lookup at each surface.**
   `_unenforced_clauses` sits beside `_constraints` in `publish_tasks` and is

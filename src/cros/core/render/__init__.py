@@ -6,6 +6,7 @@ with reasons, and QC checks a finished file against the plan that produced it.
 Neither one opens a file or shells out to anything.
 """
 
+from cros.core.render.captions import MIN_CUE_S, retime
 from cros.core.render.models import (
     Assemble,
     BurnCaptions,
@@ -36,6 +37,7 @@ from cros.core.render.planner import plan_assembly, plan_clip
 from cros.core.render.qc import CheckOutcome, QCCheck, QCReport, check_clip
 
 __all__ = [
+    "MIN_CUE_S",
     "Assemble",
     "BurnCaptions",
     "CaptionCue",
@@ -66,4 +68,5 @@ __all__ = [
     "plan_assembly",
     "plan_clip",
     "plan_from_payload",
+    "retime",
 ]

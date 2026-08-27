@@ -28,6 +28,7 @@ from cros.core.render import (
     SourceMedia,
     Span,
     TemplateSpec,
+    plan_assembly,
     plan_clip,
 )
 
@@ -606,3 +607,42 @@ def test_an_unadjusted_plan_does_not_pad_its_explanation(policy: RenderPolicy) -
     result = _plan(policy)
 
     assert "adjusted:" not in result.explain()
+
+
+# =============================================================================
+# An edit may carry the words it says
+# =============================================================================
+
+
+def _assembly(policy: RenderPolicy, template: TemplateSpec | None = None) -> PlanResult:
+    return plan_assembly(
+        pieces=[
+            (_source(), Span(start_s=Decimal("0"), end_s=Decimal("8"))),
+            (_source(), Span(start_s=Decimal("40"), end_s=Decimal("50"))),
+        ],
+        template=template or _template(),
+        template_name="an-edit",
+        template_version=1,
+        constraints=None,
+        policy=policy,
+        now=NOW,
+    )
+
+
+def test_an_edit_with_captions_is_planned_rather_than_refused(policy: RenderPolicy) -> None:
+    """It was refused until 2026-08-27, on true reasoning about the clock and a
+    wrong conclusion: it left a montage with no words, on platforms that play
+    with the sound off."""
+    result = _assembly(policy, _template(captions={"enabled": True}))
+
+    assert not result.refused
+    assert result.plan is not None
+    assert result.plan.has("burn_captions")
+    assert result.plan.has("assemble")
+
+
+def test_an_edit_without_captions_still_plans_without_them(policy: RenderPolicy) -> None:
+    result = _assembly(policy)
+
+    assert result.plan is not None
+    assert not result.plan.has("burn_captions")

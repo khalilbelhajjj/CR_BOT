@@ -22,6 +22,14 @@ x-app-base: &app-base
     CROS_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-cros}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-cros}
     CROS_REDIS_URL: redis://redis:6379/0
     CROS_S3_ENDPOINT: http://minio:9000
+    # Overridden here for the same reason the three above are: `.env` names
+    # paths and hosts that are right where an operator runs a CLI and wrong
+    # inside a container. This one is a *font file*, and getting it wrong is
+    # silent in the worst way - the render refuses, the clip parks, and the
+    # message names a Windows path from a Linux process. The image installs
+    # this file; see docker/Dockerfile.
+    CROS_FFMPEG_FONT_PATH: /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf
+    CROS_CAPTION_FONT: DejaVu Sans
   depends_on:
     postgres: {condition: service_healthy}
     redis: {condition: service_healthy}
@@ -127,6 +135,11 @@ services:
       CROS_REDIS_URL: redis://redis:6379/0
       CROS_S3_ENDPOINT: http://minio:9000
       CROS_WORKER_CONCURRENCY: "2"
+      # Repeated, not inherited: a service that declares its own
+      # ``environment`` replaces the anchor's rather than merging with it,
+      # and the worker is the process that renders.
+      CROS_FFMPEG_FONT_PATH: /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf
+      CROS_CAPTION_FONT: DejaVu Sans
     depends_on:
       postgres: {condition: service_healthy}
       redis: {condition: service_healthy}

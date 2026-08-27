@@ -171,9 +171,14 @@ def plan_assembly(
       asks for is real, but a chop out of the middle of a sentence is a scene
       change *and* a broken sentence - and the audio is what a viewer notices.
       Pieces here keep their own sound, so each has to survive being heard.
-    * **burned captions.** The cues are timed against one source's timeline and
-      an assembly has none; re-timing them across the joins is a real feature
-      and pretending otherwise would burn a sentence over the wrong shot.
+    Captions are **not** among them, and were until 2026-08-27. The refusal was
+    true about the arithmetic - cues are timed against one source's clock and an
+    assembly has none - and wrong about what to do with it: it left the one
+    format a montage needs unbuildable, so every edit CROS cut came out silent
+    on platforms that play with the sound off. ``cros.core.render.captions``
+    does the re-timing, and the caller supplies cues already on the output
+    clock; a template with captions on and no cues is refused by the renderer,
+    where the cues are.
     """
     factors: list[PlanFactor] = []
 
@@ -189,27 +194,6 @@ def plan_assembly(
                         "An assembly joins at least two pieces. One span is a trim and "
                         "plan_clip plans it; calling it an edit would claim work that "
                         "was not done."
-                    ),
-                ),
-            ),
-            policy.version_tag,
-            now,
-        )
-
-    if template.captions.enabled:
-        return PlanResult(
-            None,
-            (
-                PlanFactor(
-                    code="captions_across_an_assembly",
-                    label="Burned captions cannot follow an edit",
-                    impact=PlanImpact.REFUSAL,
-                    detail=(
-                        "Caption cues are timed against one source's clock, and an "
-                        "assembled clip has no single clock. Re-timing them across the "
-                        "joins is its own feature; without it the words would be burned "
-                        "over the wrong shots. Use a template with captions off - source "
-                        "footage that already carries subtitles needs none anyway."
                     ),
                 ),
             ),

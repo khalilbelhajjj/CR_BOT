@@ -341,6 +341,18 @@ def test_a_watermark_becomes_a_second_input_and_an_overlay(
 # =============================================================================
 
 
+def _draw_text_plan(*, colour: str = "#FFFFFF") -> RenderPlan:
+    return _plan(
+        Trim(start_s=Decimal("10.000"), end_s=Decimal("40.000")),
+        DrawText(
+            text="Get 20% off use Code: 07968189",
+            position=Position.TOP,
+            font_size_ratio=Decimal("0.038"),
+            text_colour=colour,
+        ),
+    )
+
+
 def _captions_plan(ratio: str = "0.045") -> RenderPlan:
     return _plan(
         Trim(start_s=Decimal("10.000"), end_s=Decimal("40.000")),
@@ -376,6 +388,116 @@ def test_caption_times_are_rebased_onto_the_clip(
     assert runner.captions is not None
     assert "Dialogue: 0,0:00:00.50,0:00:03.00," in runner.captions
     assert "Dialogue: 0,0:00:03.00,0:00:06.00," in runner.captions
+
+
+@pytest.mark.parametrize(
+    ("colour", "outline"),
+    [("#FFFFFF", "black"), ("#000000", "white"), ("#F2C744", "black"), ("#1A2E5A", "white")],
+)
+def test_burned_text_is_outlined_against_whatever_is_behind_it(
+    storage: InMemoryStorage,
+    policy: RenderPolicy,
+    tmp_path: Path,
+    colour: str,
+    outline: str,
+) -> None:
+    """A template names the text's colour and cannot name the footage's.
+
+    White on the blurred white of a screen recording put a required discount
+    code in the file, at the right size, in the safe band, and invisible.
+    """
+    font = tmp_path / "font.ttf"
+    font.write_bytes(b"not really a font")
+    runner = StubRunner()
+
+    _render(
+        storage,
+        policy,
+        runner,
+        plan=_draw_text_plan(colour=colour),
+        font_path=str(font),
+    )
+
+    chain = runner.chain()
+    assert f"bordercolor={outline}" in chain
+    assert "borderw=" in chain
+
+
+def test_an_overlay_too_wide_for_the_frame_is_shrunk_not_clipped(
+    storage: InMemoryStorage, policy: RenderPolicy, tmp_path: Path
+) -> None:
+    """drawtext draws one unwrapped centred line and clips both ends of it.
+
+    The first real render lost "Ge" from the front and "89" from the back of a
+    discount code the brief requires, which is worse than no code: it looks
+    usable.
+    """
+    font = tmp_path / "font.ttf"
+    font.write_bytes(b"not really a font")
+    runner = StubRunner()
+    plan = _plan(
+        Trim(start_s=Decimal("10.000"), end_s=Decimal("40.000")),
+        DrawText(
+            text="Get 20% off use Code: 07968189",
+            position=Position.TOP,
+            # 3.8% of 1920 is 72 points; 30 characters at 72 is far wider than
+            # the 1080 the clip is.
+            font_size_ratio=Decimal("0.038"),
+            text_colour="#FFFFFF",
+        ),
+    )
+
+    _render(storage, policy, runner, plan=plan, font_path=str(font))
+
+    chain = runner.chain()
+    assert "fontsize=72:" not in chain
+    assert "fontsize=51:" in chain  # 1080 * 0.92 / (30 * 0.64), the measured advance
+
+
+def test_an_overlay_that_already_fits_keeps_the_size_it_asked_for(
+    storage: InMemoryStorage, policy: RenderPolicy, tmp_path: Path
+) -> None:
+    """Shrinking is a ceiling, not a policy: a short overlay is unaffected."""
+    font = tmp_path / "font.ttf"
+    font.write_bytes(b"not really a font")
+    runner = StubRunner()
+    plan = _plan(
+        Trim(start_s=Decimal("10.000"), end_s=Decimal("40.000")),
+        DrawText(
+            text="#ad",
+            position=Position.TOP,
+            font_size_ratio=Decimal("0.038"),
+            text_colour="#FFFFFF",
+        ),
+    )
+
+    _render(storage, policy, runner, plan=plan, font_path=str(font))
+
+    assert "fontsize=72:" in runner.chain()
+
+
+def test_captions_sit_above_the_platforms_own_interface(
+    storage: InMemoryStorage, policy: RenderPolicy
+) -> None:
+    """The same band ``drawtext`` was moved out of, and libass was not.
+
+    A sixteenth of the frame put the burned line underneath TikTok's caption
+    stack: present in the file, correct, and unread. 0.22 of 1920 is 422.
+    """
+    runner = StubRunner()
+
+    _render(
+        storage,
+        policy,
+        runner,
+        plan=_captions_plan(),
+        captions=(CaptionCue(Decimal("10.0"), Decimal("12.0"), "Hello."),),
+    )
+
+    assert runner.captions is not None
+    margin = int(1920 * policy.output.safe_bottom_ratio)
+    assert f",{margin},1" in runner.captions
+    assert margin > 1920 // 16
 
 
 def test_the_caption_font_is_a_fraction_of_the_frame_height(
