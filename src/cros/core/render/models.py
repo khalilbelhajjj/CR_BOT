@@ -184,6 +184,10 @@ class TemplateSpec(BaseModel):
     fit: FitMode = FitMode.CROP
     #: Hex RGB for the bars ``PAD`` adds.
     background: str = "#000000"
+    #: How much larger than the frame the picture is drawn before being cropped
+    #: back to it, for ``BLUR`` only. See :attr:`Reframe.zoom`. ``1`` shows the
+    #: whole source and leaves two thirds of a vertical frame to the blur.
+    fill_zoom: Decimal = Decimal("1")
     captions: CaptionSpec = CaptionSpec()
     overlays: tuple[OverlaySpec, ...] = ()
     watermark: WatermarkSpec | None = None
@@ -204,6 +208,28 @@ class TemplateSpec(BaseModel):
                 f"width and height must both be even for 4:2:0 encoding, got "
                 f"{self.width}x{self.height}"
             )
+        return self
+
+    @model_validator(mode="after")
+    def _zoom_belongs_to_a_fill(self) -> TemplateSpec:
+        """Zoom is only meaningful behind a blurred fill.
+
+        ``CROP`` already fills the frame and a zoom on top of it would discard
+        more of the source for nothing visible; ``PAD`` exists to lose nothing,
+        and a zoom that crops is that mode's opposite. Refused rather than
+        ignored: a template that asks for something the renderer will not do
+        should say so at the point it is written, not render differently from
+        what it reads like.
+        """
+        if self.fill_zoom == 1:
+            return self
+        if self.fit is not FitMode.BLUR:
+            raise ValueError(
+                f"fill_zoom is only meaningful with fit=BLUR, and this template asks "
+                f"for {self.fill_zoom} with fit={self.fit.value}"
+            )
+        if not (1 <= self.fill_zoom <= 4):
+            raise ValueError(f"fill_zoom must be between 1 and 4, got {self.fill_zoom}")
         return self
 
     @model_validator(mode="after")
@@ -461,12 +487,23 @@ class Assemble:
 
 @dataclass(frozen=True, slots=True)
 class Reframe:
-    """Bring the frame to ``width x height`` by padding or cropping."""
+    """Bring the frame to ``width x height`` by padding, cropping or filling."""
 
     width: int
     height: int
     fit: FitMode
     background: str
+    #: How much larger than the frame's width the picture is drawn before it is
+    #: cropped back to it. ``1`` is the whole source, edge to edge.
+    #:
+    #: It exists because "nothing is lost" and "the screen is used" are not the
+    #: same property, and ``BLUR`` at zoom 1 delivers the first at the cost of
+    #: the second: a 16:9 recording is 607 pixels of a 1920-tall frame, so
+    #: **68% of a phone screen is the blurred copy** and the picture is a strip
+    #: through the middle. Zooming trades width for height at a rate the
+    #: geometry fixes - 1.8 fills 57% of the frame and keeps 56% of the source
+    #: width - and the planner discloses what it cost.
+    zoom: Decimal = Decimal("1")
     kind: ClassVar[str] = "reframe"
 
     def payload(self) -> dict[str, str]:
@@ -476,6 +513,7 @@ class Reframe:
             "height": str(self.height),
             "fit": self.fit.value,
             "background": self.background,
+            "zoom": str(self.zoom),
         }
 
 
@@ -746,6 +784,10 @@ def _op_from_payload(payload: dict[str, Any]) -> RenderOp:
             height=int(payload["height"]),
             fit=FitMode(payload["fit"]),
             background=str(payload["background"]),
+            # Absent on every plan written before zoom existed, and 1 is what
+            # those plans did. Defaulting rather than failing keeps a clip cut
+            # last week readable by the code that renders one today.
+            zoom=Decimal(str(payload.get("zoom", "1"))),
         )
     if kind == BurnCaptions.kind:
         return BurnCaptions(

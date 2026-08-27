@@ -1,5 +1,60 @@
 # Resume here
 
+**2026-08-27, fifteenth session: phase 15 - "50% of the video I don't see" was
+arithmetic, not an opinion, and BLUR had never worked on a single cut at all.**
+
+A 16:9 recording drawn edge to edge in a 1080x1920 frame is **607 pixels of
+1920**. Two thirds of a phone screen was the blurred copy of the third that
+mattered, and `fit=BLUR` was correct about losing nothing while being wrong
+about using the screen. QC cannot see it - the frame is exactly the size that
+was planned.
+
+**`Reframe.zoom` / `TemplateSpec.fill_zoom`.** The picture is drawn wider than
+the frame and cropped back, which is the only operation that makes it bigger:
+*fitting* can only ever fill the narrower dimension, however the filter is
+written. The trade is fixed by geometry and is now on the card -
+`fill_leaves_blur` reports both halves, because they move against each other:
+
+    zoom 1.0   fills 32%   keeps 100% of the source width
+    zoom 1.35  fills 43%   keeps  74%
+    zoom 1.8   fills 57%   keeps  56%
+
+Which one is right depends on the footage, and nothing in CROS knows that. On
+AiXFunded's slides 1.8 cut the numbers off the sides - `$9,650 < $...` - so the
+template is at **1.35**, where the figures survive and only the heading loses a
+word. Talking-head footage would take 2.0 happily. A zoom on `CROP` or `PAD` is
+refused by the spec rather than ignored: one already fills the frame, the other
+exists to lose nothing.
+
+**And the mode had never worked on a trimmed clip.** `BLUR` needs the stream in
+two places at once, so it is a graph; the `-vf` path calls `_reframe_filter`,
+which *raises* on `BLUR`. The assembly path builds its own graph and worked, so
+the mode was live on every edit and would have failed on the first
+`--from-moment` that used one of these templates. `_single_source_graph` now
+builds it for one cut, and the watermark case composes with it there rather than
+in a second place that would have to agree.
+
+**QC caught something real and it is not fixed.** A five-cut edit at 1.8
+rendered **70.167s against a planned 39.660s** and parked at `QC_FAILED`. Three-
+and four-cut edits at the same zoom pass, and no five-cut edit has ever been
+rendered without zoom, so **the zoom is not exonerated and is not convicted**.
+The spans sum to 39.660 in the plan and both sources are long enough; the
+suspect is the assembly graph where one source feeds four separate `trim`
+branches. Clip `01a04540`. Nothing shipped - which is the whole reason
+`duration_within_tolerance` exists.
+
+Counts: **2270 tests, exit 0**; ruff and mypy clean on 198 source files.
+Templates: `aixfunded-edit` v6 at zoom 1.35. `aix-nozoom-probe` was a
+five-minute experiment and is deactivated, not deleted - a clip references it.
+
+**Next, on this thread.** The 70-second render. Then a hook card in the first
+1-3 seconds, which the brief demands and nothing does; word-level caption
+timing, which needs `word_timestamps` out of faster-whisper; and the one no
+render op fixes - the source footage carries its own burned subtitles, so ours
+sit above a smaller duplicate.
+
+---
+
 **2026-08-27, fourteenth session: phase 14 - the montage was the format the
 campaign pays for, and CROS shipped it with no words, an unreadable background
 and a discount code missing two digits.**

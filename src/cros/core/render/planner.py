@@ -704,6 +704,7 @@ def _operations(
             height=template.height,
             fit=template.fit,
             background=template.background,
+            zoom=template.fill_zoom,
         )
     )
 
@@ -800,6 +801,8 @@ def _disclose(
         )
     elif template.fit is FitMode.CROP:
         _disclose_crop(source, template, factors)
+    elif template.fit is FitMode.BLUR:
+        _disclose_fill(source, template, factors)
 
 
 def _check_brief_requirements(
@@ -837,6 +840,49 @@ def _check_brief_requirements(
                 ),
             )
         )
+
+
+def _disclose_fill(
+    source: SourceMedia,
+    template: TemplateSpec,
+    factors: list[PlanFactor],
+) -> None:
+    """Say how much of the frame the picture actually occupies, and what it cost.
+
+    A blurred fill loses nothing and can still waste most of a phone screen: a
+    16:9 recording drawn edge to edge in a 9:16 frame is 607 of 1920 pixels, so
+    two thirds of what a viewer sees is the blurred copy of the third that
+    matters. That is invisible to QC - the frame is exactly the size that was
+    planned - and it was the first thing the operator said about the output.
+
+    Both numbers are reported because they move against each other: zooming in
+    fills the screen by discarding source width, and which trade is right
+    depends on the footage, which is a judgement and belongs on the card rather
+    than in this function.
+    """
+    assert source.width is not None and source.height is not None  # geometry_known
+    drawn_width = Decimal(template.width) * template.fill_zoom
+    drawn_height = drawn_width * Decimal(source.height) / Decimal(source.width)
+    filled = min(Decimal(1), drawn_height / Decimal(template.height)) * 100
+    kept = min(Decimal(1), Decimal(template.width) / drawn_width) * 100
+
+    factors.append(
+        PlanFactor(
+            code="fill_leaves_blur",
+            label=(
+                f"The picture fills {filled.quantize(Decimal('1'))}% of the frame; "
+                f"the rest is the blurred copy"
+            ),
+            impact=PlanImpact.DISCLOSURE,
+            detail=(
+                f"{source.width}x{source.height} drawn at {template.fill_zoom}x into "
+                f"{template.width}x{template.height}, keeping "
+                f"{kept.quantize(Decimal('1'))}% of the source width. Filling more of "
+                "the screen means discarding more of the sides; nothing here decides "
+                "which of the two matters for this footage."
+            ),
+        )
+    )
 
 
 def _disclose_crop(

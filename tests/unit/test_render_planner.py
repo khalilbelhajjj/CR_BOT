@@ -25,6 +25,7 @@ from cros.core.render import (
     FitMode,
     PlanImpact,
     PlanResult,
+    Reframe,
     SourceMedia,
     Span,
     TemplateSpec,
@@ -646,3 +647,48 @@ def test_an_edit_without_captions_still_plans_without_them(policy: RenderPolicy)
 
     assert result.plan is not None
     assert not result.plan.has("burn_captions")
+
+
+# =============================================================================
+# How much of a phone screen the picture actually gets
+# =============================================================================
+
+
+def test_a_blurred_fill_says_how_little_of_the_frame_the_picture_is(
+    policy: RenderPolicy,
+) -> None:
+    """Invisible to QC - the frame is exactly the size that was planned - and
+    the first thing the operator said about the output."""
+    result = _plan(policy, template=_template(fit=FitMode.BLUR))
+
+    assert not result.refused
+    (factor,) = [f for f in result.factors if f.code == "fill_leaves_blur"]
+    # 1920x1080 drawn edge to edge in 1080x1920 is 607 pixels of 1920.
+    assert "32%" in factor.label
+    assert "100% of the source width" in factor.detail
+
+
+def test_zooming_a_fill_trades_source_width_for_screen(policy: RenderPolicy) -> None:
+    result = _plan(
+        policy, template=_template(fit=FitMode.BLUR, fill_zoom=Decimal("1.8"))
+    )
+
+    assert result.plan is not None
+    (factor,) = [f for f in result.factors if f.code == "fill_leaves_blur"]
+    assert "57%" in factor.label
+    assert "56% of the source width" in factor.detail
+
+
+def test_the_zoom_reaches_the_plan(policy: RenderPolicy) -> None:
+    result = _plan(policy, template=_template(fit=FitMode.BLUR, fill_zoom=Decimal("1.8")))
+
+    assert result.plan is not None
+    (reframe,) = [op for op in result.plan.ops if isinstance(op, Reframe)]
+    assert reframe.zoom == Decimal("1.8")
+
+
+def test_a_zoom_without_a_fill_is_refused_where_it_is_written() -> None:
+    """CROP already fills the frame and PAD exists to lose nothing; a zoom on
+    either is a template asking for something the renderer will not do."""
+    with pytest.raises(ValueError, match="only meaningful with fit=BLUR"):
+        _template(fit=FitMode.CROP, fill_zoom=Decimal("1.8"))

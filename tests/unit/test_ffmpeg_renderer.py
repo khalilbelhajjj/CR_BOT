@@ -423,6 +423,45 @@ def test_burned_text_is_outlined_against_whatever_is_behind_it(
     assert "borderw=" in chain
 
 
+def test_a_zoomed_fill_draws_the_picture_wider_and_crops_it_back(
+    storage: InMemoryStorage, policy: RenderPolicy
+) -> None:
+    """Fitting can only fill the frame's narrower dimension, so a 16:9 source
+    is 32% of a 9:16 frame however the filter is written. Drawing it wider and
+    cropping is the only thing that makes the picture bigger."""
+    runner = StubRunner()
+    plan = _plan(
+        Trim(start_s=Decimal("10.000"), end_s=Decimal("40.000")),
+        Reframe(
+            width=1080,
+            height=1920,
+            fit=FitMode.BLUR,
+            background="#000000",
+            zoom=Decimal("1.8"),
+        ),
+    )
+
+    _render(storage, policy, runner, plan=plan)
+
+    graph = runner.chain("-filter_complex")
+    assert "scale=1944:-2" in graph  # 1080 * 1.8, rounded down to even
+    assert "crop='min(iw,1080)':'min(ih,1920)'" in graph
+
+
+def test_an_unzoomed_fill_still_draws_the_whole_source(
+    storage: InMemoryStorage, policy: RenderPolicy
+) -> None:
+    runner = StubRunner()
+    plan = _plan(
+        Trim(start_s=Decimal("10.000"), end_s=Decimal("40.000")),
+        Reframe(width=1080, height=1920, fit=FitMode.BLUR, background="#000000"),
+    )
+
+    _render(storage, policy, runner, plan=plan)
+
+    assert "scale=1080:-2" in runner.chain("-filter_complex")
+
+
 def test_an_overlay_too_wide_for_the_frame_is_shrunk_not_clipped(
     storage: InMemoryStorage, policy: RenderPolicy, tmp_path: Path
 ) -> None:

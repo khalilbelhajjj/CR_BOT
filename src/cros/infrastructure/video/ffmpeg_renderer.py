@@ -311,10 +311,11 @@ class FfmpegRenderer:
                 argv += ["-i", str(self._stage(watermark.storage_key, work / "watermark"))]
 
             video_chain = self._video_chain(request, work=work)
-            if watermark is not None:
+            fill = _blurred_fill(plan)
+            if watermark is not None or fill is not None:
                 argv += [
                     "-filter_complex",
-                    _overlay_graph(video_chain, watermark),
+                    self._single_source_graph(fill, video_chain, watermark),
                     "-map",
                     "[out]",
                 ]
@@ -511,16 +512,23 @@ class FfmpegRenderer:
         return ",".join(filters)
 
     def _video_chain(self, request: RenderRequest, *, work: Path) -> str:
-        """The ``-vf`` chain, in the order the plan lists its operations.
+        """The linear filters, in the order the plan lists its operations.
 
         Order is the plan's, not this module's: a watermark sized against the
         output frame has to come after the reframe, and the plan already says so.
+
+        A ``BLUR`` reframe is **not** among them and is not an omission: it
+        needs the stream in two places at once, which is a graph rather than a
+        chain, so :meth:`_single_source_graph` builds it and this returns what
+        runs after it.
         """
         filters: list[str] = []
         for op in request.plan.ops:
             if isinstance(op, Trim | Overlay | NormaliseAudio):
                 continue  # handled outside the -vf chain
             if isinstance(op, Reframe):
+                if op.fit is FitMode.BLUR:
+                    continue
                 filters.append(_reframe_filter(op))
             elif isinstance(op, BurnCaptions):
                 filters.append(self._captions_filter(op, request, work=work))
@@ -533,6 +541,41 @@ class FfmpegRenderer:
                     operation=getattr(op, "kind", type(op).__name__),
                 )
         return ",".join(filters)
+
+    def _single_source_graph(
+        self, fill: Reframe | None, video_chain: str, watermark: Overlay | None
+    ) -> str:
+        """One cut as a ``filter_complex``, for the two cases ``-vf`` cannot do.
+
+        ``-vf`` takes a linear chain. A watermark needs a second input and a
+        blurred fill needs the stream split in two, so either one turns the whole
+        thing into a graph - and both together compose here rather than in two
+        places that would have to agree.
+
+        Until 2026-08-27 the fill case did not exist at all: ``BLUR`` reached
+        ``_reframe_filter``, which raises, so the mode worked on an *edit* - the
+        assembly path builds its own graph - and failed on a single cut. Nothing
+        caught it because no template had asked for both at once.
+        """
+        if fill is None:
+            base = f"[0:v]{video_chain}[base]" if video_chain else "[0:v]null[base]"
+        else:
+            chains = _reframe_chains(
+                fill, source="0:v", sink="fill", sigma=self._policy.output.blur_fill_sigma
+            )
+            tail = f"[fill]{video_chain}[base]" if video_chain else "[fill]null[base]"
+            base = ";".join([*chains, tail])
+
+        if watermark is None:
+            return f"{base};[base]null[out]"
+
+        mark = (
+            f"[1:v]scale=iw*{watermark.scale_ratio}:-1,"
+            "format=rgba,"
+            f"colorchannelmixer=aa={watermark.opacity}[mark]"
+        )
+        x, y = _OVERLAY_XY[watermark.position]
+        return f"{base};{mark};[base][mark]overlay={x}:{y}[out]"
 
     def _captions_filter(self, op: BurnCaptions, request: RenderRequest, *, work: Path) -> str:
         if not request.captions:
@@ -749,6 +792,15 @@ def _reframe_chains(op: Reframe, *, source: str, sink: str, sigma: int) -> list[
     if op.fit is not FitMode.BLUR:
         return [f"[{source}]{_reframe_filter(op)}[{sink}]"]
 
+    # The foreground is scaled by *width* and then cropped back, rather than
+    # fitted inside the frame. At zoom 1 the two are the same thing for a
+    # landscape source; above it they are not, and the difference is the point:
+    # fitting can only ever fill the frame's narrower dimension, so a 16:9
+    # recording fits at 32% of a 9:16 frame's height however the filter is
+    # written. Drawing it wider and cropping is the only way the picture gets
+    # bigger, and ``crop=min(iw,W)`` is what keeps a portrait source - already
+    # taller than wide - from being cropped to nothing.
+    drawn = _even(op.width * op.zoom)
     return [
         f"[{source}]split=2[{sink}_bg][{sink}_fg]",
         (
@@ -756,23 +808,31 @@ def _reframe_chains(op: Reframe, *, source: str, sink: str, sigma: int) -> list[
             f"crop={op.width}:{op.height},gblur=sigma={sigma}[{sink}_bgb]"
         ),
         (
-            f"[{sink}_fg]scale={op.width}:{op.height}:"
-            f"force_original_aspect_ratio=decrease[{sink}_fgs]"
+            f"[{sink}_fg]scale={drawn}:-2,"
+            f"crop='min(iw,{op.width})':'min(ih,{op.height})'[{sink}_fgs]"
         ),
         f"[{sink}_bgb][{sink}_fgs]overlay=(W-w)/2:(H-h)/2[{sink}]",
     ]
 
 
-def _overlay_graph(video_chain: str, watermark: Overlay) -> str:
-    """The filter_complex for a clip with an image composited over it."""
-    base = f"[0:v]{video_chain}[base]" if video_chain else "[0:v]null[base]"
-    mark = (
-        f"[1:v]scale=iw*{watermark.scale_ratio}:-1,"
-        "format=rgba,"
-        f"colorchannelmixer=aa={watermark.opacity}[mark]"
+def _even(value: Decimal) -> int:
+    """The nearest even integer at or below ``value``.
+
+    H.264 with 4:2:0 chroma cannot encode an odd dimension, and ``scale`` is
+    being given an explicit width here rather than the ``-2`` that would round
+    for us - ``-2`` is on the height, which is the one deriving from the aspect
+    ratio.
+    """
+    whole = int(value)
+    return whole - (whole % 2)
+
+
+def _blurred_fill(plan: RenderPlan) -> Reframe | None:
+    """The plan's reframe when it is a fill, which is a graph and not a filter."""
+    return next(
+        (op for op in plan.ops if isinstance(op, Reframe) and op.fit is FitMode.BLUR),
+        None,
     )
-    x, y = _OVERLAY_XY[watermark.position]
-    return f"{base};{mark};[base][mark]overlay={x}:{y}[out]"
 
 
 def _ass(

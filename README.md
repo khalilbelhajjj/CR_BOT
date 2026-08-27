@@ -1276,6 +1276,32 @@ exactly as long as its span, so re-timing cues onto the finished clip is
 arithmetic, done in `cros.core.render.captions`, with cues clipped at a join
 because the audio is too.
 
+### A blurred fill loses nothing and can still waste two thirds of the screen
+
+`BLUR` was added because `CROP` on a 16:9 screen recording discards 68% of the
+width and `PAD` leaves the picture a strip in the middle. It fixes the first
+complaint and not the second: drawn edge to edge, a 16:9 source is **607 pixels
+of a 1920-tall frame**, so two thirds of what a viewer sees is the blurred copy
+of the third that matters. QC cannot see it — the frame is exactly the size that
+was planned.
+
+`fill_zoom` draws the picture wider than the frame and crops it back, which is
+the only operation that makes it bigger: *fitting* can only ever fill the
+narrower dimension. The trade is fixed by geometry, and both halves of it are
+disclosed on the plan because they move against each other:
+
+| zoom | fills | keeps of the source width |
+|---|---|---|
+| 1.0 | 32% | 100% |
+| 1.35 | 43% | 74% |
+| 1.8 | 57% | 56% |
+
+Which one is right depends on the footage and nothing in CROS knows that. Slides
+with figures at the edges want a low zoom; a talking head takes 2.0 happily. A
+zoom on `CROP` or `PAD` is refused where the template is written rather than
+ignored at render time — one mode already fills the frame and the other exists
+to lose nothing.
+
 ### An advertiser's brief is not cp1252
 
 The CLI prints briefs, and briefs are written in word processors: en dashes,
@@ -1435,7 +1461,7 @@ On Windows, `scripts\check.ps1` runs all of it — ruff, mypy and the full suite
 against the right database — and `-Setup` creates and migrates `cros_test` the
 first time.
 
-Current state: **2264 tests, no failures and no skips with PostgreSQL; 97% branch
+Current state: **2270 tests, no failures and no skips with PostgreSQL; 97% branch
 coverage on `cros.core` against a 90% gate.**
 
 | Marker | What it proves |
