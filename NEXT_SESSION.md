@@ -50,6 +50,14 @@ no buttons, deliberately, because that decision is taken with
 falls back to a week and says nothing about it: answering a typo with a refusal
 card costs a round trip to teach the operator what they already know.
 
+**And the twenty minutes after that.** `/sweep` was committed, green, and still
+answered `Unknown command` on the phone: the source is baked into the image, so
+the poll loop keeps answering from whatever code it started with. The container
+had been up 13 hours. `docker compose build control && docker compose up -d
+control` fixed it, and the lesson is now in the README beside the command list -
+this is the deploy-shaped member of the same family as the four wiring defects.
+**Adding a Telegram command is two steps, and the second one is a rebuild.**
+
 **Next.** The report has nothing to report *about earnings* until a post is
 published and measured, which is the same wall M8 has been behind since M7: the
 system is finished and the history it reasons from is not. The one buildable

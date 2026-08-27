@@ -253,6 +253,17 @@ A campaign that stops for a human is now something a human can actually answer:
 deliberate: the decision it informs — whether to leave the sweeper running, and
 on what — is taken with `CROS_SWEEPER_ENABLED` and a restart, not with a press.
 
+**A new command is not live until the container is rebuilt.** The source is baked
+into the image, so the poll loop keeps answering `Unknown command` from whatever
+code it started with — which is how `/sweep` was added, committed, tested green
+and still missing on the phone twenty minutes later. It is the deploy-shaped
+member of the family the wiring section describes: the code is right, and the
+process running is not the one that has it.
+
+```bash
+docker compose build control && docker compose up -d control
+```
+
 **The button is not the decision.** Telegram `callback_data` is unsigned,
 replayable and capped at 64 bytes, so it carries nothing but a row id. Which
 entity, which action, and which state the entity must still be in all live in
