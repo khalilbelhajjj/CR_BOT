@@ -179,6 +179,61 @@ class CampaignRules(Base):
     )
 
 
+class CampaignMarket(Base):
+    """What a campaign's own listing page said, at one moment.
+
+    The facts a brief never carries: how much of the pool is spent, how many
+    creators submitted, what the best of them earned, and what fraction of
+    submissions is approved. They decide profitability more than the rate does.
+
+    Snapshots, never updated in place, for the reason ``metrics`` are: a pool
+    that was 14% spent last week and 90% spent today is a fact about the
+    campaign, and a mutable row would erase it.
+    """
+
+    __tablename__ = "campaign_market"
+
+    id: Mapped[uuid.UUID] = pk_column()
+    campaign_id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True), ForeignKey("campaigns.id", ondelete="CASCADE"), nullable=False
+    )
+    observed_at: Mapped[datetime] = mapped_column(nullable=False)
+    evidence_source: Mapped[str] = mapped_column(String(32), nullable=False)
+
+    #: A fraction between 0 and 1. The page shows 14%; this holds 0.1400.
+    approval_rate: Mapped[Decimal | None] = mapped_column(Numeric(6, 4))
+    pool_total: Mapped[Decimal | None] = mapped_column(MONEY)
+    pool_spent: Mapped[Decimal | None] = mapped_column(MONEY)
+    currency: Mapped[str | None] = mapped_column(String(3))
+
+    submissions: Mapped[int | None] = mapped_column(BigInteger)
+    #: Views on the best submission the page shows - the most informative
+    #: number on it, and one no brief states.
+    top_submission_views: Mapped[int | None] = mapped_column(BigInteger)
+    total_views: Mapped[int | None] = mapped_column(BigInteger)
+    note: Mapped[str | None] = mapped_column(Text)
+
+    created_at: Mapped[datetime] = created_at_column()
+
+    __table_args__ = (
+        Index("ix_campaign_market_campaign_observed", "campaign_id", "observed_at"),
+        CheckConstraint(
+            "approval_rate IS NULL OR (approval_rate >= 0 AND approval_rate <= 1)",
+            name="ck_campaign_market_approval_rate_is_a_fraction",
+        ),
+        CheckConstraint(
+            "(submissions IS NULL OR submissions >= 0) AND "
+            "(top_submission_views IS NULL OR top_submission_views >= 0) AND "
+            "(total_views IS NULL OR total_views >= 0)",
+            name="ck_campaign_market_counts_not_negative",
+        ),
+        CheckConstraint(
+            "(pool_total IS NULL AND pool_spent IS NULL) OR currency IS NOT NULL",
+            name="ck_campaign_market_money_has_currency",
+        ),
+    )
+
+
 class EthicalReview(Base):
     """One recorded verdict of the EthicalGate (SPEC 5).
 
