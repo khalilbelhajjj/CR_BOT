@@ -756,7 +756,18 @@ the rules" where it already is.
 
 **The one real route to full automation is written consent.** The ToS clause
 says "without our written consent", which means consent is a thing Whop grants.
-Asking is a business conversation, not an engineering task.
+Asking is a business conversation, not an engineering task. It was asked on
+2026-08-27; support replied the same night, confirming the finding above in
+their own words -
+
+> "there's no public or private discovery endpoint for Content Rewards campaign
+> listings beyond what you already found. The bounties resource is
+> company-scoped, matching what you checked."
+
+- and routed the request to ``legal@whop.com``, who are the only people who can
+grant an exception to Section 5. Not a refusal: support said the constraints
+offered (rate limit, named User-Agent, public pages only, nothing republished)
+were "exactly what they'd need to evaluate it". **Pending.**
 
 **Conclusion, and it confirms a decision this project already took.**
 `campaign/discovery/manual.py` documents manual ingestion as the *nominal* path
