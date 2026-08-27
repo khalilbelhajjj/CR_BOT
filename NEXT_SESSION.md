@@ -2967,6 +2967,17 @@ Q2 and Q4 remain the largest open variables overall.
   above: nothing reports an error, the thing just does not finish.
 - The full integration run takes about 4.5 minutes; the no-infrastructure run
   takes under 3 seconds.
+- **An eighth trap, 2026-08-27, and it corrupts the edit rather than the run.**
+  Writing a Python patch script through a bash heredoc mangles backslash
+  escapes: a `\n` intended for the *output file* arrives as a real newline, and
+  what lands on disk is a string literal broken across two lines. It fails
+  loudly at the next `ruff check`, which is the good case; the bad case is an
+  `assert old in s` that silently stops matching because the anchor text was
+  mangled the same way. Two habits avoid it: never put `\n` in a heredoc'd
+  patch - write the replacement block to a file with a placeholder token and
+  substitute `chr(92) + "n"` for it - and never let an unquoted heredoc
+  (`<<PYEOF` rather than `<<'PYEOF'`) see a backtick, because bash runs it as a
+  command substitution.
 - **Do not pipe `pytest` through `tail` to read the result.** The pipeline's
   exit status is `tail`'s, which is `0` whatever pytest did, and pytest's
   summary line does not survive the pipe here either — so a failing run reads as
