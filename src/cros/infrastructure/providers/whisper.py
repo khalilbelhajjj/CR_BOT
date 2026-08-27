@@ -165,6 +165,20 @@ class WhisperTranscriber:
         language = request.language or self._language
         path = self._stage(request.storage_key)
         try:
+            # Asked before the decoder is, because the decoder's answer is
+            # useless. faster-whisper hands the file to PyAV, which asks for
+            # stream ``audio=0`` and raises ``IndexError: tuple index out of
+            # range`` when there is not one - so a perfectly ordinary silent
+            # video is reported as an internal decoder fault, and the asset is
+            # terminally FAILED carrying that sentence. Found on a real file:
+            # 24MB of h264 with no AAC track beside it (2026-08-27).
+            if not _has_audio(path):
+                raise ProviderError(
+                    "The media has no audio track, so there is nothing to transcribe",
+                    provider=PROVIDER_ID,
+                    model=self.model_id,
+                    storage_key=request.storage_key,
+                )
             try:
                 raw_segments, info = model.transcribe(
                     path,
@@ -333,6 +347,31 @@ class WhisperTranscriber:
 # =============================================================================
 # Mapping
 # =============================================================================
+
+
+def _has_audio(path: str) -> bool:
+    """Whether the staged file carries an audio stream at all.
+
+    Through PyAV rather than ffprobe: PyAV is what faster-whisper decodes with,
+    so this asks the same library the same question and cannot disagree with
+    it - and it adds no requirement, because an install without the
+    ``transcription`` extra never reaches this line.
+
+    A container that cannot be opened at all is *not* answered here. That is a
+    different failure with a different sentence, and letting the decoder raise
+    it keeps this function to the one question it can answer honestly.
+    """
+    try:
+        import av
+
+        with av.open(path) as container:
+            return bool(container.streams.audio)
+    except Exception:
+        # Not "no audio" - *unknown*. A container PyAV cannot open, or a PyAV
+        # that is not installed, are both different failures with different
+        # sentences. Say yes and let the decoder produce the real one, rather
+        # than mislabelling an unreadable file as a silent one.
+        return True
 
 
 def _segment(raw: WhisperSegment, position: int) -> TranscriptSegment:

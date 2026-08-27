@@ -1,5 +1,63 @@
 # Resume here
 
+**2026-08-27, seventh session: the backlog was drained, and draining it found
+two more things that only a real file could say.**
+
+The wiring fix from the sixth session was verified the only way that counts -
+by running the seven stuck assets and the one stuck clip through it.
+
+    01a03e44  STORED -> TRANSCRIBED -> INDEXED    15.0s audio, 0 segments, 0 moments
+    01a03e36  STORED -> TRANSCRIBED -> INDEXED    57.1s audio, 0 segments, 0 moments
+    01a03e42 / e47 / e48 / e48                    same, all four
+    01a03f20  STORED -> FAILED                    no audio track at all
+    01a03e8e  MOMENT_DETECTED -> CLIP_GENERATED -> VIDEO_REVIEW_REQUIRED
+              43.3s, 12.5MB, QC passed, waiting for somebody to watch it
+
+**Finding 1: a silent video was reported as an internal decoder fault.**
+faster-whisper hands the path to PyAV, which asks for stream ``audio=0`` and
+raises ``IndexError: tuple index out of range`` when there is not one. So
+``01a03f20`` - 24MB of h264 with no AAC track beside it - was terminally
+``FAILED`` carrying *that* as its reason. ``FAILED`` may well be the right
+outcome for a transcript-driven pipeline; "tuple index out of range" is never
+the right reason. The adapter now asks PyAV the same question first, with the
+same library, so the two cannot disagree, and a container PyAV cannot open is
+deliberately **not** answered as "no audio" - unknown is not silent.
+
+**That asset is terminally FAILED with the old, useless reason on it.** It was
+advanced during this session and ``FAILED`` is terminal for an asset. The
+outcome is correct (the file genuinely has no audio); the recorded sentence is
+not. Nothing rewrites it, because ``state_reason`` explaining a transition that
+really happened is not a field to edit after the fact.
+
+**Finding 2, and it is the one that matters commercially: this footage has no
+speech.** Every asset that *does* have an audio track transcribed to **zero
+segments** - whisper's VAD removed the entire track on all six. The moment
+detector is ``transcript-1.0`` and derives every one of its six signals from a
+transcript, so speechless footage yields **zero moments**, every time. The asset
+pipeline runs perfectly and produces nothing to cut.
+
+That is not a bug and it is not a dead end - it is the reason ``cli.clips
+--edit`` exists. The model-driven edit planner reads the footage rather than the
+words, and it is the path for footage like this. But it does mean:
+
+> **For this operator's footage, `--from-moment` will never fire.** Moment
+> detection is for footage with people talking in it. Everything else goes
+> through `--edit`.
+
+Counts: **2124 tests, exit 0**; ruff and mypy clean on 192 source files.
+
+**The live database is now clear.** `cli.sweep --dry-run` finds nothing in any
+machine state. One clip waits at `VIDEO_REVIEW_REQUIRED` for a human to watch
+it, which is the correct place for it to wait.
+
+**Next.** Two candidates, and the second is bigger: (a) phase 8, still unbuilt -
+measure which campaign the sweeper spent its ticks on and what they earned;
+(b) decide whether a speechless asset should reach `INDEXED` with zero moments
+at all, or whether the detector should say "this footage has no speech, use
+`--edit`" in those words. Today it says nothing and looks like a success.
+
+---
+
 **2026-08-27, sixth session: the sweeper's own log was asked why nothing was
 moving, and the answer was that three whole machines had never been wired.**
 

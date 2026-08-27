@@ -31,6 +31,7 @@ from cros.core.domain.enums import CostCategory
 from cros.core.errors import ConfigurationError, ProviderError, ProviderUnavailableError
 from cros.core.ports.transcription import TranscriptionRequest
 from cros.infrastructure.fakes import InMemoryStorage
+from cros.infrastructure.providers import whisper
 from cros.infrastructure.providers.whisper import WhisperTranscriber
 
 pytestmark = pytest.mark.unit
@@ -412,3 +413,52 @@ def _no_leftovers() -> Iterator[None]:
     yield
     leftovers = set(Path(tempfile.gettempdir()).glob("cros-media-*")) - before
     assert not leftovers, f"staged media outlived the test: {leftovers}"
+
+
+# =============================================================================
+# Silence
+# =============================================================================
+
+
+def test_a_file_with_no_audio_track_is_refused_in_those_words(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Found on a real file: 24MB of h264 with no AAC track beside it.
+
+    faster-whisper hands the path to PyAV, which asks for stream ``audio=0``
+    and raises ``IndexError: tuple index out of range``. The asset was
+    terminally FAILED carrying that sentence - a perfectly ordinary silent
+    video reported as an internal decoder fault. ``FAILED`` may well be the
+    right outcome; "tuple index out of range" is never the right reason.
+    """
+    monkeypatch.setattr(whisper, "_has_audio", lambda path: False)
+    model = StubModel(SEGMENTS)
+
+    with pytest.raises(ProviderError, match="no audio track"):
+        _transcriber(model).transcribe(TranscriptionRequest(storage_key=KEY))
+
+    assert model.seen_path is None, "the decoder is never asked"
+
+
+def test_the_staged_file_is_still_removed_when_it_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The refusal happens between staging and decoding, which is the one place
+    an early return could leak a copy of the media onto the disk."""
+    staged: list[str] = []
+    monkeypatch.setattr(whisper, "_has_audio", lambda path: staged.append(path) or False)
+
+    with pytest.raises(ProviderError):
+        _transcriber(StubModel(SEGMENTS)).transcribe(TranscriptionRequest(storage_key=KEY))
+
+    assert staged and not os.path.exists(staged[0])
+
+
+def test_a_container_that_cannot_be_read_is_not_called_silent(tmp_path: Path) -> None:
+    """Unknown is not "no audio". Mislabelling an unreadable file as silent
+    would answer the wrong question with total confidence - and the decoder's
+    own error is the one that says what is actually wrong."""
+    junk = tmp_path / "not-a-video.mp4"
+    junk.write_bytes(b"this is not a container")
+
+    assert whisper._has_audio(str(junk)) is True

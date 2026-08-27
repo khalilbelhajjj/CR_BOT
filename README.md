@@ -558,6 +558,16 @@ file* fails the asset. There is still no default transcriber inside the
 pipeline: one that produced an empty transcript would produce an asset with no
 moments and no reason why.
 
+**A video with no audio track is refused in those words**, and that took a real
+file to find. faster-whisper hands the path to PyAV, which asks for stream
+`audio=0` and raises `IndexError: tuple index out of range` when there is not
+one — so an ordinary silent video was terminally `FAILED` carrying an internal
+decoder fault as its reason. The adapter now asks PyAV the same question first,
+with the same library, so the two cannot disagree. A container PyAV cannot open
+at all is deliberately *not* answered as "no audio": unknown is not silent, and
+letting the decoder raise its own error keeps the check to the one question it
+can answer honestly.
+
 Which model runs is `CROS_WHISPER_MODEL` (default `medium`), with
 `CROS_WHISPER_DEVICE` (`auto`) and `CROS_WHISPER_COMPUTE_TYPE` (`int8`). The
 model and the compute type together are the transcript's cache key — changing
