@@ -558,6 +558,16 @@ file* fails the asset. There is still no default transcriber inside the
 pipeline: one that produced an empty transcript would produce an asset with no
 moments and no reason why.
 
+**An empty index says which kind of empty it is.** `--advance` prints what the
+detector concluded, not just the arrows it walked — six real assets went
+`STORED -> TRANSCRIBED -> INDEXED` and indexed nothing, and the command that did
+the work never said so. Two empties, told apart: "no span cleared the floor" is
+a judgement about footage the detector could read, and "nothing was said" means
+it could not read the footage at all. Only the second has an answer, and both
+`--advance` and `--show` name it — `python -m cros.cli.clips --edit`, which
+reads the footage rather than the words. Game capture and b-roll go that way;
+footage with people talking in it goes through `--from-moment`.
+
 **A video with no audio track is refused in those words**, and that took a real
 file to find. faster-whisper hands the path to PyAV, which asks for stream
 `audio=0` and raises `IndexError: tuple index out of range` when there is not

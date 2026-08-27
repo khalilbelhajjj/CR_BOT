@@ -177,7 +177,54 @@ def _advance(asset_id: uuid.UUID) -> int:
             "re-drive it once the reason above is dealt with.\n"
             "If that reason is a missing model: pip install 'cros[transcription]'"
         )
+    if walk.finished_in == AssetState.INDEXED.value:
+        _report_index(asset_id)
     return 0 if walk.error is None else 1
+
+
+def _report_index(asset_id: uuid.UUID) -> None:
+    """What the detector concluded, said by the command that ran it.
+
+    **Found by running six real assets through it.** Every one printed
+    ``STORED -> TRANSCRIBED -> INDEXED`` and stopped talking, and every one had
+    indexed *nothing*. The reason was recorded the whole time - ``state_reason``
+    carries ``DetectionResult.explain()`` - and ``--show`` printed it. The
+    command that did the work did not, so an empty index and a full one looked
+    identical at the only moment anybody was watching.
+    """
+    with session_scope() as session:
+        asset = asset_store.get(session, asset_id)
+        reason = asset.state_reason
+        moments = len(moment_store.for_asset(session, asset_id))
+        transcript = transcript_store.current(session, asset_id)
+        segments = 0 if transcript is None else len(transcript.segments)
+
+    if reason:
+        print(f"\n{reason}")
+    guidance = _guidance(moments=moments, segments=segments)
+    if guidance:
+        print(f"\n{guidance}")
+
+
+def _guidance(*, moments: int, segments: int) -> str | None:
+    """What to do next when an asset indexed nothing, or ``None`` when it did.
+
+    Two different empties, and telling them apart is the whole point. "No span
+    cleared the floor" is a judgement about footage the detector could read;
+    "nothing was said" means it could not read the footage at all, and no amount
+    of re-running changes that. Only the second has an answer, and the answer is
+    the other cutting path.
+    """
+    if moments or segments:
+        return None
+    return (
+        "Nothing was said in this footage, so the moment detector - which ranks spans\n"
+        "of a transcript - had nothing to rank. That is a property of the media, not a\n"
+        "failure, and re-driving the asset will produce the same empty index.\n"
+        "  python -m cros.cli.clips --edit <campaign-id>\n"
+        "reads the footage instead of the words, and is the cutting path for material\n"
+        "nobody speaks in."
+    )
 
 
 def _preview(asset_id: uuid.UUID) -> int:
@@ -223,7 +270,10 @@ def _show(asset_id: uuid.UUID) -> int:
 
         moments = moment_store.for_asset(session, asset_id)
         if not moments:
-            print("\nNo moments. The detector's factors are on the MOMENT_DETECTED event.")
+            print("\nNo moments. Why is on the state above, in full.")
+            guidance = _guidance(moments=0, segments=len(transcript.segments))
+            if guidance:
+                print(f"\n{guidance}")
             return 0
         print(f"\nMoments ({len(moments)}), best first:")
         for position, row in enumerate(moments, start=1):

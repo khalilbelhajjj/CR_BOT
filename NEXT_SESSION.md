@@ -1,7 +1,7 @@
 # Resume here
 
 **2026-08-27, seventh session: the backlog was drained, and draining it found
-two more things that only a real file could say.**
+three more things that only a real file could say.**
 
 The wiring fix from the sixth session was verified the only way that counts -
 by running the seven stuck assets and the one stuck clip through it.
@@ -29,32 +29,43 @@ outcome is correct (the file genuinely has no audio); the recorded sentence is
 not. Nothing rewrites it, because ``state_reason`` explaining a transition that
 really happened is not a field to edit after the fact.
 
-**Finding 2, and it is the one that matters commercially: this footage has no
-speech.** Every asset that *does* have an audio track transcribed to **zero
-segments** - whisper's VAD removed the entire track on all six. The moment
-detector is ``transcript-1.0`` and derives every one of its six signals from a
-transcript, so speechless footage yields **zero moments**, every time. The asset
-pipeline runs perfectly and produces nothing to cut.
+**Finding 2: *this batch* of footage has no speech in it.** All six of the
+2026-08-26 Drive assets transcribed to **zero segments** - whisper's VAD removed
+the entire track each time. They are game capture: the first is
+`CrazyTaxi_Multiplayer_FULL_9x16.mp4`. The moment detector is `transcript-1.0`
+and derives every one of its six signals from a transcript, so speechless
+footage yields **zero moments**, every time.
 
-That is not a bug and it is not a dead end - it is the reason ``cli.clips
---edit`` exists. The model-driven edit planner reads the footage rather than the
-words, and it is the path for footage like this. But it does mean:
+**Not a claim about the operator's footage in general, and the first version of
+this note said otherwise.** The FundingPips shorts library indexes fine - 1 to 7
+moments each, from 2 to 331 candidates, with real quoted speech in the excerpts.
+The rule is per batch, not per operator:
 
-> **For this operator's footage, `--from-moment` will never fire.** Moment
-> detection is for footage with people talking in it. Everything else goes
-> through `--edit`.
+> Footage with people talking in it goes through `--from-moment`. Game capture,
+> b-roll and anything else nobody speaks in goes through `cli.clips --edit`,
+> which reads the footage rather than the words.
 
-Counts: **2124 tests, exit 0**; ruff and mypy clean on 192 source files.
+Counts: **2128 tests, exit 0**; ruff and mypy clean on 192 source files.
 
 **The live database is now clear.** `cli.sweep --dry-run` finds nothing in any
 machine state. One clip waits at `VIDEO_REVIEW_REQUIRED` for a human to watch
 it, which is the correct place for it to wait.
 
-**Next.** Two candidates, and the second is bigger: (a) phase 8, still unbuilt -
-measure which campaign the sweeper spent its ticks on and what they earned;
-(b) decide whether a speechless asset should reach `INDEXED` with zero moments
-at all, or whether the detector should say "this footage has no speech, use
-`--edit`" in those words. Today it says nothing and looks like a success.
+**(b) is done, and it turned out to be smaller than it looked.** The detector
+had been saying it the whole time - `no_speech` is a `REFUSAL` factor with a
+paragraph of its own, `explain()` folds it into `state_reason`, and `--show`
+printed it. **`--advance` did not**, so the command that does the work printed
+`STORED -> TRANSCRIBED -> INDEXED` and stopped talking, and an empty index and a
+full one looked identical at the only moment anybody was watching. `--advance`
+now prints what was concluded, and both commands name `--edit` when - and only
+when - the transcript is empty. The judgement is one pure function, `_guidance`,
+because the interesting part is telling the two empties apart: "no span cleared
+the floor" is about footage the detector could read and has no second tool to
+suggest; "nothing was said" has one.
+
+**Next: phase 8**, still unbuilt - measure which campaign the sweeper spent its
+ticks on and what they earned. That is what the ranking's own docstring has been
+waiting on since M5.
 
 ---
 
