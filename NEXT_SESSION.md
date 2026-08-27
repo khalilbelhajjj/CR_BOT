@@ -1,5 +1,73 @@
 # Resume here
 
+**2026-08-27, fourth session: CROS learned to refuse a campaign, and the first
+thing it refused was one the operator had already lost an evening to.**
+
+Phases 5 and 6 of the autonomous-revenue roadmap. The judgement they encode is
+one sentence long: *a campaign's rate is the number everybody reads, and the
+number that decides whether it pays is the payout floor measured against what
+the field is actually achieving.*
+
+    Boxer AI      $1 / 1k   paid at 30,000   best clipper: 205 views
+    AiXFunded     $6 / 1k   paid at  2,000   best clipper: 10,847 views
+
+Reading the rate alone makes Boxer AI look like a sixth of AiXFunded. Reading
+the floor against the field makes it unworkable, and nobody on it had been paid.
+
+* **`campaign_market` (`c8a2f47d91e3`, `e5b1d84c72af`) - snapshots, never an
+  UPDATE**, for the reason `metrics` are: a pool 14% spent last week and 90%
+  spent today is a fact, and a mutable row would erase it. Every column is
+  nullable because every one can genuinely be absent; a page that does not
+  publish its approval rate is not a page reporting zero.
+* **The numbers are typed in, and that is not a shortcut.** Whop's ToS forbid
+  scraping the listing and their own support confirmed there is no discovery
+  endpoint. `EvidenceSource.HUMAN_ENTRY` on every row says so, so a later
+  reader cannot mistake them for an API's.
+* **The verdict reaches scoring, in the scoring path.** `_score_context` fetches
+  the reading itself rather than taking it from a caller who might forget -
+  the sixth member of the "wired nothing" family, headed off this time. The
+  integration test runs the *same* brief twice, with and without a reading, and
+  the only difference is `RECOMMENDED` vs `REVIEW_REQUIRED`.
+* **The floor compared is the hardest one known, from wherever it came** -
+  break-even, the brief, or the page. A brief paying from 100 views whose clip
+  costs 2,000 views to cover does not become worth doing because somebody
+  reached 300. The CLI alone cannot make that call; only the engine sees
+  break-even.
+* **A refusal is a `REFUSAL`, never a `REJECTION`.** The 25% share below which a
+  floor counts as out of reach is a constant somebody may argue with, and the
+  page can say something different next week. Neither is grounds for the
+  terminal `ABANDONED`. The approval rate is disclosed and never priced into
+  the brief's arithmetic, so a number typed off a web page cannot drive a
+  campaign terminal.
+
+**What only a real run found, again.** Phase 6 passed its whole suite and then
+said nothing about Boxer AI: its 30,000-view floor was on the listing page and
+nowhere in the brief, so the engine had the field's best attempt and nothing to
+hold it to - silent on the one campaign the feature exists to refuse. Hence
+`e5b1d84c72af`: the floor is part of the reading now. Verified against the
+working database, not a fixture:
+
+    Boxer AI      UNSCOREABLE   205 against 30,000 - 0.7% of it
+    AiXFunded     VIABLE        542% of its floor
+    FundingPips   VIABLE        453% of its floor, 42% of the pool unspent
+
+**One test-harness trap worth remembering.** Inserting a class immediately above
+`class TestScoreCli:` put it *between* the class and its
+`@pytest.mark.usefixtures("wired")` decorator. `TestScoreCli` silently lost its
+database wiring and three tests failed with a Postgres auth error that had
+nothing to do with the change. When a test starts talking to the wrong
+database, check what decorates it before believing the traceback.
+
+Counts after all of it: **2096 tests, exit 0**; ruff and mypy clean on 192
+source files. Both databases are at `e5b1d84c72af`.
+
+**Next: phase 7** - the sweep should *choose* what to work on with this ranking,
+instead of advancing whatever has been sitting still longest. That is where
+"maximise net profit" stops being an opinion the score prints and becomes an
+order of execution.
+
+---
+
 **2026-08-26, third session: Drive stopped being a thing CROS could do and
 became a thing it does.** The grant is live and a real folder is being read -
 and reading a real one found what reading the code would not have:
