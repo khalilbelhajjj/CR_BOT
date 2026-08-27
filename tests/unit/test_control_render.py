@@ -28,8 +28,10 @@ from cros.control.render import (
     score_lines,
     status_card,
     sweep_card,
+    waiting_card,
 )
 from cros.control.views import CampaignView, ClipView, PostView, StatusView
+from cros.core.attention import NOTHING_WAITING, Bucket, Waiting
 from cros.core.domain.enums import (
     CampaignState,
     ClipState,
@@ -701,3 +703,49 @@ class TestAPostNobodyCanWatch:
 
         assert "33 views" in card
         assert "counts for nothing" not in card
+
+
+class TestTheWaitingCard:
+    def test_a_quiet_system_says_what_quiet_means(self) -> None:
+        """ "Nothing waiting" is not "nothing to do", and a card that let the
+        operator read it as the second would be telling them the pipeline is
+        empty when it is merely unblocked."""
+        card = waiting_card(NOTHING_WAITING, NOW_LIVE)
+
+        assert "Nothing is waiting for you" in card
+        assert "not the same as nothing to do" in card
+
+    def test_only_the_buckets_with_something_in_them_appear(self) -> None:
+        card = waiting_card(
+            Waiting(clips=Bucket(count=18, since=NOW_LIVE - timedelta(days=2))), NOW_LIVE
+        )
+
+        assert "18 clip(s) to watch" in card
+        assert "campaign(s) to decide" not in card
+
+    def test_each_line_names_the_command_that_clears_it(self) -> None:
+        """A count with no verb is a complaint. The operator is on a phone and
+        the next thing they do should be typeable from the message itself."""
+        card = waiting_card(
+            Waiting(
+                clips=Bucket(count=2, since=NOW_LIVE),
+                unreachable=Bucket(count=1, since=NOW_LIVE - timedelta(days=3)),
+            ),
+            NOW_LIVE,
+        )
+
+        assert "/clips" in card
+        assert "/posts" in card
+
+    def test_how_long_it_has_been_waiting_is_on_the_line(self) -> None:
+        card = waiting_card(
+            Waiting(clips=Bucket(count=1, since=NOW_LIVE - timedelta(days=3))), NOW_LIVE
+        )
+
+        assert "oldest 3d" in card
+
+    def test_something_that_arrived_today_says_so_rather_than_zero_days(self) -> None:
+        card = waiting_card(Waiting(clips=Bucket(count=1, since=NOW_LIVE)), NOW_LIVE)
+
+        assert "today" in card
+        assert "0d" not in card

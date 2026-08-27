@@ -237,6 +237,7 @@ under, so a forgotten version bump is still detectable.
 A campaign that stops for a human is now something a human can actually answer:
 
 ```
+/waiting   everything blocked on you, and how long it has been
 /queue     campaigns waiting on a decision, best first
 /campaign <id>   one campaign in full, with its buttons
 /clips     clips waiting to be watched
@@ -248,6 +249,44 @@ A campaign that stops for a human is now something a human can actually answer:
            and whether it achieved anything. Defaults to a week.
 /kill <reason> / /resume <reason>
 ```
+
+**`/waiting` is the one that closes the loop, and it can arrive by itself.**
+Every automatic path in CROS ends at a decision only the operator can take, and
+nothing used to say so — twenty-one finished clips sat for a day and a half
+while the phone stayed silent. "Every decision from a phone" was true of every
+decision they *thought to ask about*, which is a weaker property than it
+sounds.
+
+```
+30 thing(s) waiting for you:
+- 8 campaign(s) to decide  (oldest 2d)  /queue
+- 21 clip(s) to watch  (oldest 1d)  /clips
+- 1 live post(s) nobody can watch  (oldest 1d)  /posts
+```
+
+The lines are in causal order, not priority order: a campaign nobody approved
+produces no clips, and a clip nobody watched reaches no channel. Ranking them
+would be CROS having an opinion about which of the operator's afternoons is
+worth more, which is a judgement it does not have.
+
+`CROS_NUDGE_ENABLED=true` makes it arrive without being asked, and it is **off
+by default** for the third time and the strongest reason: the sweeper moves a
+row and the metrics collector reads a counter, while this one puts a message in
+front of a person.
+
+**It never repeats itself.** The digest carries a fingerprint of what it says,
+the last one sent is on file, and an identical one is dropped — because a
+reminder that arrives every morning saying the same twenty-one clips is a
+reminder that gets muted, and a muted channel is worse than no channel, since
+the operator believes they would have been told. What stops that turning into
+"said once, then silence" is that the days waited are part of what it says: an
+untouched backlog changes when `2d` becomes `3d`, so the reminder escalates by
+itself, at most once a day, without ever repeating a sentence.
+
+It goes to `CROS_TELEGRAM_ALLOWED_USER_IDS` — the same allowlist the commands
+are checked against — because a second list of destinations is a list that
+drifts from the first, and the drift shows up as CROS telling somebody
+something it would refuse to answer them about.
 
 `/sweep` is the only read-only command here that carries no buttons, and that is
 deliberate: the decision it informs — whether to leave the sweeper running, and

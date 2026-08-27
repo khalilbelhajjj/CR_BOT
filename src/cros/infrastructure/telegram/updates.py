@@ -34,6 +34,7 @@ from dataclasses import dataclass
 from typing import Any, Final, Protocol
 
 from cros.control import ControlPlane
+from cros.control.nudge import Nudge
 from cros.control.render import (
     accounts_card,
     clip_queue_summary,
@@ -44,6 +45,7 @@ from cros.control.render import (
     refusal_line,
     status_card,
     sweep_card,
+    waiting_card,
 )
 from cros.core.errors import CrosError, ProviderError, ProviderUnavailableError, UnauthorisedError
 from cros.core.logging import get_logger
@@ -176,6 +178,7 @@ Send a video - just send it, no command. It is stored and indexed, and
 /drive <link> [campaign-id] - take the footage from a Google Drive link.
              A file link takes that file; a folder link takes every video
              in it. This is how most campaigns hand out their material.
+/waiting   - everything blocked on you, and how long it has been
 /queue     - campaigns waiting on a decision, best first
 /campaign <id> - one campaign in full, with its buttons
 /clips     - clips waiting to be watched, oldest first
@@ -297,6 +300,7 @@ class TelegramUpdates:
         poll_timeout: int = DEFAULT_POLL_TIMEOUT,
         queue_limit: int = 5,
         sleep: Callable[[float], None] = time.sleep,
+        nudge: Nudge | None = None,
     ) -> None:
         self._api = api
         self._control_for = control_for
@@ -306,6 +310,9 @@ class TelegramUpdates:
         self._queue_limit = queue_limit
         #: Injectable so a test can prove the backoff without waiting for it.
         self._sleep = sleep
+        #: ``None`` means nobody asked to be told anything, which is the
+        #: default. See :mod:`cros.control.nudge`.
+        self._nudge = nudge
 
     # --- The loop -----------------------------------------------------------
 
@@ -356,6 +363,36 @@ class TelegramUpdates:
             if wait:
                 logger.info("telegram.poll_recovered", after_backoff_s=wait)
                 wait = 0.0
+
+            self._nudge_quietly()
+
+    def _nudge_quietly(self) -> None:
+        """Offer the digest a chance to go out, between polls.
+
+        Here rather than on the Celery beat, which is where the sweeper and the
+        metrics collector live, and the reason is the destination: this is the
+        only scheduled thing in CROS whose output is a Telegram message, and
+        Telegram is this process's business. Putting it on the beat would mean
+        giving the worker a bot token, an allowlist and a chat to talk to, so
+        that it could do from over there what this loop is already holding the
+        connection for.
+
+        The nudge itself decides whether it is time; the loop only offers. And
+        a failure here must never stop the loop - a control plane that stopped
+        answering commands because a notification failed would have traded the
+        thing that matters for the thing that does not.
+        """
+        if self._nudge is None:
+            return
+        try:
+            self._nudge.tick()
+        # Broad on purpose, exactly as the update handler above is.
+        except Exception as exc:
+            logger.error(
+                "telegram.nudge_failed",
+                error=str(exc),
+                error_type=type(exc).__name__,
+            )
 
     def poll_once(self) -> int:
         """One ``getUpdates`` round. Returns how many updates were handled."""
@@ -511,6 +548,8 @@ class TelegramUpdates:
             self._link(control, argument, user_id=user_id)
         elif command == "/healthy":
             self._assert_health(control, argument, user_id=user_id)
+        elif command == "/waiting":
+            control.send(waiting_card(control.waiting(), control.now()))
         elif command == "/status":
             control.send(status_card(control.status()))
         elif command == "/sweep":

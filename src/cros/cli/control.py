@@ -37,6 +37,7 @@ from cros.control.dispatch import (
     TaskMediaIntake,
     TaskPostRecorder,
 )
+from cros.control.nudge import Nudge
 from cros.core.config import get_settings
 from cros.core.errors import ConfigurationError, CrosError
 from cros.core.logging import configure_logging, get_logger
@@ -132,11 +133,31 @@ def main(argv: Sequence[str] | None = None) -> int:
             storage=storage,
         )
 
+    nudge = (
+        Nudge(
+            control_for,
+            recipients=allowed,
+            interval=timedelta(minutes=settings.nudge_interval_minutes),
+        )
+        if settings.nudge_enabled
+        else None
+    )
+    if nudge is None:
+        # Said at start-up beside the object-store note, and for the same
+        # reason: an operator who expects to be told about waiting work and is
+        # not would conclude there is none. Silence has to be announced.
+        print(
+            "Nudges are off: nothing will tell you when work is waiting.\n"
+            "Set CROS_NUDGE_ENABLED=true to be told. /waiting always answers.",
+            file=sys.stderr,
+        )
+
     updates = TelegramUpdates(
         api,
         control_for=control_for,
         allowed_user_ids=allowed,
         offsets=UpdateOffsetStore(),
+        nudge=nudge,
     )
 
     stopping = _StopFlag()

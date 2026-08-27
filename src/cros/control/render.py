@@ -22,6 +22,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 from decimal import Decimal
+from typing import Final
 
 from cros.control.views import (
     AccountView,
@@ -31,6 +32,7 @@ from cros.control.views import (
     PostView,
     StatusView,
 )
+from cros.core.attention import Waiting
 from cros.core.control import CLIP_ENTITY, POST_ENTITY, ActionSpec, PromptSpec
 from cros.core.domain.enums import ConfidenceLevel, PostState, Remedy, SaturationLevel
 from cros.core.domain.rules_spec import PayoutModel
@@ -433,6 +435,51 @@ def live_queue_summary(views: list[PostView], now: datetime) -> str:
             "not here - CROS reads the audience, it cannot set it. The next "
             "reading puts the post back in the history by itself."
         )
+    return "\n".join(lines)
+
+
+#: What each bucket is called on the card, and the command that clears it. The
+#: order is the order the work is done in: a campaign nobody approved produces
+#: no clips, and a clip nobody watched reaches no channel.
+_WAITING_LABELS: Final[tuple[tuple[str, str, str], ...]] = (
+    ("campaigns", "campaign(s) to decide", "/queue"),
+    ("clips", "clip(s) to watch", "/clips"),
+    ("channels", "approved clip(s) with no channel", "/publish"),
+    ("uploads", "post(s) prepared and not up yet", "/publish"),
+    ("unreachable", "live post(s) nobody can watch", "/posts"),
+    ("unmeasured", "live post(s) nobody has measured", "/posts"),
+)
+
+
+def waiting_card(waiting: Waiting, now: datetime) -> str:
+    """What is blocked on a person, and how long it has been.
+
+    Deliberately not a to-do list with priorities on it. Every line here is a
+    decision only the operator can take, and ranking them would be CROS having
+    an opinion about which of their afternoons is worth more - which is exactly
+    the judgement it does not have. The order is causal, not preferential.
+
+    The days are what make this worth sending twice. A count on its own is the
+    same sentence every morning, and the operator learns to stop opening it;
+    "3 days" becoming "4 days" is new information about the same backlog, and
+    it is the information that eventually makes them act.
+    """
+    if waiting.is_quiet:
+        return (
+            "Nothing is waiting for you.\n"
+            "That is not the same as nothing to do - it means every decision "
+            "CROS can only ask you for has been answered."
+        )
+
+    lines = [f"{waiting.total} thing(s) waiting for you:"]
+    for name, label, command in _WAITING_LABELS:
+        bucket = getattr(waiting, name)
+        if not bucket.count:
+            continue
+        days = bucket.days_waiting(now)
+        waited = "today" if days == 0 else f"oldest {days}d"
+        lines.append(f"- {bucket.count} {label}  ({waited})  {command}")
+
     return "\n".join(lines)
 
 

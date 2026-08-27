@@ -73,6 +73,7 @@ from cros.control.views import (
     PostView,
     StatusView,
 )
+from cros.core.attention import Bucket, Waiting
 from cros.core.clock import Clock, SystemClock, ensure_utc
 from cros.core.control import (
     CAMPAIGN_ENTITY,
@@ -318,6 +319,96 @@ class ControlPlane:
                 .all()
             )
             return [self._view(session, row) for row in rows]
+
+    def waiting(self) -> Waiting:
+        """Every human gate in the system, counted at one moment.
+
+        Counts, not views, and therefore not the ``queue`` / ``clip_queue``
+        methods above: those cap at ``limit`` because a card list has to fit on
+        a phone, and a digest that said "10 clips" when there were eighteen
+        would understate the backlog with the same number every time.
+
+        One transaction, so the counts describe one instant. Six separate reads
+        could produce a digest in which a clip was approved between two of them
+        and appears in neither column - arithmetic an operator notices once and
+        stops trusting afterwards.
+        """
+        with session_scope() as session:
+            return Waiting(
+                campaigns=self._bucket(session, Campaign, Campaign.state.in_(AWAITING_HUMAN)),
+                clips=self._bucket(
+                    session, Clip, Clip.state == ClipState.VIDEO_REVIEW_REQUIRED.value
+                ),
+                channels=self._bucket(session, Clip, Clip.state == ClipState.HUMAN_APPROVED.value),
+                uploads=self._bucket(session, Post, Post.state == PostState.PENDING.value),
+                unreachable=self._unreachable(session),
+                unmeasured=self._unmeasured(session),
+            )
+
+    def _bucket(self, session: Session, model: Any, condition: Any) -> Bucket:
+        """How many are waiting, and since when the oldest has been.
+
+        ``state_changed_at`` rather than ``created_at``: what the operator is
+        owed is how long this has been *stuck*, and a clip rendered on Monday
+        that only reached review on Friday has been waiting since Friday.
+        """
+        count, oldest = session.execute(
+            select(func.count(), func.min(model.state_changed_at)).where(condition)
+        ).one()
+        if not count:
+            return Bucket()
+        # A row whose state predates the column is not "waiting since never".
+        # Now is the only honest answer left: it has been waiting no time at
+        # all as far as anything on file can show.
+        return Bucket(count=int(count), since=ensure_utc(oldest) if oldest else self._clock.now())
+
+    def _unreachable(self, session: Session) -> Bucket:
+        """Live posts the platform will show nobody.
+
+        In Python rather than SQL, over the live posts only: the answer is the
+        newest reading that *carries* an audience, which is what
+        ``latest_visibility`` means, and a query that inlined a different
+        version of that rule would be a second opinion on the one question
+        phase 9 exists to have exactly one answer to.
+        """
+        stuck = [
+            row
+            for row in session.execute(
+                select(Post).where(Post.state == PostState.LIVE.value)
+            ).scalars()
+            if (seen := metric_store.latest_visibility(session, row.id)) and not seen.reachable
+        ]
+        return self._from_rows(stuck)
+
+    def _unmeasured(self, session: Session) -> Bucket:
+        """Live posts with no view count on file, ever.
+
+        Not "no observations": since publication records the audience by
+        itself, a post can carry a reading and still have had nobody count its
+        views. It is the view count that is missing, and the view count that
+        nothing can be forecast without.
+        """
+        rows = list(
+            session.execute(
+                select(Post).where(
+                    Post.state == PostState.LIVE.value,
+                    ~select(Metric.id)
+                    .where(Metric.post_id == Post.id, Metric.views.is_not(None))
+                    .exists(),
+                )
+            ).scalars()
+        )
+        return self._from_rows(rows)
+
+    def _from_rows(self, rows: list[Post]) -> Bucket:
+        if not rows:
+            return Bucket()
+        moments = [
+            ensure_utc(moment)
+            for row in rows
+            if (moment := row.published_at or row.state_changed_at) is not None
+        ]
+        return Bucket(count=len(rows), since=min(moments) if moments else self._clock.now())
 
     def campaign(self, campaign_id: uuid.UUID) -> CampaignView:
         with session_scope() as session:

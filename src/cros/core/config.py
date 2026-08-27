@@ -359,6 +359,17 @@ class Settings(BaseSettings):
     # --- Credential encryption ---------------------------------------------
     credential_encryption_key: SecretStr = SecretStr("")
 
+    # --- Telling the operator something is waiting ---------------------------
+    #: **Off by default**, for the third time and the same reason: nothing in
+    #: CROS wakes up and acts unasked. This one is the least reversible of the
+    #: three - the sweeper moves a row and the collector reads a counter, while
+    #: this one puts a message in front of a person - so if anything deserves
+    #: to be opted into, it is this.
+    nudge_enabled: bool = False
+    #: Minutes between looks. Not minutes between messages: the digest is sent
+    #: only when what it would say has changed, so this bounds how *late* a
+    #: change can be reported, not how often the phone buzzes.
+    nudge_interval_minutes: Annotated[int, Field(ge=1, le=1440)] = 30
     # --- Control plane (M5; inert in M0) ------------------------------------
     telegram_bot_token: SecretStr = SecretStr("")
     #: ``NoDecode`` is load-bearing. A collection field is a "complex" type to

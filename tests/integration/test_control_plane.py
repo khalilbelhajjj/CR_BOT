@@ -30,6 +30,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from cros.control import ControlPlane, NullDispatcher
 from cros.control.dispatch import TaskClipDecider, TaskPostRecorder
+from cros.control.nudge import DIGEST_FLAG, Nudge
 from cros.core.clock import FrozenClock
 from cros.core.control import (
     CAMPAIGN_ENTITY,
@@ -44,6 +45,7 @@ from cros.core.domain.enums import (
     ClipState,
     EvidenceSource,
     PostState,
+    PostVisibility,
     Remedy,
 )
 from cros.core.domain.events import Actor, EventType
@@ -68,11 +70,12 @@ from cros.infrastructure.postgres.models import (
     Event,
     Metric,
     Post,
+    SystemFlag,
     TelegramAction,
 )
 from cros.infrastructure.postgres.transitions import TransitionService
 from cros.infrastructure.publishing import AssistedPublisher
-from cros.infrastructure.workers import guards, publish_tasks
+from cros.infrastructure.workers import guards, measurement_tasks, publish_tasks
 
 pytestmark = pytest.mark.integration
 
@@ -2453,3 +2456,234 @@ def _assert_offered_once(
         assert stored[0].expected_state == expected_state
     finally:
         session.close()
+
+
+@pytest.mark.usefixtures("wired")
+class TestWhatIsWaiting:
+    """Counted against a real database, as deltas.
+
+    Deltas rather than absolutes on purpose: ``waiting()`` counts the whole
+    deployment, which is the only useful thing for it to count and the wrong
+    thing to assert an exact number about in a suite that shares one database.
+    What is under test is that a new row lands in the right column.
+    """
+
+    def test_a_clip_awaiting_review_is_a_clip_to_watch(
+        self, control: ControlPlane, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        before = control.waiting()
+        _clip_row(factory, cleanup, state=ClipState.VIDEO_REVIEW_REQUIRED)
+        after = control.waiting()
+
+        assert after.clips.count == before.clips.count + 1
+        assert after.channels.count == before.channels.count
+
+    def test_an_approved_clip_is_a_channel_to_choose_and_not_a_clip_to_watch(
+        self, control: ControlPlane, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        """The two are consecutive gates, not the same one. A digest that
+        counted an approved clip as still needing watching would send the
+        operator back to a decision they have already taken."""
+        before = control.waiting()
+        _clip_row(factory, cleanup, state=ClipState.HUMAN_APPROVED)
+        after = control.waiting()
+
+        assert after.channels.count == before.channels.count + 1
+        assert after.clips.count == before.clips.count
+
+    def test_a_prepared_post_is_an_upload_waiting(
+        self,
+        publishing: InMemoryStorage,
+        control: ControlPlane,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        before = control.waiting()
+        _prepared_post(factory, cleanup)
+        after = control.waiting()
+
+        assert after.uploads.count == before.uploads.count + 1
+
+    def test_a_live_post_nobody_has_measured_is_counted_once(
+        self,
+        publishing: InMemoryStorage,
+        control: ControlPlane,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        before = control.waiting()
+        post_id = _live_post(factory, cleanup)
+        after = control.waiting()
+
+        assert after.unmeasured.count == before.unmeasured.count + 1
+
+        measurement_tasks.record_observation(
+            post_id,
+            actor=Actor.human("tests"),
+            evidence_source=EvidenceSource.HUMAN_ENTRY,
+            views=41,
+        )
+
+        assert control.waiting().unmeasured.count == before.unmeasured.count
+
+    def test_an_audience_alone_does_not_make_a_post_measured(
+        self,
+        publishing: InMemoryStorage,
+        control: ControlPlane,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """Publication records who can watch it before anybody counts a view.
+        A digest that read that as "measured" would drop the post off the list
+        the moment it went up, which is the moment it joins it."""
+        before = control.waiting()
+        post_id = _live_post(factory, cleanup)
+        measurement_tasks.record_observation(
+            post_id,
+            actor=Actor.human("tests"),
+            evidence_source=EvidenceSource.OFFICIAL_API,
+            visibility=PostVisibility.PRIVATE,
+        )
+        after = control.waiting()
+
+        assert after.unmeasured.count == before.unmeasured.count + 1
+        assert after.unreachable.count == before.unreachable.count + 1
+
+    def test_the_oldest_is_what_the_clock_is_measured_from(
+        self, control: ControlPlane, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        _clip_row(factory, cleanup, state=ClipState.VIDEO_REVIEW_REQUIRED)
+
+        waiting = control.waiting()
+
+        assert waiting.clips.since is not None
+        assert waiting.clips.days_waiting(control.now()) is not None
+
+
+@pytest.fixture
+def forget_digest(factory: sessionmaker[Session]) -> Iterator[None]:
+    """The digest flag is deployment-wide, so a test has to put it back.
+
+    It is not in ``cleanup``: that fixture deletes rows a test *created*, keyed
+    on ids, and a system flag has neither an id nor an owner. It is one row and
+    it is shared, which is exactly what makes it worth clearing explicitly.
+    """
+    yield
+    session = factory()
+    try:
+        session.execute(delete(SystemFlag).where(SystemFlag.key == DIGEST_FLAG))
+        session.commit()
+    finally:
+        session.close()
+
+
+@pytest.mark.usefixtures("wired", "forget_digest")
+class TestBeingTold:
+    def _nudge(
+        self,
+        notifier: FakeNotificationProvider,
+        clock: FrozenClock,
+        *,
+        interval: timedelta = timedelta(minutes=30),
+    ) -> Nudge:
+        def control_for(_user_id: int) -> ControlPlane:
+            return ControlPlane(
+                notifier,
+                allowed_user_ids=frozenset({OPERATOR}),
+                clock=clock,
+                actions=ActionStore(clock=clock),
+                transitions=TransitionService(clock=clock),
+                kill_switch=PostgresKillSwitch(clock=clock),
+                dispatcher=NullDispatcher(),
+            )
+
+        return Nudge(control_for, recipients=[OPERATOR], interval=interval, clock=clock)
+
+    def test_it_says_what_is_waiting(
+        self,
+        notifier: FakeNotificationProvider,
+        clock: FrozenClock,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        _clip_row(factory, cleanup, state=ClipState.VIDEO_REVIEW_REQUIRED)
+
+        result = self._nudge(notifier, clock).tick()
+
+        assert result["sent"] == 1
+        assert "clip(s) to watch" in notifier.sent[-1].text
+
+    def test_it_does_not_say_it_twice(
+        self,
+        notifier: FakeNotificationProvider,
+        clock: FrozenClock,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """The property the whole design turns on. A reminder that arrives
+        every half hour saying the same eighteen clips is a reminder that gets
+        muted, and a muted channel is worse than no channel."""
+        _clip_row(factory, cleanup, state=ClipState.VIDEO_REVIEW_REQUIRED)
+        nudge = self._nudge(notifier, clock)
+        nudge.tick()
+        before = len(notifier.sent)
+
+        clock.advance(hours=1)
+        second = nudge.tick()
+
+        assert second["sent"] == 0
+        assert len(notifier.sent) == before
+
+    def test_a_day_passing_is_something_new_to_say(
+        self,
+        notifier: FakeNotificationProvider,
+        clock: FrozenClock,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """What stops "never repeat" turning into "said once, then silence"."""
+        _clip_row(factory, cleanup, state=ClipState.VIDEO_REVIEW_REQUIRED)
+        # The row's ``state_changed_at`` comes from the database's clock, not
+        # this test's frozen one, so the test clock has to be moved past it
+        # before "a day later" means anything.
+        clock.set(datetime.now(UTC))
+        nudge = self._nudge(notifier, clock)
+        nudge.tick()
+
+        clock.advance(days=1)
+
+        assert nudge.tick()["sent"] == 1
+
+    def test_more_work_arriving_is_something_new_to_say(
+        self,
+        notifier: FakeNotificationProvider,
+        clock: FrozenClock,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        _clip_row(factory, cleanup, state=ClipState.VIDEO_REVIEW_REQUIRED)
+        nudge = self._nudge(notifier, clock)
+        nudge.tick()
+
+        _clip_row(factory, cleanup, state=ClipState.VIDEO_REVIEW_REQUIRED)
+        clock.advance(hours=1)
+
+        assert nudge.tick()["sent"] == 1
+
+    def test_it_does_not_look_before_the_interval_has_passed(
+        self,
+        notifier: FakeNotificationProvider,
+        clock: FrozenClock,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """Two throttles answering different questions: this one bounds how
+        often the database is asked, the fingerprint bounds how often the
+        operator is."""
+        _clip_row(factory, cleanup, state=ClipState.VIDEO_REVIEW_REQUIRED)
+        nudge = self._nudge(notifier, clock)
+        nudge.tick()
+
+        clock.advance(minutes=5)
+
+        assert nudge.tick() == {"checked": False, "sent": 0}

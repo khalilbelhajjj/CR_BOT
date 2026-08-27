@@ -1,5 +1,81 @@
 # Resume here
 
+**2026-08-27, eleventh session: phase 11 - the phone could answer every
+question and never asked one.**
+
+`cli.sweep --dry-run` says nothing is sitting in a state a machine advances.
+That is the automation working. What it does not say is that thirty things are
+sitting in a state only a person advances:
+
+    30 thing(s) waiting for you:
+    - 8 campaign(s) to decide  (oldest 2d)  /queue
+    - 21 clip(s) to watch  (oldest 1d)  /clips
+    - 1 live post(s) nobody can watch  (oldest 1d)  /posts
+
+Twenty-one finished clips had been waiting a day and a half. "Every decision
+from a phone" has been an invariant since M5 and it was true the whole time -
+of every decision the operator *thought to ask about*, which is a weaker
+property than it sounds.
+
+**`/waiting`, and `CROS_NUDGE_ENABLED` to make it arrive unasked.**
+
+* **Causal order, not priority order.** A campaign nobody approved produces no
+  clips; a clip nobody watched reaches no channel. Ranking them would be CROS
+  having an opinion about which of the operator's afternoons is worth more,
+  which is the one judgement it has no data for.
+* **It never repeats itself.** `Waiting.fingerprint` is what the digest *says*,
+  the last one sent is in `system_flags`, and an identical one is dropped. A
+  reminder that arrives every half hour saying the same twenty-one clips is a
+  reminder that gets muted - and a muted channel is worse than no channel,
+  because the operator believes they would have been told.
+* **The days waited are part of what it says, and that is what stops "never
+  repeat" becoming "said once, then silence".** An untouched backlog changes
+  when `2d` becomes `3d`, so the reminder escalates by itself at most once a
+  day without ever repeating a sentence. Whole days rather than hours,
+  deliberately: an hourly figure makes the fingerprint change hourly, which is
+  the muting problem wearing a different hat.
+* **Two throttles, answering different questions.** The interval bounds how
+  often the *database* is asked; the fingerprint bounds how often the
+  *operator* is. Collapsing them means either querying on every poll or leaving
+  a real change unsaid for half an hour.
+* **The recipients are `telegram_allowed_user_ids`.** No new setting: in a
+  private chat the chat id *is* the user id, so the people who may command it
+  are exactly the people it may talk to. A second list of destinations is a
+  list that drifts from the first.
+* **It runs in the poll loop, not on the Celery beat**, where the sweeper and
+  the collector live. The reason is the destination: this is the only scheduled
+  thing whose output is a Telegram message, and putting it on the beat means
+  handing the worker a bot token and an allowlist so it can do from over there
+  what this loop is already holding the connection open for.
+* **A first digest that is quiet is not sent.** The first thing CROS ever says
+  to somebody should not be that it has nothing to say. A quiet digest is the
+  all-clear and is worth sending *after* a busy one.
+* **Off by default announces itself.** `cli.control` prints that nudges are off
+  at start-up, beside the object-store note and for the same reason: an
+  operator who expects to be told and is not would conclude there is nothing to
+  be told about.
+
+`waiting()` counts in one transaction, and counts rather than lists - the
+`queue` / `clip_queue` methods cap at a `limit` because a card has to fit on a
+phone, and a digest saying "10 clips" when there are twenty-one would understate
+the backlog with the same number every time. `unmeasured` means *no view count
+on file*, not "no observations": since phase 10 a post records its audience at
+publication, so observations exist before anybody has counted a view.
+
+`system_flags` got a generic `flag_store` beside the kill switch's. No
+migration - it has been a key/JSONB table since M0.
+
+Counts: **2227 tests, exit 0**; ruff and mypy clean on 197 source files.
+
+**Not switched on.** `CROS_NUDGE_ENABLED=false` in this machine's `.env`.
+Turning it on starts sending a person messages, which is the operator's call and
+not a session's.
+
+**Next.** Unchanged: the calibrated EV, waiting on matured observations. The
+oldest post matures 2026-09-01 and is still private on YouTube.
+
+---
+
 **2026-08-27, tenth session: phase 10 - the answer had been in the upload
 response the whole time.**
 
