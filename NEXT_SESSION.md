@@ -712,6 +712,59 @@ text, and a duplicate returns before a row is written or a model is called. A
 genuinely new brief costs one parse, once. Six ticks an hour over an unchanged
 folder is six listings of somebody's own Drive and no LLM spend.
 
+### Automatic campaign discovery has no authorised path (researched 2026-08-27)
+
+**Do not build a Whop scraper, and do not buy one.** This was researched before
+any code was written, and the answer is documented here so the question is not
+re-opened every few months.
+
+**The official API has no discovery endpoint.** `docs.whop.com` lists Accounts,
+Payments, Products, Memberships, Webhooks and - the closest thing - *Bounties*.
+`GET /bounties` returns "bounties belonging to the authenticated company": an
+endpoint for a brand to manage its own campaigns, not for a clipper to find
+work. Every endpoint needs a company-scoped bearer key. There is no marketplace
+resource of any kind.
+
+**The Terms of Service prohibit doing it anyway.** Section 5, Prohibited Uses,
+verbatim:
+
+> "accessing or monitoring any material or information from the Service using
+> any automated means, including robots, spiders, or scrapers; and scraping our
+> services without our written consent."
+
+That covers reading the public campaign pages programmatically, which was the
+one avenue that looked open. `robots.txt` additionally disallows `/api/` and
+`/discover/search/*`.
+
+**The Content Rewards terms say the same thing positively**: *"Participants may
+check the Content Rewards App and Program website for Seller Offers"*. Manual
+browsing is the documented method. No feed, no API, no notification endpoint.
+
+**Third-party scrapers exist and are the same violation wearing a subscription.**
+There are several Apify actors selling exactly this data. Using one does not
+change who is accessing Whop by automated means; it changes who is paid for it.
+
+**What is authorised, and it is thinner than it sounds.** Whop notifies members
+when a campaign goes live - *"your members will receive a notification about the
+new content reward"*. That notification arrives in the operator's own mailbox,
+and reading one's own mail is not accessing Whop by automated means.
+`EmailIngestSource` has existed since M4 for exactly this shape and has never
+been configured. **But a notification is not a brief**: it says a campaign
+exists, and the rules still live on a page that may not be fetched
+automatically. So the mailbox can shorten "notice it" to zero and leaves "read
+the rules" where it already is.
+
+**The one real route to full automation is written consent.** The ToS clause
+says "without our written consent", which means consent is a thing Whop grants.
+Asking is a business conversation, not an engineering task.
+
+**Conclusion, and it confirms a decision this project already took.**
+`campaign/discovery/manual.py` documents manual ingestion as the *nominal* path
+rather than a fallback, and gives this reason. The research says that reasoning
+still holds two milestones later. Phase 4 of the autonomous roadmap cannot be
+built as specified; what it can be is a mailbox that removes the delay between
+a campaign appearing and the operator hearing about it.
+
 ### The nine reviewable categories are gone (2026-08-26, the operator's call)
 
 `ethical_policy.yaml` is at **2.0** and holds eight categories, all `REJECT`.
