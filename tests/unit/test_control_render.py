@@ -21,13 +21,15 @@ from cros.control.render import (
     clip_card,
     clip_queue_summary,
     expected_value_line,
+    live_queue_summary,
+    post_card,
     queue_summary,
     refusal_line,
     score_lines,
     status_card,
     sweep_card,
 )
-from cros.control.views import CampaignView, ClipView, StatusView
+from cros.control.views import CampaignView, ClipView, PostView, StatusView
 from cros.core.domain.enums import (
     CampaignState,
     ClipState,
@@ -632,3 +634,70 @@ class TestSweepCard:
         card = sweep_card(_report(*[_work(title=f"Campaign {n}") for n in range(20)]))
 
         assert "... and 14 more." in card
+
+
+NOW_LIVE = datetime(2026, 8, 27, 16, 0, tzinfo=UTC)
+
+
+def _post(**overrides: object) -> PostView:
+    fields: dict[str, object] = {
+        "post_id": uuid.UUID("01a03aa4-a292-7631-a6da-76b5d58adb6c"),
+        "state": "LIVE",
+        "platform": "youtube",
+        "account_label": "youtube:@channel",
+        "clip_id": uuid.UUID("01a03aa4-0000-7631-a6da-000000000000"),
+        "url": "https://www.youtube.com/shorts/2LNBnd6Y8jI",
+        "published_at": NOW_LIVE - timedelta(days=2),
+        "last_views": 5,
+        "last_observed_at": NOW_LIVE,
+        "observations": 3,
+    }
+    fields.update(overrides)
+    return PostView(**fields)  # type: ignore[arg-type]
+
+
+class TestAPostNobodyCanWatch:
+    """Five views on a private post is not a small audience.
+
+    The card's job is to stop the operator reading it as one - without hiding
+    the counter, which is a true reading and the only way to tell a post that
+    went private yesterday from one nobody ever saw.
+    """
+
+    def test_the_queue_names_it_and_says_where_the_remedy_is(self) -> None:
+        card = live_queue_summary([_post(visibility="private")], NOW_LIVE)
+
+        assert "(private)" in card
+        assert "nobody can watch" in card
+        assert "on the platform" in card
+
+    def test_a_reachable_queue_says_nothing_extra(self) -> None:
+        card = live_queue_summary([_post(visibility="public")], NOW_LIVE)
+
+        assert "nobody can watch" not in card
+
+    def test_an_unreported_audience_is_not_an_accusation(self) -> None:
+        """Every observation taken before this existed carries no audience, and
+        a card that read that as "private" would flag the whole back catalogue
+        on the strength of a column that had not been filled in yet."""
+        card = live_queue_summary([_post(visibility=None)], NOW_LIVE)
+
+        assert "nobody can watch" not in card
+
+    def test_unlisted_is_not_flagged(self) -> None:
+        card = live_queue_summary([_post(visibility="unlisted")], NOW_LIVE)
+
+        assert "nobody can watch" not in card
+
+    def test_the_card_keeps_the_count_and_says_what_it_is_a_count_of(self) -> None:
+        card = post_card(_post(visibility="private"), NOW_LIVE)
+
+        assert "5 views" in card
+        assert "nobody but you can open it" in card
+        assert "counts for nothing" in card
+
+    def test_a_public_post_gets_the_plain_measurement_line(self) -> None:
+        card = post_card(_post(visibility="public", last_views=33), NOW_LIVE)
+
+        assert "33 views" in card
+        assert "counts for nothing" not in card

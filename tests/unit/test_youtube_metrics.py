@@ -23,7 +23,7 @@ import httpx
 import pytest
 
 from cros.core.clock import FrozenClock
-from cros.core.domain.enums import EvidenceSource
+from cros.core.domain.enums import EvidenceSource, PostVisibility
 from cros.core.errors import ProviderError, ProviderUnavailableError
 from cros.infrastructure.measurement.youtube import MAX_IDS_PER_CALL, YouTubeMetrics
 
@@ -53,12 +53,11 @@ class Recorder:
         return [r for r in self.requests if "youtube/v3/videos" in str(r.url)]
 
 
-def _item(video_id: str, **statistics: str) -> dict[str, object]:
-    return {
-        "id": video_id,
-        "status": {"privacyStatus": "public"},
-        "statistics": statistics,
-    }
+def _item(video_id: str, privacy: str | None = "public", **statistics: str) -> dict[str, object]:
+    entry: dict[str, object] = {"id": video_id, "statistics": statistics}
+    if privacy is not None:
+        entry["status"] = {"privacyStatus": privacy}
+    return entry
 
 
 def _provider(recorder: Recorder) -> YouTubeMetrics:
@@ -186,3 +185,89 @@ class TestWhenYouTubeRefuses:
             _provider(recorder).fetch(POST, VIDEO)
 
         assert SECRET not in str(raised.value)
+
+
+class TestWhatTheAudienceWas:
+    """The reading that says what a view count *means*.
+
+    Three posts were live in CROS and one of them was private on YouTube. It
+    sat at five views because nobody but its owner could open it, and those
+    five were on their way into the median that prices the next campaign. The
+    fact had been in ``raw`` since the first sweep and nothing read it.
+    """
+
+    def test_a_public_post_says_so(self) -> None:
+        recorder = Recorder(httpx.Response(200, json={"items": [_item(VIDEO, viewCount="33")]}))
+
+        snapshot = _provider(recorder).fetch(POST, VIDEO).result
+
+        assert snapshot.visibility is PostVisibility.PUBLIC
+        assert snapshot.visibility.reachable
+
+    def test_a_private_post_is_recorded_as_unreachable(self) -> None:
+        recorder = Recorder(
+            httpx.Response(200, json={"items": [_item(VIDEO, "private", viewCount="5")]})
+        )
+
+        snapshot = _provider(recorder).fetch(POST, VIDEO).result
+
+        assert snapshot.views == 5
+        assert snapshot.visibility is PostVisibility.PRIVATE
+        assert not snapshot.visibility.reachable
+
+    def test_unlisted_is_reachable_and_is_not_private(self) -> None:
+        """The distinction the whole thing turns on. An unlisted video is
+        watchable by anyone holding the link, which is exactly how a campaign's
+        reviewer opens one - it earns less because nothing distributes it, not
+        nothing. Folding it in with ``private`` would throw away real posts."""
+        recorder = Recorder(
+            httpx.Response(200, json={"items": [_item(VIDEO, "unlisted", viewCount="200")]})
+        )
+
+        snapshot = _provider(recorder).fetch(POST, VIDEO).result
+
+        assert snapshot.visibility is PostVisibility.UNLISTED
+        assert snapshot.visibility.reachable
+
+    def test_a_word_youtube_has_not_used_before_is_unknown_not_private(self) -> None:
+        """The mirror image of the bug this exists to fix. Reading "anything
+        that is not public is private" would invent a fact about reach in the
+        pessimistic direction, and silently drop a real post out of the
+        history. Unknown stays unknown, and the word survives in ``raw``."""
+        recorder = Recorder(
+            httpx.Response(200, json={"items": [_item(VIDEO, "membersOnly", viewCount="900")]})
+        )
+
+        snapshot = _provider(recorder).fetch(POST, VIDEO).result
+
+        assert snapshot.visibility is None
+        assert snapshot.raw["privacy_status"] == "membersOnly"
+
+    def test_a_response_with_no_status_at_all_reports_no_audience(self) -> None:
+        recorder = Recorder(
+            httpx.Response(200, json={"items": [_item(VIDEO, None, viewCount="12")]})
+        )
+
+        snapshot = _provider(recorder).fetch(POST, VIDEO).result
+
+        assert snapshot.views == 12
+        assert snapshot.visibility is None
+
+    def test_a_batch_carries_each_post_its_own_answer(self) -> None:
+        posts = [(POST, VIDEO), (UUID(int=7), "other-video")]
+        recorder = Recorder(
+            httpx.Response(
+                200,
+                json={
+                    "items": [
+                        _item(VIDEO, "private", viewCount="5"),
+                        _item("other-video", "public", viewCount="54"),
+                    ]
+                },
+            )
+        )
+
+        snapshots = {s.post_id: s for s in _provider(recorder).fetch_many(posts).result}
+
+        assert snapshots[POST].visibility is PostVisibility.PRIVATE
+        assert snapshots[UUID(int=7)].visibility is PostVisibility.PUBLIC

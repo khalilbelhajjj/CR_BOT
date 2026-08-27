@@ -16,9 +16,10 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import pytest
-from sqlalchemy import Engine, delete
+from sqlalchemy import Engine, delete, select
 from sqlalchemy.orm import Session, sessionmaker
 
+from cros.cli import measure as measure_cli
 from cros.core.domain.enums import (
     AccountHealth,
     CampaignState,
@@ -26,10 +27,11 @@ from cros.core.domain.enums import (
     EvidenceSource,
     PayoutState,
     PostState,
+    PostVisibility,
     PublishMode,
     SubmissionState,
 )
-from cros.core.domain.events import Actor
+from cros.core.domain.events import Actor, EventType
 from cros.core.domain.rules_spec import PayoutModel, PayoutTerms, RulesSpec
 from cros.core.errors import CrosError
 from cros.core.ports.brief_parser import ParseResult
@@ -41,6 +43,7 @@ from cros.infrastructure.postgres.models import (
     Account,
     Campaign,
     Clip,
+    Event,
     Metric,
     Payout,
     Post,
@@ -436,6 +439,172 @@ class TestClaimingAndBeingPaid:
 
 
 @pytest.mark.usefixtures("wired")
+class TestTheClaimTheCounterpartyWouldReject:
+    """A submission is a claim made to somebody who is about to open the link.
+
+    Refusing it is not CROS being fussy about its own record - it is the one
+    place where an unwatchable post costs the operator something real, because
+    a rejected claim is a rejected claim on file against the channel.
+    """
+
+    def test_a_claim_on_an_unwatchable_post_is_refused(
+        self,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        post_id = _live_post(factory, cleanup, campaign_id=None)
+        measurement_tasks.record_observation(
+            post_id,
+            actor=OPERATOR,
+            evidence_source=EvidenceSource.OFFICIAL_API,
+            observed_at=PUBLISHED + timedelta(days=1),
+            views=5,
+            visibility=PostVisibility.PRIVATE,
+        )
+
+        assert measure_cli.main(["--submit", str(post_id), "--claim", "5"]) == 1
+
+        printed = capsys.readouterr().err
+        assert "private" in printed
+        # It names the remedy in CROS's own vocabulary, because the operator
+        # may have fixed it on the platform a minute ago and nothing here
+        # would know until the next sweep.
+        assert "--observe" in printed
+
+        session = factory()
+        try:
+            assert (
+                session.execute(select(Submission).where(Submission.post_id == post_id)).first()
+                is None
+            )
+        finally:
+            session.close()
+
+    def test_recording_that_it_is_public_again_lets_the_claim_through(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        campaign_id = _campaign(factory, cleanup, _per_thousand("0.50"))
+        post_id = _live_post(factory, cleanup, campaign_id=campaign_id)
+        for day, visibility in ((1, PostVisibility.PRIVATE), (2, PostVisibility.PUBLIC)):
+            measurement_tasks.record_observation(
+                post_id,
+                actor=OPERATOR,
+                evidence_source=EvidenceSource.OFFICIAL_API,
+                observed_at=PUBLISHED + timedelta(days=day),
+                views=900,
+                visibility=visibility,
+            )
+
+        assert measure_cli.main(["--submit", str(post_id), "--claim", "900"]) == 0
+
+    def test_a_post_nobody_has_reported_an_audience_for_is_not_blocked(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        """Every post measured before this existed carries no audience. Reading
+        that as "private" would refuse the entire back catalogue on the
+        strength of a column that had not been filled in yet."""
+        campaign_id = _campaign(factory, cleanup, _per_thousand("0.50"))
+        post_id = _live_post(factory, cleanup, campaign_id=campaign_id)
+        measurement_tasks.record_observation(
+            post_id,
+            actor=OPERATOR,
+            evidence_source=EvidenceSource.HUMAN_ENTRY,
+            observed_at=PUBLISHED + timedelta(days=1),
+            views=1_200,
+        )
+
+        assert measure_cli.main(["--submit", str(post_id), "--claim", "1200"]) == 0
+
+
+@pytest.mark.usefixtures("wired")
+class TestSayingItOnceWhenTheAnswerChanges:
+    """The audit log is where a fact goes to be found by somebody later.
+
+    An event per sweep saying the same thing is how a real one gets missed, so
+    these hold down *when* it is written rather than that it can be.
+    """
+
+    def _events(self, factory: sessionmaker[Session], post_id: uuid.UUID) -> list[str]:
+        session = factory()
+        try:
+            return [
+                row.event_type
+                for row in session.execute(
+                    select(Event).where(Event.entity_id == post_id).order_by(Event.created_at)
+                ).scalars()
+                if row.event_type
+                in (EventType.POST_NOT_REACHABLE.value, EventType.POST_REACHABLE_AGAIN.value)
+            ]
+        finally:
+            session.close()
+
+    def _observe(
+        self, post_id: uuid.UUID, *, day: int, views: int, visibility: PostVisibility | None
+    ) -> None:
+        measurement_tasks.record_observation(
+            post_id,
+            actor=OPERATOR,
+            evidence_source=EvidenceSource.OFFICIAL_API,
+            observed_at=PUBLISHED + timedelta(days=day),
+            views=views,
+            visibility=visibility,
+        )
+
+    def test_a_post_going_private_is_recorded_once_not_every_sweep(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        post_id = _live_post(factory, cleanup, campaign_id=None)
+        self._observe(post_id, day=1, views=5, visibility=PostVisibility.PUBLIC)
+        self._observe(post_id, day=2, views=5, visibility=PostVisibility.PRIVATE)
+        self._observe(post_id, day=3, views=5, visibility=PostVisibility.PRIVATE)
+
+        assert self._events(factory, post_id) == [EventType.POST_NOT_REACHABLE.value]
+
+    def test_a_post_published_public_is_not_news(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        """Otherwise every post CROS ever publishes writes an event saying the
+        expected thing happened, and the one that matters is buried in them."""
+        post_id = _live_post(factory, cleanup, campaign_id=None)
+        self._observe(post_id, day=1, views=33, visibility=PostVisibility.PUBLIC)
+
+        assert self._events(factory, post_id) == []
+
+    def test_a_first_reading_that_is_private_is_news_even_with_nothing_before_it(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        """The live case: the post went up private and nobody was told for
+        three days, so "it has always been like this" is not a reason to stay
+        quiet about it."""
+        post_id = _live_post(factory, cleanup, campaign_id=None)
+        self._observe(post_id, day=1, views=5, visibility=PostVisibility.PRIVATE)
+
+        assert self._events(factory, post_id) == [EventType.POST_NOT_REACHABLE.value]
+
+    def test_fixing_it_is_recorded_too(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        post_id = _live_post(factory, cleanup, campaign_id=None)
+        self._observe(post_id, day=1, views=5, visibility=PostVisibility.PRIVATE)
+        self._observe(post_id, day=2, views=900, visibility=PostVisibility.PUBLIC)
+
+        assert self._events(factory, post_id) == [
+            EventType.POST_NOT_REACHABLE.value,
+            EventType.POST_REACHABLE_AGAIN.value,
+        ]
+
+    def test_a_source_that_reports_no_audience_says_nothing_about_one(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        post_id = _live_post(factory, cleanup, campaign_id=None)
+        self._observe(post_id, day=1, views=5, visibility=PostVisibility.PRIVATE)
+        self._observe(post_id, day=2, views=6, visibility=None)
+
+        assert self._events(factory, post_id) == [EventType.POST_NOT_REACHABLE.value]
+
+
+@pytest.mark.usefixtures("wired")
 class TestTheHistoryThatUnlocksExpectedValue:
     def test_only_mature_posts_on_the_right_platform_count(
         self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
@@ -474,6 +643,135 @@ class TestTheHistoryThatUnlocksExpectedValue:
 
         assert history.count == 1
         assert history.median_views == 10_000
+
+    def test_a_post_nobody_can_watch_is_not_evidence_about_what_a_post_gets(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        """The defect this feature exists for, in one test.
+
+        A post that is private on the platform did not get a small audience -
+        it got no chance at one, and its counter is the owner's own replays.
+        Left in, it drags the median that every future forecast is computed
+        from towards a number nobody was ever shown.
+        """
+        public = _live_post(factory, cleanup, campaign_id=None)
+        private = _live_post(factory, cleanup, campaign_id=None)
+
+        for post_id, views, visibility in (
+            (public, 10_000, PostVisibility.PUBLIC),
+            (private, 5, PostVisibility.PRIVATE),
+        ):
+            measurement_tasks.record_observation(
+                post_id,
+                actor=OPERATOR,
+                evidence_source=EvidenceSource.OFFICIAL_API,
+                observed_at=PUBLISHED + timedelta(days=1),
+                views=views,
+                visibility=visibility,
+            )
+
+        session = factory()
+        try:
+            history = metric_store.view_history(
+                session, platforms=["tiktok"], published_before=NOW - timedelta(days=7)
+            )
+        finally:
+            session.close()
+
+        assert history.count == 1
+        assert history.median_views == 10_000
+
+    def test_unlisted_still_counts(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        """An unlisted post is watchable by anyone with the link - which is how
+        a campaign reviewer opens one. Excluding it would throw away a real
+        observation to fix a different problem."""
+        post_id = _live_post(factory, cleanup, campaign_id=None)
+        measurement_tasks.record_observation(
+            post_id,
+            actor=OPERATOR,
+            evidence_source=EvidenceSource.OFFICIAL_API,
+            observed_at=PUBLISHED + timedelta(days=1),
+            views=200,
+            visibility=PostVisibility.UNLISTED,
+        )
+
+        session = factory()
+        try:
+            history = metric_store.view_history(
+                session, platforms=["tiktok"], published_before=NOW - timedelta(days=7)
+            )
+        finally:
+            session.close()
+
+        assert history.count == 1
+        assert history.median_views == 200
+
+    def test_making_it_public_again_brings_it_back_by_itself(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        """The exclusion reads the newest reading, so the remedy is a
+        measurement rather than a command. Nothing has to be un-marked."""
+        post_id = _live_post(factory, cleanup, campaign_id=None)
+        for day, views, visibility in (
+            (1, 5, PostVisibility.PRIVATE),
+            (2, 900, PostVisibility.PUBLIC),
+        ):
+            measurement_tasks.record_observation(
+                post_id,
+                actor=OPERATOR,
+                evidence_source=EvidenceSource.OFFICIAL_API,
+                observed_at=PUBLISHED + timedelta(days=day),
+                views=views,
+                visibility=visibility,
+            )
+
+        session = factory()
+        try:
+            history = metric_store.view_history(
+                session, platforms=["tiktok"], published_before=NOW - timedelta(days=7)
+            )
+        finally:
+            session.close()
+
+        assert history.count == 1
+        assert history.median_views == 900
+
+    def test_an_observation_that_reports_no_audience_does_not_unknow_the_last_one(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        """A human typing a view count off a screen asserts nothing about who
+        can watch it. Letting that silence overwrite what the platform said an
+        hour earlier would turn a known problem back into an unexamined one -
+        and put the post straight back into the median."""
+        post_id = _live_post(factory, cleanup, campaign_id=None)
+        measurement_tasks.record_observation(
+            post_id,
+            actor=OPERATOR,
+            evidence_source=EvidenceSource.OFFICIAL_API,
+            observed_at=PUBLISHED + timedelta(days=1),
+            views=5,
+            visibility=PostVisibility.PRIVATE,
+        )
+        measurement_tasks.record_observation(
+            post_id,
+            actor=OPERATOR,
+            evidence_source=EvidenceSource.HUMAN_ENTRY,
+            observed_at=PUBLISHED + timedelta(days=2),
+            views=6,
+        )
+
+        session = factory()
+        try:
+            assert metric_store.latest_visibility(session, post_id) is PostVisibility.PRIVATE
+            history = metric_store.view_history(
+                session, platforms=["tiktok"], published_before=NOW - timedelta(days=7)
+            )
+        finally:
+            session.close()
+
+        assert history.count == 0
 
     def test_the_latest_observation_per_post_is_the_one_that_counts(
         self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]

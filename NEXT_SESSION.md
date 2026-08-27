@@ -1,5 +1,90 @@
 # Resume here
 
+**2026-08-27, ninth session: phase 9 - the first post CROS ever published had
+been private on YouTube for three days, and nothing had asked.**
+
+Phase 8 left one buildable thing in the ranking - a real expected value to
+replace the break-even proxy - and said it needs observations rather than code.
+Looking at the observations first found this:
+
+    01a03aa4  2LNBnd6Y8jI   LIVE in CROS   private on YouTube   5 views since 08-25
+    01a03eda  KWmoMpZbbkA   LIVE           public               33
+    01a04033  z9fHWyJbEG8   LIVE           public               54
+
+Five views on a post nobody but its owner can open are the owner's own replays,
+and all five were on their way into the median that prices the next campaign.
+**The fact was never missing.** The collector has written `privacy_status` into
+`raw` since the first automatic sweep, and the comment in `record_observation`
+says in as many words that this is how a reader finds out later that a post with
+five views was private. Nothing read it back. A fact recorded and a fact used
+are two different things, and the gap between them was a column.
+
+**`metrics.visibility` (`a3f79c25d1b8`), and the reader treats it three ways.**
+`PUBLIC`, `UNLISTED`, `PRIVATE`, `NULL`.
+
+* **Only `PRIVATE` is excluded from the view history.** An unlisted video is
+  watchable by anyone holding the link - which is exactly how a campaign's
+  reviewer opens one - so it earns less because nothing distributes it, not
+  nothing. Folding it in would throw away real posts to fix a different problem.
+* **`NULL` is not an accusation.** Every observation taken before this column
+  existed carries none, and reading absence as "private" would drop the whole
+  back catalogue out of the median on the strength of a field that had not been
+  filled in yet. The mirror image of the bug, and the same mistake.
+* **A word YouTube has not used before is unknown, not private.** `_visibility`
+  maps three strings and logs anything else; `raw` keeps the word. Guessing
+  pessimistically is still guessing.
+* **Excluded, never floored to zero.** A private post is not a post that did
+  badly. It is not a published post.
+
+**The exclusion is a reading, so the remedy is a measurement.** Nothing is
+marked and nothing needs un-marking: `view_history` looks at the newest reading
+that carries an audience, so making the video public and measuring it again
+brings the post back by itself. Verified: `count=2, median=33` against the live
+database, where without the rule it is `count=3` over a 5 nobody saw.
+
+**The count and the audience come from different rows on purpose.** A human
+typing a view count asserts nothing about who can watch it, and letting that
+silence overwrite what the platform said an hour earlier would put an
+unwatchable post straight back into the median. `view_history` and
+`latest_visibility` take the same reading deliberately - one refuses a claim and
+the other prices the next campaign, and two answers to one question is how they
+drift.
+
+**`--submit` refuses, and that is the only new refusal.** A submission is a
+claim made to somebody who is about to open the link and find nothing; a
+rejected claim is on file against the channel. It names `--observe` in the
+remedy, because the operator may have fixed it on the platform a minute ago and
+CROS would not know until the next sweep.
+
+**`POST_NOT_REACHABLE` is written when the answer changes, not when it is
+true.** An hourly event repeating itself is how the one that matters gets
+missed. `public -> unlisted` is silent (both watchable, nothing downstream
+decides differently); a *first* reading that is private is not, because "it has
+always been like this" is exactly what happened here for three days.
+
+**The card keeps the number and says what it is a number of.**
+
+    - 01a03aa4  youtube:@joker-e6t9b  1d old  5 views  (private)
+
+    1 nobody can watch. Change that on the platform, not here - CROS reads the
+    audience, it cannot set it. The next reading puts the post back in the
+    history by itself.
+
+Verified against the real API and the real database, not a fixture: a sweep
+recorded `was=null now=PRIVATE` for the live post, `measure --live` names it,
+the audit log holds one `POST_NOT_REACHABLE`, and `/posts` renders the two
+lines above. Containers rebuilt - the second step is still a rebuild.
+
+Counts: **2191 tests, exit 0**; ruff and mypy clean on 193 source files.
+Migration `a3f79c25d1b8` on both databases.
+
+**Next.** Unchanged, and now on evidence that is worth calibrating from: the
+break-even proxy is still the ranking's own docstring's complaint, and it needs
+matured observations. The oldest post matures 2026-09-01 - *if* somebody makes
+it public, which is the one thing here CROS cannot do.
+
+---
+
 **2026-08-27, eighth session: phase 8 - the sweeper's ordering became something
 that can be wrong.**
 

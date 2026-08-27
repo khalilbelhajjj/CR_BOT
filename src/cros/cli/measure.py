@@ -10,10 +10,16 @@
     python -m cros.cli.measure --dispute <payout-id> --reason "..."
     python -m cros.cli.measure --reconcile <campaign-id>
 
-Every number here is typed in by a person, because no platform API access
-exists (open questions 2 and 4). That is not a workaround: an operator who can
-paste a post URL can read the view count beside it, and a number a human read
-off a dashboard is a better fact than a number nobody has.
+Every number here can be typed in by a person, and on every platform but
+YouTube it has to be (open questions 2 and 4). That is not a workaround: an
+operator who can paste a post URL can read the view count beside it, and a
+number a human read off a dashboard is a better fact than a number nobody has.
+YouTube is read automatically, on a schedule, by ``collect_metrics``.
+
+``--live`` also says when a post cannot be reached. A post the platform will
+show nobody is not a quiet post - it is not a published one, its counter
+measures your own replays, and a claim submitted against it is a claim the
+campaign will reject.
 
 ``--reconcile`` changes nothing. It compares what the brief owes with what
 arrived and prints where they disagree; opening a dispute is a separate verb,
@@ -28,11 +34,12 @@ import uuid
 from collections.abc import Sequence
 from decimal import Decimal, InvalidOperation
 
-from cros.core.domain.enums import EvidenceSource, PayoutState, PostState
+from cros.core.domain.enums import EvidenceSource, PayoutState, PostState, PostVisibility
 from cros.core.domain.events import Actor
 from cros.core.errors import CrosError
 from cros.core.measurement.reconciliation import Reconciliation, Severity
 from cros.core.ports.usage import Money
+from cros.infrastructure.postgres.metrics import metric_store
 from cros.infrastructure.postgres.payouts import payout_store
 from cros.infrastructure.postgres.posts import post_store
 from cros.infrastructure.postgres.session import session_scope
@@ -81,9 +88,28 @@ def _live() -> int:
             return 0
 
         print(f"{len(rows)} live post(s):")
+        unreachable = 0
         for row in rows:
             when = row.published_at.date().isoformat() if row.published_at else "?"
             print(f"  {row.id}  {row.platform:<10} published {when}  {row.url or '(no url)'}")
+            seen = metric_store.latest_visibility(session, row.id)
+            if seen is not None and not seen.reachable:
+                unreachable += 1
+                print(
+                    f"      {seen.value.lower()} on {row.platform} - nobody but you can "
+                    "watch it, so its view count is not evidence and no claim on it "
+                    "will be credited"
+                )
+
+        if unreachable:
+            # Said once, at the bottom, rather than repeated under each post:
+            # the remedy is the same for all of them and it is not a CROS
+            # command. CROS can read the audience; it cannot set it.
+            print(
+                f"\n{unreachable} of these cannot be reached. Change that on the "
+                "platform itself, then measure again -\nthe next reading brings "
+                "the post back into the history by itself."
+            )
 
         pending = payout_store.in_state(session, PayoutState.EXPECTED, limit=100)
         if pending:
@@ -120,6 +146,7 @@ def _observe(args: argparse.Namespace) -> int:
         shares=args.shares,
         saves=args.saves,
         credited_views=args.credited,
+        visibility=PostVisibility(args.visibility.upper()) if args.visibility else None,
     )
     print(f"Recorded observation {result['metric_id']} on post {result['post_id']}.")
     if args.credited is None:
@@ -153,6 +180,24 @@ def _removed(args: argparse.Namespace) -> int:
 
 
 def _submit(args: argparse.Namespace) -> int:
+    with session_scope() as session:
+        seen = metric_store.latest_visibility(session, uuid.UUID(args.submit))
+    if seen is not None and not seen.reachable:
+        # A refusal rather than a warning, because the whole transaction is a
+        # claim made to a counterparty who is about to open the link and find
+        # nothing. It names the reading it is refusing on, since the operator
+        # may have fixed this on the platform a minute ago and CROS would not
+        # know until the next sweep.
+        print(
+            f"error: the last reading says this post is {seen.value.lower()} - a "
+            "reviewer opening\nthe link would see nothing, and a claim on it is "
+            "a claim they will reject.\n\n"
+            "If you have already made it public, record that first:\n"
+            f"  python -m cros.cli.measure --observe {args.submit} --views N",
+            file=sys.stderr,
+        )
+        return 1
+
     result = measurement_tasks.submit_post(
         uuid.UUID(args.submit),
         actor=_ACTOR,
@@ -335,6 +380,13 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--currency", default="USD")
     parser.add_argument("--reason", help="why - required by every verb that judges something")
     parser.add_argument("--external-id", help="the counterparty's own reference, if there is one")
+    parser.add_argument(
+        "--visibility",
+        choices=[value.value.lower() for value in PostVisibility],
+        help=(
+            "who could watch it when you looked; only worth typing on a platform CROS cannot read"
+        ),
+    )
     parser.add_argument(
         "--source",
         default=EvidenceSource.HUMAN_ENTRY.value,

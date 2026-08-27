@@ -15,7 +15,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime
 
-from cros.core.domain.enums import Remedy
+from cros.core.domain.enums import PostVisibility, Remedy
 from cros.core.economics import CampaignScore
 from cros.core.services.kill_switch import KillSwitchState
 
@@ -171,6 +171,22 @@ class PostView:
     #: post that has been live a week and never been looked at, and it is the
     #: number that tells an operator this card is the job.
     observations: int = 0
+    #: Who the platform last said could watch it, lower-cased as the platform
+    #: words it. ``None`` means no source has reported an audience, which is
+    #: not the same as public.
+    visibility: str | None = None
+
+    @property
+    def reachable(self) -> bool | None:
+        """Whether anybody but the owner could open it, or ``None`` if unknown.
+
+        Three-valued on purpose. A card that turned "nobody has reported an
+        audience" into "it is fine" would be the same silent optimism that let
+        a private post sit in the history for three days.
+        """
+        if self.visibility is None:
+            return None
+        return PostVisibility(self.visibility.upper()).reachable
 
     def age_days(self, now: datetime) -> int | None:
         """Whole days since it went live, or ``None`` if it has not."""

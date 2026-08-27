@@ -59,6 +59,7 @@ from cros.core.domain.enums import (
     EvidenceSource,
     PayoutState,
     PostState,
+    PostVisibility,
     PublishMode,
     Remedy,
     SaturationLevel,
@@ -793,6 +794,12 @@ class Metric(Base):
     saves: Mapped[int | None] = mapped_column(BigInteger)
     credited_views: Mapped[int | None] = mapped_column(BigInteger)
 
+    #: What the platform said the audience was when this was read. NULL means
+    #: the source does not report it, which is not the same as "public": every
+    #: observation taken before this column existed is NULL, and none of them
+    #: is evidence that anybody could reach the post.
+    visibility: Mapped[str | None] = mapped_column(String(16))
+
     raw: Mapped[dict[str, Any]] = mapped_column(
         JSONB, nullable=False, server_default=text("'{}'::jsonb")
     )
@@ -800,6 +807,7 @@ class Metric(Base):
 
     __table_args__ = (
         enum_check("evidence_source", EvidenceSource),
+        enum_check("visibility", PostVisibility),
         Index("ix_metrics_post_id_observed_at", "post_id", "observed_at"),
     )
 

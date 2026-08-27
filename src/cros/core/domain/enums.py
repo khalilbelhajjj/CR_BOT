@@ -89,6 +89,33 @@ class PostState(StrEnum):
     REMOVED = "REMOVED"
 
 
+class PostVisibility(StrEnum):
+    """Who the *platform* says can watch a post, at the moment it was measured.
+
+    Not a state CROS decides and not one it can set - a measured fact about the
+    world, read back with the counters and recorded beside them. A post is
+    ``LIVE`` because CROS published it; whether anybody can reach it is a
+    different question, and on this machine the two disagreed for three days
+    before anything asked.
+
+    ``UNLISTED`` is deliberately not lumped in with ``PRIVATE``. An unlisted
+    video is watchable by anyone holding the link - which is exactly how a
+    campaign's reviewer opens one - so it earns fewer views than a public post
+    because nothing distributes it, not none. Only ``PRIVATE`` means nobody but
+    the owner can see it, and only ``PRIVATE`` makes a view count evidence
+    about nothing.
+    """
+
+    PUBLIC = "PUBLIC"
+    UNLISTED = "UNLISTED"
+    PRIVATE = "PRIVATE"
+
+    @property
+    def reachable(self) -> bool:
+        """Whether somebody other than the owner could have watched it."""
+        return self is not PostVisibility.PRIVATE
+
+
 class SubmissionState(StrEnum):
     PENDING = "PENDING"
     SUBMITTED = "SUBMITTED"

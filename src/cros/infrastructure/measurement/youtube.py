@@ -35,7 +35,7 @@ from uuid import UUID
 import httpx
 
 from cros.core.clock import Clock, SystemClock
-from cros.core.domain.enums import CostCategory, EvidenceSource
+from cros.core.domain.enums import CostCategory, EvidenceSource, PostVisibility
 from cros.core.errors import ProviderError, ProviderUnavailableError
 from cros.core.logging import get_logger
 from cros.core.ports.measurement import MetricSnapshot
@@ -53,6 +53,15 @@ API_URL: Final[str] = "https://www.googleapis.com/youtube/v3/videos"
 MAX_IDS_PER_CALL: Final[int] = 50
 
 DEFAULT_TIMEOUT: Final[float] = 30.0
+
+#: YouTube's word for an audience, mapped to CROS's. The mapping lives here
+#: rather than in the domain because "unlisted" is YouTube's vocabulary, and
+#: the next platform's will be different.
+_VISIBILITY: Final[dict[str, PostVisibility]] = {
+    "public": PostVisibility.PUBLIC,
+    "unlisted": PostVisibility.UNLISTED,
+    "private": PostVisibility.PRIVATE,
+}
 
 
 class YouTubeMetrics:
@@ -217,6 +226,7 @@ class YouTubeMetrics:
             # ``credited_views`` belongs to the *campaign* platform's dashboard,
             # never to the publisher. Left absent on purpose (V7 correction #6).
             credited_views=None,
+            visibility=_visibility(status.get("privacyStatus")),
             raw={
                 "privacy_status": str(status.get("privacyStatus") or ""),
                 "statistics": {k: str(v) for k, v in statistics.items()},
@@ -249,3 +259,26 @@ def _count(value: object) -> int | None:
     except (TypeError, ValueError):
         return None
     return number if number >= 0 else None
+
+
+def _visibility(value: object) -> PostVisibility | None:
+    """What YouTube said the audience is, or ``None`` when it said nothing CROS
+    understands.
+
+    A word not in the mapping is recorded as unknown rather than guessed at.
+    The temptation is to read "anything that is not ``public`` is private" and
+    exclude it from the history, which is the mirror image of the bug this
+    exists to fix: inventing a fact about reach in the pessimistic direction is
+    still inventing one. The raw payload keeps the word itself, so a value
+    nobody anticipated is findable rather than lost.
+    """
+    if value is None:
+        return None
+    known = _VISIBILITY.get(str(value).strip().lower())
+    if known is None:
+        logger.warning(
+            "youtube_metrics.unknown_privacy_status",
+            privacy_status=str(value),
+            consequence="recorded as unknown; this post is neither excluded nor trusted",
+        )
+    return known

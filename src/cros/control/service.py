@@ -1678,6 +1678,15 @@ class ControlPlane:
             last_views=latest.views if latest is not None else None,
             last_observed_at=(ensure_utc(latest.observed_at) if latest is not None else None),
             observations=observations,
+            # Not ``latest.visibility``: the newest row is often a human's
+            # typed view count, which asserts nothing about the audience, and
+            # letting that silence erase what the platform said an hour before
+            # would turn a known problem back into an unexamined one.
+            visibility=(
+                value.value.lower()
+                if (value := metric_store.latest_visibility(session, row.id))
+                else None
+            ),
         )
 
     def _account_view(self, row: Account) -> AccountView:

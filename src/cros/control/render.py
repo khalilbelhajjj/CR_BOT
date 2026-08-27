@@ -344,7 +344,19 @@ def _measurement_line(view: PostView, now: datetime) -> str:
 
     ago = view.measured_days_ago(now)
     when = "today" if ago == 0 else f"{ago}d ago"
-    return f"Last seen at {view.last_views:,} views ({when}, {view.observations} observation(s))."
+    seen = f"Last seen at {view.last_views:,} views ({when}, {view.observations} observation(s))."
+    if view.reachable is not False:
+        return seen
+    # The count is still printed. It is a true reading of a counter, and
+    # hiding it would leave the operator unable to tell a post that went
+    # private yesterday from one that went private before anybody saw it.
+    # What follows says what the count is a count of.
+    return (
+        f"{seen}\n"
+        f"{view.platform} says it is {view.visibility}: nobody but you can open "
+        "it, so those are your own views. It counts for nothing until you change "
+        "that on the platform."
+    )
 
 
 def publish_queue_summary(clips: list[ClipView], posts: list[PostView]) -> str:
@@ -393,6 +405,7 @@ def live_queue_summary(views: list[PostView], now: datetime) -> str:
         return "No posts are live.\nA post appears here once you confirm it went up, from /publish."
 
     never = sum(1 for view in views if view.last_views is None)
+    unreachable = [view for view in views if view.reachable is False]
     lines = [f"{len(views)} live post(s):"]
     for view in views:
         parts = [_short(view.post_id), view.account_label]
@@ -400,6 +413,11 @@ def live_queue_summary(views: list[PostView], now: datetime) -> str:
         if age is not None:
             parts.append(f"{age}d old")
         parts.append("never measured" if view.last_views is None else f"{view.last_views:,} views")
+        if view.reachable is False:
+            # Beside the view count rather than under it, because it is the
+            # word that says what that count means: 5 views on a private post
+            # is not a small audience, it is the owner's own replays.
+            parts.append(f"({view.visibility})")
         lines.append("- " + "  ".join(parts))
 
     if never:
@@ -407,6 +425,13 @@ def live_queue_summary(views: list[PostView], now: datetime) -> str:
         lines.append(
             f"{never} of these has never been measured. "
             "Nothing can be forecast from a post nobody has opened."
+        )
+    if unreachable:
+        lines.append("")
+        lines.append(
+            f"{len(unreachable)} nobody can watch. Change that on the platform, "
+            "not here - CROS reads the audience, it cannot set it. The next "
+            "reading puts the post back in the history by itself."
         )
     return "\n".join(lines)
 

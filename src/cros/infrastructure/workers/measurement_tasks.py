@@ -48,6 +48,7 @@ from cros.core.domain.enums import (
     EvidenceSource,
     PayoutState,
     PostState,
+    PostVisibility,
     SubmissionState,
 )
 from cros.core.domain.events import Actor, EntityType, EventType
@@ -114,6 +115,7 @@ def record_observation(
     shares: int | None = None,
     saves: int | None = None,
     credited_views: int | None = None,
+    visibility: PostVisibility | None = None,
     raw: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Write down what a post shows right now.
@@ -136,6 +138,7 @@ def record_observation(
     with session_scope() as session:
         post = post_store.get(session, post_id)
         _require_live(post)
+        previous_visibility = metric_store.latest_visibility(session, post_id)
         if post.published_at is not None and at < post.published_at:
             raise CrosError(
                 "an observation cannot predate the post it observes",
@@ -157,10 +160,15 @@ def record_observation(
                 shares=shares,
                 saves=saves,
                 credited_views=credited_views,
-                # What the source said, kept verbatim. It is how a reader finds
-                # out months later that a post with five views was *private* -
-                # a fact no counter carries and one that changes what the five
-                # means entirely.
+                # The fact that says what the counters *mean*. It used to live
+                # only in ``raw`` below, described there as how a reader finds
+                # out months later that a post with five views was private -
+                # which is exactly what happened, and months later is too late
+                # for a median that was already using the five.
+                visibility=visibility,
+                # What the source said, kept verbatim, including the word it
+                # used for the audience. A vocabulary CROS does not recognise
+                # is findable here rather than lost.
                 raw=raw or {},
             ),
         )
@@ -174,10 +182,67 @@ def record_observation(
             input_={"post_id": str(post_id)},
             output=metric_store.snapshot(row),
         )
+        _record_visibility_change(
+            session,
+            post=post,
+            was=previous_visibility,
+            became=visibility,
+            actor=actor,
+        )
         snapshot = metric_store.snapshot(row)
 
     logger.info("measurement.observed", post_id=str(post_id), views=views)
     return snapshot
+
+
+def _record_visibility_change(
+    session: Session,
+    *,
+    post: Post,
+    was: PostVisibility | None,
+    became: PostVisibility | None,
+    actor: Actor,
+) -> None:
+    """Write an event when *reachability* changed, not whenever the word did.
+
+    The event exists to carry one fact to a person: whether anybody can watch
+    this post. So ``public`` to ``unlisted`` is silent - both are watchable and
+    nothing downstream decides differently - while either to ``private`` is
+    not. Silent too: a source that reports no audience at all (a human typing a
+    view count off a screen is not asserting one), an unchanged answer, and a
+    first reading that is reachable, because "the post we just published is
+    public" is not news and an event per sweep would bury the one that is.
+    """
+    if became is None or became is was:
+        return
+    if became.reachable and (was is None or was.reachable):
+        return
+
+    reachable = became.reachable
+    audit_log.record(
+        session,
+        event_type=(EventType.POST_REACHABLE_AGAIN if reachable else EventType.POST_NOT_REACHABLE),
+        entity_type=EntityType.POST,
+        entity_id=post.id,
+        actor=actor,
+        reason=(
+            f"{post.platform} now says this post is {became.value.lower()}."
+            if reachable
+            else (
+                f"{post.platform} says this post is {became.value.lower()}: nobody "
+                "but its owner can watch it, so its view count is evidence about "
+                "nothing and is excluded from the history until that changes."
+            )
+        ),
+        input_={"post_id": str(post.id), "was": was.value if was else None},
+        output={"visibility": became.value, "url": post.url},
+    )
+    logger.warning(
+        "measurement.visibility_changed",
+        post_id=str(post.id),
+        was=was.value if was else None,
+        now=became.value,
+    )
 
 
 def record_removal(post_id: uuid.UUID, *, reason: str, actor: Actor) -> dict[str, Any]:
@@ -907,6 +972,7 @@ def _store_snapshot(snapshot: MetricSnapshot) -> None:
         shares=snapshot.shares,
         saves=snapshot.saves,
         credited_views=snapshot.credited_views,
+        visibility=snapshot.visibility,
         raw=dict(snapshot.raw),
     )
 

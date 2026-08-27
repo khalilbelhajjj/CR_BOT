@@ -73,6 +73,14 @@ class EventType(StrEnum):
 
     # --- Measurement ---
     METRIC_RECORDED = "METRIC_RECORDED"
+    #: A reading found the post is no longer reachable by anybody but its
+    #: owner. Written when the answer *changes*, not on every sweep that finds
+    #: it still private: an hourly event saying the same thing is how a real
+    #: one gets missed.
+    POST_NOT_REACHABLE = "POST_NOT_REACHABLE"
+    #: And the other direction, because a post made public again is the thing
+    #: the operator was asked to do, and the log should show they did it.
+    POST_REACHABLE_AGAIN = "POST_REACHABLE_AGAIN"
     SUBMISSION_RECORDED = "SUBMISSION_RECORDED"
     PAYOUT_RECORDED = "PAYOUT_RECORDED"
     COST_RECORDED = "COST_RECORDED"

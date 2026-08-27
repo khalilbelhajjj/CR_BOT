@@ -19,7 +19,7 @@ from datetime import datetime
 from typing import Protocol, runtime_checkable
 from uuid import UUID
 
-from cros.core.domain.enums import EvidenceSource
+from cros.core.domain.enums import EvidenceSource, PostVisibility
 from cros.core.ports.usage import Money, ProviderCall
 
 
@@ -41,6 +41,13 @@ class MetricSnapshot:
     shares: int | None = None
     saves: int | None = None
     credited_views: int | None = None
+    #: Who the platform said could watch it when this reading was taken, or
+    #: ``None`` when the source does not report it - a human typing a view
+    #: count off a screen is not asserting anything about the audience. It is
+    #: recorded with the counter rather than derived later because it is the
+    #: fact that says what the counter *means*: five views on a private video
+    #: is not a small audience, it is no audience.
+    visibility: PostVisibility | None = None
     raw: dict[str, object] = field(default_factory=dict)
 
     def __post_init__(self) -> None:

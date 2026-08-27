@@ -763,9 +763,11 @@ sorted first, each with a `[Record views]` button that asks for the number and
 takes it as a reply. It records `HUMAN_ENTRY`, exactly as the terminal does, and
 it refuses `12.3K`.
 
-Every number here is typed in by a person, and that is not a workaround: an
-operator who can paste a post URL can read the view count beside it, and a
-number a human read off a dashboard is a better fact than a number nobody has.
+Every number here **can** be typed in by a person, and on every platform but
+YouTube it has to be — that is not a workaround: an operator who can paste a
+post URL can read the view count beside it, and a number a human read off a
+dashboard is a better fact than a number nobody has. YouTube is read
+automatically on a schedule, because the grant that uploads also reads.
 `evidence_source` is recorded on every observation and every payment, because a
 figure typed off a dashboard and a figure pulled from an API are different
 claims and a dispute has to say which.
@@ -790,6 +792,25 @@ person who opened the app and typed nothing has not measured a quiet post.
 `--removed` records a takedown, and it is the one place the system decides
 something on its own: the account is quarantined immediately, because a takedown
 *is* the platform acting on that channel. Only a human can release it again.
+
+**A post the platform will show nobody is not a post that did badly.** Every
+reading records who could watch it, and CROS's own first publication spent three
+days `LIVE` in the database while YouTube had it `private` — five views, all of
+them the owner's, on their way into the median that prices the next campaign.
+So a post whose latest reading says `private` is **excluded from the view
+history**, named on `--live` and on `/posts`, and refused by `--submit`, because
+a claim on a link the reviewer cannot open is a claim they will reject. The
+count itself is still printed: hiding it would leave nobody able to tell a post
+that went private yesterday from one nobody ever saw.
+
+`unlisted` is deliberately **not** the same answer. An unlisted video is
+watchable by anyone holding the link, which is exactly how a campaign's reviewer
+opens one — it earns less because nothing distributes it, not nothing. And an
+audience nobody has *reported* is not an accusation either: every observation
+taken before this was recorded carries none, and reading that as "private"
+would refuse the entire back catalogue. The remedy is a measurement, not a
+command — change it on the platform, and the next reading puts the post back in
+the history by itself.
 
 A post that is live and has never been observed shows **"never measured"**, not
 zero views, and sorts to the top of `/posts`. Those are different facts: a post
