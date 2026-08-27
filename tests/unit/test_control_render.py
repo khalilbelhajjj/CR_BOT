@@ -606,6 +606,26 @@ class TestSweepCard:
         assert "12.50" in card
         assert "not measured" not in card
 
+    def test_a_window_with_no_stall_at_all_says_the_number_is_inferred(self) -> None:
+        """Found by reading a real card. The first one said "53 moved, 0
+        stalled" over a window containing 21 attempts that had all failed -
+        before the sweeper started writing stalls down. With nothing subtracted
+        from anything, the whole column is the inference."""
+        card = sweep_card(_report(_work(attempts=27, stalls=0)))
+
+        assert "every 'moved' above is inferred" in card
+
+    def test_a_window_that_recorded_stalls_is_not_lectured(self) -> None:
+        """One sentence on a phone has to earn its place. Where a stall was
+        actually subtracted, the number is a reading and needs no caveat."""
+        card = sweep_card(_report(_work(attempts=27, stalls=4)))
+
+        assert "inferred" not in card
+
+    def test_an_idle_window_is_not_lectured_either(self) -> None:
+        """Zero attempts and zero stalls is not an inference about anything."""
+        assert "inferred" not in sweep_card(_report())
+
     def test_a_long_list_is_cut_and_says_how_much_it_cut(self) -> None:
         """A phone, not a terminal: a card nobody scrolls to the end of is a
         card nobody reads."""

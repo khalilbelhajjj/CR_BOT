@@ -38,7 +38,7 @@ it meets what happened:
 "unnecessary dict comprehension" is what rewrote the working comprehension into
 it. A lint autofix is a code change and deserves the same running as any other.
 
-Counts: **2164 tests, exit 0**; ruff and mypy clean on 193 source files. No
+Counts: **2167 tests, exit 0**; ruff and mypy clean on 193 source files. No
 migration.
 
 **And `/sweep` on the phone, the same afternoon.** The report existed only at a
@@ -57,6 +57,14 @@ had been up 13 hours. `docker compose build control && docker compose up -d
 control` fixed it, and the lesson is now in the README beside the command list -
 this is the deploy-shaped member of the same family as the four wiring defects.
 **Adding a Telegram command is two steps, and the second one is a rebuild.**
+
+**And what reading the first real card found.** It said *"53 moved something; 0
+stalled"* over a window that contained the 21 asset attempts which had all
+failed - they predate `SWEEP_STALLED`, so nothing was subtracted and the whole
+column was the inference. The terminal prints that caveat unconditionally; the
+phone card printed nothing. It now says so **when nothing in the window recorded
+a stall**, which is exactly when the number is entirely inferred - and stays
+quiet otherwise, because one sentence on a phone has to earn its place.
 
 **Next.** The report has nothing to report *about earnings* until a post is
 published and measured, which is the same wall M8 has been behind since M7: the

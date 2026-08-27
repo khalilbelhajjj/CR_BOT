@@ -107,6 +107,19 @@ class SweepWorkReport:
         return self.attempts - self.stalls
 
     @property
+    def every_move_inferred(self) -> bool:
+        """Whether *nothing* in this window recorded a stall.
+
+        The shape that makes ``moved`` worth a caveat rather than a footnote.
+        With no stall subtracted from anything, every "moved" here is the
+        inference and none of it is a reading - including any attempt made
+        before the sweeper began writing stalls down, which is a window this
+        report cannot see the edge of. A phone has room for one sentence, and
+        this is when it earns its place.
+        """
+        return self.attempts > 0 and self.stalls == 0
+
+    @property
     def anything_measured(self) -> bool:
         """Whether a single payout has been recorded against any of it.
 

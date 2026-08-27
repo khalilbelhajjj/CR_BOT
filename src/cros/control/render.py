@@ -713,6 +713,20 @@ def sweep_card(report: SweepWorkReport) -> str:
     if len(report.work) > _SWEEP_LINES:
         lines.append(f"... and {len(report.work) - _SWEEP_LINES} more.")
 
+    if report.every_move_inferred:
+        # Found by reading a real card. Nothing here recorded a stall, so the
+        # whole "moved" column is the inference and none of it is a reading -
+        # and the first real report said "53 moved, 0 stalled" over a window
+        # that included 21 attempts which had all failed, before the sweeper
+        # started writing stalls down. A number whose derivation is invisible
+        # is the one thing this system is built not to print.
+        lines.append("")
+        lines.append(
+            "Nothing here recorded a stall, so every 'moved' above is inferred: an "
+            "attempt with no stall beside it counts as movement - including any made "
+            "before the sweeper began writing stalls down."
+        )
+
     if not report.anything_measured:
         lines.append("")
         lines.append(
