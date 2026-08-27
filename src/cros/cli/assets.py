@@ -42,16 +42,13 @@ from cros.core.config import get_settings
 from cros.core.content import DetectionResult
 from cros.core.domain.enums import AssetState
 from cros.core.errors import CrosError
-from cros.infrastructure.media import HttpMediaFetcher
 from cros.infrastructure.postgres.assets import asset_store
 from cros.infrastructure.postgres.models import Asset
 from cros.infrastructure.postgres.moments import moment_store
 from cros.infrastructure.postgres.session import session_scope
 from cros.infrastructure.postgres.transcripts import transcript_store
-from cros.infrastructure.providers import WhisperTranscriber
-from cros.infrastructure.storage.s3_storage import S3Storage
+from cros.infrastructure.providers.wiring import configure_content_from_settings
 from cros.infrastructure.workers.asset_tasks import (
-    configure_content,
     ingest_asset_guarded,
     ingest_from_drive,
     media_type_for,
@@ -245,24 +242,14 @@ def _show(asset_id: uuid.UUID) -> int:
 def _wire() -> None:
     """Wire the real adapters this command needs.
 
-    All three of them, and no fake among them: a fake here would make the
-    command lie about what it did. The transcriber shares the storage client
-    the pipeline stores media through, because it is the same bucket the media
-    has to come back out of.
+    Through the same function the worker calls, and that is the point rather
+    than tidiness: this command's copy of the wiring was the *only* one for
+    months, so the worker ran the asset machine with no storage, no fetcher and
+    no transcriber and nobody noticed until seven real assets sat at ``STORED``
+    with twenty-one spent sweep attempts between them. Two copies of a wiring
+    is one copy that gets called and one that gets forgotten.
     """
-    settings = get_settings()
-    storage = S3Storage(settings)
-    configure_content(
-        storage=storage,
-        fetcher=HttpMediaFetcher(),
-        transcriber=WhisperTranscriber(
-            storage=storage,
-            model_size=settings.whisper_model,
-            device=settings.whisper_device,
-            compute_type=settings.whisper_compute_type,
-            language=settings.whisper_language or None,
-        ),
-    )
+    configure_content_from_settings(get_settings())
 
 
 def _render_detection(result: DetectionResult) -> None:

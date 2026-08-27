@@ -75,6 +75,9 @@ class SweepCandidate:
     #: rank as :func:`~cros.core.economics.ranking.rank_key_of` says the unknown
     #: ranks, which is above what is known to be bad.
     worth: CampaignScore | None = None
+    #: What stopped it the last time the sweeper picked it up, when that is on
+    #: file. Carried so a refusal can say more than "it did not move".
+    last_stall: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,9 +151,7 @@ def decide(
                 SweepDecision(
                     candidate,
                     sweep=False,
-                    reason=(
-                        f"already swept {candidate.attempts} times without moving; left for a human"
-                    ),
+                    reason=_over_budget(candidate),
                 )
             )
             continue
@@ -192,6 +193,18 @@ def in_worth_order(candidates: Iterable[SweepCandidate]) -> tuple[SweepCandidate
     campaigns; age still chooses between clips of the same campaign.
     """
     return tuple(sorted(candidates, key=lambda candidate: rank_key_of(candidate.worth)))
+
+
+def _over_budget(candidate: SweepCandidate) -> str:
+    """Why it is being left alone, and what it said last time.
+
+    The second half was missing until 2026-08-27 and it is the half an operator
+    needs. "Already swept three times without moving" tells you the pipeline is
+    stuck; it does not tell you that the worker has no transcriber, which is
+    what those three sweeps actually hit.
+    """
+    left = f"already swept {candidate.attempts} times without moving; left for a human"
+    return left if candidate.last_stall is None else f"{left} - last time: {candidate.last_stall}"
 
 
 def _worth(candidate: SweepCandidate) -> str:

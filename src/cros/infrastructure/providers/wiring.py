@@ -30,14 +30,18 @@ from cros.core.content.tagger import TagSuggester
 from cros.core.domain.enums import PublishMode
 from cros.core.errors import ConfigurationError
 from cros.core.logging import get_logger
+from cros.core.policies import load_render_policy
 from cros.core.ports.llm import LLMClient
 from cros.core.ports.publisher import Publisher
 from cros.core.risk.engine import RiskContext
+from cros.infrastructure.media import HttpMediaFetcher
 from cros.infrastructure.providers.anthropic_llm import AnthropicLLMClient
+from cros.infrastructure.providers.whisper import WhisperTranscriber
 from cros.infrastructure.publishing import ASSISTED_PLATFORMS, AssistedPublisher
 from cros.infrastructure.publishing.youtube import PLATFORM as YOUTUBE_PLATFORM
 from cros.infrastructure.publishing.youtube import YouTubePublisher
 from cros.infrastructure.storage.s3_storage import S3Storage
+from cros.infrastructure.video import FfmpegRenderer
 
 logger = get_logger(__name__)
 
@@ -265,6 +269,60 @@ def configure_metrics_from_settings(settings: Settings | None = None) -> tuple[s
     return ("youtube",)
 
 
+def configure_content_from_settings(settings: Settings | None = None) -> None:
+    """Wire the three machines that are not the campaign pipeline.
+
+    **Found in production, 2026-08-27, and it is the eighth of exactly this
+    shape.** Seven real assets sat at ``STORED`` in the working database with
+    twenty-one sweep attempts between them and no progress, because
+    ``configure_content`` was called by ``cli.assets`` and by nothing else. The
+    worker had a model, a publisher, a metrics source and a campaign source -
+    and no storage, no fetcher, no transcriber and no renderer. Every asset
+    task, every clip render and every edit the worker was handed had been
+    failing at its first line since M3.
+
+    Same family as the nine unregistered Celery tasks, the source registry no
+    worker populated, and ``cli.sweep --once`` having no brief parser: the code
+    is right, and the process it runs in never set it up. The difference here is
+    the size - it was three whole machines, not one step.
+
+    Nothing here needs a credential, which is why it is wired before the model
+    and outside its ``try``. Constructing a transcriber does not load a model
+    (faster-whisper loads on first use, and the import is inside ``_load``), and
+    constructing a renderer does not look for FFmpeg, so this stays cheap enough
+    to run in every forked worker process.
+    """
+    from cros.infrastructure.workers import asset_tasks, clip_tasks
+
+    resolved = settings or get_settings()
+    # One storage client for both. The transcriber reads the media back out of
+    # the bucket the ingest step wrote it into, and the renderer writes the clip
+    # into the same one - three users of one adapter, not three adapters.
+    storage = S3Storage(resolved)
+    asset_tasks.configure_content(
+        storage=storage,
+        fetcher=HttpMediaFetcher(),
+        transcriber=WhisperTranscriber(
+            storage=storage,
+            model_size=resolved.whisper_model,
+            device=resolved.whisper_device,
+            compute_type=resolved.whisper_compute_type,
+            language=resolved.whisper_language or None,
+        ),
+    )
+    clip_tasks.configure_clips(
+        renderer=FfmpegRenderer(
+            storage=storage,
+            policy=load_render_policy(),
+            ffmpeg_path=resolved.ffmpeg_path,
+            ffprobe_path=resolved.ffprobe_path,
+            font_path=resolved.ffmpeg_font_path or None,
+            caption_font=resolved.caption_font,
+        )
+    )
+    logger.info("content.configured", storage="s3", transcriber="faster-whisper")
+
+
 def configure_providers_from_settings(
     settings: Settings | None = None, *, strict: bool = False
 ) -> bool:
@@ -280,7 +338,7 @@ def configure_providers_from_settings(
     pulls in the Celery app and the whole worker package, and this module is
     imported by the CLI entry points too.
     """
-    from cros.infrastructure.workers import campaign_tasks, publish_tasks
+    from cros.infrastructure.workers import campaign_tasks, edit_tasks, publish_tasks
 
     resolved = settings or get_settings()
     configure_publishing_from_settings(resolved)
@@ -288,6 +346,9 @@ def configure_providers_from_settings(
     # Before the model, and outside its try: a worker with no API key still
     # ingests briefs perfectly well - it simply cannot parse them afterwards.
     configure_discovery_from_settings(resolved)
+    # Same reason, and the one that was missing entirely until 2026-08-27:
+    # storage, fetching, transcription and rendering need no credential at all.
+    configure_content_from_settings(resolved)
 
     try:
         client = build_llm_client(resolved)
@@ -302,11 +363,14 @@ def configure_providers_from_settings(
         return False
 
     campaign_tasks.configure_providers(llm=client)
-    # The same client, a different job. Tag suggestion is optional in a way
-    # brief parsing is not - without it a post carries the tags the brief
-    # required and nothing else, which is a complete post - so it is wired here,
-    # after the key has already proved to exist, rather than being a second
-    # thing that can fail.
+    # The same client, two more jobs. Both are wired here, after the key has
+    # proved to exist, rather than being two more things that can fail.
+    #
+    # Tag suggestion is optional in a way brief parsing is not - without it a
+    # post carries the tags the brief required and nothing else, which is a
+    # complete post. The editor is not optional in that sense but is only
+    # reached by ``--edit``, so an unwired one refuses at the step.
     publish_tasks.configure_tagger(TagSuggester(client))
+    edit_tasks.configure_editing(llm=client)
     logger.info("providers.llm_configured", model=client.model_id, effort=resolved.llm_effort)
     return True

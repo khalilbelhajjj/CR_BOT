@@ -33,6 +33,13 @@ What it will never do, whatever it finds:
 * **retry the same entity for ever.** A *failure* leaves the state where it was,
   which is the one case that would otherwise repeat until the bill arrives, so
   attempts are counted in the audit log and run out.
+* **spend an attempt without saying what happened to it.** Added 2026-08-27,
+  after seven real assets accumulated twenty-one attempts between them and a
+  history that explained none of them. A sweep that moves nothing writes a
+  ``SWEEP_STALLED`` row carrying what stopped it, and the refusal on the next
+  tick repeats it: "already swept 3 times without moving - last time: no
+  transcription client is configured" is an answer, where the count alone is
+  only the question.
 """
 
 from __future__ import annotations
@@ -265,6 +272,7 @@ def _candidates(
         since=now - window,
     )
     worth = _worth_of(session, [row[3] for row in rows if row[3] is not None])
+    stalls = _last_stalls(session, kind.entity_type, [row[0] for row in rows], since=now - window)
     return [
         SweepCandidate(
             entity_id=row[0],
@@ -272,9 +280,44 @@ def _candidates(
             state_changed_at=row[2],
             attempts=attempts.get(row[0], 0),
             worth=worth.get(row[3]),
+            last_stall=stalls.get(row[0]),
         )
         for row in rows
     ]
+
+
+def _last_stalls(
+    session: Session,
+    entity_type: EntityType,
+    entity_ids: Sequence[uuid.UUID],
+    *,
+    since: datetime,
+) -> dict[uuid.UUID, str]:
+    """What each entity said the last time a sweep achieved nothing.
+
+    Read over the same window the budget is counted over, because it exists to
+    complete the same sentence: "already swept three times without moving" is
+    the count, and this is the reason. Anything older belongs to a different
+    configuration of the machine and would explain the wrong failure.
+    """
+    if not entity_ids:
+        return {}
+    rows = (
+        session.execute(
+            select(Event.entity_id, Event.reason)
+            .where(
+                Event.event_type == EventType.SWEEP_STALLED.value,
+                Event.entity_type == entity_type.value,
+                Event.entity_id.in_(list(entity_ids)),
+                Event.occurred_at >= since,
+            )
+            .distinct(Event.entity_id)
+            .order_by(Event.entity_id, Event.occurred_at.desc())
+        )
+        .tuples()
+        .all()
+    )
+    return {entity_id: reason for entity_id, reason in rows if entity_id is not None and reason}
 
 
 def _worth_of(session: Session, campaign_ids: Sequence[uuid.UUID]) -> dict[uuid.UUID, Score]:
@@ -354,6 +397,7 @@ def _run_one(kind: _Kind, candidate: SweepCandidate, *, now: datetime) -> SweepR
             entity_id=str(candidate.entity_id),
             error=str(exc),
         )
+        _record_stall(kind, candidate, f"the walker raised: {exc}", now=now)
         return SweepReport(swept=1, failed=1)
 
     logger.info(
@@ -363,7 +407,37 @@ def _run_one(kind: _Kind, candidate: SweepCandidate, *, now: datetime) -> SweepR
         path=walk.summary(),
         moved=walk.moved,
     )
+    if not walk.moved:
+        _record_stall(kind, candidate, walk.summary(), now=now)
     return SweepReport(swept=1, moved=int(walk.moved), failed=int(walk.error is not None))
+
+
+def _record_stall(kind: _Kind, candidate: SweepCandidate, detail: str, *, now: datetime) -> None:
+    """Write down that the sweep achieved nothing, and what stopped it.
+
+    **Found in production.** Seven assets carried three ``SWEEP_ATTEMPTED`` rows
+    each and not one word about the refusal that met them - the worker had no
+    transcriber, and the entity's own history could not have told anybody that.
+    An attempt with no outcome beside it is half a record, and it is the half
+    that does not help.
+
+    Only the stalls. A sweep that *moved* something has already written the
+    transitions that say so, and a second row repeating them would be noise in
+    an append-only table. This is deliberately not counted against the budget
+    either: ``SWEEP_ATTEMPTED`` is the budget, and counting an outcome as a
+    second attempt would halve it.
+    """
+    with session_scope() as session:
+        audit_log.record(
+            session,
+            event_type=EventType.SWEEP_STALLED,
+            entity_type=kind.entity_type,
+            entity_id=candidate.entity_id,
+            actor=_SWEEPER,
+            reason=f"Swept and did not move: {detail}",
+            input_={"state": candidate.state, "attempt": candidate.attempts + 1},
+            occurred_at=now,
+        )
 
 
 def _log_skip(kind: _Kind, decision: SweepDecision) -> None:

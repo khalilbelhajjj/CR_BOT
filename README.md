@@ -796,8 +796,8 @@ cros/
 │   ├── telegram/            ← Bot API client, notification provider, poll loop
 │   ├── media/               ← HTTPS fetcher, pinned to the validated address
 │   ├── providers/           ← real AI adapters: faster-whisper transcription,
-│   │                          the Anthropic client, and the wiring that
-│   │                          attaches both plus the publishers
+│   │                          the Anthropic client, and `wiring.py` — the one
+│   │                          place that attaches every machine to a process
 │   ├── publishing/          ← assisted publication: CROS prepares, a human posts
 │   ├── measurement/         ← manual metric and payout collectors
 │   ├── video/               ← the FFmpeg renderer: plan in, measured file out
@@ -939,10 +939,49 @@ unscored last would mean a campaign is never advanced far enough to find out it
 was the best one available. The sort is stable, so age still decides between two
 entities of the same campaign.
 
+And one record, added the same day: **a sweep that moves nothing writes down what
+stopped it.** `SWEEP_ATTEMPTED` says the machine picked something up;
+`SWEEP_STALLED` says what happened next, and the refusal on the following tick
+repeats it — *"already swept 3 times without moving — last time: stayed in
+STORED, then stopped: No transcription client is configured"*. The count alone is
+the question; this is the answer. It is not counted against the budget:
+`SWEEP_ATTEMPTED` is the budget, and counting the outcome as a second attempt
+would silently halve it.
+
 `python -m cros.cli.sweep --dry-run` prints exactly what the next tick would pick
 up, **in the order it would pick it up**, with the verdict it ordered by beside
-each line. It works whether or not the sweeper is on — which is the right way to
-decide whether to turn it on.
+each line and — for anything over budget — what stopped it last time. It works
+whether or not the sweeper is on, which is the right way to decide whether to
+turn it on.
+
+### An adapter nobody wired is an adapter that does not exist
+
+`infrastructure/providers/wiring.py` is the single place that attaches machines
+to a running process, and it is there because this project has now been caught
+by the same defect four times:
+
+* nine of twenty Celery tasks were never registered — every Telegram button that
+  re-entered the pipeline enqueued a task the worker threw away;
+* the campaign source registry was populated only by two CLIs, so the scheduled
+  poll would have fired into "No campaign source is configured" every ten
+  minutes;
+* `cli.sweep --once` walked the pipeline in its own process and had no brief
+  parser, spending a campaign's sweep budget on a step that could never run;
+* and — found in production on 2026-08-27 — **the worker had no storage, no
+  fetcher, no transcriber and no renderer**, because `configure_content` was
+  called by `cli.assets` and by nothing else. Seven real assets sat at `STORED`
+  with twenty-one spent sweep attempts between them. Three whole machines, dead
+  in the worker since M3.
+
+Every one was an adapter that existed, was correct, was unit-tested, and was
+never handed to the process that needed it. A green suite says nothing about
+whether the system runs.
+
+The guard is a test that discovers rather than lists: it walks
+`cros.infrastructure.workers`, finds every `configure_*` entry point there is,
+and fails if the production wiring never mentions one. A machine added tomorrow
+and forgotten tomorrow breaks that test, which is the only kind of guard that
+survives the commit that would have introduced the fifth occurrence.
 
 ### The audit log cannot be edited
 

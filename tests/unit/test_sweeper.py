@@ -42,6 +42,7 @@ def _candidate(
     minutes_ago: int = 60,
     attempts: int = 0,
     worth: CampaignScore | None = None,
+    last_stall: str | None = None,
 ) -> SweepCandidate:
     return SweepCandidate(
         entity_id=uuid.uuid4(),
@@ -49,6 +50,7 @@ def _candidate(
         state_changed_at=NOW - timedelta(minutes=minutes_ago),
         attempts=attempts,
         worth=worth,
+        last_stall=last_stall,
     )
 
 
@@ -315,3 +317,41 @@ class TestWhatItDoesFirst:
 
         swept = [d.candidate for d in decisions if d.sweep]
         assert swept == [ordinary]
+
+
+class TestSayingWhyItIsStuck:
+    """An attempt with no outcome beside it is the half that does not help.
+
+    Seven real assets sat at ``STORED`` with three sweep attempts each and a
+    history that said "re-entering the pipeline unasked" three times and nothing
+    about the refusal that met them. The worker had no transcriber. Nothing in
+    the entity's own record could have said so.
+    """
+
+    def test_the_refusal_carries_what_stopped_it_last_time(self) -> None:
+        stuck = _candidate(
+            CampaignState.PARSED,
+            attempts=9,
+            last_stall="stayed in STORED, then stopped: No transcription client is configured",
+        )
+
+        [decision] = _decide(stuck)
+
+        assert decision.sweep is False
+        assert "already swept 9 times" in decision.reason
+        assert "No transcription client is configured" in decision.reason
+
+    def test_it_still_refuses_plainly_when_nothing_was_recorded(self) -> None:
+        """Rows swept before this existed, and entities that failed by crashing
+        the worker before anything could be written."""
+        [decision] = _decide(_candidate(CampaignState.PARSED, attempts=9))
+
+        assert decision.reason.endswith("left for a human")
+
+    def test_a_stall_does_not_make_something_sweepable_or_not(self) -> None:
+        """It explains a refusal; it is not an input to one."""
+        with_reason = _candidate(CampaignState.PARSED, last_stall="anything at all")
+
+        [decision] = _decide(with_reason)
+
+        assert decision.sweep is True

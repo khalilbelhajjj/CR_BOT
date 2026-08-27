@@ -1,5 +1,65 @@
 # Resume here
 
+**2026-08-27, sixth session: the sweeper's own log was asked why nothing was
+moving, and the answer was that three whole machines had never been wired.**
+
+Phase 7's first real dry-run showed nine live entities, all over budget, all
+silent. Chasing that produced two things - a production defect that had been
+there since M3, and the record that would have surfaced it in a day.
+
+**The defect. The worker could not read a file, transcribe one, or render one.**
+`asset_tasks.configure_content` was called by `cli.assets` and by nothing else;
+`clip_tasks.configure_clips` and `edit_tasks.configure_editing` by `cli.clips`
+and nothing else. So every asset task, every render and every edit the worker
+was ever handed died on its first line, and the scheduled sweep spent 21
+attempts across seven real assets discovering that repeatedly.
+
+    01a03e36  STORED  swept 13:34, 13:44, 13:54 - state unchanged, reason unrecorded
+    ...        x7 assets, 296MB / 295MB / 36MB / 77MB / 33MB / 74MB / 24MB of footage
+
+Fourth occurrence of one shape: nine unregistered Celery tasks; a source
+registry no worker populated; `cli.sweep --once` with no brief parser; and now
+this, which is the largest - not one step, three machines. Every one was an
+adapter that existed, was correct, was unit-tested, and was never handed to the
+process that needed it.
+
+* **`configure_content_from_settings` in `wiring.py`**, called by
+  `configure_providers_from_settings` before the model and outside its `try` -
+  storage, fetching, transcription and rendering need no credential. Both CLIs
+  now call the shared function instead of carrying their own copy, because two
+  copies of a wiring is one that gets called and one that gets forgotten.
+* **The guard discovers rather than lists.** `_configure_hooks()` walks
+  `cros.infrastructure.workers`, finds all nine `configure_*` entry points, and
+  the test fails if `wiring.py` never mentions one. It asserts against the
+  source text on purpose: half these hooks only *run* when a credential exists,
+  so "was it called" cannot be the question without inventing credentials, but
+  "does the one place that wires production know this machine exists" can be.
+  Run against the code as it was this morning, it names exactly the three that
+  were missing.
+* Verified in a real process against the real `.env`, not a fixture:
+  `S3Storage`, `HttpMediaFetcher`, `faster-whisper/medium@int8`,
+  `FfmpegRenderer`, `claude-opus-5`.
+
+**The record that should have caught it: `SWEEP_STALLED`.** A sweep that moves
+nothing now writes what stopped it, and the next tick's refusal repeats it -
+*"already swept 3 times without moving - last time: stayed in STORED, then
+stopped: No transcription client is configured"*. Deliberately **not** counted
+against the budget: `SWEEP_ATTEMPTED` is the budget, and counting the outcome as
+a second attempt would silently halve it. A sweep that moves something writes
+nothing extra, because the transitions already say what happened.
+
+Counts after all of it: **2121 tests, exit 0**; ruff and mypy clean on 192
+source files. No migration - `event_type` is a string column precisely so a new
+event never needs one.
+
+**Next, and it needs the operator.** The seven assets are still stuck and their
+budget will age out within 24h of their last attempt. Starting the worker will
+now actually transcribe 800MB of footage on the local GPU - that is real work on
+real data and it was not started unasked. Decide whether to bring the stack up
+and let the sweeper drain them, or clear them by hand first.
+
+---
+
 **2026-08-27, fifth session: the sweeper stopped working on whatever had been
 waiting longest and started working on whatever is worth the most.**
 
@@ -52,7 +112,9 @@ source files. No migration - phase 7 reads what phase 5 and 6 already wrote.
 **Next: phase 8** - nothing about the order is measured. Which campaign the
 sweeper actually spent its ticks on, and what those ticks earned, is the first
 question a calibrated EV ordering needs an answer to, and it is the thing the
-ranking's own docstring has been waiting on since M5.
+ranking's own docstring has been waiting on since M5. *(Deferred: asking the
+first half of that question found a production defect instead - see the top of
+this file.)*
 
 ---
 
@@ -424,6 +486,13 @@ each candidate's campaign is worth rather than by how long it has sat still.
 scored ranks with `UNSCOREABLE` - above what is known not to be worth doing,
 below what is - and the sort is stable, so age still separates two entities of
 one campaign.
+
+And one record, added 2026-08-27 for the reason the refusals carry a sentence:
+**a sweep that moves nothing writes `SWEEP_STALLED`**, carrying what stopped it,
+and the next tick's refusal repeats it. Not counted against the budget -
+`SWEEP_ATTEMPTED` is the budget, and counting an outcome as a second attempt
+would halve it. A sweep that *moves* something writes nothing extra, because the
+transitions already say what happened.
 
 `python -m cros.cli.sweep --dry-run` decides everything and touches nothing, and
 ignores `CROS_SWEEPER_ENABLED` - being able to see what a sweeper *would* do is

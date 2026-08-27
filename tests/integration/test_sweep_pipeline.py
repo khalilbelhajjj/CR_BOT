@@ -133,6 +133,26 @@ def _state(factory: sessionmaker[Session], campaign_id: uuid.UUID) -> str:
         session.close()
 
 
+def _stalls(factory: sessionmaker[Session], entity_id: uuid.UUID) -> list[str]:
+    session = factory()
+    try:
+        return [
+            event.reason
+            for event in session.execute(
+                select(Event)
+                .where(
+                    Event.entity_id == entity_id,
+                    Event.event_type == EventType.SWEEP_STALLED.value,
+                )
+                .order_by(Event.occurred_at.asc())
+            )
+            .scalars()
+            .all()
+        ]
+    finally:
+        session.close()
+
+
 def _sweep_attempts(factory: sessionmaker[Session], entity_id: uuid.UUID) -> int:
     session = factory()
     try:
@@ -412,3 +432,86 @@ class TestWhatItPicksUpFirst:
             item for item in planned["campaign"] if item.candidate.entity_id == campaign_id
         ]
         assert ScoreVerdict.VIABLE.value in decision.reason
+
+
+@pytest.mark.usefixtures("wired")
+class TestSayingWhyNothingMoved:
+    """The other half of the record, added 2026-08-27.
+
+    A ``SWEEP_ATTEMPTED`` row says the machine picked something up. Until this
+    existed, nothing said what happened next - so seven real assets accumulated
+    twenty-one attempts between them and a history that explained none of it.
+    """
+
+    def test_a_sweep_that_moves_nothing_records_what_stopped_it(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        campaign_tasks.reset_providers()
+        campaign_id = _campaign(factory, cleanup, state=CampaignState.DEDUPED)
+
+        sweep_tasks.sweep(settings=_settings(), clock=FrozenClock(NOW), kinds=_campaigns_only())
+
+        [stall] = _stalls(factory, campaign_id)
+        assert "No brief parser is configured" in stall
+        assert _state(factory, campaign_id) == CampaignState.DEDUPED.value
+
+    def test_a_sweep_that_moves_something_records_nothing_extra(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        """The transitions already say what happened. A second row repeating
+        them is noise in a table that cannot be pruned."""
+        campaign_tasks.configure_providers(
+            llm=FakeLLMClient(model_id="m").queue_json({"verdict": "APPROVE", "reasoning": "-"}),
+            parser=FakeBriefParser(spec_factory=lambda _: PARSED_SPEC),
+        )
+        campaign_id = _campaign(factory, cleanup, state=CampaignState.DEDUPED)
+
+        sweep_tasks.sweep(settings=_settings(), clock=FrozenClock(NOW), kinds=_campaigns_only())
+
+        assert _stalls(factory, campaign_id) == []
+
+    def test_the_refusal_that_follows_repeats_the_reason(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        """The question the CLI exists to answer. "Already swept twice without
+        moving" says the pipeline is stuck; this says the worker has no parser,
+        which is the sentence that ends the search."""
+        campaign_tasks.reset_providers()
+        campaign_id = _campaign(factory, cleanup, state=CampaignState.DEDUPED)
+
+        for _ in range(3):
+            sweep_tasks.sweep(
+                settings=_settings(sweeper_max_attempts=2),
+                clock=FrozenClock(NOW),
+                kinds=_campaigns_only(),
+            )
+        planned = sweep_tasks.plan(
+            settings=_settings(sweeper_max_attempts=2),
+            clock=FrozenClock(NOW),
+            kinds=_campaigns_only(),
+        )
+
+        [decision] = [
+            item for item in planned["campaign"] if item.candidate.entity_id == campaign_id
+        ]
+        assert decision.sweep is False
+        assert "already swept 2 times" in decision.reason
+        assert "No brief parser is configured" in decision.reason
+
+    def test_the_outcome_is_not_counted_against_the_budget(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        """``SWEEP_ATTEMPTED`` is the budget. Counting the outcome as a second
+        attempt would silently halve it."""
+        campaign_tasks.reset_providers()
+        campaign_id = _campaign(factory, cleanup, state=CampaignState.DEDUPED)
+
+        for _ in range(3):
+            sweep_tasks.sweep(
+                settings=_settings(sweeper_max_attempts=2),
+                clock=FrozenClock(NOW),
+                kinds=_campaigns_only(),
+            )
+
+        assert _sweep_attempts(factory, campaign_id) == 2
+        assert len(_stalls(factory, campaign_id)) == 2

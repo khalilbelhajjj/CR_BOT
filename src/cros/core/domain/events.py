@@ -92,6 +92,14 @@ class EventType(StrEnum):
     #: the log, so a gate that fails every time runs out of them instead
     #: of being retried until the bill arrives.
     SWEEP_ATTEMPTED = "SWEEP_ATTEMPTED"
+    #: The sweeper picked an entity up and it did not move, with what stopped
+    #: it. Its own type because the attempt alone is only half a record: seven
+    #: real assets spent twenty-one attempts between them in one afternoon and
+    #: their history said "re-entering the pipeline unasked" three times each
+    #: and nothing about the refusal that met them. A sweep that fails silently
+    #: is indistinguishable from a sweeper that is not running - the same
+    #: argument that makes the refusals carry a sentence.
+    SWEEP_STALLED = "SWEEP_STALLED"
 
     # --- State machine & control plane ---
     STATE_TRANSITIONED = "STATE_TRANSITIONED"

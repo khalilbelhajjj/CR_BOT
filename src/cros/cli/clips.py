@@ -49,28 +49,22 @@ from cros.core.config import get_settings
 from cros.core.domain.enums import ClipState
 from cros.core.domain.events import Actor
 from cros.core.errors import CrosError
-from cros.core.policies import load_render_policy
 from cros.core.render import TemplateSpec
 from cros.infrastructure.postgres.clips import clip_store
 from cros.infrastructure.postgres.models import Clip
 from cros.infrastructure.postgres.session import session_scope
 from cros.infrastructure.postgres.templates import template_store
 from cros.infrastructure.providers.wiring import (
-    build_llm_client,
     configure_providers_from_settings,
 )
-from cros.infrastructure.storage.s3_storage import S3Storage
-from cros.infrastructure.video import FfmpegRenderer
 from cros.infrastructure.workers.clip_tasks import (
     approve_clip_guarded,
-    configure_clips,
     create_assembly,
     create_clip,
     preview_plan,
     reject_clip,
 )
 from cros.infrastructure.workers.edit_tasks import (
-    configure_editing,
     edit_batch,
     edit_campaign,
 )
@@ -496,29 +490,19 @@ def _render_qc(clip: Clip) -> None:
 
 
 def _wire() -> None:
-    """Wire the real renderer this command needs.
+    """Wire everything this command runs against, the worker's way.
 
     The same storage client the clip is written into and the source is read out
-    of, and FFmpeg wherever the settings say it lives.
+    of, and FFmpeg wherever the settings say it lives - now built by
+    ``configure_content_from_settings`` rather than here, so the worker gets
+    them too.
     """
-    settings = get_settings()
-    # The editor's model as well as the renderer. ``--edit`` needs one and the
-    # other commands do not, but wiring it here rather than inside ``_edit``
-    # keeps one place that knows what this command runs against - and a machine
-    # with no key still gets a clear refusal from ``_require_llm`` rather than
-    # a surprise at the call.
-    configure_providers_from_settings(settings)
-    configure_editing(llm=build_llm_client(settings))
-    configure_clips(
-        renderer=FfmpegRenderer(
-            storage=S3Storage(settings),
-            policy=load_render_policy(),
-            ffmpeg_path=settings.ffmpeg_path,
-            ffprobe_path=settings.ffprobe_path,
-            font_path=settings.ffmpeg_font_path or None,
-            caption_font=settings.caption_font,
-        )
-    )
+    # One call, and it wires the renderer and the editor's model along with
+    # everything else - which it did not until 2026-08-27, when this function
+    # was the only place in CROS that knew how to build a renderer. A machine
+    # with no key still gets a clear refusal from ``_require_llm`` at ``--edit``
+    # rather than a surprise at the call.
+    configure_providers_from_settings(get_settings())
 
 
 if __name__ == "__main__":  # pragma: no cover - exercised as a subprocess

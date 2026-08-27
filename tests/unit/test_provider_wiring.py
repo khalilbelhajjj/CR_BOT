@@ -22,7 +22,7 @@ from cros.infrastructure.providers.wiring import (
     configure_publishing_from_settings,
 )
 from cros.infrastructure.publishing import ASSISTED_PLATFORMS
-from cros.infrastructure.workers import pipeline, publish_tasks
+from cros.infrastructure.workers import asset_tasks, clip_tasks, pipeline, publish_tasks
 
 pytestmark = pytest.mark.unit
 
@@ -31,9 +31,13 @@ pytestmark = pytest.mark.unit
 def _clean() -> Iterator[None]:
     publish_tasks.reset_publishers()
     pipeline.reset_publishing()
+    asset_tasks.reset_content()
+    clip_tasks.reset_clips()
     yield
     publish_tasks.reset_publishers()
     pipeline.reset_publishing()
+    asset_tasks.reset_content()
+    clip_tasks.reset_clips()
 
 
 def _settings(**overrides: object) -> Settings:
@@ -131,3 +135,92 @@ class TestPublishingWiring:
         assert wired is False
         assert pipeline._publishing is not None
         assert publish_tasks._require_publisher(ASSISTED_PLATFORMS[0])
+
+
+def _configure_hooks() -> dict[str, str]:
+    """Every ``configure_*`` entry point in the worker package, discovered.
+
+    Discovered rather than listed, because a list here is the thing being
+    tested: a hook added to a new machine and forgotten by the wiring is
+    exactly the defect, and a test that has to be updated by hand to notice it
+    would be updated in the same commit that forgets it.
+    """
+    import importlib
+    import inspect
+    import pkgutil
+
+    import cros.infrastructure.workers as workers
+
+    found: dict[str, str] = {}
+    for info in pkgutil.iter_modules(workers.__path__):
+        module = importlib.import_module(f"{workers.__name__}.{info.name}")
+        for name, function in inspect.getmembers(module, inspect.isfunction):
+            if name.startswith("configure_") and function.__module__ == module.__name__:
+                found[name] = info.name
+    return found
+
+
+class TestEveryMachineIsWired:
+    """The eighth defect of one shape, and the guard that should end the family.
+
+    Nine unregistered Celery tasks; a source registry no worker populated;
+    ``cli.sweep --once`` with no brief parser; and - found in production on
+    2026-08-27 - a worker with no storage, no fetcher, no transcriber and no
+    renderer, because ``configure_content`` was called by ``cli.assets`` and by
+    nothing else. Seven real assets sat at ``STORED`` with twenty-one spent
+    sweep attempts between them.
+
+    Every one was an adapter that existed, was correct, was tested, and was
+    never handed to the process that needed it.
+    """
+
+    def test_the_wiring_knows_about_every_configure_hook_there_is(self) -> None:
+        """A hook the wiring module never names is a machine nobody wired.
+
+        Asserted against the source text on purpose. Half these hooks are only
+        *called* when a credential exists - metrics needs a YouTube grant, the
+        tagger needs an API key - so "was it called" cannot be the question
+        without inventing credentials for the test. "Does the one place that
+        wires production know this machine exists" can be, and it is the
+        question the four defects above all failed.
+        """
+        import inspect
+
+        import cros.infrastructure.providers.wiring as wiring
+
+        source = inspect.getsource(wiring)
+        missing = sorted(
+            f"{module}.{hook}" for hook, module in _configure_hooks().items() if hook not in source
+        )
+
+        assert not missing, f"machines the production wiring never mentions: {missing}"
+
+    def test_content_is_wired_on_a_machine_with_no_credentials_at_all(self) -> None:
+        """Storage, fetching, transcription and rendering need no key.
+
+        This is the assertion that would have failed for two months. The worker
+        wired a model it could not build and stopped; nothing ever asked whether
+        it could read a file, transcribe one or render one.
+        """
+        configure_providers_from_settings(_settings(anthropic_api_key=""))
+
+        assert asset_tasks._storage is not None
+        assert asset_tasks._fetcher is not None
+        assert asset_tasks._transcriber is not None
+        assert clip_tasks._renderer is not None
+
+    def test_the_asset_machine_no_longer_refuses_its_first_step(self) -> None:
+        """The failure the live database showed, asserted as a refusal that is
+        gone: every one of those assets died on this line."""
+        configure_providers_from_settings(_settings(anthropic_api_key=""))
+
+        assert asset_tasks._require_storage() is not None
+        assert asset_tasks._require_transcriber() is not None
+
+    def test_an_unwired_process_still_refuses_rather_than_guessing(self) -> None:
+        """The other half, unchanged: nothing here invents a default. A process
+        that never wired anything must still fail loudly at the step."""
+        asset_tasks.reset_content()
+
+        with pytest.raises(CrosError, match="No transcription client is configured"):
+            asset_tasks._require_transcriber()
