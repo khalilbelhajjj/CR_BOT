@@ -665,9 +665,61 @@ def prepared_lines(prepared: dict[str, object]) -> list[str]:
         lines.append("")
         lines.extend(str(step) for step in instructions)
 
-    lines.append("")
-    lines.append("When it is up, press the button on the card below.")
+    tail = ["", "When it is up, press the button on the card below."]
+    clauses = prepared.get("unenforced_clauses") or []
+    if isinstance(clauses, list) and clauses:
+        spent = len("\n".join(lines + tail)) + 2
+        lines.extend(
+            _obligation_lines(
+                [str(clause) for clause in clauses],
+                post_id=str(prepared["post_id"]),
+                budget=_MAX_MESSAGE - spent,
+            )
+        )
+
+    lines.extend(tail)
     return lines
+
+
+def _obligation_lines(clauses: list[str], *, post_id: str, budget: int) -> list[str]:
+    """What the brief demands that CROS does not do, on the card that publishes.
+
+    The campaign card showed these when the campaign was approved. That was
+    days ago and on another screen, and several of them - a link in the bio, a
+    pinned comment a brief makes a condition of payout - can only be honoured
+    in the minute after the post goes up. An obligation read on Tuesday is not
+    an obligation met on Thursday.
+
+    This is the one place in the module that will drop content rather than
+    split it, and the reason is that it has no second message to split into:
+    ``press()`` answers a button with one message. So the ones that do not fit
+    are *counted* and the terminal that holds all of them is named - a card
+    that silently ended early would be the failure this whole line of work
+    exists to close, committed by the code closing it.
+    """
+    header = [
+        "",
+        f"{len(clauses)} thing(s) this brief requires that CROS does not do.",
+        "Some are only possible now, in the minute after you post:",
+    ]
+    shown: list[str] = []
+    used = len("\n".join(header)) + 1
+    for clause in clauses:
+        bullet = f"- {' '.join(clause.split())}"
+        # 90 characters of headroom for the "and N more" line this may need.
+        if used + len(bullet) + 1 > budget - 90:
+            break
+        shown.append(bullet)
+        used += len(bullet) + 1
+
+    if len(shown) == len(clauses):
+        return header + shown
+    return [
+        *header,
+        *shown,
+        f"...and {len(clauses) - len(shown)} more, all of them here:",
+        f"  python -m cros.cli.publish --package {post_id}",
+    ]
 
 
 def answered_line(spec: PromptSpec, value: object, entity_id: uuid.UUID) -> str:

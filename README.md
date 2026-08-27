@@ -1233,6 +1233,36 @@ underneath: a clause it *did* map but was unsure of is not what parked the
 campaign, and is the other half of what somebody releasing it wants to have
 seen.
 
+They are shown **again at publication**, and that is not repetition. Several of
+them can only be honoured in the minute after a post goes up - a link in the
+channel bio, a pinned comment carrying a referral code - and by then the
+campaign card that showed them was read days ago on another screen. So the
+clauses travel with the publication package: `cli.publish --package` prints all
+of them, and the prepared card on Telegram carries as many as fit and names the
+terminal for the rest. That card answers a button press with one message and has
+nothing to split into, so it is the one surface in CROS that will drop content -
+and it says how much, because ending early in silence is the failure this whole
+line of work exists to close.
+
+What none of it does is *enforce* anything. A campaign released this way still
+produces clips with no overlay text and publishes to a channel whose bio CROS
+has never read. Showing the obligations is what makes the decision real;
+enforcing them would need the schema to hold a requirement it could not parse.
+
+### An advertiser's brief is not cp1252
+
+The CLI prints briefs, and briefs are written in word processors: en dashes,
+curly quotes, the occasional emoji. A Windows console encodes cp1252, so the
+second real brief to reach `cli.review --show` killed it a third of the way down
+its own clause list — losing, among the ones never printed, the pinned comment
+the brief makes a condition of payout. A crash after the eleventh of fifteen
+looks on a terminal exactly like a brief with eleven clauses.
+
+`cros.cli.__init__` reconfigures stdout and stderr to UTF-8 with
+`errors="replace"` on import, which is the one place every `python -m
+cros.cli.<name>` passes through. A character the console cannot draw costs that
+character, never the sentence around it and never the rest of the list.
+
 ### Idempotency keys are derived, never generated
 
 A random key protects nothing, because a retry generates a different one. Keys
@@ -1378,7 +1408,7 @@ On Windows, `scripts\check.ps1` runs all of it — ruff, mypy and the full suite
 against the right database — and `-Setup` creates and migrates `cros_test` the
 first time.
 
-Current state: **2235 tests, no failures and no skips with PostgreSQL; 97% branch
+Current state: **2244 tests, no failures and no skips with PostgreSQL; 97% branch
 coverage on `cros.core` against a 90% gate.**
 
 | Marker | What it proves |

@@ -153,7 +153,11 @@ def prepare_publication(clip_id: uuid.UUID, account_id: uuid.UUID) -> dict[str, 
         existing = post_store.find_by_key(session, key)
         if existing is not None:
             logger.info("publish.already_prepared", clip_id=str(clip_id), post_id=str(existing.id))
-            return _prepared(existing, _package(session, publisher, clip, account, existing))
+            return _prepared(
+                existing,
+                _package(session, publisher, clip, account, existing),
+                _unenforced_clauses(session, clip),
+            )
 
         _require_clip_state(clip, ClipState.HUMAN_APPROVED)
         if clip.storage_key is None:
@@ -195,6 +199,7 @@ def prepare_publication(clip_id: uuid.UUID, account_id: uuid.UUID) -> dict[str, 
             output=post_store.snapshot(post),
         )
         package = _package(session, publisher, clip, account, post)
+        unenforced = _unenforced_clauses(session, clip)
 
     logger.info(
         "publish.prepared",
@@ -203,7 +208,7 @@ def prepare_publication(clip_id: uuid.UUID, account_id: uuid.UUID) -> dict[str, 
         platform=platform,
         mode=publisher.capability().value,
     )
-    return _prepared(post, package)
+    return _prepared(post, package, unenforced)
 
 
 def publication_package(post_id: uuid.UUID) -> dict[str, Any]:
@@ -232,7 +237,11 @@ def publication_package(post_id: uuid.UUID) -> dict[str, Any]:
         _require_publishable(account)
         publisher = _require_publisher(post.platform)
         _require_credential_matches(account, publisher)
-        return _prepared(post, _package(session, publisher, clip, account, post))
+        return _prepared(
+            post,
+            _package(session, publisher, clip, account, post),
+            _unenforced_clauses(session, clip),
+        )
 
 
 # =============================================================================
@@ -610,7 +619,17 @@ def _suggest_tags(session: Session, clip: Any, platform: str) -> list[str] | Non
     return list(call.result.tags)
 
 
-def _prepared(post: Post, package: AssistedPackage) -> dict[str, Any]:
+def _prepared(
+    post: Post, package: AssistedPackage, unenforced: tuple[str, ...] = ()
+) -> dict[str, Any]:
+    """The package as data, obligations included.
+
+    ``unenforced`` is part of the package rather than an extra lookup at each
+    surface, so the phone, the terminal and anything written later describe one
+    publication with one set of obligations. Re-derived on every read for the
+    reason the caption is: the brief can have been re-parsed since, and what
+    must accompany a post is what must accompany it now.
+    """
     return {
         "post_id": str(post.id),
         "clip_id": str(post.clip_id),
@@ -620,7 +639,30 @@ def _prepared(post: Post, package: AssistedPackage) -> dict[str, Any]:
         "media_url": package.media_url,
         "caption": package.caption,
         "instructions": list(package.instructions),
+        "unenforced_clauses": list(unenforced),
     }
+
+
+def _unenforced_clauses(session: Session, clip: Any) -> tuple[str, ...]:
+    """What this campaign's brief demands that nothing in CROS applies.
+
+    The clauses the parser could not map onto the schema, verbatim. They travel
+    with the package because publication is where several of them can only be
+    honoured - a link in the channel bio, a pinned comment carrying a referral
+    code that a brief makes a *condition of payout* - and by then the campaign
+    card that showed them was read days ago, on another screen.
+
+    Not filtered down to the ones that look publication-shaped. CROS could not
+    map these onto its own schema, so it is in no position to sort them into
+    the ones that matter here and the ones that do not, and a filter that got
+    it wrong would drop an obligation while looking thorough.
+    """
+    if clip.campaign_id is None:
+        return ()
+    row = campaign_rules_store.current(session, clip.campaign_id)
+    if row is None:
+        return ()
+    return campaign_rules_store.spec_of(row).unparsed_clauses
 
 
 def _constraints(session: Session, clip: Any) -> ContentConstraints | None:

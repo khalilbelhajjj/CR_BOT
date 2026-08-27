@@ -107,6 +107,17 @@ def _print_package(result: dict[str, object]) -> None:
     if isinstance(instructions, list):
         for line in instructions:
             print(f"  {line}")
+
+    # Unclipped and all of them, which is the difference between this and the
+    # card: a phone answers a button with one message and drops what will not
+    # fit, and this is the surface that message points at when it does.
+    clauses = result.get("unenforced_clauses")
+    if isinstance(clauses, list) and clauses:
+        print(f"\n{len(clauses)} thing(s) this brief requires that CROS does not do.")
+        print("Some are only possible in the minute after you post:")
+        for clause in clauses:
+            print(f"  - {' '.join(str(clause).split())}")
+
     print(
         f"\nWhen it is up:\n  python -m cros.cli.publish --confirm {result['post_id']} --url <url>"
     )

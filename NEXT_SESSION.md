@@ -1,5 +1,72 @@
 # Resume here
 
+**2026-08-27, thirteenth session: phase 13 - an obligation read on Tuesday is
+not an obligation met on Thursday, and the command that showed them died on the
+second brief it met.**
+
+Phase 12 put the unmapped clauses in front of the person approving a campaign.
+Two things were wrong with stopping there, and the second one was live for an
+hour.
+
+**1. The clauses now travel with the publication package.** AiXFunded - the
+campaign with twenty-one rendered clips waiting - has fifteen of them, and they
+include *"Required overlay text on reel: CODE: 07968189"*, *"MUST add link in
+bio"*, *"Maximum Cap: $100 per eligible video"* and a pinned comment that is
+**required for payout** above 100K views. None of the twenty-one clips carries
+that overlay. The approval card that showed those clauses was read two days ago;
+the minute they can actually be honoured is the minute after a post goes up.
+
+* **Part of the package, not a second lookup at each surface.**
+  `_unenforced_clauses` sits beside `_constraints` in `publish_tasks` and is
+  re-derived on every read, for the reason the caption is: the brief can have
+  been re-parsed since, and what must accompany a post is what must accompany
+  it now. `prepare_publication`, the idempotent re-return and
+  `publication_package` all carry it, so the phone and the terminal describe one
+  publication with one set of obligations.
+* **Not filtered down to the publication-shaped ones.** CROS could not map these
+  onto its own schema, so it is in no position to sort them into the ones that
+  matter here and the ones that do not. A filter that got it wrong would drop an
+  obligation while looking thorough.
+* **The prepared card is the one surface that drops content, and it says so.**
+  `press()` answers a button with a single message - there is no second message
+  to split into, unlike phase 12's campaign card. So `_obligation_lines` fits
+  what it can, counts what it cannot, and names `cli.publish --package <id>`,
+  which prints all of them unclipped. Ending early in silence would be this
+  work's own failure mode committed by the code closing it. The real fifteen
+  render to 2,136 characters, so nothing is dropped today.
+
+**2. `cli.review --show` crashed on the second real brief it met.** A Windows
+console is cp1252. AiXFunded's brief has en dashes in "1-3 seconds" and "Global
+- creators from all regions", and a warning-sign emoji on the pinned-comment
+clause. The command printed eleven clauses of fifteen and died with a
+`UnicodeEncodeError` - and on a terminal that is indistinguishable from a brief
+with eleven clauses. The two it never reached were the pinned comment and the
+2,000-organic-view payout threshold: the two most expensive sentences in the
+document.
+
+`cros/cli/__init__.py` now reconfigures stdout and stderr to UTF-8 with
+`errors="replace"` **on import**, which is the only place every `python -m
+cros.cli.<name>` passes through. Three tests pin it, and the middle one asserts
+the *unfixed* behaviour in a subprocess - without it, a change that quietly drops
+the reconfiguration leaves the other two green.
+
+**A finding worth acting on, which is the operator's call and not a session's.**
+AiXFunded pays a $12 minimum at 2,000 organic views, caps a video at $100, and
+requires an on-screen code the twenty-one waiting clips do not carry. Deciding
+whether to re-cut them with the overlay or publish them as they are is the
+afternoon that is actually in front of this project.
+
+Counts: **2244 tests, exit 0**; ruff and mypy clean on 197 source files.
+`control`, `worker` and `api` rebuilt.
+
+**Next.** Unchanged: the calibrated EV, waiting on matured observations - oldest
+post matures 2026-09-01, still private on YouTube. The open thread on this line
+is enforcement, and it is genuinely larger: the schema would need somewhere to
+put a requirement it could not parse, and the render planner and publisher would
+each have to refuse rather than proceed.
+
+---
+
 **2026-08-27, twelfth session: phase 12 - the campaigns waiting on a decision
 were waiting on a number, and the words were on file the whole time.**
 

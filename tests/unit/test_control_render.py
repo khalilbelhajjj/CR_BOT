@@ -23,6 +23,7 @@ from cros.control.render import (
     expected_value_line,
     live_queue_summary,
     post_card,
+    prepared_lines,
     queue_summary,
     refusal_line,
     score_lines,
@@ -101,6 +102,65 @@ def _view(**overrides: object) -> CampaignView:
     }
     defaults.update(overrides)
     return CampaignView(**defaults)  # type: ignore[arg-type]
+
+
+# =============================================================================
+# The same clauses again, on the card that publishes
+# =============================================================================
+
+
+def _prepared(**overrides: object) -> dict[str, object]:
+    package: dict[str, object] = {
+        "post_id": "0192f2a0-0000-7000-8000-0000000000aa",
+        "platform": "youtube",
+        "media_url": "https://example.test/clip.mp4",
+        "caption": "Paid partnership with Acme.",
+        "instructions": ["1. Download it.", "2. Post it."],
+        "unenforced_clauses": [],
+    }
+    package.update(overrides)
+    return package
+
+
+def test_a_package_with_nothing_unenforced_says_nothing_about_it() -> None:
+    card = "\n".join(prepared_lines(_prepared()))
+    assert "does not do" not in card
+
+
+def test_the_obligations_are_on_the_card_that_publishes() -> None:
+    """Read at approval, days ago, on another screen. This is where they act."""
+    card = "\n".join(
+        prepared_lines(
+            _prepared(
+                unenforced_clauses=[
+                    "MUST add link in bio: https://example.test/r?ref=AF1",
+                    "PINNED COMMENT - required for payout above 100K views",
+                ]
+            )
+        )
+    )
+    assert "2 thing(s) this brief requires that CROS does not do" in card
+    assert "MUST add link in bio" in card
+    assert "PINNED COMMENT" in card
+
+
+def test_the_obligations_come_before_the_instruction_to_press() -> None:
+    """A line after "press the button" is a line nobody reads before pressing."""
+    lines = prepared_lines(_prepared(unenforced_clauses=["MUST pin a comment"]))
+    assert lines.index("- MUST pin a comment") < lines.index(
+        "When it is up, press the button on the card below."
+    )
+
+
+def test_what_does_not_fit_is_counted_and_its_terminal_named() -> None:
+    """One button, one message, so this card cannot split - but it must not end
+    early in silence either."""
+    clauses = [f"Clause {index}: " + " ".join(["obligation"] * 40) for index in range(40)]
+    card = "\n".join(prepared_lines(_prepared(unenforced_clauses=clauses)))
+
+    assert len(card) <= 4096
+    assert "more, all of them here" in card
+    assert "cros.cli.publish --package 0192f2a0-0000-7000-8000-0000000000aa" in card
 
 
 # =============================================================================

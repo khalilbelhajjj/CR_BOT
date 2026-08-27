@@ -107,6 +107,7 @@ def _campaign_with(
     factory: sessionmaker[Session],
     created: list[uuid.UUID],
     constraints: ContentConstraints,
+    unparsed: tuple[str, ...] = (),
 ) -> uuid.UUID:
     """A campaign whose current spec carries these content rules."""
     session = factory()
@@ -126,7 +127,12 @@ def _campaign_with(
             session,
             campaign_id=campaign.id,
             result=ParseResult(
-                rules=RulesSpec(advertiser="Acme", summary="x", content=constraints),
+                rules=RulesSpec(
+                    advertiser="Acme",
+                    summary="x",
+                    content=constraints,
+                    unparsed_clauses=unparsed,
+                ),
                 parser_version="test-parser",
                 model_id=None,
                 content_hash=uuid.uuid4().hex,
@@ -720,6 +726,41 @@ class TestWhatTheBriefObliges:
 
         assert result["caption"] == ""
         assert result["media_url"]
+
+    def test_the_clauses_nothing_enforces_travel_with_the_package(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        """The obligations CROS cannot apply are the ones a person must.
+
+        A pinned comment that a brief makes a condition of payout is not in the
+        caption, is not in the render plan, and is only possible in the minute
+        after the post goes up - which is the minute this package is read in.
+        """
+        clauses = (
+            "MUST add link in bio: https://example.test/r?ref=AF1",
+            "PINNED COMMENT - required for payout above 100K views",
+        )
+        campaign_id = _campaign_with(factory, cleanup, ContentConstraints(), clauses)
+        clip_id = _approved_clip(factory, cleanup, campaign_id=campaign_id)
+        account_id = _account(factory, cleanup)
+
+        prepared = publish_tasks.prepare_publication(clip_id, account_id)
+        assert prepared["unenforced_clauses"] == list(clauses)
+
+        # And again on a re-read, which is the path an operator whose link
+        # expired actually takes.
+        again = publish_tasks.publication_package(uuid.UUID(prepared["post_id"]))
+        assert again["unenforced_clauses"] == list(clauses)
+
+    def test_a_fully_mapped_brief_carries_no_obligations(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        campaign_id = _campaign_with(factory, cleanup, ContentConstraints())
+        clip_id = _approved_clip(factory, cleanup, campaign_id=campaign_id)
+        account_id = _account(factory, cleanup)
+
+        result = publish_tasks.prepare_publication(clip_id, account_id)
+        assert result["unenforced_clauses"] == []
 
 
 @pytest.mark.usefixtures("wired")
