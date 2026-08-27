@@ -55,12 +55,15 @@ from sqlalchemy.orm import Session
 
 from cros.core.clock import Clock, SystemClock
 from cros.core.config import Settings, get_settings
+from cros.core.domain.enums import PayoutState
 from cros.core.domain.events import Actor, EntityType, EventType
 from cros.core.economics.models import CampaignScore as Score
 from cros.core.logging import get_logger
+from cros.core.ports.usage import Money
+from cros.core.services.sweep_report import SweepTally, SweepWorkReport, build
 from cros.core.services.sweeper import SweepCandidate, SweepDecision, SweepPolicy, decide
 from cros.infrastructure.postgres.audit import audit_log
-from cros.infrastructure.postgres.models import Asset, Campaign, Clip, Event
+from cros.infrastructure.postgres.models import Asset, Campaign, Clip, Event, Payout
 from cros.infrastructure.postgres.scores import score_store
 from cros.infrastructure.postgres.session import session_scope
 from cros.infrastructure.workers.celery_app import celery_app
@@ -200,6 +203,131 @@ def plan(
             candidates = _candidates(session, kind, policy=policy, window=window, now=now)
         planned[kind.name] = decide(candidates, steps=kind.steps, policy=policy, now=now)
     return planned
+
+
+def work_done(
+    *,
+    days: int = 7,
+    settings: Settings | None = None,
+    clock: Clock | None = None,
+) -> SweepWorkReport:
+    """What the sweeper has actually spent its ticks on, per campaign.
+
+    Phase 8's first half. The order the sweeper works in is a *claim* - "this
+    campaign is the best use of the next hour" - and until this existed nothing
+    checked it against anything at all. Reading it back is what turns the
+    ranking from an opinion the score prints into something that can be wrong.
+
+    Read from the audit log rather than from a counter, for the reason the
+    budget is: the log is append-only and cannot be quietly reset, and "the
+    machine picked this up at 04:10" is exactly the kind of fact it exists to
+    hold. ``sweeper_enabled`` is irrelevant here - the history of a sweeper
+    somebody has since turned off is still its history.
+    """
+    settings = settings or get_settings()
+    clock = clock or SystemClock()
+    since = clock.now() - timedelta(days=days)
+
+    with session_scope() as session:
+        tallies = _tallies_since(session, since)
+        campaign_ids = [t.campaign_id for t in tallies if t.campaign_id is not None]
+        unique = list(dict.fromkeys(campaign_ids))
+        return build(
+            tallies,
+            days=days,
+            titles=_titles(session, unique),
+            scores=_worth_of(session, unique),
+            earned=_earned(session, unique),
+        )
+
+
+def _tallies_since(session: Session, since: datetime) -> list[SweepTally]:
+    """Per-entity attempt and stall counts, with each entity's campaign.
+
+    One pass per kind rather than one query: the campaign an entity belongs to
+    lives in a different column of a different table for each of them, and a
+    union that pretended otherwise would need three CASE expressions to say the
+    same thing less clearly.
+    """
+    tallies: list[SweepTally] = []
+    for kind in KINDS:
+        rows = session.execute(
+            select(Event.entity_id, Event.event_type, func.count())
+            .where(
+                Event.event_type.in_(
+                    [EventType.SWEEP_ATTEMPTED.value, EventType.SWEEP_STALLED.value]
+                ),
+                Event.entity_type == kind.entity_type.value,
+                Event.occurred_at >= since,
+            )
+            .group_by(Event.entity_id, Event.event_type)
+        ).tuples()
+
+        counts: dict[uuid.UUID, dict[str, int]] = {}
+        for entity_id, event_type, count in rows:
+            if entity_id is None:
+                continue
+            counts.setdefault(entity_id, {})[str(event_type)] = int(count)
+        if not counts:
+            continue
+
+        campaigns = _campaign_of(session, kind, list(counts))
+        stalls = _last_stalls(session, kind.entity_type, list(counts), since=since)
+        tallies.extend(
+            SweepTally(
+                entity_id=entity_id,
+                entity_type=kind.name,
+                campaign_id=campaigns.get(entity_id),
+                attempts=per.get(EventType.SWEEP_ATTEMPTED.value, 0),
+                stalls=per.get(EventType.SWEEP_STALLED.value, 0),
+                last_stall=stalls.get(entity_id),
+            )
+            for entity_id, per in counts.items()
+        )
+    return tallies
+
+
+def _campaign_of(
+    session: Session, kind: _Kind, entity_ids: Sequence[uuid.UUID]
+) -> dict[uuid.UUID, uuid.UUID | None]:
+    rows = session.execute(
+        select(kind.model.id, kind.campaign_column).where(kind.model.id.in_(list(entity_ids)))
+    ).tuples()
+    return dict(rows.all())
+
+
+def _titles(session: Session, campaign_ids: Sequence[uuid.UUID]) -> dict[uuid.UUID, str]:
+    if not campaign_ids:
+        return {}
+    rows = session.execute(
+        select(Campaign.id, Campaign.title).where(Campaign.id.in_(list(campaign_ids)))
+    ).tuples()
+    return {campaign_id: title or "untitled" for campaign_id, title in rows}
+
+
+def _earned(session: Session, campaign_ids: Sequence[uuid.UUID]) -> dict[uuid.UUID, Money]:
+    """What has actually been received, per campaign.
+
+    ``RECEIVED`` only. An ``EXPECTED`` payout is what the brief's terms owe,
+    which is a different number with a different meaning, and adding the two
+    would produce a figure that is neither. A campaign with no payout rows is
+    simply absent - it has not earned zero, nobody has measured it.
+    """
+    if not campaign_ids:
+        return {}
+    rows = session.execute(
+        select(Payout.campaign_id, Payout.currency, func.sum(Payout.amount))
+        .where(
+            Payout.campaign_id.in_(list(campaign_ids)),
+            Payout.state == PayoutState.RECEIVED.value,
+        )
+        .group_by(Payout.campaign_id, Payout.currency)
+    ).tuples()
+    return {
+        campaign_id: Money(amount, currency)
+        for campaign_id, currency, amount in rows
+        if amount is not None
+    }
 
 
 def _sweep_kind(

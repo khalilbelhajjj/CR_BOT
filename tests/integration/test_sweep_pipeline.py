@@ -515,3 +515,56 @@ class TestSayingWhyNothingMoved:
 
         assert _sweep_attempts(factory, campaign_id) == 2
         assert len(_stalls(factory, campaign_id)) == 2
+
+
+@pytest.mark.usefixtures("wired")
+class TestWhatItHasSpentItsTicksOn:
+    """Phase 8 against a real database.
+
+    The unit tests prove the folding. What only a database shows is that the
+    counts are *read* - out of the append-only log the budget is already
+    counted from, joined to the campaign each entity belongs to and the score it
+    was ranked by. Every number here has one source, and it is the same source
+    the sweeper decides with.
+    """
+
+    def test_the_attempts_and_the_stall_come_back_as_one_row(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        campaign_tasks.reset_providers()
+        campaign_id = _campaign(factory, cleanup, state=CampaignState.DEDUPED)
+        _score(factory, campaign_id, verdict=ScoreVerdict.VIABLE, break_even=400)
+
+        sweep_tasks.sweep(settings=_settings(), clock=FrozenClock(NOW), kinds=_campaigns_only())
+        report = sweep_tasks.work_done(days=7, settings=_settings(), clock=FrozenClock(NOW))
+
+        [row] = [item for item in report.work if item.campaign_id == campaign_id]
+        assert (row.attempts, row.stalls, row.moved) == (1, 1, 0)
+        assert row.verdict == ScoreVerdict.VIABLE.value
+        assert row.last_stall is not None and "No brief parser" in row.last_stall
+
+    def test_a_campaign_nobody_has_paid_reports_nothing_rather_than_zero(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        campaign_tasks.reset_providers()
+        campaign_id = _campaign(factory, cleanup, state=CampaignState.DEDUPED)
+
+        sweep_tasks.sweep(settings=_settings(), clock=FrozenClock(NOW), kinds=_campaigns_only())
+        report = sweep_tasks.work_done(days=7, settings=_settings(), clock=FrozenClock(NOW))
+
+        [row] = [item for item in report.work if item.campaign_id == campaign_id]
+        assert row.earned is None
+
+    def test_a_window_that_predates_the_work_reports_none_of_it(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        """The window is real, not decoration: attempts are counted from the
+        log by time, exactly as the budget is."""
+        campaign_tasks.reset_providers()
+        campaign_id = _campaign(factory, cleanup, state=CampaignState.DEDUPED)
+
+        sweep_tasks.sweep(settings=_settings(), clock=FrozenClock(NOW), kinds=_campaigns_only())
+        later = FrozenClock(NOW + timedelta(days=30))
+        report = sweep_tasks.work_done(days=1, settings=_settings(), clock=later)
+
+        assert [item for item in report.work if item.campaign_id == campaign_id] == []

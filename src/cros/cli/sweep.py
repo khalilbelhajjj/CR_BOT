@@ -2,6 +2,7 @@
 
     python -m cros.cli.sweep --dry-run    # what the next tick would touch
     python -m cros.cli.sweep --once       # do it, here, now
+    python -m cros.cli.sweep --report     # what every tick already did
 
 The sweeper normally runs on beat, every ``CROS_SWEEPER_INTERVAL_MINUTES``.
 This command exists for the two moments a schedule is the wrong shape: turning
@@ -16,6 +17,10 @@ main reason to look before turning one on.
 
 ``--once`` wires the providers first, because a sweep runs the pipeline in
 *this* process rather than handing it to the worker. See :func:`_once`.
+
+``--report`` is the other direction: not what a tick *would* do but what every
+tick already did, per campaign, in the same ranking. It is the only place the
+sweeper's claim that one campaign is worth the next hour meets what came back.
 
 The preview lists what would be swept **in the order it would be swept**, which
 since phase 7 is the campaign ranking rather than age. The reason printed beside
@@ -33,7 +38,7 @@ from cros.core.clock import SystemClock
 from cros.core.config import Settings, get_settings
 from cros.core.errors import CrosError
 from cros.infrastructure.providers.wiring import configure_providers_from_settings
-from cros.infrastructure.workers.sweep_tasks import plan, sweep
+from cros.infrastructure.workers.sweep_tasks import plan, sweep, work_done
 
 #: Lines per kind in a preview. Enough to see the shape, few enough to read.
 _MAX_LINES = 12
@@ -46,6 +51,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.dry_run:
             return _plan(settings)
+        if args.report:
+            return _report(args.days)
         return _once(settings)
     except CrosError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -115,6 +122,46 @@ def _once(settings: Settings) -> int:
     return 0
 
 
+def _report(days: int) -> int:
+    """What the automation actually did, per campaign, in the order it chose.
+
+    Phase 8's readable half. The sweeper's ordering is a claim about which
+    campaign is worth the next hour; this is the only place that claim meets
+    what happened. A campaign at the top of this list with many attempts and no
+    movement is the single sentence the feature exists to produce.
+    """
+    report = work_done(days=days)
+    if not report.work:
+        print(f"The sweeper has picked nothing up in {days} day(s).")
+        return 0
+
+    print(
+        f"In {days} day(s) the sweeper made {report.attempts} attempt(s) across "
+        f"{len(report.work)} campaign(s): {report.moved} moved something, "
+        f"{report.stalls} stalled.\n"
+        "An attempt with no stall recorded beside it counts as having moved something -"
+        f"\nthe sweeper writes a stall on every walk that changes nothing.\n"
+    )
+    for item in report.work:
+        earned = "not measured" if item.earned is None else f"earned {item.earned}"
+        print(f"  {item.title[:44]:44}  {item.verdict:16}  {earned}")
+        print(
+            f"      {item.attempts} attempt(s) over {item.entities} "
+            f"entit{'y' if item.entities == 1 else 'ies'}: "
+            f"{item.moved} moved, {item.stalls} stalled"
+        )
+        if item.last_stall:
+            print(f"      last stall: {item.last_stall}")
+
+    if not report.anything_measured:
+        print(
+            "\nNothing here has earned anything *that anybody has recorded*. That is not"
+            "\nthe same as earning nothing: no payout has been entered against any of"
+            "\nthese campaigns, so the column is blank rather than zero."
+        )
+    return 0
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="cros.cli.sweep",
@@ -123,6 +170,12 @@ def _parser() -> argparse.ArgumentParser:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--dry-run", action="store_true", help="decide and print; touch nothing")
     mode.add_argument("--once", action="store_true", help="run one tick now")
+    mode.add_argument(
+        "--report", action="store_true", help="what the sweeper has spent its ticks on"
+    )
+    parser.add_argument(
+        "--days", type=int, default=7, help="for --report: how far back to look (default 7)"
+    )
     return parser
 
 

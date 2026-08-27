@@ -974,6 +974,25 @@ each line and — for anything over budget — what stopped it last time. It wor
 whether or not the sweeper is on, which is the right way to decide whether to
 turn it on.
 
+`--report` is the other direction, and it is what makes the ordering falsifiable:
+what every tick *already did*, per campaign, in that same ranking.
+
+```
+In 3 day(s) the sweeper made 53 attempt(s) across 8 campaign(s): 53 moved something, 0 stalled.
+
+  AiXFunded  RULES                              VIABLE            not measured
+      27 attempt(s) over 12 entities: 27 moved, 0 stalled
+  SEGA - Crazy Taxi: World Tour - Multiplayer   never scored      not measured
+      18 attempt(s) over 6 entities: 18 moved, 0 stalled
+```
+
+A campaign near the top of that list with many attempts and no movement is the
+one sentence the whole feature exists to produce. Two things it will not do: it
+reports **`not measured`** rather than `$0.00` for a campaign no payout has been
+recorded against — nobody has looked, which is not the same as nothing came back
+— and it computes no rate of return, because with no matured observations that
+would be an invented number.
+
 ### An adapter nobody wired is an adapter that does not exist
 
 `infrastructure/providers/wiring.py` is the single place that attaches machines

@@ -1,5 +1,54 @@
 # Resume here
 
+**2026-08-27, eighth session: phase 8 - the sweeper's ordering became something
+that can be wrong.**
+
+Phase 7 made the sweeper claim that one campaign is the best use of the next
+hour. Nothing checked that claim against anything. `cli.sweep --report` is where
+it meets what happened:
+
+    In 3 day(s) the sweeper made 53 attempt(s) across 8 campaign(s): 53 moved, 0 stalled.
+
+      AiXFunded  RULES                              VIABLE        not measured
+          27 attempt(s) over 12 entities: 27 moved, 0 stalled
+      SEGA - Crazy Taxi: World Tour - Multiplayer   never scored  not measured
+          18 attempt(s) over 6 entities: 18 moved, 0 stalled
+
+* **Ranked by the same key the sweeper chose with**, so the report and the tick
+  cannot disagree about which campaign was worth the hour. A campaign near the
+  top with many attempts and no movement is the one sentence this exists to
+  produce.
+* **`not measured`, never `$0.00`.** A campaign with no payout row has not
+  earned nothing - nobody has looked. Only `RECEIVED` payouts count; an
+  `EXPECTED` one is what the terms *owe*, and adding the two would produce a
+  figure that is neither.
+* **No rate of return, and that is the point.** With no matured observations any
+  such figure would be invented, which is the one thing this system is built not
+  to do. This is the record a calibrated EV needs, not the EV.
+* **`moved` is an inference and says so, once.** `SWEEP_ATTEMPTED` before every
+  walk, `SWEEP_STALLED` after every walk that changed nothing - exhaustive, so
+  `moved = attempts - stalls` needs no third counter that could disagree.
+  **Caveat with a date on it:** attempts recorded before `SWEEP_STALLED` existed
+  (i.e. before this morning) have no outcome on file at all, and that
+  arithmetic counts them as movement. The `53 moved, 0 stalled` above is exactly
+  that window - those 21 asset attempts on 2026-08-26 all stalled.
+
+**One bug the suite would never have found.** `dict(rows)` on a SQLAlchemy
+`ChunkedIteratorResult` raises `TypeError: not subscriptable` - and ruff's C416
+"unnecessary dict comprehension" is what rewrote the working comprehension into
+it. A lint autofix is a code change and deserves the same running as any other.
+
+Counts: **2144 tests, exit 0**; ruff and mypy clean on 193 source files. No
+migration.
+
+**Next.** The report has nothing to report *about earnings* until a post is
+published and measured, which is the same wall M8 has been behind since M7: the
+system is finished and the history it reasons from is not. The one buildable
+thing left in the ranking is what its own docstring names - a real expected
+value replacing the break-even proxy - and that needs observations, not code.
+
+---
+
 **2026-08-27, seventh session: the backlog was drained, and draining it found
 three more things that only a real file could say.**
 
@@ -63,9 +112,8 @@ because the interesting part is telling the two empties apart: "no span cleared
 the floor" is about footage the detector could read and has no second tool to
 suggest; "nothing was said" has one.
 
-**Next: phase 8**, still unbuilt - measure which campaign the sweeper spent its
-ticks on and what they earned. That is what the ranking's own docstring has been
-waiting on since M5.
+**Next: phase 8** - measure which campaign the sweeper spent its ticks on and
+what they earned. *(Done the same day; see the top of this file.)*
 
 ---
 
