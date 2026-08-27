@@ -26,6 +26,7 @@ from cros.core.errors import (
     UnauthorisedError,
 )
 from cros.core.services.kill_switch import KillSwitchState
+from cros.core.services.sweep_report import SweepWorkReport
 from cros.infrastructure.telegram.offsets import MemoryOffsetStore
 from cros.infrastructure.telegram.updates import (
     FIRST_BACKOFF_S,
@@ -33,6 +34,7 @@ from cros.infrastructure.telegram.updates import (
     TelegramUpdates,
     _link_fields,
     _next_backoff,
+    _positive_int,
 )
 
 pytestmark = pytest.mark.unit
@@ -68,6 +70,7 @@ class StubControl:
         self.replies: list[tuple[int, str]] = []
         self.briefs: list[str] = []
         self.media: list[tuple[bytes, str, uuid.UUID | None]] = []
+        self.sweep_days: list[int] = []
         self._press_error = press_error
         self._answers = answers
         self._reply_error = reply_error
@@ -115,6 +118,10 @@ class StubControl:
 
     def status(self) -> Any:
         raise AssertionError("not used in these tests")
+
+    def sweep_work(self, *, days: int = 7) -> Any:
+        self.sweep_days.append(days)
+        return SweepWorkReport(days=days, work=())
 
     def kill(self, *, reason: str, by_user_id: int) -> KillSwitchState:
         self.killed.append(reason)
@@ -832,3 +839,70 @@ def test_a_healthy_poll_never_sleeps() -> None:
     _loop(FailingApi(failures=0), sleeps).run_forever(should_stop=Stopper(3))
 
     assert sleeps == []
+
+
+# =============================================================================
+# /sweep - the automation's own record, on a phone
+# =============================================================================
+
+
+class TestTheSweepWindow:
+    """A day count typed on a phone, and what a bad one costs.
+
+    Nothing here is a safety limit - the query is indexed either way. The
+    judgement is that a typo should cost an operator nothing: answering "7d"
+    with a refusal card is a round trip that teaches them what they already
+    know.
+    """
+
+    @pytest.mark.parametrize("argument", ["", "  ", "7d", "week", "-3", "3.5", "0"])
+    def test_anything_that_is_not_a_day_count_falls_back(self, argument: str) -> None:
+        assert _positive_int(argument) is None
+
+    @pytest.mark.parametrize(("argument", "days"), [("1", 1), ("30", 30), (" 14 ", 14)])
+    def test_a_day_count_is_taken_as_written(self, argument: str, days: int) -> None:
+        assert _positive_int(argument) == days
+
+    def test_a_window_nobody_would_read_is_refused_into_the_default(self) -> None:
+        """A year of sweep history on a phone is a report nobody scrolls to the
+        end of, which is the same as no report."""
+        assert _positive_int("365") is None
+
+
+def test_sweep_defaults_to_a_week() -> None:
+    control = StubControl()
+    api = StubApi([_message("/sweep")])
+
+    _updates(api, control).poll_once()
+
+    assert control.sweep_days == [7]
+    assert control.sent
+
+
+def test_sweep_takes_the_window_it_was_given() -> None:
+    control = StubControl()
+    api = StubApi([_message("/sweep 3")])
+
+    _updates(api, control).poll_once()
+
+    assert control.sweep_days == [3]
+
+
+def test_a_mistyped_window_still_answers() -> None:
+    """The cheapest possible handling of a typo: a week, and no lecture."""
+    control = StubControl()
+    api = StubApi([_message("/sweep last week")])
+
+    _updates(api, control).poll_once()
+
+    assert control.sweep_days == [7]
+
+
+def test_a_stranger_cannot_read_the_sweep_record() -> None:
+    """Read-only is still the operator's business: it names their campaigns."""
+    control = StubControl()
+    api = StubApi([_message("/sweep", user_id=STRANGER)])
+
+    _updates(api, control).poll_once()
+
+    assert control.sweep_days == []

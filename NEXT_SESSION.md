@@ -38,8 +38,17 @@ it meets what happened:
 "unnecessary dict comprehension" is what rewrote the working comprehension into
 it. A lint autofix is a code change and deserves the same running as any other.
 
-Counts: **2144 tests, exit 0**; ruff and mypy clean on 193 source files. No
+Counts: **2164 tests, exit 0**; ruff and mypy clean on 193 source files. No
 migration.
+
+**And `/sweep` on the phone, the same afternoon.** The report existed only at a
+terminal, and "every decision from a phone" has been an invariant since M5 - the
+decision this one carries being the least glamorous and most expensive of them:
+whether to leave the automation running. It is the only read-only command with
+no buttons, deliberately, because that decision is taken with
+`CROS_SWEEPER_ENABLED` and a restart rather than a press. A mistyped day count
+falls back to a week and says nothing about it: answering a typo with a refusal
+card costs a round trip to teach the operator what they already know.
 
 **Next.** The report has nothing to report *about earnings* until a post is
 published and measured, which is the same wall M8 has been behind since M7: the

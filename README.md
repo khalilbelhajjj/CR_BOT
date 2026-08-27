@@ -244,8 +244,14 @@ A campaign that stops for a human is now something a human can actually answer:
 /posts     live posts, the ones nobody has measured first
 /accounts  the publishing channels, and what each cannot yet answer
 /status    kill switch, and what is where
+/sweep [days]    what the automation picked up by itself, per campaign,
+           and whether it achieved anything. Defaults to a week.
 /kill <reason> / /resume <reason>
 ```
+
+`/sweep` is the only read-only command here that carries no buttons, and that is
+deliberate: the decision it informs — whether to leave the sweeper running, and
+on what — is taken with `CROS_SWEEPER_ENABLED` and a restart, not with a press.
 
 **The button is not the decision.** Telegram `callback_data` is unsigned,
 replayable and capped at 64 bytes, so it carries nothing but a row id. Which

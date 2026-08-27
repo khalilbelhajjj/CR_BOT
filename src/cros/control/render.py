@@ -42,10 +42,14 @@ from cros.core.errors import (
     CrosError,
     KillSwitchActiveError,
 )
+from cros.core.services.sweep_report import SweepWorkReport
 
 #: Kept short: Telegram truncates a message at 4096 characters, and a card that
 #: needs scrolling is a card whose buttons are off screen.
 _MAX_REASON = 300
+#: Campaigns shown in a sweep card. Enough to see where the work went,
+#: few enough that a phone does not scroll for a minute.
+_SWEEP_LINES = 6
 
 
 #: The instruction a parked campaign gets, one per remedy, verbatim.
@@ -673,6 +677,48 @@ def queue_summary(views: list[CampaignView], now: datetime) -> str:
         lines.append(f"   {_one_line(view, now)}")
     lines.append("")
     lines.append("Send /campaign <number> to see one in full.")
+    return "\n".join(lines)
+
+
+def sweep_card(report: SweepWorkReport) -> str:
+    """What the automation has been doing, in one screen.
+
+    The one line worth reading is a campaign near the top of the ranking with
+    attempts and no movement: the machine is spending the operator's budget on
+    something that is not working, and that is a decision to take rather than a
+    statistic to admire.
+
+    Shortened for a phone. The CLI prints every campaign; this prints the ones
+    that have had work spent on them, longest bar first within each tier, and
+    says how many it left out.
+    """
+    if not report.work:
+        return f"The sweeper has picked nothing up in {report.days} day(s)."
+
+    lines = [
+        f"{report.attempts} sweep attempt(s) in {report.days} day(s), "
+        f"over {len(report.work)} campaign(s).",
+        f"{report.moved} moved something; {report.stalls} stalled.",
+        "",
+    ]
+    for item in report.work[:_SWEEP_LINES]:
+        earned = "not measured" if item.earned is None else str(item.earned)
+        lines.append(f"{item.title[:38]}")
+        lines.append(
+            f"  {item.verdict} - {item.attempts} attempt(s), "
+            f"{item.moved} moved, {item.stalls} stalled - {earned}"
+        )
+        if item.last_stall:
+            lines.append(f"  stuck on: {item.last_stall[:120]}")
+    if len(report.work) > _SWEEP_LINES:
+        lines.append(f"... and {len(report.work) - _SWEEP_LINES} more.")
+
+    if not report.anything_measured:
+        lines.append("")
+        lines.append(
+            "Nothing here has earned anything anybody has recorded - which is not "
+            "the same as earning nothing. Record a payout and this column fills in."
+        )
     return "\n".join(lines)
 
 

@@ -110,6 +110,7 @@ from cros.core.ports.notification import (
 )
 from cros.core.ports.storage import StorageProvider
 from cros.core.services.kill_switch import KillSwitchState
+from cros.core.services.sweep_report import SweepWorkReport
 from cros.infrastructure.postgres.accounts import (
     TESTABLE_FIELDS,
     account_kpi,
@@ -131,6 +132,7 @@ from cros.infrastructure.postgres.scores import score_store
 from cros.infrastructure.postgres.session import session_scope
 from cros.infrastructure.postgres.transitions import TransitionService, transition_service
 from cros.infrastructure.workers.guards import ensure_operations_allowed
+from cros.infrastructure.workers.sweep_tasks import work_done
 
 logger = get_logger(__name__)
 
@@ -340,6 +342,17 @@ class ControlPlane:
             awaiting_human={state: counts[state] for state in AWAITING_HUMAN if counts.get(state)},
             generated_at=self._clock.now(),
         )
+
+    def sweep_work(self, *, days: int = 7) -> SweepWorkReport:
+        """What the sweeper has spent its ticks on, for a phone.
+
+        The same report ``cli.sweep --report`` prints, through the same
+        function. "Every decision from a phone" has been an invariant since
+        M5, and the decision this one carries is the least glamorous and most
+        expensive of them: whether to leave the automation running. An operator
+        who can only answer that at a terminal answers it once a week.
+        """
+        return work_done(days=days, clock=self._clock)
 
     def clip_queue(self, *, limit: int = 10) -> list[ClipView]:
         """Clips waiting to be watched, oldest first.

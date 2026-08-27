@@ -25,6 +25,7 @@ from cros.control.render import (
     refusal_line,
     score_lines,
     status_card,
+    sweep_card,
 )
 from cros.control.views import CampaignView, ClipView, StatusView
 from cros.core.domain.enums import (
@@ -543,3 +544,71 @@ def test_a_tiered_card_never_shows_the_entry_rate_as_a_flat_rate() -> None:
     assert "from 100000: 1.50" in text
     # The flat-rate phrasing every other payout model gets must not appear.
     assert "per tiered unit" not in text
+
+
+# =============================================================================
+# The sweep card
+# =============================================================================
+
+
+def _work(**kwargs):
+    from cros.core.services.sweep_report import CampaignWork
+
+    base = {
+        "campaign_id": uuid.uuid4(),
+        "title": "AiXFunded",
+        "worth": None,
+        "attempts": 3,
+        "stalls": 0,
+        "entities": 1,
+        "last_stall": None,
+        "earned": None,
+    }
+    return CampaignWork(**{**base, **kwargs})
+
+
+def _report(*work, days: int = 7):
+    from cros.core.services.sweep_report import SweepWorkReport
+
+    return SweepWorkReport(days=days, work=work)
+
+
+class TestSweepCard:
+    """What an operator reads on a phone to decide whether to leave the
+    automation running - which is the most expensive decision in this file and
+    the one with the least to look at."""
+
+    def test_an_idle_sweeper_says_so_rather_than_printing_an_empty_table(self) -> None:
+        assert "picked nothing up" in sweep_card(_report(days=3))
+
+    def test_a_campaign_that_never_moves_shows_what_is_stopping_it(self) -> None:
+        """The one line the card exists for."""
+        card = sweep_card(
+            _report(_work(attempts=6, stalls=6, last_stall="No transcription client is configured"))
+        )
+
+        assert "6 attempt(s), 0 moved, 6 stalled" in card
+        assert "No transcription client is configured" in card
+
+    def test_an_unmeasured_campaign_is_not_reported_as_having_earned_zero(self) -> None:
+        card = sweep_card(_report(_work()))
+
+        assert "not measured" in card
+        assert "0.00" not in card
+
+    def test_a_recorded_payout_replaces_that_sentence(self) -> None:
+        from decimal import Decimal
+
+        from cros.core.ports.usage import Money
+
+        card = sweep_card(_report(_work(earned=Money(Decimal("12.50"), "USD"))))
+
+        assert "12.50" in card
+        assert "not measured" not in card
+
+    def test_a_long_list_is_cut_and_says_how_much_it_cut(self) -> None:
+        """A phone, not a terminal: a card nobody scrolls to the end of is a
+        card nobody reads."""
+        card = sweep_card(_report(*[_work(title=f"Campaign {n}") for n in range(20)]))
+
+        assert "... and 14 more." in card

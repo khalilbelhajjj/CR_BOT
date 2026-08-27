@@ -43,6 +43,7 @@ from cros.control.render import (
     queue_summary,
     refusal_line,
     status_card,
+    sweep_card,
 )
 from cros.core.errors import CrosError, ProviderError, ProviderUnavailableError, UnauthorisedError
 from cros.core.logging import get_logger
@@ -190,6 +191,8 @@ Send a video - just send it, no command. It is stored and indexed, and
 /healthy <account-id> <reason> - declare a channel fit to publish.
              The reason is recorded and is not optional.
 /status    - kill switch, and what is where
+/sweep [days] - what the automation picked up by itself, per campaign, and
+             whether it achieved anything. Defaults to the last 7 days.
 /kill <reason>   - stop all critical work. Requires a reason.
 /resume <reason> - release the kill switch. Always a human act.
 /help      - this message
@@ -222,6 +225,14 @@ _LINK_FIELDS: dict[str, str] = {
 }
 
 #: The two that are counts rather than words.
+#: Days a bare ``/sweep`` looks back over. A week, because the sweeper's
+#: attempt budget is counted over a day and one day of history cannot show
+#: whether something has been stuck since Tuesday.
+_SWEEP_DAYS = 7
+#: The longest window ``/sweep`` will accept. Not a safety limit - the query
+#: is indexed - but a report of a year on a phone is a report nobody reads.
+_SWEEP_MAX_DAYS = 90
+
 _LINK_INTS = frozenset({"followers", "max_posts_per_day"})
 
 #: The one that is a list rather than a word.
@@ -502,12 +513,28 @@ class TelegramUpdates:
             self._assert_health(control, argument, user_id=user_id)
         elif command == "/status":
             control.send(status_card(control.status()))
+        elif command == "/sweep":
+            self._send_sweep(control, argument)
         elif command == "/kill":
             self._kill(control, argument, user_id=user_id)
         elif command == "/resume":
             self._resume(control, argument, user_id=user_id)
         else:
             control.send(f"Unknown command {command}. Try /help.")
+
+    def _send_sweep(self, control: ControlPlane, argument: str) -> None:
+        """What the automation has been doing, and on what.
+
+        Read-only, and the only command here that is. It carries no buttons
+        because the decision it informs - whether to leave the sweeper running,
+        and on which campaigns - is taken with ``CROS_SWEEPER_ENABLED`` and a
+        restart, not with a press.
+
+        A bad day count is a typo, not an error worth a refusal card: it falls
+        back to a week and says nothing about it.
+        """
+        days = _positive_int(argument) or _SWEEP_DAYS
+        control.send(sweep_card(control.sweep_work(days=days)))
 
     def _send_queue(self, control: ControlPlane) -> None:
         """The summary, then a card per campaign.
@@ -832,3 +859,17 @@ class TelegramUpdates:
 def _toast(message: str) -> str:
     """Telegram shows at most 200 characters, on one line."""
     return " ".join(message.split())[:200]
+
+
+def _positive_int(argument: str) -> int | None:
+    """A day count from a command argument, or ``None`` for anything else.
+
+    Anything else, deliberately, and not an error: a mistyped day count on a
+    phone is a typo, and answering a typo with a refusal card costs the
+    operator a round trip to learn nothing. It falls back to the default.
+    """
+    text = argument.strip()
+    if not text.isdigit():
+        return None
+    days = int(text)
+    return days if 1 <= days <= _SWEEP_MAX_DAYS else None
