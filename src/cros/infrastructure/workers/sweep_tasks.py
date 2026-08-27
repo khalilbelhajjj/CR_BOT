@@ -18,6 +18,12 @@ places rather than described in one:
   those tables is already a guarded task. A sweep during a halt advances
   nothing and says so per entity.
 
+*Which* of the qualifying entities a tick spends its batch on is a fourth
+question, and it is answered in the same borrowed way: this module reads each
+candidate's campaign score and the pure sweeper orders by
+``cros.core.economics.ranking``. A sweeper with its own idea of which campaign
+is worth working on would be a second opinion about the only thing CROS is for.
+
 What it will never do, whatever it finds:
 
 * **decide anything.** No verdict, no approval, no rejection. It only re-enters
@@ -43,10 +49,12 @@ from sqlalchemy.orm import Session
 from cros.core.clock import Clock, SystemClock
 from cros.core.config import Settings, get_settings
 from cros.core.domain.events import Actor, EntityType, EventType
+from cros.core.economics.models import CampaignScore as Score
 from cros.core.logging import get_logger
 from cros.core.services.sweeper import SweepCandidate, SweepDecision, SweepPolicy, decide
 from cros.infrastructure.postgres.audit import audit_log
 from cros.infrastructure.postgres.models import Asset, Campaign, Clip, Event
+from cros.infrastructure.postgres.scores import score_store
 from cros.infrastructure.postgres.session import session_scope
 from cros.infrastructure.workers.celery_app import celery_app
 from cros.infrastructure.workers.pipeline import (
@@ -73,15 +81,21 @@ class _Kind:
     model: type[Campaign] | type[Clip] | type[Asset]
     steps: Mapping[str, Any]
     walk: Callable[[uuid.UUID], Walk]
+    #: The column holding the campaign whose score ranks this kind of work. A
+    #: campaign is its own; a clip and an asset carry a nullable foreign key,
+    #: and the null is real - footage can be ingested before anybody decides
+    #: which campaign it is for. Those rank as unscored, which is where the
+    #: unknown belongs and is not last.
+    campaign_column: Any
 
 
 #: The three machines that have a walker. Posts are deliberately absent: every
 #: state a post can be stuck in is one where a human owes an answer - a URL, a
 #: view count, a "could not post it" - and there is no machine step to re-run.
 KINDS: tuple[_Kind, ...] = (
-    _Kind("campaign", EntityType.CAMPAIGN, Campaign, STEPS, advance),
-    _Kind("clip", EntityType.CLIP, Clip, CLIP_STEPS, advance_clip),
-    _Kind("asset", EntityType.ASSET, Asset, ASSET_STEPS, advance_asset),
+    _Kind("campaign", EntityType.CAMPAIGN, Campaign, STEPS, advance, Campaign.id),
+    _Kind("clip", EntityType.CLIP, Clip, CLIP_STEPS, advance_clip, Clip.campaign_id),
+    _Kind("asset", EntityType.ASSET, Asset, ASSET_STEPS, advance_asset, Asset.campaign_id),
 )
 
 
@@ -216,13 +230,24 @@ def _candidates(
     query has to ask for the *same* states the pure decision will accept, so
     both read ``kind.steps``.
 
-    Oldest first is not cosmetic. Under a backlog, a queue ordered by anything
-    else starves the entities that have been stuck longest, which are exactly
-    the ones an operator is waiting on.
+    Oldest first is what SQL still decides, and it is no longer the final word:
+    :func:`~cros.core.services.sweeper.decide` reorders by what each entity's
+    campaign is worth. The two live together because the sort is stable, so age
+    breaks ties inside a tier - and because the limit here is a *window*, not
+    the batch. It is the oldest four batches' worth, and the ranking chooses
+    within it. A backlog deeper than that is one where the sweeper is looking at
+    the oldest 100 rather than at everything, which is a bounded and honest
+    thing for a tick to do; making it unbounded would mean scoring the whole
+    table every ten minutes to order 25 pieces of work.
     """
     rows = (
         session.execute(
-            select(kind.model.id, kind.model.state, kind.model.state_changed_at)
+            select(
+                kind.model.id,
+                kind.model.state,
+                kind.model.state_changed_at,
+                kind.campaign_column,
+            )
             .where(kind.model.state.in_(list(kind.steps)))
             .order_by(kind.model.state_changed_at.asc().nullsfirst())
             .limit(policy.batch_size * 4)
@@ -239,15 +264,29 @@ def _candidates(
         [row[0] for row in rows],
         since=now - window,
     )
+    worth = _worth_of(session, [row[3] for row in rows if row[3] is not None])
     return [
         SweepCandidate(
             entity_id=row[0],
             state=str(row[1]),
             state_changed_at=row[2],
             attempts=attempts.get(row[0], 0),
+            worth=worth.get(row[3]),
         )
         for row in rows
     ]
+
+
+def _worth_of(session: Session, campaign_ids: Sequence[uuid.UUID]) -> dict[uuid.UUID, Score]:
+    """The current score of every campaign in the batch, as a domain object.
+
+    Through :meth:`~cros.infrastructure.postgres.scores.ScoreStore.score_of`
+    rather than off the columns, for the reason that method gives: the ranking
+    is ``cros.core.economics``'s and a second reader working off the ORM row is
+    how two notions of "best" come to exist.
+    """
+    rows = score_store.current_many(session, list(dict.fromkeys(campaign_ids)))
+    return {campaign_id: score_store.score_of(row) for campaign_id, row in rows.items()}
 
 
 def _attempts_since(

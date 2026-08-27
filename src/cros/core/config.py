@@ -313,8 +313,13 @@ class Settings(BaseSettings):
     #: After this, the entity is left for a human and says so in the log.
     sweeper_max_attempts: Annotated[int, Field(ge=1, le=20)] = 3
     sweeper_attempt_window_hours: Annotated[int, Field(ge=1, le=168)] = 24
-    #: Most entities swept in one tick. A ceiling on how wrong a single run can
-    #: go, and on how long it holds a worker.
+    #: Most entities of *each kind* swept in one tick - campaigns, clips and
+    #: assets are three machines with three walkers and a budget each. A ceiling
+    #: on how wrong a single run can go, and on how long it holds a worker.
+    #:
+    #: Since phase 7 it is also a choice rather than a limit: the tick spends it
+    #: on the best-ranked work available, so lowering this does not slow the
+    #: pipeline evenly - it narrows it to the campaigns worth the most.
     sweeper_batch_size: Annotated[int, Field(ge=1, le=500)] = 25
     #: Minutes between ticks.
     sweeper_interval_minutes: Annotated[int, Field(ge=1, le=1440)] = 10

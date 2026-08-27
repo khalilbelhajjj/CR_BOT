@@ -11,10 +11,21 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 
 import pytest
 
-from cros.core.domain.enums import CampaignState, ClipState
+from cros.core.domain.enums import (
+    CampaignState,
+    ClipState,
+    ConfidenceLevel,
+    ContentType,
+    SaturationLevel,
+    ScoreVerdict,
+)
+from cros.core.domain.rules_spec import PayoutModel
+from cros.core.economics.models import CampaignScore
+from cros.core.ports.usage import Money
 from cros.core.services.sweeper import SweepCandidate, SweepPolicy, decide
 from cros.infrastructure.workers.celery_app import _beat_schedule
 from cros.infrastructure.workers.pipeline import CLIP_STEPS, STEPS
@@ -25,12 +36,44 @@ NOW = datetime(2026, 8, 25, 12, 0, tzinfo=UTC)
 POLICY = SweepPolicy(stale_after=timedelta(minutes=15), max_attempts=3, batch_size=25)
 
 
-def _candidate(state: str, *, minutes_ago: int = 60, attempts: int = 0) -> SweepCandidate:
+def _candidate(
+    state: str,
+    *,
+    minutes_ago: int = 60,
+    attempts: int = 0,
+    worth: CampaignScore | None = None,
+) -> SweepCandidate:
     return SweepCandidate(
         entity_id=uuid.uuid4(),
         state=state,
         state_changed_at=NOW - timedelta(minutes=minutes_ago),
         attempts=attempts,
+        worth=worth,
+    )
+
+
+def _score(
+    verdict: ScoreVerdict = ScoreVerdict.VIABLE, *, break_even: int | None = None
+) -> CampaignScore:
+    """A score with nothing on it but the two things the ranking reads."""
+    return CampaignScore(
+        verdict=verdict,
+        content_type=ContentType.CREATIVE_CLIP,
+        payout_model=PayoutModel.PER_THOUSAND_VIEWS,
+        currency="USD",
+        cost_per_clip=Money(Decimal("0.10"), "USD"),
+        revenue_per_unit=Money(Decimal("2"), "USD"),
+        margin_per_unit=None,
+        break_even_views=break_even,
+        brief_minimum_views=None,
+        capacity_posts=None,
+        saturation=SaturationLevel.UNKNOWN,
+        confidence=ConfidenceLevel.NO_DATA,
+        observation_count=0,
+        expected_value=None,
+        factors=(),
+        policy_version="test+000000000000",
+        scored_at=NOW,
     )
 
 
@@ -189,3 +232,86 @@ class TestTheSchedule:
         schedule = _beat_schedule(Settings(sweeper_enabled=True, sweeper_interval_minutes=7))
 
         assert schedule["sweep"]["options"]["expires"] == 7 * 60
+
+
+class TestWhatItDoesFirst:
+    """Phase 7: the batch is spent on the best campaign, not the oldest entity.
+
+    Every one of these is a tick that can only afford some of what qualifies,
+    which is the only situation in which the order is a decision at all. The
+    thing being protected is simple to state and easy to lose: a render is
+    money, and spending it on the campaign that cannot clear its own break-even
+    while a viable one waits is the failure the score exists to prevent.
+    """
+
+    def test_the_batch_goes_to_the_better_campaign_not_the_older_entity(self) -> None:
+        policy = SweepPolicy(stale_after=timedelta(minutes=15), max_attempts=3, batch_size=1)
+        stale_and_losing = _candidate(
+            CampaignState.PARSED, minutes_ago=600, worth=_score(ScoreVerdict.NOT_WORTHWHILE)
+        )
+        fresh_and_viable = _candidate(
+            CampaignState.PARSED, minutes_ago=30, worth=_score(break_even=400)
+        )
+
+        decisions = _decide(stale_and_losing, fresh_and_viable, policy=policy)
+
+        assert [d.candidate for d in decisions] == [fresh_and_viable, stale_and_losing]
+        assert [d.sweep for d in decisions] == [True, False]
+        assert "over the batch size" in decisions[1].reason
+
+    def test_age_still_decides_between_two_entities_of_one_campaign(self) -> None:
+        """The old behaviour survives inside the new one, because the sort is
+        stable and the caller still hands them over oldest first."""
+        worth = _score(break_even=400)
+        older = _candidate(CampaignState.PARSED, minutes_ago=600, worth=worth)
+        newer = _candidate(CampaignState.PARSED, minutes_ago=30, worth=worth)
+
+        decisions = _decide(older, newer)
+
+        assert [d.candidate for d in decisions] == [older, newer]
+
+    def test_a_campaign_nobody_has_priced_yet_is_not_ranked_last(self) -> None:
+        """Being priced is what the sweep is about to do to it. Ranking the
+        unscored behind the unprofitable would mean a campaign is never advanced
+        far enough to find out it was the best one available."""
+        policy = SweepPolicy(stale_after=timedelta(minutes=15), max_attempts=3, batch_size=1)
+        losing = _candidate(
+            CampaignState.PARSED, minutes_ago=600, worth=_score(ScoreVerdict.NOT_WORTHWHILE)
+        )
+        unscored = _candidate(CampaignState.DEDUPED, minutes_ago=30)
+
+        decisions = _decide(losing, unscored, policy=policy)
+
+        assert decisions[0].candidate is unscored
+        assert decisions[0].sweep is True
+
+    def test_a_cheaper_break_even_goes_first_among_viable_campaigns(self) -> None:
+        """The ranking's own key, unchanged - not a second opinion about which
+        campaign is better."""
+        expensive = _candidate(CampaignState.PARSED, minutes_ago=600, worth=_score(break_even=9000))
+        cheap = _candidate(CampaignState.PARSED, minutes_ago=30, worth=_score(break_even=400))
+
+        decisions = _decide(expensive, cheap)
+
+        assert [d.candidate for d in decisions] == [cheap, expensive]
+
+    def test_the_reason_names_the_verdict_it_was_ordered_by(self) -> None:
+        """ "Swept 25 of 300" says nothing about what the sweeper thought was
+        worth the money. The preview prints this line."""
+        [swept] = _decide(_candidate(CampaignState.PARSED, worth=_score()))
+        [unscored] = _decide(_candidate(CampaignState.PARSED))
+
+        assert ScoreVerdict.VIABLE.value in swept.reason
+        assert "nothing has been established" in unscored.reason
+
+    def test_ordering_does_not_promote_anything_the_sweeper_refuses(self) -> None:
+        """A viable campaign parked where a human owes a decision is still
+        parked. Worth reorders the queue; it never opens a gate."""
+        waiting_on_a_human = _candidate(CampaignState.RECOMMENDED, worth=_score(break_even=1))
+        over_budget = _candidate(CampaignState.PARSED, attempts=99, worth=_score(break_even=1))
+        ordinary = _candidate(CampaignState.PARSED)
+
+        decisions = _decide(waiting_on_a_human, over_budget, ordinary)
+
+        swept = [d.candidate for d in decisions if d.sweep]
+        assert swept == [ordinary]

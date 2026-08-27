@@ -5,8 +5,8 @@ question, and the answer is the whole safety argument for letting anything in
 CROS move without a human asking:
 
     Given a batch of entities that have been sitting still, which of them is a
-    *machine* owed work, and which of them has this sweeper already tried
-    often enough?
+    *machine* owed work, which of them has this sweeper already tried often
+    enough, and - of those left - which is worth doing first?
 
 **The allowlist is not written here, and that is the point.** An entity is
 sweepable when its state is a key of the pipeline's own ``STEPS`` table - the
@@ -18,7 +18,7 @@ respect: ``RECOMMENDED`` and ``REVIEW_REQUIRED`` owe a human a decision,
 terminal state is terminal. Writing a second list here would be writing a
 second opinion, and the two would drift.
 
-So the sweeper adds exactly two rules of its own, and both are about restraint:
+So the sweeper adds three rules of its own. Two are about restraint:
 
 **Stillness.** An entity is only picked up once it has held its state longer
 than the grace period. Without it the sweeper races the pipeline it exists to
@@ -32,6 +32,17 @@ qualifies again on the next tick, for ever. Attempts are therefore counted, in
 the audit log, and an entity over budget is left alone and reported. It comes
 back into scope when a human moves it, which is the correct place for the
 decision to restart.
+
+The third is about order, and it is not borrowed from anywhere else either.
+
+**Worth.** The batch cap means every tick chooses, and until phase 7 it chose by
+age: whatever had been stuck longest went first. That answers "what has been
+waiting?" rather than "what is the best use of the next hour?", and the two
+diverge exactly where it matters - under a backlog, with a render's worth of
+money about to be spent on one campaign's clip rather than another's. So the
+candidates are ordered by :mod:`cros.core.economics.ranking`, the same key the
+recommendation list sorts by, before the cap is applied. Age still decides
+between two entities of one campaign, because the sort is stable.
 """
 
 from __future__ import annotations
@@ -40,6 +51,9 @@ import uuid
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+
+from cros.core.economics.models import CampaignScore
+from cros.core.economics.ranking import rank_key_of
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,6 +69,12 @@ class SweepCandidate:
     state_changed_at: datetime | None
     #: Sweeps of this entity already inside the window.
     attempts: int = 0
+    #: The current score of the campaign this entity belongs to, which is what
+    #: the batch is ordered by. ``None`` for a campaign nobody has priced yet,
+    #: and for the clips and assets that belong to no campaign at all - both
+    #: rank as :func:`~cros.core.economics.ranking.rank_key_of` says the unknown
+    #: ranks, which is above what is known to be bad.
+    worth: CampaignScore | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,7 +107,7 @@ def decide(
     policy: SweepPolicy,
     now: datetime,
 ) -> tuple[SweepDecision, ...]:
-    """Judge every candidate, in the order given, up to the batch size.
+    """Judge every candidate, best first, up to the batch size.
 
     Returns a decision for *every* candidate considered, including the refused
     ones: the caller logs them, and "nine were over budget" is the sentence
@@ -96,11 +116,17 @@ def decide(
     The batch cap counts entities *swept*, not entities looked at. Refusing to
     look past the cap would let one over-budget entity at the front of the
     queue hide everything behind it.
+
+    **The order is decided here rather than by the caller**, and that is the
+    sixth-and-seventh lesson of this codebase rather than a preference: a
+    decision a caller has to remember to make is a decision that eventually
+    nobody makes. Ordering is what turns the batch cap from "the oldest 25" into
+    "the best 25", so it belongs with the cap.
     """
     decisions: list[SweepDecision] = []
     swept = 0
 
-    for candidate in candidates:
+    for candidate in in_worth_order(candidates):
         if candidate.state not in steps:
             decisions.append(
                 SweepDecision(
@@ -136,9 +162,48 @@ def decide(
             continue
 
         swept += 1
-        decisions.append(SweepDecision(candidate, sweep=True, reason="stuck in a machine state"))
+        decisions.append(
+            SweepDecision(
+                candidate, sweep=True, reason=f"stuck in a machine state, {_worth(candidate)}"
+            )
+        )
 
     return tuple(decisions)
+
+
+def in_worth_order(candidates: Iterable[SweepCandidate]) -> tuple[SweepCandidate, ...]:
+    """Best campaign first; among equals, whatever order they arrived in.
+
+    The whole of phase 7 is this function. Until it existed the sweeper worked
+    on whatever had been sitting still longest, which is the right answer to
+    "what has been waiting?" and the wrong answer to the question CROS exists to
+    ask: *what is the best use of the next hour?* A clip for a campaign paying
+    542% of its floor and a clip for one that cannot clear its own break-even
+    are not equally worth rendering, and under any backlog at all the batch cap
+    means picking one is picking against the other.
+
+    So the order is :mod:`cros.core.economics.ranking`'s, unchanged - the same
+    key the recommendation list and the approval queue sort by, because a
+    sweeper with its own notion of "best" is a second opinion that drifts.
+
+    The sort is **stable**, which is how the old behaviour survives inside the
+    new one: callers hand candidates over oldest-first, so within one tier the
+    entity that has been stuck longest still goes first. Ranking chooses between
+    campaigns; age still chooses between clips of the same campaign.
+    """
+    return tuple(sorted(candidates, key=lambda candidate: rank_key_of(candidate.worth)))
+
+
+def _worth(candidate: SweepCandidate) -> str:
+    """Why this one is in the batch rather than something else.
+
+    The preview prints it. "Swept 25 of 300" tells an operator nothing about
+    what the sweeper thought was worth their money; the verdict it ordered by
+    does.
+    """
+    if candidate.worth is None:
+        return "for a campaign nothing has been established about yet"
+    return f"for a campaign scored {candidate.worth.verdict.value}"
 
 
 def _is_still(candidate: SweepCandidate, stale_after: timedelta, now: datetime) -> bool:
@@ -147,4 +212,4 @@ def _is_still(candidate: SweepCandidate, stale_after: timedelta, now: datetime) 
     return now - candidate.state_changed_at >= stale_after
 
 
-__all__ = ["SweepCandidate", "SweepDecision", "SweepPolicy", "decide"]
+__all__ = ["SweepCandidate", "SweepDecision", "SweepPolicy", "decide", "in_worth_order"]

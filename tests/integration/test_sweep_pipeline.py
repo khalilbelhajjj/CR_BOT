@@ -19,13 +19,22 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from cros.core.clock import FrozenClock
 from cros.core.config import Settings
-from cros.core.domain.enums import CampaignState
+from cros.core.domain.enums import (
+    CampaignState,
+    ConfidenceLevel,
+    ContentType,
+    SaturationLevel,
+    ScoreVerdict,
+)
 from cros.core.domain.events import EventType
 from cros.core.domain.rules_spec import PayoutModel, PayoutTerms, RulesSpec
+from cros.core.economics.models import CampaignScore
+from cros.core.ports.usage import Money
 from cros.infrastructure.fakes import FakeBriefParser, FakeLLMClient
 from cros.infrastructure.postgres import session as session_module
 from cros.infrastructure.postgres.kill_switch import PostgresKillSwitch
 from cros.infrastructure.postgres.models import Campaign, Cost, Event
+from cros.infrastructure.postgres.scores import score_store
 from cros.infrastructure.workers import campaign_tasks, guards, sweep_tasks
 
 pytestmark = pytest.mark.integration
@@ -137,6 +146,45 @@ def _sweep_attempts(factory: sessionmaker[Session], entity_id: uuid.UUID) -> int
             .scalars()
             .all()
         )
+    finally:
+        session.close()
+
+
+def _score(
+    factory: sessionmaker[Session],
+    campaign_id: uuid.UUID,
+    *,
+    verdict: ScoreVerdict,
+    break_even: int | None = None,
+) -> None:
+    """Give a campaign a score, through the store the engine writes with."""
+    session = factory()
+    try:
+        score_store.record(
+            session,
+            campaign_id=campaign_id,
+            rules_content_hash=uuid.uuid4().hex * 2,
+            score=CampaignScore(
+                verdict=verdict,
+                content_type=ContentType.CREATIVE_CLIP,
+                payout_model=PayoutModel.PER_THOUSAND_VIEWS,
+                currency="USD",
+                cost_per_clip=Money(Decimal("0.10"), "USD"),
+                revenue_per_unit=Money(Decimal("2"), "USD"),
+                margin_per_unit=None,
+                break_even_views=break_even,
+                brief_minimum_views=None,
+                capacity_posts=None,
+                saturation=SaturationLevel.UNKNOWN,
+                confidence=ConfidenceLevel.NO_DATA,
+                observation_count=0,
+                expected_value=None,
+                factors=(),
+                policy_version="test+000000000000",
+                scored_at=NOW - timedelta(minutes=5),
+            ),
+        )
+        session.commit()
     finally:
         session.close()
 
@@ -287,3 +335,80 @@ class TestOneTick:
             switch.deactivate(reason="test end", actor="tests")
 
         assert _state(factory, campaign_id) == CampaignState.DEDUPED.value
+
+
+@pytest.mark.usefixtures("wired")
+class TestWhatItPicksUpFirst:
+    """Phase 7 against a real database.
+
+    The unit tests prove the ordering. What only a database shows is that the
+    ordering is *fed* - that the tick reads each candidate's score out of
+    ``campaign_scores`` instead of ranking a batch of ``None``. That is the
+    exact shape of every "wired nothing" defect this project has found: correct
+    code, in a process that never gave it anything to work with.
+    """
+
+    def test_the_worth_of_each_candidate_is_read_from_the_database(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        scored = _campaign(factory, cleanup, state=CampaignState.DEDUPED)
+        _score(factory, scored, verdict=ScoreVerdict.VIABLE, break_even=400)
+        unscored = _campaign(factory, cleanup, state=CampaignState.DEDUPED)
+
+        session = factory()
+        try:
+            candidates = {
+                candidate.entity_id: candidate
+                for candidate in sweep_tasks._candidates(
+                    session,
+                    _campaigns_only()[0],
+                    policy=sweep_tasks.SweepPolicy(
+                        stale_after=timedelta(minutes=15), max_attempts=3, batch_size=25
+                    ),
+                    window=timedelta(hours=24),
+                    now=NOW,
+                )
+            }
+        finally:
+            session.close()
+
+        assert candidates[scored].worth is not None
+        assert candidates[scored].worth.verdict is ScoreVerdict.VIABLE
+        assert candidates[scored].worth.break_even_views == 400
+        assert candidates[unscored].worth is None
+
+    def test_the_better_campaign_is_planned_before_the_older_one(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        """The one that matters. Age put the unprofitable campaign first for as
+        long as the sweeper existed; the score is what changes the answer."""
+        losing = _campaign(factory, cleanup, state=CampaignState.DEDUPED, minutes_ago=600)
+        _score(factory, losing, verdict=ScoreVerdict.NOT_WORTHWHILE)
+        viable = _campaign(factory, cleanup, state=CampaignState.DEDUPED, minutes_ago=30)
+        _score(factory, viable, verdict=ScoreVerdict.VIABLE, break_even=400)
+
+        planned = sweep_tasks.plan(
+            settings=_settings(), clock=FrozenClock(NOW), kinds=_campaigns_only()
+        )
+
+        order = [
+            decision.candidate.entity_id
+            for decision in planned["campaign"]
+            if decision.candidate.entity_id in {losing, viable}
+        ]
+        assert order == [viable, losing]
+
+    def test_the_preview_says_which_verdict_it_ordered_by(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        campaign_id = _campaign(factory, cleanup, state=CampaignState.DEDUPED)
+        _score(factory, campaign_id, verdict=ScoreVerdict.VIABLE, break_even=400)
+
+        planned = sweep_tasks.plan(
+            settings=_settings(), clock=FrozenClock(NOW), kinds=_campaigns_only()
+        )
+
+        [decision] = [
+            item for item in planned["campaign"] if item.candidate.entity_id == campaign_id
+        ]
+        assert ScoreVerdict.VIABLE.value in decision.reason

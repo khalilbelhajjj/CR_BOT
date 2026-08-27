@@ -1,5 +1,61 @@
 # Resume here
 
+**2026-08-27, fifth session: the sweeper stopped working on whatever had been
+waiting longest and started working on whatever is worth the most.**
+
+Phase 7. One sentence: *a tick can only afford some of what qualifies, so the
+order it works in is a decision about money, and it is now the same decision the
+score prints.*
+
+    before   oldest first          the campaign that cannot clear its break-even,
+                                   because it got stuck first
+    after    best campaign first   the one paying 542% of its floor, and age only
+                                   between two clips of the same campaign
+
+* **The order is `cros.core.economics.ranking`'s, unchanged.** `rank_key_of`
+  is the one addition: `rank_key` for a caller that may have no score at all.
+  A sweeper with its own notion of "best" would be a second opinion about the
+  only thing CROS is for, and the two would drift - the same argument that keeps
+  the sweepable states in the pipeline's own `STEPS` table.
+* **An unscored campaign ranks with `UNSCOREABLE`, not last.** Being priced is
+  what the sweep is about to do to it. Rank the unscored behind the
+  unprofitable and the order becomes self-fulfilling: a campaign never advanced
+  is never scored, and never learns it was the best one available.
+* **The ordering happens inside `decide`, not in the caller.** Seventh member of
+  the "wired nothing" family, headed off in advance: a caller that has to
+  remember to sort is a caller that eventually does not, and ordering is what
+  turns the batch cap from "the oldest 25" into "the best 25". It belongs with
+  the cap.
+* **The sort is stable**, so the old behaviour survives inside the new one. SQL
+  still hands candidates over oldest-first, so age decides inside a tier.
+* **`sweeper_batch_size` is per *kind*, and always was** - campaigns, clips and
+  assets are three machines with three walkers and a budget each. The comment
+  claiming otherwise is corrected. Ranking orders within a kind; it does not
+  make a clip compete with an asset.
+
+**What only a real run found.** `cli.sweep --dry-run` against the working
+database prints nine candidates and would sweep none of them: **the entire live
+backlog is over budget** - one clip and seven assets, three attempts each - so
+phase 7 changes nothing until a human moves something. And the seven assets rank
+as unscored not because they have no campaign but because their campaigns parked
+at `REVIEW_REQUIRED` and **a campaign that parks before `SCORING` never gets a
+score at all**. So the ranking discriminates only after scoring; before it,
+everything is one tier and age decides, exactly as before. That is correct, and
+it is also the reason this feature will look like it does nothing for a while.
+
+    clip   01a03e8e  MOMENT_DETECTED  VIABLE, break-even 3
+    asset  01a03e36  STORED           unscored (campaign parked at REVIEW_REQUIRED)
+
+Counts after all of it: **2110 tests, exit 0**; ruff and mypy clean on 192
+source files. No migration - phase 7 reads what phase 5 and 6 already wrote.
+
+**Next: phase 8** - nothing about the order is measured. Which campaign the
+sweeper actually spent its ticks on, and what those ticks earned, is the first
+question a calibrated EV ordering needs an answer to, and it is the thing the
+ranking's own docstring has been waiting on since M5.
+
+---
+
 **2026-08-27, fourth session: CROS learned to refuse a campaign, and the first
 thing it refused was one the operator had already lost an evening to.**
 
@@ -64,7 +120,7 @@ source files. Both databases are at `e5b1d84c72af`.
 **Next: phase 7** - the sweep should *choose* what to work on with this ranking,
 instead of advancing whatever has been sitting still longest. That is where
 "maximise net profit" stops being an opinion the score prints and becomes an
-order of execution.
+order of execution. *(Done the same day; see the top of this file.)*
 
 ---
 
@@ -358,6 +414,16 @@ state unchanged, so the entity qualifies again every tick, for ever - which is
 exactly the objection this feature was deferred on for months. Attempts are
 counted in the append-only audit log (`SWEEP_ATTEMPTED`) and recorded *before* the
 walk, so a step that kills its worker is spent out of budget rather than repeated.
+
+A third rule is not a restraint but a choice, added 2026-08-27 as phase 7.
+**Worth**: the batch cap means every tick chooses, and it now chooses by what
+each candidate's campaign is worth rather than by how long it has sat still.
+`_candidates` reads the current score out of `campaign_scores`
+(`ScoreStore.current_many`, one `DISTINCT ON` query for the batch) and
+`decide` orders by `rank_key_of` before applying the cap. A campaign nobody has
+scored ranks with `UNSCOREABLE` - above what is known not to be worth doing,
+below what is - and the sort is stable, so age still separates two entities of
+one campaign.
 
 `python -m cros.cli.sweep --dry-run` decides everything and touches nothing, and
 ignores `CROS_SWEEPER_ENABLED` - being able to see what a sweeper *would* do is

@@ -18,6 +18,7 @@ or neither does.
 from __future__ import annotations
 
 import uuid
+from collections.abc import Sequence
 from decimal import Decimal
 
 from sqlalchemy import select
@@ -94,6 +95,35 @@ class ScoreStore:
             .order_by(CampaignScore.scored_at.desc())
             .limit(1)
         ).scalar_one_or_none()
+
+    def current_many(
+        self, session: Session, campaign_ids: Sequence[uuid.UUID]
+    ) -> dict[uuid.UUID, CampaignScore]:
+        """:meth:`current`, for a batch, in one query.
+
+        The sweeper's reason for existing in this form: it ranks up to a
+        hundred candidates per tick and a per-entity ``current`` would make
+        ordering the batch cost a hundred round trips. ``DISTINCT ON`` is
+        PostgreSQL's, which is the only database this project runs on and the
+        one whose ordering guarantee makes "newest per campaign" a single scan.
+
+        Campaigns with no score are simply absent from the mapping. There is no
+        placeholder row: "never scored" is a different fact from any verdict,
+        and the ranking has a place for it.
+        """
+        if not campaign_ids:
+            return {}
+        rows = (
+            session.execute(
+                select(CampaignScore)
+                .where(CampaignScore.campaign_id.in_(list(campaign_ids)))
+                .distinct(CampaignScore.campaign_id)
+                .order_by(CampaignScore.campaign_id, CampaignScore.scored_at.desc())
+            )
+            .scalars()
+            .all()
+        )
+        return {row.campaign_id: row for row in rows}
 
     @staticmethod
     def score_of(row: CampaignScore) -> Score:

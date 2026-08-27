@@ -23,6 +23,7 @@ from cros.core.domain.enums import (
 from cros.core.domain.rules_spec import PayoutModel
 from cros.core.economics import rank
 from cros.core.economics.models import CampaignScore
+from cros.core.economics.ranking import rank_key, rank_key_of
 from cros.core.ports.usage import Money
 
 pytestmark = pytest.mark.unit
@@ -136,3 +137,39 @@ class TestStability:
 
     def test_ranking_nothing_is_not_an_error(self) -> None:
         assert rank(()) == ()
+
+
+class TestTheUnscored:
+    """Where a campaign nobody has priced yet belongs.
+
+    The sweeper asks this, and it is not the same question as "what does an
+    ``UNSCOREABLE`` verdict rank?": one campaign has been looked at and could
+    not be priced, the other has not been looked at. They are given the same
+    tier deliberately, and these tests pin both halves of why.
+    """
+
+    def test_it_never_outranks_a_campaign_known_to_be_worth_doing(self) -> None:
+        """Otherwise ignorance would be the cheapest way to the front."""
+        assert rank_key(_score(margin="0.30")) < rank_key_of(None)
+
+    def test_it_outranks_a_campaign_known_not_to_be(self) -> None:
+        """It may still turn out to be the best one available - that is why the
+        sweep is about to advance it."""
+        assert rank_key_of(None) < rank_key(_score(verdict=ScoreVerdict.NOT_WORTHWHILE))
+
+    def test_it_ranks_with_a_campaign_that_could_not_be_priced(self) -> None:
+        """Same tier, and the unscored one sorts first inside it: the tie is
+        broken by a content type it does not have, which sorts before every real
+        one."""
+        unscoreable = _score(verdict=ScoreVerdict.UNSCOREABLE)
+        assert rank_key_of(None) < rank_key(unscoreable)
+        assert rank_key_of(None)[0] == rank_key(unscoreable)[0]
+
+    def test_a_score_is_ranked_exactly_as_rank_key_ranks_it(self) -> None:
+        """The helper adds a case; it does not add an opinion."""
+        score = _score(margin="0.30", capacity=4)
+        assert rank_key_of(score) == rank_key(score)
+
+    def test_two_unscored_campaigns_are_indistinguishable(self) -> None:
+        """Which is what makes a stable sort leave them in age order."""
+        assert rank_key_of(None) == rank_key_of(None)

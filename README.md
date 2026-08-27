@@ -619,11 +619,11 @@ container. Whether the clip is worth posting needs a viewer, and a number
 attached to that question would be the most expensive kind of fabrication: one
 that looks like it replaces the human review it cannot.
 
-Nothing sweeps on a schedule. M5 added `workers/pipeline.py`, which walks one
-campaign as far as it can go and, since M3 and M4, one asset and one clip as
-well — but it runs because a human asked it to, from a Telegram button or the
-CLI, never on a timer. A sweeper over stalled campaigns is still deliberately
-unbuilt.
+M5 added `workers/pipeline.py`, which walks one campaign as far as it can go
+and, since M3 and M4, one asset and one clip as well. It runs because a human
+asked it to, from a Telegram button or the CLI — and, since 2026-08-25, on a
+timer if you turn one on. That is off by default and stays a deliberate choice:
+see "Nothing moves unless somebody asks — unless you turn the sweeper on".
 
 ### 8. Publish it — CROS prepares, you post
 
@@ -926,9 +926,23 @@ Three restraints beyond that:
 * **the kill switch**, inherited rather than re-implemented: every step in those
   tables is already a guarded task.
 
+And one choice, added 2026-08-27: **what a tick spends its batch on is the
+best-ranked work available, not the oldest.** Every tick chooses — the batch size
+is a cap, and under any backlog at all picking one clip is picking against
+another. It orders by `cros.core.economics.ranking`, the same key the
+recommendation list sorts by, reading each candidate's campaign score from
+`campaign_scores`; a sweeper with its own notion of "best" would be a second
+opinion about the only thing CROS is for. A campaign nobody has priced yet ranks
+with `UNSCOREABLE` — above what is known not to be worth doing, below what is —
+because being priced is what the sweep is about to do to it, and ranking the
+unscored last would mean a campaign is never advanced far enough to find out it
+was the best one available. The sort is stable, so age still decides between two
+entities of the same campaign.
+
 `python -m cros.cli.sweep --dry-run` prints exactly what the next tick would pick
-up, and works whether or not the sweeper is on — which is the right way to decide
-whether to turn it on.
+up, **in the order it would pick it up**, with the verdict it ordered by beside
+each line. It works whether or not the sweeper is on — which is the right way to
+decide whether to turn it on.
 
 ### The audit log cannot be edited
 

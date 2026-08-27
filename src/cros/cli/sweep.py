@@ -16,6 +16,11 @@ main reason to look before turning one on.
 
 ``--once`` wires the providers first, because a sweep runs the pipeline in
 *this* process rather than handing it to the worker. See :func:`_once`.
+
+The preview lists what would be swept **in the order it would be swept**, which
+since phase 7 is the campaign ranking rather than age. The reason printed beside
+each line names the verdict it was ordered by, so "why is it doing that one
+first?" is answerable without reading a score.
 """
 
 from __future__ import annotations
@@ -58,7 +63,7 @@ def _plan(settings: Settings) -> int:
         if not items:
             continue
         picked = [item for item in items if item.sweep]
-        print(f"{kind}: {len(picked)} of {len(items)} would be swept")
+        print(f"{kind}: {len(picked)} of {len(items)} would be swept, best first")
         # The ones it *would* touch first, then a sample of the refusals. A
         # backlog produces hundreds of "over the batch size", and a preview
         # nobody scrolls to the end of is a preview nobody reads.

@@ -21,7 +21,7 @@ the two tiers below are what it should replace.
 from __future__ import annotations
 
 from decimal import Decimal
-from typing import Any
+from typing import Any, Final
 
 from cros.core.domain.enums import ScoreVerdict
 from cros.core.economics.models import CampaignScore
@@ -66,3 +66,38 @@ def rank_key(score: CampaignScore) -> tuple[Any, ...]:
 def rank(scores: tuple[CampaignScore, ...]) -> tuple[CampaignScore, ...]:
     """Best first. Stable, so equal campaigns keep the order they arrived in."""
     return tuple(sorted(scores, key=rank_key))
+
+
+#: Where an entity whose campaign has never been scored sorts.
+#:
+#: The ``UNSCOREABLE`` tier, deliberately, and not a tier of its own. That tier
+#: already carries exactly this argument - "above ``NOT_WORTHWHILE`` because it
+#: may yet turn out to be worth doing; below ``VIABLE`` because nothing about it
+#: has been established" - and an unscored campaign is the same statement about
+#: an even earlier moment. Inventing a fourth tier here would be a second
+#: opinion about the unknown, and the two would drift.
+#:
+#: The rest of the tuple is what "nothing is known" looks like in each of
+#: :func:`rank_key`'s remaining components: no margin, no break-even, no
+#: capacity, and a content type that sorts before every real one so the key is
+#: total.
+_UNSCORED_KEY: Final[tuple[Any, ...]] = (
+    _VERDICT_ORDER[ScoreVerdict.UNSCOREABLE],
+    1,
+    Decimal(0),
+    _NO_BREAK_EVEN,
+    0,
+    "",
+)
+
+
+def rank_key_of(score: CampaignScore | None) -> tuple[Any, ...]:
+    """:func:`rank_key`, for a caller that may not have a score at all.
+
+    The sweeper is that caller: it orders work by the campaign it belongs to,
+    and a campaign at ``DISCOVERED`` has not been priced yet - being priced is
+    what the sweep is about to do to it. Ranking those last would make the
+    order self-fulfilling, because a campaign that is never advanced is never
+    scored, and never learns it was the best one available.
+    """
+    return _UNSCORED_KEY if score is None else rank_key(score)
