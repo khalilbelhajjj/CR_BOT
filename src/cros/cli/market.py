@@ -24,10 +24,11 @@ Best creator so far     205 views        10,847 views
 Verdict                 UNREACHABLE      CLEARED
 ======================  ===============  ===============
 
-``--min-views`` is asked for rather than read off the campaign's parsed rules
-when it is given, because the payout floor is often on the page and not in the
-document - and a threshold nobody typed in is the one number whose absence
-makes the whole assessment silent.
+``--min-views`` is asked for rather than read off the campaign's parsed rules,
+because the payout floor is routinely on the page and absent from the document.
+Boxer AI's 30,000 was, and a threshold nobody typed in is the one number whose
+absence makes the whole assessment silent. It is recorded with the rest of the
+reading rather than used once and thrown away, so that scoring sees it too.
 """
 
 from __future__ import annotations
@@ -81,6 +82,7 @@ def _record(campaign_id: uuid.UUID, args: argparse.Namespace) -> int:
         submissions=args.submissions,
         top_submission_views=args.top_views,
         total_views=args.total_views,
+        minimum_views=args.min_views,
     )
     if snapshot.is_empty:
         print(
@@ -122,7 +124,7 @@ def _show(campaign_id: uuid.UUID | None, *, minimum_views: int | None = None) ->
         print("  python -m cros.cli.market --record <id> --top-views N --min-views N")
         return 0
 
-    floor = minimum_views if minimum_views is not None else _floor_from(payout)
+    floor = _hardest_floor(minimum_views, snapshot.minimum_views, _floor_from(payout))
     rate = payout.rate if payout and payout.rate is not None else None
     verdict = assess(snapshot, minimum_views=floor, rate_per_thousand=rate)
 
@@ -143,6 +145,16 @@ def _require_campaign(session: Session, campaign_id: uuid.UUID) -> Campaign:
     if campaign is None:
         raise CrosError("campaign not found", entity_type="campaign", entity_id=str(campaign_id))
     return campaign
+
+
+def _hardest_floor(*floors: int | None) -> int | None:
+    """The floor a clip actually has to clear: the highest anybody stated.
+
+    Scoring compares against break-even as well, which this command cannot see.
+    So a campaign cleared here can still be refused there - never the reverse.
+    """
+    known = [floor for floor in floors if floor is not None]
+    return max(known) if known else None
 
 
 def _floor_from(payout: object) -> int | None:

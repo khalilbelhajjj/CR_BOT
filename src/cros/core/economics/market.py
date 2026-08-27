@@ -86,13 +86,18 @@ class MarketSnapshot:
     top_submission_views: int | None = None
     #: Total views the campaign has accumulated across everybody.
     total_views: int | None = None
+    #: The payout floor the *page* states. Kept here rather than left to the
+    #: brief because it is routinely on the page and absent from the document -
+    #: Boxer AI's 30,000 was - and a floor nobody recorded is the one number
+    #: whose absence makes the whole assessment silent.
+    minimum_views: int | None = None
 
     def __post_init__(self) -> None:
         if self.approval_rate is not None and not (0 <= self.approval_rate <= 1):
             raise ValueError(
                 f"approval_rate is a fraction between 0 and 1, got {self.approval_rate}"
             )
-        for name in ("submissions", "top_submission_views", "total_views"):
+        for name in ("submissions", "top_submission_views", "total_views", "minimum_views"):
             value = getattr(self, name)
             if value is not None and value < 0:
                 raise ValueError(f"{name} must be >= 0, got {value}")
@@ -114,6 +119,7 @@ class MarketSnapshot:
                 self.submissions,
                 self.top_submission_views,
                 self.total_views,
+                self.minimum_views,
             )
         )
 

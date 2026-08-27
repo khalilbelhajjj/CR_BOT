@@ -216,6 +216,25 @@ class TestTheCommand:
         assert "30,000" in out
         assert "would not spend a clip" in out
 
+    def test_the_floor_typed_off_the_page_is_kept_and_not_just_printed(
+        self,
+        cli: None,
+        db_session: Session,
+        campaign_id: uuid.UUID,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Boxer AI stated its 30,000-view floor on the listing and nowhere in
+        the brief. A floor used once for a printout and then dropped leaves
+        scoring with the field's best attempt and nothing to hold it to."""
+        market_cli.main(
+            ["--record", str(campaign_id), "--top-views", "205", "--min-views", "30000"]
+        )
+        capsys.readouterr()
+
+        latest = campaign_market_store.latest(db_session, campaign_id)
+        assert latest is not None
+        assert latest.minimum_views == 30_000
+
     def test_an_approval_rate_is_typed_as_a_percentage_and_stored_as_a_fraction(
         self,
         cli: None,

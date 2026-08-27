@@ -72,6 +72,7 @@ from cros.core.risk import assess as assess_risk
 from cros.core.services.idempotency import content_hash as hash_brief
 from cros.infrastructure.postgres.accounts import account_kpi
 from cros.infrastructure.postgres.audit import audit_log
+from cros.infrastructure.postgres.campaign_market import campaign_market_store
 from cros.infrastructure.postgres.campaign_rules import campaign_rules_store
 from cros.infrastructure.postgres.costs import cost_store
 from cros.infrastructure.postgres.ethical_reviews import (
@@ -1244,7 +1245,7 @@ def _score_rules(
         rules,
         candidates,
         policy=policy,
-        context=_score_context(session, rules, now, policy),
+        context=_score_context(session, campaign_id, rules, now, policy),
     )
     return rules_row, result
 
@@ -1271,7 +1272,11 @@ def _candidate_types(
 
 
 def _score_context(
-    session: Session, rules: RulesSpec, now: datetime, policy: EconomicPolicy
+    session: Session,
+    campaign_id: uuid.UUID,
+    rules: RulesSpec,
+    now: datetime,
+    policy: EconomicPolicy,
 ) -> ScoreContext:
     """The execution facts the brief cannot supply.
 
@@ -1279,6 +1284,10 @@ def _score_context(
     event. The audit log is evidence, not a query surface, and re-running a pure
     function over rows we already hold is cheaper than coupling the engine to a
     payload shape that only exists for humans to read.
+
+    The market reading is fetched here rather than passed in for the reason the
+    rest of it is: a scoring path that only sees the page's numbers when a
+    caller remembers to hand them over is a path that mostly does not see them.
     """
     accounts = [account_kpi(row, now) for row in session.execute(select(Account)).scalars().all()]
     eligible = check_accounts(rules, accounts).eligible
@@ -1297,6 +1306,7 @@ def _score_context(
         remaining_daily_budget=_remaining_budget(session, now, policy),
         observation_count=history.count,
         median_views_per_post=history.median_views,
+        market=campaign_market_store.latest(session, campaign_id),
     )
 
 

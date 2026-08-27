@@ -44,12 +44,14 @@ from cros.core.domain.rules_spec import (
     TierBasis,
 )
 from cros.core.domain.state_machine import CAMPAIGN_MACHINE
+from cros.core.economics.market import MarketSnapshot
 from cros.core.errors import CrosError
 from cros.core.policies import load_economic_policy
 from cros.core.ports.brief_parser import ParseResult
 from cros.core.risk import RiskContext, assess
 from cros.infrastructure.fakes import FakeLLMClient
 from cros.infrastructure.postgres import session as session_module
+from cros.infrastructure.postgres.campaign_market import campaign_market_store
 from cros.infrastructure.postgres.campaign_rules import campaign_rules_store
 from cros.infrastructure.postgres.kill_switch import PostgresKillSwitch
 from cros.infrastructure.postgres.models import Account, Campaign, CampaignRules, Cost, Event
@@ -77,6 +79,17 @@ PARSED_SPEC = RulesSpec(
 )
 
 APPROVING_VERDICT = {"verdict": "APPROVE", "reasoning": "Nothing in the policy is engaged."}
+
+#: Boxer AI's terms: a rate that looks fine and a floor almost nobody reaches.
+HIGH_FLOOR_SPEC = PARSED_SPEC.model_copy(
+    update={
+        "payout": PayoutTerms(
+            model_type=PayoutModel.PER_THOUSAND_VIEWS,
+            rate=Decimal("1"),
+            minimum_views=30_000,
+        )
+    }
+)
 
 #: A brief that names one production type, so asking the legal gate about any
 #: other one is refused and the clearance comes back empty.
@@ -1052,6 +1065,74 @@ class TestScoring:
         campaign_id = _ingest(CLEAN_BRIEF, cleanup)
         with pytest.raises(CrosError, match="expected state"):
             campaign_tasks.score_campaign(campaign_id)
+
+
+@pytest.mark.usefixtures("wired")
+class TestWhatTheFieldIsAchieving:
+    """A campaign's own listing page, reaching the scoring path.
+
+    Both tests run the *same* brief terms. The only difference between them is
+    whether somebody has written down what the campaign's page showed, which is
+    the only way to prove the reading is genuinely reaching the engine rather
+    than sitting in a table nothing reads.
+    """
+
+    def _walk(self, cleanup: list[uuid.UUID], brief: str) -> uuid.UUID:
+        campaign_tasks.configure_providers(
+            llm=_scripted_llm(HIGH_FLOOR_SPEC.model_dump(mode="json"), APPROVING_VERDICT)
+        )
+        return _run_to_scoring_with(HIGH_FLOOR_SPEC, cleanup, brief)
+
+    def test_without_a_reading_the_campaign_is_recommended(
+        self,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+        healthy_account: uuid.UUID,
+    ) -> None:
+        """The control. Nothing about these terms is refusable on its own."""
+        campaign_id = self._walk(cleanup, CLEAN_BRIEF + " Paid from 30k views.")
+
+        outcome = campaign_tasks.score_campaign(campaign_id)
+
+        assert outcome["state"] == CampaignState.RECOMMENDED.value
+
+    def test_a_page_showing_nobody_clears_the_floor_stops_the_campaign(
+        self,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+        healthy_account: uuid.UUID,
+    ) -> None:
+        """The same terms, plus the one fact the brief never carries: the best
+        submission on the whole campaign got 205 views against a 30,000-view
+        floor. The campaign goes to a human instead of being recommended, and
+        no clip is spent on it.
+        """
+        campaign_id = self._walk(cleanup, CLEAN_BRIEF + " Paid from 30k views, per creator.")
+        session = factory()
+        try:
+            campaign_market_store.record(
+                session,
+                campaign_id,
+                MarketSnapshot(top_submission_views=205, submissions=4),
+                observed_at=datetime.now(UTC),
+            )
+            session.commit()
+        finally:
+            session.close()
+
+        outcome = campaign_tasks.score_campaign(campaign_id)
+
+        assert outcome["state"] == CampaignState.REVIEW_REQUIRED.value
+        assert _state(factory, campaign_id) == CampaignState.REVIEW_REQUIRED.value
+        scored = [
+            event
+            for event in _events(factory, campaign_id)
+            if event.event_type == EventType.CAMPAIGN_SCORED.value
+        ]
+        factors = scored[-1].payload["output"]["factors"]
+        reachability = [f for f in factors if f["code"] == "market_reachability"]
+        assert reachability, "the reading never reached the engine"
+        assert "205" in reachability[0]["detail"]
 
 
 @pytest.mark.usefixtures("wired")

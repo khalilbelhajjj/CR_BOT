@@ -45,6 +45,7 @@ from cros.core.domain.rules_spec import (
     TierBasis,
 )
 from cros.core.economics import AccountCapacity, ScoreContext, best_of, score
+from cros.core.economics.market import MarketSnapshot
 from cros.core.economics.models import CampaignScore, ScoreImpact
 from cros.core.policies.economic_loader import (
     Budgets,
@@ -807,3 +808,143 @@ def _assert_no_floats(value: object, path: str = "payload") -> None:
     elif isinstance(value, list):
         for index, item in enumerate(value):
             _assert_no_floats(item, f"{path}[{index}]")
+
+
+class TestWhatTheFieldIsAchieving:
+    """The campaign's own page, read against the floor this clip has to clear.
+
+    ``_views_ceiling`` refuses a campaign whose floor is above a policy ceiling
+    with the sentence "CROS has no basis to say whether that reach is
+    plausible; the operator does". When somebody has read the listing page,
+    there is now a basis, and this is it.
+    """
+
+    def test_boxer_ai_is_refused_on_the_numbers_its_own_page_showed(self) -> None:
+        """$1 per thousand, nothing paid below 30,000 views, and the best
+        clipper on the whole campaign at 205. The operator worked this out by
+        hand; the engine now reaches the same answer."""
+        rules = _rules(
+            payout=PayoutTerms(
+                model_type=PayoutModel.PER_THOUSAND_VIEWS,
+                rate=Decimal("1"),
+                minimum_views=30_000,
+            )
+        )
+        result = _score(rules, market=MarketSnapshot(top_submission_views=205, submissions=4))
+
+        assert "market_reachability" in _codes(result)
+        assert result.verdict is ScoreVerdict.UNSCOREABLE
+
+    def test_a_refused_campaign_goes_to_a_human_and_not_to_the_terminal_state(self) -> None:
+        """The share below which a floor counts as out of reach is a constant
+        somebody may argue with, and the page can say something different next
+        week. Neither is grounds for ABANDONED."""
+        rules = _rules(
+            payout=PayoutTerms(
+                model_type=PayoutModel.PER_THOUSAND_VIEWS,
+                rate=Decimal("1"),
+                minimum_views=30_000,
+            )
+        )
+        result = _score(rules, market=MarketSnapshot(top_submission_views=205))
+
+        assert result.verdict is not ScoreVerdict.NOT_WORTHWHILE
+        factor = next(f for f in result.factors if f.code == "market_reachability")
+        assert factor.impact is ScoreImpact.REFUSAL
+
+    def test_the_floor_compared_is_break_even_and_not_only_the_briefs(self) -> None:
+        """The judgement the CLI alone could not make. This brief pays from 100
+        views, so the field's best of 300 clears what the brief asks - but the
+        clip costs 2,000 views to cover at this rate, and nobody is near that.
+        """
+        rules = _rules(
+            payout=PayoutTerms(
+                model_type=PayoutModel.PER_THOUSAND_VIEWS,
+                rate=Decimal("0.05"),
+                minimum_views=100,
+            )
+        )
+        result = _score(rules, market=MarketSnapshot(top_submission_views=300))
+
+        assert result.break_even_views == 2_000
+        assert result.verdict is ScoreVerdict.UNSCOREABLE
+        factor = next(f for f in result.factors if f.code == "market_reachability")
+        assert "2,000" in factor.detail
+
+    def test_a_floor_the_field_is_clearing_is_reported_and_changes_nothing(self) -> None:
+        """AiXFunded: best submission at 10,847 against a 50-view break-even.
+        Worth saying, not worth acting on."""
+        result = _score(market=MarketSnapshot(top_submission_views=10_847))
+
+        factor = next(f for f in result.factors if f.code == "market_reachability")
+        assert factor.impact is ScoreImpact.DISCLOSURE
+        assert result.verdict is ScoreVerdict.VIABLE
+
+    def test_a_campaign_nobody_has_read_scores_exactly_as_it_did_before(self) -> None:
+        """No reading means no factor at all - not a factor saying the field is
+        achieving nothing. Every campaign in the database is in this state."""
+        assert "market_reachability" not in _codes(_score())
+
+    def test_a_page_that_showed_no_usable_numbers_adds_nothing_either(self) -> None:
+        assert "market_reachability" not in _codes(_score(market=MarketSnapshot()))
+
+    def test_a_reading_with_nothing_to_compare_it_against_stays_silent(self) -> None:
+        """A page can show what the field is doing while the brief and the
+        price table between them give no floor to hold it to."""
+        rules = _rules(payout=PayoutTerms(model_type=PayoutModel.FLAT_PER_POST, rate=Decimal("5")))
+        result = _score(rules, market=MarketSnapshot(top_submission_views=205))
+
+        assert result.break_even_views is None
+        assert "market_reachability" not in _codes(result)
+
+    def test_the_approval_rate_is_disclosed_and_never_priced_into_the_brief(self) -> None:
+        """A 14% approval rate makes a $2 campaign worth $0.28 a thousand, and
+        the operator should read that. It does not become the rate: the payout
+        arithmetic stays arithmetic on the brief, so a number typed off a web
+        page can never drive a campaign to the terminal state."""
+        result = _score(
+            market=MarketSnapshot(approval_rate=Decimal("0.14"), top_submission_views=10_000)
+        )
+
+        factor = next(f for f in result.factors if f.code == "market_reachability")
+        assert "0.2800" in factor.detail
+        assert result.revenue_per_unit == Money(Decimal("2"), "USD")
+        assert result.break_even_views == 50
+
+    def test_a_floor_only_the_page_states_still_gets_compared(self) -> None:
+        """The gap real campaigns exposed. Boxer AI's brief never mentioned its
+        30,000-view floor - the operator read it off the listing - so before
+        the page could carry it, the one campaign this exists to refuse was the
+        one campaign it stayed silent on.
+        """
+        rules = _rules(
+            payout=PayoutTerms(model_type=PayoutModel.PER_THOUSAND_VIEWS, rate=Decimal("1"))
+        )
+        result = _score(
+            rules, market=MarketSnapshot(top_submission_views=205, minimum_views=30_000)
+        )
+
+        assert result.brief_minimum_views is None
+        assert result.verdict is ScoreVerdict.UNSCOREABLE
+        factor = next(f for f in result.factors if f.code == "market_reachability")
+        assert "30,000" in factor.detail
+
+    def test_the_hardest_floor_wins_whichever_of_the_three_states_it(self) -> None:
+        """Break-even, the brief and the page can each name one, and a clip has
+        to clear all three. Here the page's is the binding one."""
+        rules = _rules(
+            payout=PayoutTerms(
+                model_type=PayoutModel.PER_THOUSAND_VIEWS,
+                rate=Decimal("1"),
+                minimum_views=500,
+            )
+        )
+        result = _score(
+            rules, market=MarketSnapshot(top_submission_views=900, minimum_views=20_000)
+        )
+
+        assert result.break_even_views == 100
+        assert result.brief_minimum_views == 500
+        factor = next(f for f in result.factors if f.code == "market_reachability")
+        assert "20,000" in factor.detail
+        assert result.verdict is ScoreVerdict.UNSCOREABLE

@@ -49,6 +49,7 @@ class CampaignMarketStore:
             submissions=snapshot.submissions,
             top_submission_views=snapshot.top_submission_views,
             total_views=snapshot.total_views,
+            minimum_views=snapshot.minimum_views,
             note=note,
         )
         session.add(row)
@@ -80,6 +81,7 @@ class CampaignMarketStore:
             submissions=row.submissions,
             top_submission_views=row.top_submission_views,
             total_views=row.total_views,
+            minimum_views=row.minimum_views,
         )
 
 

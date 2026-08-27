@@ -143,3 +143,22 @@ class TestThePool:
         snapshot = MarketSnapshot(pool_total=_money("2000"), top_submission_views=9_000)
 
         assert snapshot.pool_remaining is None
+
+
+class TestTheFloorThePageStates:
+    """The number Boxer AI put on its listing and left out of its brief."""
+
+    def test_a_floor_read_off_the_page_is_part_of_the_reading(self) -> None:
+        snapshot = MarketSnapshot(top_submission_views=205, minimum_views=30_000)
+
+        assert not snapshot.is_empty
+        assert snapshot.minimum_views == 30_000
+
+    def test_a_page_stating_only_a_floor_is_still_a_reading(self) -> None:
+        """Somebody looked and wrote down what pays. Storing nothing for that
+        would be indistinguishable from nobody having looked."""
+        assert not MarketSnapshot(minimum_views=30_000).is_empty
+
+    def test_a_negative_floor_is_refused_at_the_door(self) -> None:
+        with pytest.raises(ValueError):
+            MarketSnapshot(minimum_views=-1)

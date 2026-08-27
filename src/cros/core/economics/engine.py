@@ -45,6 +45,7 @@ from cros.core.domain.enums import (
     ScoreVerdict,
 )
 from cros.core.domain.rules_spec import PayoutModel, PayoutTerms, RulesSpec
+from cros.core.economics.market import MarketSnapshot, Reachability, assess
 from cros.core.economics.models import (
     CampaignScore,
     ScoreFactor,
@@ -101,6 +102,10 @@ class ScoreContext:
     #: capacity; never changes the verdict, because the budget resets tomorrow
     #: and ``ABANDONED`` does not.
     remaining_daily_budget: Money | None = None
+    #: The latest reading of the campaign's own listing page, when somebody has
+    #: taken one. ``None`` means nobody has looked - not that the field is
+    #: achieving nothing.
+    market: MarketSnapshot | None = None
 
     def __post_init__(self) -> None:
         # Refused here rather than at the first comparison, where it would
@@ -153,6 +158,7 @@ def score(
     )
     _margin_verdict(payout, margin, policy, work)
     _views_ceiling(policy, break_even, brief_minimum, work)
+    _market_reachability(context.market, payout, break_even, brief_minimum, work)
     saturation = _saturation(payout, policy, horizon, cost, work)
     capacity = _capacity(rules, context, cost, horizon, work)
     expected = _expected_value(payout, context, cost, brief_minimum, currency, work)
@@ -620,6 +626,57 @@ def _views_ceiling(
         ScoreImpact.REFUSAL,
         f"Above the {ceiling}-view ceiling at which the operator asked to be consulted. "
         "CROS has no basis to say whether that reach is plausible; the operator does.",
+    )
+
+
+# --- the field ---------------------------------------------------------------
+
+
+def _market_reachability(
+    market: MarketSnapshot | None,
+    payout: PayoutTerms,
+    break_even: int | None,
+    brief_minimum: int | None,
+    work: _Working,
+) -> None:
+    """What the campaign's own page says about whether that floor gets cleared.
+
+    ``_views_ceiling`` above ends on a sentence this function is the answer to:
+    *"CROS has no basis to say whether that reach is plausible; the operator
+    does."* When somebody has read the campaign's listing page, there is now a
+    basis - the best submission on the whole campaign, measured against the
+    floor this clip would have to clear.
+
+    **The floor compared is the hardest one known, from wherever it came.** A
+    campaign paying from 2,000 views whose clip costs more than 2,000 views
+    earn does not become worth doing at 2,000. The floor is also routinely on
+    the page and absent from the brief - Boxer AI's 30,000 was - so a floor
+    somebody read off the listing counts equally with the two the brief and the
+    price table produce.
+
+    A refusal here is a ``REFUSAL`` and not a ``REJECTION``. The share below
+    which a threshold counts as out of reach is a constant in ``market.py`` -
+    a number the operator may argue with - and the page it was read from can
+    say something different next week. Terminal is the wrong shape for both.
+    """
+    if market is None or market.is_empty:
+        return
+
+    floors = [v for v in (break_even, brief_minimum, market.minimum_views) if v is not None]
+    rate = payout.rate if payout.model_type in _VIEW_DENOMINATED else None
+    verdict = assess(market, minimum_views=max(floors) if floors else None, rate_per_thousand=rate)
+
+    if verdict.reachability is Reachability.UNKNOWN:
+        return
+
+    unreachable = verdict.reachability is Reachability.UNREACHABLE
+    work.add(
+        "market_reachability",
+        "The field is not clearing this campaign's payout floor"
+        if unreachable
+        else f"What the campaign's page shows: {verdict.reachability.value}",
+        ScoreImpact.REFUSAL if unreachable else ScoreImpact.DISCLOSURE,
+        " ".join(verdict.reasons),
     )
 
 

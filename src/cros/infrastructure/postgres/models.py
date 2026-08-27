@@ -211,12 +211,19 @@ class CampaignMarket(Base):
     #: number on it, and one no brief states.
     top_submission_views: Mapped[int | None] = mapped_column(BigInteger)
     total_views: Mapped[int | None] = mapped_column(BigInteger)
+    #: The payout floor the page states. Routinely absent from the brief, and
+    #: the number the field's best attempt has to be measured against.
+    minimum_views: Mapped[int | None] = mapped_column(BigInteger)
     note: Mapped[str | None] = mapped_column(Text)
 
     created_at: Mapped[datetime] = created_at_column()
 
     __table_args__ = (
         Index("ix_campaign_market_campaign_observed", "campaign_id", "observed_at"),
+        CheckConstraint(
+            "minimum_views IS NULL OR minimum_views >= 0",
+            name="ck_campaign_market_minimum_views_not_negative",
+        ),
         CheckConstraint(
             "approval_rate IS NULL OR (approval_rate >= 0 AND approval_rate <= 1)",
             name="ck_campaign_market_approval_rate_is_a_fraction",
