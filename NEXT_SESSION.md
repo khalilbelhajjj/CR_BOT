@@ -1,5 +1,87 @@
 # Resume here
 
+**2026-08-28, seventeenth session: phase 17 - the 70-second render was not the
+zoom and not the plan. Two `trim` filters fed from one input do not both hold
+their end.**
+
+Phase 15 left a five-cut edit that rendered **70.167s against a planned
+39.660s** and parked at `QC_FAILED`, with the zoom "not exonerated and not
+convicted". It is exonerated. So is the plan, the captions, the fixed text and
+the loudness pass. Clip `01a04540`, its own plan, its own two files:
+
+    host   ffmpeg 9.0    39.667s    correct
+    worker ffmpeg 5.1    70.167s    the failure, every time
+
+**Same code, same files, same plan.** The suite never saw it and could not: it
+runs on the host, and the render runs in the container. The one-line version is
+that **an adapter over an external binary is not verified by the version of
+that binary you happen to have** - the M4 lesson with a second edge.
+
+Isolated to two branches of one input, it is exact:
+
+    [0:v]trim=start=161.580:end=168.080,setpts=PTS-STARTPTS,fps=30  ->  6.500s
+    [0:v]trim=start=123.580:end=137.580,setpts=PTS-STARTPTS,fps=30  -> 44.500s
+
+The second piece runs from **its own start to the other branch's end**. 44.500 =
+168.080 - 123.580, and 30.507 of overshoot is exactly what the finished clip
+carried. An explicit `split=2` does not help - it is not the auto-split. One
+input per branch does.
+
+So **each cut is now its own `-i`, and the span is taken on the input**:
+`-ss <start> -t <duration>` per input, and the graph does no cutting at all.
+Four cuts out of one file are four opens of one staged path - staging is still
+once per *distinct* file, so nothing is downloaded twice.
+
+**The pre-input seek was checked rather than assumed**, because the docstring
+that is now gone had refused it: a keyframe seek is harmless for one clip and
+wrong for pieces that must butt up exactly. That is not what this FFmpeg does -
+it decodes from the keyframe and discards. The same span taken both ways is the
+same 420 frames at `psnr=inf`, every frame, on the real footage.
+
+**It is also 3.4x faster** - 120s to 35s for the five cuts - because a decoder
+that seeks does not decode 226 seconds of 4K HEVC to reach the last piece.
+Four branches sharing one input meant four passes of everything.
+
+**Nothing in the suite had ever built an assembled plan for the renderer.**
+`Assemble` appeared in the planner's tests and in no renderer test at all, which
+is how a graph shipped in phase 14 that no version of FFmpeg was ever asked
+about. Four tests now cover it, and two of them fail on the old code: one input
+per cut with its span on the input, and `trim=` appearing nowhere in an
+assembled graph - the invariant, because a `trim` back in the graph is silent.
+The clip renders; only the duration says anything.
+
+**Nothing else needs re-cutting, and that was checked rather than hoped.**
+Twenty-one assembled clips exist and nineteen of them share an input between
+two cuts, so the reflex is to assume they are all wrong. Every one is within
+**0.1s of its own plan** - only `01a04540` is out, by 30.507. Two others have
+the exact failing shape (a later-declared cut whose window ends before an
+earlier-declared one's begins, same file) and rendered correctly, because they
+were cut before the worker had a renderer at all and so ran on the host's 9.0.
+Ordering is what arms it; the version is what fires it.
+
+**Clip `01a04540` stays `QC_FAILED`.** That state is terminal by design and this
+is not a reason to make it less so. Its plan was re-rendered read-only with its
+*real* transcript cues to prove the fix on the thing that failed: 39.667s,
+captions in sync with the slide they describe on every piece, the code overlay
+readable, the join clean. Frames pulled and looked at, per the standing rule.
+
+**What the frames also show, and it is not this bug:** at `zoom 1.8` the slide's
+figures are cut at both edges - `ens at a current account value of $9,650` on
+one side, `$9,650 < $` on the other. Phase 15 already moved `aixfunded-edit` to
+1.35 for exactly this; the stored plan predates the change. Nothing to fix, and
+a reason not to re-cut this clip at 1.8.
+
+Counts: **2281 tests, exit 0** (2277 + 4), no skips with `CROS_TEST_DATABASE_URL`
+set; ruff and mypy clean on 198 source files. Images rebuilt and containers
+recreated - the render path in the worker is the fixed one.
+
+**Next, unchanged.** A hook card in the first 1-3 seconds, which the brief
+demands and nothing does. Word-level caption timing, which needs
+`word_timestamps` from faster-whisper and is the only item that costs a
+re-transcription.
+
+---
+
 **2026-08-27, sixteenth session: phase 16 - the transcript was not losing the
 words, the renderer was throwing away 65% of them.**
 

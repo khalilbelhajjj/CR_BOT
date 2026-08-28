@@ -29,6 +29,7 @@ from cros.core.errors import ProviderError, ProviderUnavailableError
 from cros.core.policies import RenderPolicy, load_render_policy
 from cros.core.ports.video import RenderRequest
 from cros.core.render.models import (
+    Assemble,
     BurnCaptions,
     CaptionCue,
     Cut,
@@ -334,6 +335,129 @@ def test_a_watermark_becomes_a_second_input_and_an_overlay(
     graph = runner.chain("-filter_complex")
     assert "overlay=" in graph and "colorchannelmixer=aa=0.850" in graph
     assert argv[argv.index("-map") + 1] == "[out]"
+
+
+# =============================================================================
+# The assembly
+# =============================================================================
+
+#: The second file an edit draws on. Two sources and three cuts is the smallest
+#: shape that has the property this section is about: one file used twice.
+OTHER_KEY = "assets/2/source.mp4"
+
+#: The cuts of clip ``01a04540``, which rendered at 70.167s against a plan of
+#: 39.660s and parked at ``QC_FAILED``. Two of them come out of one file and
+#: the later span is listed *first*, which is what an edit chosen by a model
+#: normally looks like - it orders by what to say, not by where it is.
+_CUTS = (
+    (SOURCE_KEY, "161.580", "168.080"),
+    (OTHER_KEY, "96.430", "102.590"),
+    (SOURCE_KEY, "123.580", "137.580"),
+)
+
+
+def _assembled_plan(*extra: RenderOp) -> RenderPlan:
+    cuts = tuple(
+        Cut(source_storage_key=key, start_s=Decimal(start), end_s=Decimal(end))
+        for key, start, end in _CUTS
+    )
+    return RenderPlan(
+        cuts=cuts,
+        content_type=ContentType.CREATIVE_CLIP,
+        width=1080,
+        height=1920,
+        fps=30,
+        ops=(
+            Assemble(cuts=cuts),
+            Reframe(width=1080, height=1920, fit=FitMode.BLUR, background="#000000"),
+            *extra,
+        ),
+        template_name="edit",
+        template_version=1,
+        renderer_version="ffmpeg-1.0",
+    )
+
+
+@pytest.fixture
+def two_sources(storage: InMemoryStorage) -> InMemoryStorage:
+    storage.put(OTHER_KEY, io.BytesIO(b"other bytes" * 100), content_type="video/mp4")
+    return storage
+
+
+def test_every_cut_is_its_own_input_even_when_two_come_from_one_file(
+    two_sources: InMemoryStorage, policy: RenderPolicy
+) -> None:
+    """Three cuts, three ``-i``, and the file used twice is opened twice.
+
+    Not a saving worth making: **two ``trim`` filters fed from one input do not
+    both hold their end.** Measured on the container's FFmpeg 5.1 - the host's
+    9.0 gets it right, which is why the suite never saw it - a graph cutting
+    ``161.580-168.080`` and ``123.580-137.580`` out of a single input rendered
+    the second piece as 44.500s: its own start, and the *other* branch's end.
+    An explicit ``split`` does not help either. Separate inputs do.
+    """
+    runner = StubRunner()
+
+    _render(two_sources, policy, runner, plan=_assembled_plan())
+
+    argv = runner.render_argv
+    assert argv.count("-i") == 3
+    spans = [
+        (argv[index - 3], argv[index - 1])
+        for index, value in enumerate(argv)
+        if value == "-i" and argv[index - 4] == "-ss"
+    ]
+    assert spans == [("161.580", "6.500"), ("96.430", "6.160"), ("123.580", "14.000")]
+    inputs = [argv[index + 1] for index, value in enumerate(argv) if value == "-i"]
+    assert inputs[0] == inputs[2], "the file used by two cuts is staged once and opened twice"
+
+
+def test_the_assembled_graph_does_no_cutting_of_its_own(
+    two_sources: InMemoryStorage, policy: RenderPolicy
+) -> None:
+    """The span is taken on the input, so ``trim`` appears nowhere.
+
+    This is the invariant, not an implementation detail: a ``trim`` back in the
+    graph is the defect above, and it is silent - the clip renders, and only
+    the duration says anything.
+    """
+    runner = StubRunner()
+
+    _render(two_sources, policy, runner, plan=_assembled_plan())
+
+    graph = runner.chain("-filter_complex")
+    assert "trim=" not in graph and "atrim=" not in graph
+
+
+def test_the_pieces_are_paced_and_reframed_before_they_are_joined(
+    two_sources: InMemoryStorage, policy: RenderPolicy
+) -> None:
+    """``concat`` refuses streams that disagree, so every piece is brought to
+    the output frame first - and the join names as many pieces as there are."""
+    runner = StubRunner()
+
+    _render(two_sources, policy, runner, plan=_assembled_plan())
+
+    graph = runner.chain("-filter_complex")
+    assert graph.count("fps=30") == 3
+    assert graph.count("format=yuv420p,setsar=1") == 3
+    assert "concat=n=3:v=1:a=1" in graph
+    assert graph.index("fps=30") < graph.index("concat=")
+
+
+def test_an_assembly_normalises_its_audio_inside_the_graph(
+    two_sources: InMemoryStorage, policy: RenderPolicy
+) -> None:
+    """FFmpeg refuses simple and complex filtering on one stream, so the
+    loudness pass cannot be the single-cut path's ``-af``."""
+    runner = StubRunner()
+    plan = _assembled_plan(NormaliseAudio(target_lufs=Decimal("-14.0")))
+
+    _render(two_sources, policy, runner, plan=plan)
+
+    argv = runner.render_argv
+    assert "-af" not in argv
+    assert "loudnorm=I=-14.0" in runner.chain("-filter_complex")
 
 
 # =============================================================================

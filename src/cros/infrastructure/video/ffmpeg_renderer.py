@@ -364,11 +364,24 @@ class FfmpegRenderer:
         shot differently - so the reframe the plan lists once is applied to each
         piece here. Same result, and the only order that works.
 
-        **No fast seek.** The single-cut path puts ``-ss`` before ``-i`` because
-        it is quicker; here each piece is trimmed inside the graph instead. A
-        pre-input seek lands on the nearest keyframe, which is fine when the
-        whole output starts there and wrong when six pieces have to butt up
-        against each other exactly.
+        **One input per cut, and the span taken on the input.** Four cuts out of
+        one file are four ``-i`` of the same staged path, not one input read
+        four times - because two ``trim`` filters fed from a single input do
+        **not** both hold their end. Measured on FFmpeg 5.1 (the container's;
+        the host's 9.0 is fine, which is why the suite never saw it): a graph
+        trimming ``161.580-168.080`` and ``123.580-137.580`` out of one input
+        rendered the second piece as **44.500s** - its own start, the *other*
+        branch's end - and a five-cut edit planned at 39.660s came out at
+        70.167s and parked at ``QC_FAILED``. An explicit ``split=2`` does not
+        help; separate inputs do.
+
+        **The pre-input seek is exact here, and that was checked rather than
+        assumed.** The worry that ``-ss`` before ``-i`` lands on a keyframe -
+        harmless for one clip, wrong for pieces that must butt up against each
+        other - is not what this FFmpeg does: it decodes from the keyframe and
+        discards. The same span taken both ways is the same 420 frames at
+        ``psnr=inf``, every frame. So each input carries ``-ss``/``-t`` and the
+        graph does no cutting at all.
 
         A piece keeps its own audio, so the graph concatenates ``v=1:a=1`` and
         the joins are audible. That is stated in the plan's own disclosure
@@ -404,28 +417,35 @@ class FfmpegRenderer:
                 remediation="the planner takes it from the template or the render policy",
             )
 
-        index_of = {key: index for index, key in enumerate(plan.sources)}
+        # One input per *cut*, even when four of them come from one file, and
+        # the span is taken on the input rather than in the graph. See the
+        # docstring: two ``trim`` filters sharing one input do not both hold.
         argv: list[str] = []
-        for key in plan.sources:
-            argv += ["-i", str(staged[key])]
+        for cut in plan.cuts:
+            argv += [
+                "-ss",
+                str(cut.start_s),
+                "-t",
+                str(cut.duration_s),
+                "-i",
+                str(staged[cut.source_storage_key]),
+            ]
 
         with_audio = plan.expects_audio
         segments: list[str] = []
         labels: list[str] = []
-        for position, cut in enumerate(plan.cuts):
-            stream = index_of[cut.source_storage_key]
+        for position in range(len(plan.cuts)):
+            # The input is already the span, so there is nothing left to cut:
+            # ``-ss``/``-t`` delivered it and the timestamps start at zero.
             # ``fps`` and ``format`` are not decoration. ``concat`` joins
             # streams that agree on size, sample aspect, pixel format *and*
             # frame rate, and pieces of a real edit come from files that agree
             # on none of them. Every normalisation happens per piece, before
             # the join, because after it there is nothing left to reconcile.
-            # Trim and pace first, then reframe, then agree on pixel format.
-            # The reframe is its own set of chains because a blurred fill needs
-            # the stream in two places at once, which a linear chain cannot do.
-            segments.append(
-                f"[{stream}:v]trim=start={cut.start_s}:end={cut.end_s},"
-                f"setpts=PTS-STARTPTS,fps={rate}[t{position}]"
-            )
+            # Pace first, then reframe, then agree on pixel format. The reframe
+            # is its own set of chains because a blurred fill needs the stream
+            # in two places at once, which a linear chain cannot do.
+            segments.append(f"[{position}:v]setpts=PTS-STARTPTS,fps={rate}[t{position}]")
             segments.extend(
                 _reframe_chains(
                     reframe,
@@ -437,10 +457,7 @@ class FfmpegRenderer:
             segments.append(f"[r{position}]format=yuv420p,setsar=1[v{position}]")
             labels.append(f"[v{position}]")
             if with_audio:
-                segments.append(
-                    f"[{stream}:a]atrim=start={cut.start_s}:end={cut.end_s},"
-                    f"asetpts=PTS-STARTPTS[a{position}]"
-                )
+                segments.append(f"[{position}:a]asetpts=PTS-STARTPTS[a{position}]")
                 labels.append(f"[a{position}]")
 
         count = len(plan.cuts)
