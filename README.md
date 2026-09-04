@@ -1579,8 +1579,30 @@ a reason, which is recorded against the operator who gave it.
 ### Backups
 
 Automatic: the `backup` service dumps daily (weekly copy on Sundays), keeping
-7 daily and 4 weekly, on a volume **separate from the database** — a backup
-living on the volume it protects is not a backup.
+7 daily and 4 weekly, to **`CROS_BACKUP_PATH` on the host** — and the one rule
+about that path is that it must not be this machine's own disk.
+
+It was a Docker volume until 2026-09-04, under a comment reading "separate
+volume from postgres-data on purpose: a backup living on the volume it protects
+is not a backup." The reasoning was right and stopped one level too early. A
+separate volume on the same SSD dies with it, so the database and every backup
+of it were one disk failure apart — and the backups made that look survivable,
+which is worse than having none.
+
+There is no default. The stack refuses to start without the path, like it
+refuses to start without a database password: the dangerous setting is the one
+nobody had to choose. An external drive, a NAS or a synced folder all work, and
+a synced folder is safe mid-write — the dump is written under an
+`.in-progress-` name and renamed only after `pg_dump` succeeds and the file is
+checked for a plausible size, so a sync client never uploads a half-written file
+under a name that looks valid.
+
+**What is not backed up: the object store.** `backup` dumps PostgreSQL and
+nothing else, so the media in MinIO — source footage and rendered clips — is not
+in it. That is survivable rather than fine: the footage was fetched from a
+brief's own links and the clips are re-rendered from the plans in the database,
+which *is* backed up. Losing MinIO costs re-work; losing PostgreSQL costs every
+decision the system has ever made.
 
 ```bash
 # manual backup

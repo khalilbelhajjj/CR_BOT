@@ -398,6 +398,19 @@ class Settings(BaseSettings):
     kill_switch_default: bool = False
 
     # --- Backups ------------------------------------------------------------
+    #
+    # Read by the compose stack rather than by any Python here, like the three
+    # below it. They are declared anyway because ``.env.example`` is checked
+    # against this class in both directions: a setting missing from the template
+    # is one nobody can tell is unset, and a template line no setting reads is a
+    # value an operator sets, restarts for, and watches do nothing.
+    #
+    # **Where the dumps go, and the rule is that it is not this machine's own
+    # disk.** Empty here and *required* in ``docker-compose.yml``, which is the
+    # only place that can enforce it: the backup container will not start
+    # without a path, while `python -m cros.cli...` on the host has no business
+    # caring where a container writes.
+    backup_path: str = ""
     backup_interval_seconds: Annotated[int, Field(ge=300)] = 86_400
     backup_keep_daily: Annotated[int, Field(ge=1)] = 7
     backup_keep_weekly: Annotated[int, Field(ge=0)] = 4
