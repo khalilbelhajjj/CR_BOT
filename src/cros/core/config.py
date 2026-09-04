@@ -411,6 +411,12 @@ class Settings(BaseSettings):
     # without a path, while `python -m cros.cli...` on the host has no business
     # caring where a container writes.
     backup_path: str = ""
+    #: An ``mc`` pattern the media mirror skips. Empty mirrors the whole bucket.
+    #: The half worth dropping when space runs out is ``clips/*``, which is
+    #: re-renderable from plans that live in the database being dumped beside
+    #: it - never ``assets/*``, which is footage fetched once from links that go
+    #: dead.
+    backup_media_exclude: str = ""
     backup_interval_seconds: Annotated[int, Field(ge=300)] = 86_400
     backup_keep_daily: Annotated[int, Field(ge=1)] = 7
     backup_keep_weekly: Annotated[int, Field(ge=0)] = 4

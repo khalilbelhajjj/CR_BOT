@@ -1597,12 +1597,38 @@ a synced folder is safe mid-write — the dump is written under an
 checked for a plausible size, so a sync client never uploads a half-written file
 under a name that looks valid.
 
-**What is not backed up: the object store.** `backup` dumps PostgreSQL and
-nothing else, so the media in MinIO — source footage and rendered clips — is not
-in it. That is survivable rather than fine: the footage was fetched from a
-brief's own links and the clips are re-rendered from the plans in the database,
-which *is* backed up. Losing MinIO costs re-work; losing PostgreSQL costs every
-decision the system has ever made.
+**The object store is backed up too**, by a second service: `backup-media`
+mirrors the bucket to `CROS_BACKUP_PATH/media` on the same interval. Two
+services rather than two scripts in one, because the first is a `postgres` image
+holding `pg_dump` and this one needs `mc`, and no image carries both.
+
+```bash
+# manual mirror
+docker compose exec backup-media /bin/sh /scripts/backup_media.sh
+
+# restore — the same command, the other way round
+docker compose exec backup-media mc mirror /backups/media cros/cros-media
+```
+
+It mirrors over the S3 API rather than copying MinIO's data directory. That
+directory is MinIO's own on-disk format: restoring it means restoring a
+*specific server version's* layout, with the server stopped, and hoping the
+format has not moved since. The mirror is the objects themselves, in a plain
+tree — readable by anything, and restorable by the line above.
+
+**Nothing is ever deleted from the mirror**, and that is safe because of a
+property of the system rather than an assumption about it: `StorageProvider`
+declares `delete` and no code path calls it, and every key is scoped by a UUID,
+so no key is written twice either. The store is append-only in practice, which
+leaves a mirror nothing to propagate and nothing to lose. If that ever changes,
+`scripts/backup_media.sh` is where it is written down.
+
+**If the destination fills up, the half to drop is not the obvious one.**
+`CROS_BACKUP_MEDIA_EXCLUDE=clips/*` is the safe exclusion: a clip is re-rendered
+from a plan, and the plans are in PostgreSQL, which is dumped beside this.
+`assets/*` is source footage, fetched once from a brief's own links, and those
+links go dead. Excluding assets would make the database restorable and the
+campaigns unrebuildable.
 
 ```bash
 # manual backup

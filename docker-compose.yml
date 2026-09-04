@@ -206,6 +206,35 @@ services:
     restart: unless-stopped
     networks: [cros-internal]
 
+  # ---------------------------------------------------------------------------
+  # The object store's backup. A second service rather than a second script in
+  # the one above, because that one is a `postgres` image holding `pg_dump` and
+  # this one needs `mc`, and no image carries both.
+  #
+  # It mirrors the bucket over the S3 API rather than copying MinIO's data
+  # directory: the directory is MinIO's own on-disk format, and restoring it
+  # means restoring a specific server version's layout with the server stopped.
+  # The mirror is the objects themselves, in a plain tree, readable by anything.
+  backup-media:
+    image: minio/mc:RELEASE.2024-06-12T14-34-03Z
+    depends_on:
+      minio: {condition: service_healthy}
+    environment:
+      CROS_S3_ENDPOINT: http://minio:9000
+      CROS_S3_BUCKET: ${CROS_S3_BUCKET:-cros-media}
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-cros-minio}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD is required}
+      BACKUP_INTERVAL_SECONDS: ${CROS_BACKUP_INTERVAL_SECONDS:-86400}
+      # An `mc` pattern, empty by default. See scripts/backup_media.sh for which
+      # half to drop if the destination fills up - it is not the obvious one.
+      BACKUP_MEDIA_EXCLUDE: ${CROS_BACKUP_MEDIA_EXCLUDE:-}
+    volumes:
+      - ./scripts:/scripts:ro
+      - ${CROS_BACKUP_PATH:?CROS_BACKUP_PATH is required - point it at an external drive or a synced folder, never at this machine's own disk}:/backups
+    entrypoint: ["/bin/sh", "/scripts/backup_media_loop.sh"]
+    restart: unless-stopped
+    networks: [cros-internal]
+
 networks:
   cros-internal:
     driver: bridge
