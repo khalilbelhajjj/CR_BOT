@@ -4,6 +4,14 @@
 !.env.example
 *.pem
 *.key
+# A font is licensed, not owned. `font.ttf` at the root was a copy of Windows'
+# Arial - Monotype's, "all rights reserved" - committed by accident while
+# debugging a font path, and never read by anything: the renderer copies
+# whatever CROS_FFMPEG_FONT_PATH names into its own workspace under that name.
+# Untracked rather than deleted, because the local .env still points at a font
+# on this machine.
+font.ttf
+*.ttf
 secrets/
 
 # Python

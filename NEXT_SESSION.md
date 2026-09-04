@@ -1468,7 +1468,7 @@ became a thing it does.** The grant is live and a real folder is being read -
 and reading a real one found what reading the code would not have:
 
 * **`drive.readonly`, and nothing wider.** Consented by
-  `khalilbelhadjj@gmail.com` and verified against the live API. It reuses the
+  the operator's Google account and verified against the live API. It reuses the
   YouTube desktop client - one application, two grants - so revoking CROS at
   myaccount.google.com/permissions revokes both.
 * **a brief arrives as a shortcut, not as a document.** Nobody copies a file a
@@ -1804,7 +1804,7 @@ exists.
 | 2 | One real channel, real KPIs, declared `HEALTHY` | Eligibility and allocation decide against an empty table. Inventing follower counts breaks the project's own rule. |
 | 3 | TikTok / YouTube developer access (Q2, Q4) | M6's automatic adapters, and nothing else. **Staying assisted forever is a legitimate answer.** |
 | 4 | Rotating the Telegram bot token | `httpx` logged it at INFO before that was fixed; unknown whether it was rotated. |
-| 5 | ~~A Drive OAuth grant~~ | **Granted 2026-08-26**, `drive.readonly`, by `khalilbelhadjj@gmail.com`. It reuses the YouTube desktop client - same Cloud project, one application, two grants - so revoking CROS at myaccount.google.com/permissions revokes **both**. A brief *mailbox* is still unconfigured and still optional: pasting a brief into Telegram reaches the same pipeline. |
+| 5 | ~~A Drive OAuth grant~~ | **Granted 2026-08-26**, `drive.readonly`, by the operator's Google account. It reuses the YouTube desktop client - same Cloud project, one application, two grants - so revoking CROS at myaccount.google.com/permissions revokes **both**. A brief *mailbox* is still unconfigured and still optional: pasting a brief into Telegram reaches the same pipeline. |
 
 ### Buildable now, in the order that pays
 
@@ -1980,7 +1980,7 @@ first refresh - days later, unattended); and no message from the exchange is
 repeated, because that request body carries the client secret.
 
 **Verified 2026-08-26** against the live API: `drive/v3/about` returned 200 and
-named `khalilbelhadjj@gmail.com`, and both read-only paths were then run against
+named the operator's own account, and both read-only paths were then run against
 the operator's real folder - `--check` and `--dry-run` resolved the shortcut,
 exported the Doc behind it (2386 characters) and quarantined it as
 `adi@clipfarm.biz`. Still not run: `--poll`, which is the first one that writes
