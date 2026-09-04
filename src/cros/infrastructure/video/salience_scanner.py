@@ -60,6 +60,7 @@ from cros.core.ports.salience import (
 )
 from cros.core.ports.storage import StorageProvider
 from cros.core.ports.usage import Money, ProviderCall, Usage
+from cros.core.render.layout import MotionProfile
 
 logger = get_logger(__name__)
 
@@ -179,6 +180,80 @@ class FfmpegSalienceScanner:
                 units={"scanned_seconds": Decimal(str(duration))},
                 latency_ms=latency_ms,
             ),
+        )
+
+    def profile(self, request: SalienceRequest) -> ProviderCall[MotionProfile]:
+        """How much every row and every column of the span moved.
+
+        The second question this adapter answers about a picture, and it shares
+        everything but the arithmetic with the first: the same decode, the same
+        frames, the same "no dependency and no model". Where :meth:`scan` asks
+        *where* the picture is, this asks *what it is made of* - which is the
+        question that had to be asked instead, because on a recording of a video
+        call every answer to the first one is a bad place to put a crop.
+
+        Motion only, and no detail term. Detail is what made ``scan`` confident
+        about a newspaper headline; a banner and a screenshotted article are
+        full of detail and perfectly still, and stillness is exactly what
+        distinguishes them from a video tile.
+        """
+        started = time.monotonic()
+        duration = request.end_s - request.start_s
+        if duration <= 0:
+            raise ProviderError(
+                "A motion profile needs a span with time in it",
+                scanner=SCANNER_ID,
+                start_s=str(request.start_s),
+                end_s=str(request.end_s),
+            )
+        with self._staged(request.storage_key) as source:
+            raw = self._decode(request, duration, source=source)
+        frames = [
+            raw[offset : offset + _FRAME_BYTES]
+            for offset in range(0, len(raw) - _FRAME_BYTES + 1, _FRAME_BYTES)
+        ]
+        if len(frames) < 2:
+            # One frame has nothing to have moved against, and a profile from a
+            # single frame would be a detail profile wearing the wrong name.
+            return ProviderCall(
+                result=MotionProfile(rows=(), cells=()),
+                usage=self._usage(duration, started),
+            )
+
+        rows = [0] * SCAN_HEIGHT
+        cells = [[0] * SCAN_WIDTH for _ in range(SCAN_HEIGHT)]
+        for index in range(1, len(frames)):
+            now, before = frames[index], frames[index - 1]
+            for y in range(SCAN_HEIGHT):
+                base = y * SCAN_WIDTH
+                row = rows[y]
+                cell = cells[y]
+                for x in range(SCAN_WIDTH):
+                    moved = abs(now[base + x] - before[base + x])
+                    row += moved
+                    cell[x] += moved
+                rows[y] = row
+
+        logger.info(
+            "salience.profiled",
+            storage_key=request.storage_key,
+            frames=len(frames),
+            span_s=str(duration),
+        )
+        return ProviderCall(
+            result=MotionProfile(
+                rows=tuple(rows), cells=tuple(tuple(row) for row in cells)
+            ),
+            usage=self._usage(duration, started),
+        )
+
+    def _usage(self, duration: Decimal, started: float) -> Usage:
+        return Usage(
+            provider=SCANNER_ID,
+            category=CostCategory.COMPUTE,
+            cost=Money.zero(),
+            units={"scanned_seconds": Decimal(str(duration))},
+            latency_ms=int((time.monotonic() - started) * 1000),
         )
 
     # --- Internals ----------------------------------------------------------

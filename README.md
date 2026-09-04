@@ -1431,6 +1431,37 @@ It never raises. Every input is JSONB written by a version of this code that no
 longer exists, and a card that cannot describe the edit is still a card worth
 sending - one that fails while formatting is a decision nobody gets to make.
 
+### Cropping is the wrong verb for footage that was already edited
+
+A recording of a video call is not a camera shot. It is a composed frame: a
+b-roll strip along the top, two participants side by side in the middle, a
+sponsor banner across the bottom. Every mode CROS had answers "which part of
+this picture survives", and on that frame every answer is bad — a 9:16 crop
+keeps 29% of the width and lands on a pot plant; a blurred fill keeps all of it
+and fills a fifth of the screen. Both were rendered on the operator's own
+interview and both were rejected, in their words, as "de la merde".
+
+What a human editor does with an interview is not a crop. They **stack the two
+speakers** — each at full width, one above the other — and the frame is full of
+faces instead of 29% of one. `FitMode.STACK` is that, and on a 1080x1920 output
+each half is 1080x960.
+
+**The band and the seam are measured, never configured.** A template stating
+them would describe one recording, and the same campaign's next file has the
+banner somewhere else. What is measured is *motion*: a video tile moves, and a
+banner, a b-roll strip and a screenshotted article do not. Three numbers come
+out of it and each rejects a case the others let through — the height of the
+moving band, how deep the quiet column at the middle is, and how evenly the
+motion falls either side of it. The thresholds in
+`cros.core.render.layout` are written beside the measurements that chose them.
+
+**It is detected per cut, and declining is most of the job.** The same recording
+cuts to a full-frame article several times a minute, and stacking the halves of
+an article gives two unreadable columns — silently, because the clip renders and
+QC passes. So each cut carries its own `TileBand`, a cut that is not a two-shot
+falls back to the fill, and a template that never finds one says
+`no_two_shot_to_stack` and behaves exactly as it did before stacking existed.
+
 ### A crop was always in the middle, whatever was in the shot
 
 16:9 into 9:16 keeps the middle 32% of the width. A blurred fill at `fill_zoom`

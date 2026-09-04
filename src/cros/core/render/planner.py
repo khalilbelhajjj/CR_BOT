@@ -34,6 +34,7 @@ from cros.core.content.models import quantize_time
 from cros.core.domain.enums import ContentType
 from cros.core.domain.rules_spec import ContentConstraints, ModificationPolicy
 from cros.core.policies.render_loader import RenderPolicy
+from cros.core.render.layout import TileBand
 from cros.core.render.models import (
     Assemble,
     AssemblyPiece,
@@ -71,6 +72,7 @@ def plan_clip(
     now: datetime,
     hook_card: str | None = None,
     crop_path: Sequence[FramePoint] = (),
+    tile_band: TileBand | None = None,
 ) -> PlanResult:
     """Decide what to render, or refuse and say why.
 
@@ -142,6 +144,7 @@ def plan_clip(
         factors=factors,
         hook_card=hook_card,
         clip_duration_s=duration,
+        tile_band=tile_band,
     )
     # Asked again, because the hook card is planned in there and can refuse: a
     # hook nobody can read in the seconds it is up is not fixed by rendering it.
@@ -157,6 +160,7 @@ def plan_clip(
                 start_s=start_s,
                 end_s=end_s,
                 crop_path=path,
+                tiles=tile_band if template.fit is FitMode.STACK else None,
             ),
         ),
         content_type=template.content_type,
@@ -184,6 +188,7 @@ def plan_assembly(
     policy: RenderPolicy,
     now: datetime,
     hook_card: str | None = None,
+    tile_band: TileBand | None = None,
 ) -> PlanResult:
     """Decide what to edit together, or refuse and say why.
 
@@ -265,6 +270,7 @@ def plan_assembly(
                     start_s=start_s,
                     end_s=end_s,
                     crop_path=_crop_path(template, piece.path_for(position), factors),
+                    tiles=piece.tiles_for(position) if template.fit is FitMode.STACK else None,
                 )
             )
         piece_duration = quantize_time(sum((cut.duration_s for cut in piece_cuts), Decimal(0)))
@@ -385,6 +391,8 @@ def plan_assembly(
         # the clean half is silent; the cue builder leaves the subtitled pieces
         # out, so the words appear exactly where they are missing.
         carries_subtitles=all(piece.source.carries_subtitles for piece in pieces),
+        tile_band=tile_band,
+        any_tiles=any(cut.tiles is not None for cut in cuts),
         hook_card=hook_card,
         # The finished clip's length, which for an edit is every piece added up.
         # The first cut's duration would be the wrong number to check a card
@@ -908,6 +916,8 @@ def _operations(
     carries_subtitles: bool | None = None,
     hook_card: str | None = None,
     clip_duration_s: Decimal | None = None,
+    tile_band: TileBand | None = None,
+    any_tiles: bool = False,
 ) -> tuple[RenderOp, ...]:
     """The steps, in the order the renderer must apply them.
 
@@ -922,13 +932,34 @@ def _operations(
         # "this exact material", and QC has something to check the output against.
         return tuple(ops)
 
+    fit, tiles = template.fit, tile_band
+    if fit is FitMode.STACK and tiles is None and not any_tiles:
+        # **Fallen back, not refused.** A span that turned out not to be a
+        # two-shot is ordinary footage, and a blurred fill is what CROS has
+        # always made of ordinary footage. Refusing would throw away a clip over
+        # a composition it could not improve.
+        fit = FitMode.BLUR
+        factors.append(
+            PlanFactor(
+                code="no_two_shot_to_stack",
+                label="Nothing to stack here; filled instead",
+                impact=PlanImpact.ADJUSTMENT,
+                detail=(
+                    "This template stacks two people side by side into one above the "
+                    "other, and this span is not two people side by side - a single "
+                    "camera, a screen share or a full-frame graphic. It is filled the "
+                    "usual way, which is what every clip did before stacking existed."
+                ),
+            )
+        )
     ops.append(
         Reframe(
             width=template.width,
             height=template.height,
-            fit=template.fit,
+            fit=fit,
             background=template.background,
             zoom=template.fill_zoom,
+            tiles=tiles if fit is FitMode.STACK else None,
         )
     )
 

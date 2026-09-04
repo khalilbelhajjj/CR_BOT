@@ -36,6 +36,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from cros.core.content.models import quantize_time
 from cros.core.domain.enums import ContentType
+from cros.core.render.layout import TileBand
 
 #: Ratios of the output height, so a template renders the same at 1080x1920 and
 #: at 720x1280. An absolute pixel size would be a different design at every
@@ -78,6 +79,22 @@ class FitMode(StrEnum):
     #: couvre pas toute la fenetre". This is what an editor reaches for instead,
     #: and it is why every short-form template ships it.
     BLUR = "BLUR"
+    #: **Two people side by side, made into one above the other.**
+    #:
+    #: The other three all answer "which part of this picture survives", and on
+    #: a recording of a video call every answer to that is bad: the frame is a
+    #: b-roll strip, two participants, and a sponsor banner, so a 9:16 crop
+    #: keeps 29% of the width and lands on a pot plant. ``BLUR`` keeps all of it
+    #: and fills a fifth of the screen. Neither is what a human editor does with
+    #: an interview, and what they do instead is not a crop at all: they stack
+    #: the two speakers, each at full width, and the frame is *full of faces*.
+    #:
+    #: Needs a :class:`~cros.core.render.layout.TileBand`, which is measured off
+    #: the span rather than stated by the template - the same recording cuts to
+    #: a full-frame article several times a minute, and stacking the halves of
+    #: an article gives two unreadable columns. Without one the planner falls
+    #: back to a blurred fill and says so.
+    STACK = "STACK"
 
 
 class Position(StrEnum):
@@ -327,6 +344,18 @@ class TemplateSpec(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def _a_stack_halves_cleanly(self) -> TemplateSpec:
+        """A stacked frame is two tiles, so its height has to halve into even
+        numbers - 4:2:0 cannot encode an odd dimension, and the failure would be
+        a filter error in a subprocess rather than a refusal here."""
+        if self.fit is FitMode.STACK and self.height % 4:
+            raise ValueError(
+                f"a stacked template's height must divide by 4 so each tile is even, "
+                f"got {self.height}"
+            )
+        return self
+
+    @model_validator(mode="after")
     def _zoom_belongs_to_a_fill(self) -> TemplateSpec:
         """Zoom is only meaningful behind a blurred fill.
 
@@ -338,6 +367,16 @@ class TemplateSpec(BaseModel):
         what it reads like.
         """
         if self.fill_zoom == 1:
+            return self
+        # **A stack may state one, and it is not a loophole.** A stacked
+        # template falls back to a blurred fill on every cut that turns out not
+        # to be a two-shot - one recording cuts between a video call and a
+        # full-frame graphic - so the zoom is the setting that fallback uses. A
+        # template forced to choose between stacking and a sane fallback would
+        # have to be two templates for one recording.
+        if self.fit is FitMode.STACK:
+            if not (1 <= self.fill_zoom <= 4):
+                raise ValueError(f"fill_zoom must be between 1 and 4, got {self.fill_zoom}")
             return self
         if self.fit is not FitMode.BLUR:
             raise ValueError(
@@ -554,6 +593,11 @@ class Cut:
     #: an edit's pieces come from different files with the subject in different
     #: places, and one path across all of them would be a path for none of them.
     crop_path: tuple[FramePoint, ...] = ()
+    #: The two tiles in *this* cut, when it is a two-shot. Per cut and not per
+    #: plan for the reason the crop path is: one recording cuts between a video
+    #: call and a full-frame graphic several times a minute, and a band measured
+    #: on the first piece is a band into the wrong part of the fourth.
+    tiles: TileBand | None = None
 
     def __post_init__(self) -> None:
         if not self.source_storage_key:
@@ -583,6 +627,8 @@ class Cut:
         # describe the same crop.
         if self.crop_path:
             payload["crop_path"] = [point.payload() for point in self.crop_path]
+        if self.tiles:
+            payload["tiles"] = self.tiles.payload()
         return payload
 
     @classmethod
@@ -593,6 +639,7 @@ class Cut:
             start_s=Decimal(str(payload["start_s"])),
             end_s=Decimal(str(payload["end_s"])),
             crop_path=tuple(FramePoint.from_payload(point) for point in raw),
+            tiles=TileBand.from_payload(payload["tiles"]) if payload.get("tiles") else None,
         )
 
 
@@ -631,10 +678,17 @@ class AssemblyPiece:
     #: construction, where it is a typo instead of a clip cropped to the wrong
     #: part of the wrong piece.
     crop_paths: tuple[tuple[FramePoint, ...], ...] = ()
+    #: One tile band per span, or none. Same alignment invariant as
+    #: :attr:`crop_paths`, and the same reason: a span is a cut.
+    tile_bands: tuple[TileBand | None, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.spans:
             raise ValueError("an assembly piece with no spans is not a piece")
+        if self.tile_bands and len(self.tile_bands) != len(self.spans):
+            raise ValueError(
+                f"{len(self.tile_bands)} tile band(s) for {len(self.spans)} span(s)"
+            )
         if self.crop_paths and len(self.crop_paths) != len(self.spans):
             raise ValueError(
                 f"{len(self.crop_paths)} crop path(s) for {len(self.spans)} span(s); "
@@ -644,6 +698,10 @@ class AssemblyPiece:
     def path_for(self, index: int) -> tuple[FramePoint, ...]:
         """The path for one span, and nothing when the crop does not move."""
         return self.crop_paths[index] if self.crop_paths else ()
+
+    def tiles_for(self, index: int) -> TileBand | None:
+        """The tile band for one span, and ``None`` when it is not a two-shot."""
+        return self.tile_bands[index] if self.tile_bands else None
 
     @property
     def duration_s(self) -> Decimal:
@@ -803,6 +861,11 @@ class Reframe:
     height: int
     fit: FitMode
     background: str
+    #: Where the two tiles are, for :attr:`FitMode.STACK`. ``None`` everywhere
+    #: else, and ``None`` for a STACK whose span turned out not to be a
+    #: two-shot - which the planner turns into a blurred fill rather than a
+    #: refusal, because the clip is fine and only its composition is ordinary.
+    tiles: TileBand | None = None
     #: How much larger than the frame's width the picture is drawn before it is
     #: cropped back to it. ``1`` is the whole source, edge to edge.
     #:
@@ -816,8 +879,12 @@ class Reframe:
     zoom: Decimal = Decimal("1")
     kind: ClassVar[str] = "reframe"
 
-    def payload(self) -> dict[str, str]:
-        return {
+    def payload(self) -> dict[str, Any]:
+        """``dict[str, Any]`` and not ``dict[str, str]``, because the tile band
+        is a document rather than a value. It is the second operation to need
+        that - see :meth:`Cut.payload` - and the reason is the same: a shape a
+        reader has to check is a shape the writer cannot flatten."""
+        payload: dict[str, Any] = {
             "kind": self.kind,
             "width": str(self.width),
             "height": str(self.height),
@@ -825,6 +892,9 @@ class Reframe:
             "background": self.background,
             "zoom": str(self.zoom),
         }
+        if self.tiles is not None:
+            payload["tiles"] = self.tiles.payload()
+        return payload
 
 
 @dataclass(frozen=True, slots=True)
@@ -1154,6 +1224,7 @@ def _op_from_payload(payload: dict[str, Any]) -> RenderOp:
             # those plans did. Defaulting rather than failing keeps a clip cut
             # last week readable by the code that renders one today.
             zoom=Decimal(str(payload.get("zoom", "1"))),
+            tiles=TileBand.from_payload(payload["tiles"]) if payload.get("tiles") else None,
         )
     if kind == BurnCaptions.kind:
         return BurnCaptions(

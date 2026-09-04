@@ -45,6 +45,7 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from decimal import Decimal, InvalidOperation
 from functools import lru_cache
 from itertools import pairwise
@@ -58,6 +59,7 @@ from cros.core.policies.render_loader import RenderPolicy
 from cros.core.ports.storage import StorageProvider
 from cros.core.ports.usage import Money, ProviderCall, Usage
 from cros.core.ports.video import RenderedClip, RenderRequest
+from cros.core.render.layout import TileBand
 from cros.core.render.models import (
     Assemble,
     BurnCaptions,
@@ -331,7 +333,7 @@ class FfmpegRenderer:
                 argv += [
                     "-filter_complex",
                     self._single_source_graph(
-                        fill, video_chain, watermark, _single_path(plan)
+                        fill, video_chain, watermark, _single_path(plan), _single_tiles(plan)
                     ),
                     "-map",
                     "[out]",
@@ -475,6 +477,7 @@ class FfmpegRenderer:
                     # part of a different file.
                     path=plan.cuts[position].crop_path,
                     eval_suffix=self._crop_eval,
+                    tiles=plan.cuts[position].tiles,
                 )
             )
             segments.append(f"[r{position}]format=yuv420p,setsar=1[v{position}]")
@@ -592,6 +595,7 @@ class FfmpegRenderer:
         video_chain: str,
         watermark: Overlay | None,
         path: Sequence[FramePoint] = (),
+        tiles: TileBand | None = None,
     ) -> str:
         """One cut as a ``filter_complex``, for the two cases ``-vf`` cannot do.
 
@@ -615,6 +619,7 @@ class FfmpegRenderer:
                 sigma=self._policy.output.blur_fill_sigma,
                 path=path,
                 eval_suffix=self._crop_eval,
+                tiles=tiles,
             )
             tail = f"[fill]{video_chain}[base]" if video_chain else "[fill]null[base]"
             base = ";".join([*chains, tail])
@@ -847,9 +852,9 @@ def _reframe_filter(
     ``path`` moves the crop. It is ignored by ``PAD``, which removes nothing and
     so has nothing to place.
     """
-    if op.fit is FitMode.BLUR:
+    if op.fit in (FitMode.BLUR, FitMode.STACK):
         raise ProviderError(
-            "A blurred fill is a graph, not a filter chain",
+            f"A {op.fit.value} reframe is a graph, not a filter chain",
             renderer=RENDERER_ID,
             remediation="build it with _reframe_chains",
         )
@@ -872,6 +877,7 @@ def _reframe_chains(
     sigma: int,
     path: Sequence[FramePoint] = (),
     eval_suffix: str = "",
+    tiles: TileBand | None = None,
 ) -> list[str]:
     """Reframing as one or more labelled chains, whatever the fit mode.
 
@@ -885,6 +891,17 @@ def _reframe_chains(
     second video the viewer keeps trying to watch; a heavy one reads as colour,
     which is the whole point of putting it there.
     """
+    if op.fit is FitMode.STACK:
+        band = tiles if tiles is not None else op.tiles
+        if band is not None:
+            return _stack_chains(op, band, source=source, sink=sink)
+        # **This cut is not a two-shot and the others are.** One recording cuts
+        # between a video call and a full-frame graphic, so a clip legitimately
+        # holds both - and stacking the halves of a graphic gives two
+        # unreadable columns. The fill is what every clip did before stacking
+        # existed, and it is right for exactly the footage stacking is wrong
+        # for.
+        op = replace(op, fit=FitMode.BLUR)
     if op.fit is not FitMode.BLUR:
         return [f"[{source}]{_reframe_filter(op, path, eval_suffix)}[{sink}]"]
 
@@ -1014,6 +1031,43 @@ def _path_expression(path: Sequence[FramePoint]) -> str:
     return f"if(lt(t,{path[0].at_s}),{path[0].centre_x},{expression})"
 
 
+def _stack_chains(op: Reframe, tiles: TileBand, *, source: str, sink: str) -> list[str]:
+    """Two tiles side by side, drawn one above the other and filling the frame.
+
+    Each tile is taken out of the band, cropped to the *output half's* aspect
+    and scaled to it, so the finished frame is exactly ``width x height`` with
+    no bars anywhere. On a 1080x1920 output each half is 1080x960, which is 9:8
+    - a wide tile of a person centred in it crops to that with the person still
+    centred, which is the whole reason this composition works on video calls.
+
+    **Everything is an expression in ``iw``/``ih`` rather than a pixel.** The
+    band is a fraction of the source and the plan does not carry the source's
+    geometry; letting FFmpeg resolve it against the actual input is both shorter
+    and correct for a re-export at a different resolution.
+
+    The second ``crop`` is what makes the tile the right shape. Without it a
+    1.89:1 tile scaled into a 1.125:1 half would be squashed, which is the one
+    thing :class:`FitMode` refuses to do anywhere.
+    """
+    half = op.height // 2
+    aspect = Decimal(op.width) / Decimal(half)
+    top, height = tiles.top, tiles.height
+
+    def tile(x: str, width: str) -> str:
+        return (
+            f"crop={width}:ih*{height}:{x}:ih*{top},"
+            f"crop='min(iw,ih*{aspect})':ih,"
+            f"scale={op.width}:{half}"
+        )
+
+    return [
+        f"[{source}]split=2[{sink}_a][{sink}_b]",
+        f"[{sink}_a]{tile('0', f'iw*{tiles.seam}')}[{sink}_t]",
+        f"[{sink}_b]{tile(f'iw*{tiles.seam}', f'iw*{1 - tiles.seam}')}[{sink}_u]",
+        f"[{sink}_t][{sink}_u]vstack=inputs=2[{sink}]",
+    ]
+
+
 def _even(value: Decimal) -> int:
     """The nearest even integer at or below ``value``.
 
@@ -1027,9 +1081,19 @@ def _even(value: Decimal) -> int:
 
 
 def _blurred_fill(plan: RenderPlan) -> Reframe | None:
-    """The plan's reframe when it is a fill, which is a graph and not a filter."""
+    """The plan's reframe when it needs a graph rather than a linear chain.
+
+    Both fills that split the stream: the blur puts one copy behind another, and
+    the stack puts one tile above another. Named for the first because it was
+    the first, and kept as one function because the caller's question is the
+    same either way - "does this reframe need the stream in two places at once".
+    """
     return next(
-        (op for op in plan.ops if isinstance(op, Reframe) and op.fit is FitMode.BLUR),
+        (
+            op
+            for op in plan.ops
+            if isinstance(op, Reframe) and op.fit in (FitMode.BLUR, FitMode.STACK)
+        ),
         None,
     )
 
@@ -1608,6 +1672,11 @@ def _only_trim(plan: RenderPlan) -> Trim:
         "The plan has no trim, so there is no span to render",
         renderer=RENDERER_ID,
     )
+
+
+def _single_tiles(plan: RenderPlan) -> TileBand | None:
+    """The tile band of a one-cut plan."""
+    return plan.cuts[0].tiles if plan.cuts else None
 
 
 def _single_path(plan: RenderPlan) -> tuple[FramePoint, ...]:
