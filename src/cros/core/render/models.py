@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
+from itertools import pairwise
 from math import gcd
 from typing import Annotated, Any, ClassVar, Final
 
@@ -40,6 +41,15 @@ from cros.core.domain.enums import ContentType
 #: at 720x1280. An absolute pixel size would be a different design at every
 #: resolution and would go wrong silently on the smaller one.
 RATIO_QUANT: Final[Decimal] = Decimal("0.001")
+
+#: ``#RRGGBB``, and nothing else. Constrained rather than left a free string for
+#: a reason that only became visible once a *second* colour started reaching
+#: libass: every one of these ends up inside an ASS override block, spliced in
+#: by byte-reversed slices of itself, and a template is a hand-edited JSONB
+#: document. Six hex digits cannot close that block; ``}{s99`` can, and would
+#: be a template restyling a caption it was never given permission to touch.
+#: The template is refused at the point it is written instead.
+HexColour = Annotated[str, Field(pattern=r"^#[0-9A-Fa-f]{6}$")]
 
 
 class FitMode(StrEnum):
@@ -74,6 +84,33 @@ class Position(StrEnum):
     TOP = "TOP"
     CENTER = "CENTER"
     BOTTOM = "BOTTOM"
+
+
+class CaptionStyle(StrEnum):
+    """How burned captions move, which is the only thing that separates two of
+    them that carry identical words.
+
+    Not decoration, and the reason is what a viewer is doing when they meet the
+    clip. A short is watched with the sound off, in a feed, by somebody who has
+    not decided to watch it: the words are the audio track, and a screenful of
+    them arriving at once is a paragraph to read rather than a voice to follow.
+    Every short-form editor worth comparing against therefore lights the word
+    being spoken, and the reason it works is that it makes the caption *move* at
+    the speed of the speech - which is the only cue on a silent frame that
+    somebody is still talking.
+
+    Both styles are kept because :attr:`WORD` is not always available. It needs
+    word timings, and a transcript decoded before those existed - or by a build
+    that ignored the flag - has none. The renderer falls back per cue rather
+    than refusing, and says how often it did.
+    """
+
+    #: The whole line at once, on screen for as long as it is being said.
+    STATIC = "STATIC"
+    #: The line, with the word currently being spoken picked out in the
+    #: highlight colour. Timed from the transcript's own word boundaries, never
+    #: from a duration divided by a word count.
+    WORD = "WORD"
 
 
 class PlanImpact(StrEnum):
@@ -134,8 +171,17 @@ class CaptionSpec(BaseModel):
     max_lines: Annotated[int, Field(ge=1, le=4)] = 2
     #: Hex RGB. Rendered behind the text, because white-on-white is unreadable
     #: and a caption nobody can read is a modification with no benefit.
-    box_colour: str = "#000000"
-    text_colour: str = "#FFFFFF"
+    box_colour: HexColour = "#000000"
+    text_colour: HexColour = "#FFFFFF"
+    #: See :class:`CaptionStyle`. Defaults to the moving one: a template written
+    #: without thinking about it should get the caption that is watched, and the
+    #: still one is what a template asks for on purpose - for footage where the
+    #: words are a transcript of record rather than a hook.
+    style: CaptionStyle = CaptionStyle.WORD
+    #: What the word being spoken is drawn in, for :attr:`CaptionStyle.WORD`.
+    #: Ignored by the still style, and left on the spec anyway rather than
+    #: pushed into a sub-model: a template that switches style keeps its colour.
+    highlight_colour: HexColour = "#FFE24D"
 
 
 class OverlaySpec(BaseModel):
@@ -150,7 +196,46 @@ class OverlaySpec(BaseModel):
     text: Annotated[str, Field(min_length=1, max_length=120)]
     position: Position = Position.TOP
     font_size_ratio: Decimal = Decimal("0.035")
-    text_colour: str = "#FFFFFF"
+    text_colour: HexColour = "#FFFFFF"
+
+
+class HookCardSpec(BaseModel):
+    """The card burned over the opening seconds. Off unless a template asks.
+
+    Distinct from both of the text specs above, and not a special case of
+    either. An :class:`OverlaySpec` is the same words on every clip from this
+    template and stays up for all of it; a :class:`CaptionSpec` is the
+    transcript, following the speech. This is one sentence, different on every
+    clip, on screen only while the viewer is deciding whether to keep watching -
+    and it is the only burned text on the frame that is *about* the clip rather
+    than in it.
+
+    **The words are not here.** A template cannot carry them: a fixed hook is
+    the same promise on every clip, which is the one thing a hook may not be.
+    They arrive with the clip, from whoever chose the cuts, and this spec says
+    only how they are set.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    #: Away from both edges by default. The bands the platforms cover are top
+    #: and bottom, the overlay usually holds one of them and the captions the
+    #: other, and a hook has to be read before either.
+    position: Position = Position.CENTER
+    #: As a fraction of output height, and larger than a caption's: this is the
+    #: line that has to be legible in a feed at a glance.
+    font_size_ratio: Decimal = Decimal("0.075")
+    box_colour: HexColour = "#000000"
+    text_colour: HexColour = "#FFFFFF"
+
+    #: **There is deliberately no line cap here, and a caption has one.** A
+    #: caption that overruns its lines is continued on the next screenful,
+    #: sharing the cue's time - which is right for speech, because the words
+    #: keep coming either way. A hook delivered in two halves is not a hook: the
+    #: viewer decides during the first half and never sees the second. So the
+    #: card is one screen by construction, the renderer lets libass wrap it to
+    #: the frame, and the only thing bounding its length is how much of it can
+    #: be read in the seconds it is up."
 
 
 class WatermarkSpec(BaseModel):
@@ -183,13 +268,17 @@ class TemplateSpec(BaseModel):
     fps: Annotated[int, Field(gt=0)] | None = None
     fit: FitMode = FitMode.CROP
     #: Hex RGB for the bars ``PAD`` adds.
-    background: str = "#000000"
+    background: HexColour = "#000000"
     #: How much larger than the frame the picture is drawn before being cropped
     #: back to it, for ``BLUR`` only. See :attr:`Reframe.zoom`. ``1`` shows the
     #: whole source and leaves two thirds of a vertical frame to the blur.
     fill_zoom: Decimal = Decimal("1")
     captions: CaptionSpec = CaptionSpec()
     overlays: tuple[OverlaySpec, ...] = ()
+    #: ``None`` is a template that burns no opening card. Present is a template
+    #: that burns one *when the clip brings the words for it* - see
+    #: :class:`HookCardSpec`, which deliberately does not carry them.
+    hook_card: HookCardSpec | None = None
     watermark: WatermarkSpec | None = None
     #: Bring the clip to the policy's loudness target. Platforms normalise on
     #: ingest anyway; doing it here means the file that was reviewed is the file
@@ -198,6 +287,16 @@ class TemplateSpec(BaseModel):
     #: A ceiling this template imposes on top of the brief's. ``None`` means the
     #: brief and the policy decide alone.
     max_duration_s: Annotated[int, Field(gt=0)] | None = None
+    #: **Whether the crop is placed where the picture is, instead of always in
+    #: the middle.** On by default, and safe by default for the same reason:
+    #: when the measurement has no clear opinion about a piece of footage - and
+    #: it says so rather than guessing - the crop is centred, which is what
+    #: every CROS clip has always done. Turning it off is for a template that
+    #: must produce the identical frame every time, whatever is in the shot.
+    #:
+    #: It costs one extra decode pass per cut, at two frames a second and 64
+    #: pixels wide.
+    follow_picture: bool = True
 
     @model_validator(mode="after")
     def _even_dimensions(self) -> TemplateSpec:
@@ -233,6 +332,36 @@ class TemplateSpec(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def _the_card_has_the_band_to_itself(self) -> TemplateSpec:
+        """Nothing else burned by this template may share the card's position.
+
+        Two pieces of burned text aligned to the same edge are drawn on top of
+        each other: libass and ``drawtext`` each place their own without
+        knowing about the other, and the frame that comes out has a hook
+        underneath a discount code, or a caption underneath a hook. It is the
+        defect this codebase has now met twice - text present in the file and
+        unreadable to the viewer - and unlike the other two it is decidable
+        here, from the template alone, before anything is rendered.
+
+        Refused rather than moved. Where the card goes instead is an editorial
+        choice about this template, and the planner making it silently is how a
+        template ends up meaning something other than what it reads like.
+        """
+        if self.hook_card is None:
+            return self
+        clashes: list[str] = []
+        if self.captions.enabled and self.captions.position is self.hook_card.position:
+            clashes.append("the captions")
+        if any(overlay.position is self.hook_card.position for overlay in self.overlays):
+            clashes.append("a text overlay")
+        if clashes:
+            raise ValueError(
+                f"the hook card is at {self.hook_card.position.value} and so is "
+                f"{' and '.join(clashes)}; burned text does not stack, it overlaps"
+            )
+        return self
+
+    @model_validator(mode="after")
     def _no_modification_means_none(self) -> TemplateSpec:
         """TYPE D templates may not modify anything, including silently.
 
@@ -264,6 +393,8 @@ class TemplateSpec(BaseModel):
             changes.append("burned captions")
         if self.overlays:
             changes.append(f"{len(self.overlays)} text overlay(s)")
+        if self.hook_card is not None:
+            changes.append("an opening hook card")
         if self.watermark is not None:
             changes.append("a watermark")
         if self.normalise_audio:
@@ -347,6 +478,39 @@ class Span:
 
 
 @dataclass(frozen=True, slots=True)
+class FramePoint:
+    """Where a crop is centred at one instant, on the **cut's** clock.
+
+    A keyframe rather than a hold, because two points with the same
+    ``centre_x`` express a hold exactly, and one representation is easier to
+    reason about than two. Everything between two points is linear.
+
+    In the plan rather than beside it, unlike caption cues. The distinction the
+    plan draws is between a decision and a copy of stored data: cues are the
+    transcript again and would turn every audit event into a duplicate of it,
+    where this is four numbers saying that the crop moved and where to. "Why is
+    the speaker off-centre in this clip" is a question somebody will ask, and
+    the plan is where it has to be answerable.
+    """
+
+    at_s: Decimal
+    centre_x: Decimal
+
+    def __post_init__(self) -> None:
+        if self.at_s < 0:
+            raise ValueError(f"a frame point is on the cut's clock, got {self.at_s}")
+        if not 0 <= self.centre_x <= 1:
+            raise ValueError(f"centre_x is a fraction of the width, got {self.centre_x}")
+
+    def payload(self) -> dict[str, str]:
+        return {"at_s": str(self.at_s), "centre_x": str(self.centre_x)}
+
+    @classmethod
+    def from_payload(cls, payload: dict[str, Any]) -> FramePoint:
+        return cls(at_s=Decimal(str(payload["at_s"])), centre_x=Decimal(str(payload["centre_x"])))
+
+
+@dataclass(frozen=True, slots=True)
 class Cut:
     """One piece of one file, and the unit an assembled clip is built from.
 
@@ -365,6 +529,14 @@ class Cut:
     source_storage_key: str
     start_s: Decimal
     end_s: Decimal
+    #: Where the crop is centred, over this cut's own timeline. Empty is the
+    #: answer everywhere the picture did not say otherwise, and it means the
+    #: centred crop every clip has always had.
+    #:
+    #: **On the cut and not on the reframe**, which is the only place it can be:
+    #: an edit's pieces come from different files with the subject in different
+    #: places, and one path across all of them would be a path for none of them.
+    crop_path: tuple[FramePoint, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.source_storage_key:
@@ -373,25 +545,105 @@ class Cut:
             raise ValueError(f"start_s must be >= 0, got {self.start_s}")
         if self.end_s <= self.start_s:
             raise ValueError(f"end_s ({self.end_s}) must be after start_s ({self.start_s})")
+        for earlier, later in pairwise(self.crop_path):
+            if later.at_s < earlier.at_s:
+                raise ValueError(
+                    f"a crop path runs forwards; {later.at_s} follows {earlier.at_s}"
+                )
 
     @property
     def duration_s(self) -> Decimal:
         return quantize_time(self.end_s - self.start_s)
 
-    def payload(self) -> dict[str, str]:
-        return {
+    def payload(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
             "source_storage_key": self.source_storage_key,
             "start_s": str(self.start_s),
             "end_s": str(self.end_s),
         }
+        # Written only when there is one, so an old plan and a plan whose crop
+        # did not move read back identically - which they should, because they
+        # describe the same crop.
+        if self.crop_path:
+            payload["crop_path"] = [point.payload() for point in self.crop_path]
+        return payload
 
     @classmethod
     def from_payload(cls, payload: dict[str, Any]) -> Cut:
+        raw = payload.get("crop_path") or ()
         return cls(
             source_storage_key=str(payload["source_storage_key"]),
             start_s=Decimal(str(payload["start_s"])),
             end_s=Decimal(str(payload["end_s"])),
+            crop_path=tuple(FramePoint.from_payload(point) for point in raw),
         )
+
+
+@dataclass(frozen=True, slots=True)
+class AssemblyPiece:
+    """One editorial cut, which reaches the renderer as one span or several.
+
+    **Why a piece is not simply a span.** The editor chooses a passage - a
+    claim, a demonstration, a number - and that passage is one piece of the
+    clip whatever happens to it afterwards. What happens afterwards is that the
+    silences inside it are taken out (:func:`cros.core.content.pacing.cut_pauses`),
+    which leaves the same passage as two or three spans with a beat between
+    them rather than a second and a half of nothing.
+
+    Collapsing that back into "several pieces" would be wrong in a way that
+    costs clips. The policy's floor for a piece exists so a cut does not land
+    inside a spoken word - and it is checked against the piece, because a
+    continuation resumed after a removed pause lands in *silence* by
+    construction. A 1.2s continuation of a 7s piece is not a 1.2s piece, and
+    refusing it would be the floor firing on precisely the case it was written
+    to allow.
+
+    So the floor is applied to :attr:`duration_s`, the whole passage, and the
+    spans are what gets rendered.
+    """
+
+    source: SourceMedia
+    #: In playing order, and all from :attr:`source`. One span is the ordinary
+    #: case: a piece with no pause in it worth removing.
+    spans: tuple[Span, ...]
+    #: One crop path per span, or none at all. Parallel to :attr:`spans` rather
+    #: than carried inside them, because a :class:`Span` is a time range used by
+    #: the detector, the brief and the moment store, and putting a rendering
+    #: decision inside one would put it in all of them. The alignment is an
+    #: invariant rather than a convention: a mismatch is refused below, at
+    #: construction, where it is a typo instead of a clip cropped to the wrong
+    #: part of the wrong piece.
+    crop_paths: tuple[tuple[FramePoint, ...], ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.spans:
+            raise ValueError("an assembly piece with no spans is not a piece")
+        if self.crop_paths and len(self.crop_paths) != len(self.spans):
+            raise ValueError(
+                f"{len(self.crop_paths)} crop path(s) for {len(self.spans)} span(s); "
+                "each span is a cut and each cut has its own timeline"
+            )
+
+    def path_for(self, index: int) -> tuple[FramePoint, ...]:
+        """The path for one span, and nothing when the crop does not move."""
+        return self.crop_paths[index] if self.crop_paths else ()
+
+    @property
+    def duration_s(self) -> Decimal:
+        return quantize_time(sum((span.duration_s for span in self.spans), Decimal(0)))
+
+    @property
+    def split(self) -> bool:
+        """Whether a pause was taken out of the middle of this piece."""
+        return len(self.spans) > 1
+
+    @classmethod
+    def whole(
+        cls, source: SourceMedia, span: Span, crop_path: tuple[FramePoint, ...] = ()
+    ) -> AssemblyPiece:
+        """A piece nothing was removed from - the shape every caller had before
+        pauses could be cut, and still the common one."""
+        return cls(source=source, spans=(span,), crop_paths=(crop_path,) if crop_path else ())
 
 
 @dataclass(frozen=True, slots=True)
@@ -423,6 +675,29 @@ class MediaProbe:
 
 
 @dataclass(frozen=True, slots=True)
+class CueWord:
+    """One word of a cue, on the same clock the cue is on.
+
+    A copy of the transcript's word rather than the word itself, and the copy is
+    what makes it worth having: transcript times are ``float`` seconds against
+    the *source*, and everything in this layer is ``Decimal`` against the
+    *clip*. Converting once at the boundary is what stops a caption file, a plan
+    payload and an audit event from being three different roundings of the same
+    instant.
+    """
+
+    start_s: Decimal
+    end_s: Decimal
+    text: str
+
+    def __post_init__(self) -> None:
+        if self.end_s < self.start_s:
+            raise ValueError(f"end_s ({self.end_s}) must not be before start_s ({self.start_s})")
+        if not self.text.strip():
+            raise ValueError("a cue word with no text is not a word")
+
+
+@dataclass(frozen=True, slots=True)
 class CaptionCue:
     """One line of burned-in caption, and when it is on screen.
 
@@ -430,11 +705,19 @@ class CaptionCue:
     says captions are burned in and with what geometry - a decision, and one
     worth keeping in an audit event. The words come from the stored transcript
     and would turn every event into a copy of it.
+
+    ``words`` is the same speech broken finer, and it is **empty rather than
+    derived** when the transcript carried no word timings. Nothing here splits
+    the text on spaces and shares the cue's duration between the pieces: that
+    produces a highlight that drifts a word behind by the middle of a sentence,
+    which looks like a bug in a way an unmoving caption does not. No timings
+    means the still style, and the renderer says so.
     """
 
     start_s: Decimal
     end_s: Decimal
     text: str
+    words: tuple[CueWord, ...] = ()
 
     def __post_init__(self) -> None:
         if self.end_s <= self.start_s:
@@ -529,7 +812,14 @@ class Reframe:
 
 @dataclass(frozen=True, slots=True)
 class BurnCaptions:
-    """Burn the transcript's words over the clip."""
+    """Burn the transcript's words over the clip.
+
+    ``style`` is in the plan and not only in the template because the plan is
+    what a clip is audited against months later. "This clip's captions moved
+    with the speech" is the kind of claim a template can no longer answer - it
+    has been edited since - and the kind that a comparison between two clips'
+    performance turns on.
+    """
 
     position: Position
     font_size_ratio: Decimal
@@ -537,6 +827,8 @@ class BurnCaptions:
     max_lines: int
     box_colour: str
     text_colour: str
+    style: CaptionStyle = CaptionStyle.STATIC
+    highlight_colour: str = "#FFE24D"
     kind: ClassVar[str] = "burn_captions"
 
     def payload(self) -> dict[str, str]:
@@ -546,6 +838,51 @@ class BurnCaptions:
             "font_size_ratio": str(self.font_size_ratio),
             "max_chars_per_line": str(self.max_chars_per_line),
             "max_lines": str(self.max_lines),
+            "box_colour": self.box_colour,
+            "text_colour": self.text_colour,
+            "style": self.style.value,
+            "highlight_colour": self.highlight_colour,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class BurnHookCard:
+    """Burn one line over the opening of the clip, and take it away again.
+
+    The only operation in a plan that carries words chosen for *this* clip. A
+    :class:`BurnCaptions` names geometry and the words arrive beside the
+    request; a :class:`DrawText` carries words that belong to the template. This
+    carries the sentence somebody wrote about this edit, which exists nowhere
+    else in the plan - so the plan is where it is recorded, and an audit event
+    then says what the clip promised the viewer in its first seconds.
+
+    ``end_s`` is on the finished clip's clock and always starts at zero. That is
+    true of both shapes of clip for the same reason: a trim's frames reach the
+    filters with their timestamps already rebased to zero by the input seek, and
+    an assembly's are zero-based because the concat produced them.
+    """
+
+    text: str
+    end_s: Decimal
+    position: Position
+    font_size_ratio: Decimal
+    box_colour: str
+    text_colour: str
+    kind: ClassVar[str] = "burn_hook_card"
+
+    def __post_init__(self) -> None:
+        if not self.text.strip():
+            raise ValueError("a hook card with no words is not a hook card")
+        if self.end_s <= 0:
+            raise ValueError(f"a hook card must be on screen for a positive time, got {self.end_s}")
+
+    def payload(self) -> dict[str, str]:
+        return {
+            "kind": self.kind,
+            "text": self.text,
+            "end_s": str(self.end_s),
+            "position": self.position.value,
+            "font_size_ratio": str(self.font_size_ratio),
             "box_colour": self.box_colour,
             "text_colour": self.text_colour,
         }
@@ -605,7 +942,9 @@ class NormaliseAudio:
 #: Everything a plan may contain. The renderer must handle each one or refuse
 #: the plan; a renderer that silently skipped an operation would produce a file
 #: that passes QC on duration and is missing the disclosure the brief required.
-RenderOp = Trim | Assemble | Reframe | BurnCaptions | DrawText | Overlay | NormaliseAudio
+RenderOp = (
+    Trim | Assemble | Reframe | BurnCaptions | BurnHookCard | DrawText | Overlay | NormaliseAudio
+)
 
 
 # =============================================================================
@@ -805,6 +1144,22 @@ def _op_from_payload(payload: dict[str, Any]) -> RenderOp:
             font_size_ratio=Decimal(payload["font_size_ratio"]),
             max_chars_per_line=int(payload["max_chars_per_line"]),
             max_lines=int(payload["max_lines"]),
+            box_colour=str(payload["box_colour"]),
+            text_colour=str(payload["text_colour"]),
+            # Absent on every plan written before the moving caption existed,
+            # and those plans burned a still one. The default here is therefore
+            # STATIC while the *template's* default is WORD, and the two are not
+            # in conflict: one says what an old clip did, the other says what a
+            # new template asks for.
+            style=CaptionStyle(payload.get("style", CaptionStyle.STATIC.value)),
+            highlight_colour=str(payload.get("highlight_colour", "#FFE24D")),
+        )
+    if kind == BurnHookCard.kind:
+        return BurnHookCard(
+            text=str(payload["text"]),
+            end_s=Decimal(str(payload["end_s"])),
+            position=Position(payload["position"]),
+            font_size_ratio=Decimal(payload["font_size_ratio"]),
             box_colour=str(payload["box_colour"]),
             text_colour=str(payload["text_colour"]),
         )

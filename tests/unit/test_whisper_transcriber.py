@@ -46,11 +46,23 @@ PAYLOAD = b"\x00\x00\x00 ftypmp42" + b"pretend this decodes" * 50
 
 
 @dataclass
+class StubWord:
+    start: float
+    end: float
+    word: str
+    probability: float | None = 0.9
+
+
+@dataclass
 class StubSegment:
     start: float
     end: float
     text: str
     avg_logprob: float | None = -0.2
+    #: ``None`` is the build of faster-whisper that ignores the flag, and the
+    #: stub written before word timings existed. It is a real case, not a
+    #: hypothetical one, so it is the default here.
+    words: tuple[StubWord, ...] | None = None
 
 
 @dataclass
@@ -82,6 +94,7 @@ class StubModel:
         language: str | None,
         beam_size: int,
         vad_filter: bool,
+        word_timestamps: bool,
     ) -> tuple[Iterable[StubSegment], StubInfo]:
         self.seen_path = audio
         self.seen_bytes = Path(audio).read_bytes()
@@ -89,6 +102,7 @@ class StubModel:
             "language": language,
             "beam_size": beam_size,
             "vad_filter": vad_filter,
+            "word_timestamps": word_timestamps,
         }
         if self.fail_with is not None:
             raise self.fail_with
@@ -138,7 +152,16 @@ def test_the_request_decides_the_decoding_options() -> None:
         TranscriptionRequest(storage_key=KEY, language="fr", beam_size=2, vad_filter=False)
     )
 
-    assert model.seen_kwargs == {"language": "fr", "beam_size": 2, "vad_filter": False}
+    assert model.seen_kwargs == {
+        "language": "fr",
+        "beam_size": 2,
+        "vad_filter": False,
+        # Not a request option, and asserted here beside the ones that are:
+        # word timings are what the captions and the pause-trimming are built
+        # on, so they are asked for on every call rather than configured on
+        # some of them. A caller cannot turn them off, which is the point.
+        "word_timestamps": True,
+    }
 
 
 def test_a_configured_language_is_used_when_the_request_names_none() -> None:

@@ -31,6 +31,7 @@ from cros.core.ports.video import RenderRequest
 from cros.core.render.models import (
     Assemble,
     BurnCaptions,
+    BurnHookCard,
     CaptionCue,
     Cut,
     DrawText,
@@ -78,6 +79,9 @@ class StubRunner:
         #: workspace still exists - it is a temp directory and is gone by the
         #: time an assertion could look.
         self.captions: str | None = None
+        #: The opening card's own script, captured for the same reason and from
+        #: the same vanishing workspace.
+        self.hook: str | None = None
 
     def __call__(
         self, argv: list[str], timeout_s: int, cwd: str | None = None
@@ -90,6 +94,9 @@ class StubRunner:
             script = self.workspace / "captions.ass"
             if script.exists():
                 self.captions = script.read_text(encoding="utf-8")
+            card = self.workspace / "hook.ass"
+            if card.exists():
+                self.hook = card.read_text(encoding="utf-8")
         if "-show_streams" in argv:
             return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(self._probe), stderr="")
         if self._returncode == 0:
@@ -1003,3 +1010,182 @@ def test_an_unreported_frame_rate_is_none_not_zero(
 
     assert call.result.probe.fps is None
     assert call.result.probe.has_audio is False
+
+
+# =============================================================================
+# The opening card
+#
+# It reuses the caption path rather than the overlay path, and that is the thing
+# worth testing: a hook is a sentence, so it needs wrapping, a box and an end,
+# and ``drawtext`` has none of the three.
+# =============================================================================
+
+HOOK = "$9,650 in four days"
+
+
+def _hook_plan(*extra: RenderOp) -> RenderPlan:
+    return _plan(
+        Trim(start_s=Decimal("10.000"), end_s=Decimal("40.000")),
+        Reframe(width=1080, height=1920, fit=FitMode.CROP, background="#000000"),
+        BurnHookCard(
+            text=HOOK,
+            end_s=Decimal("2.250"),
+            position=Position.CENTER,
+            font_size_ratio=Decimal("0.075"),
+            box_colour="#000000",
+            text_colour="#FFFFFF",
+        ),
+        *extra,
+    )
+
+
+def test_the_card_is_its_own_subtitle_file(
+    storage: InMemoryStorage, policy: RenderPolicy
+) -> None:
+    """A second file rather than a second style in the caption script, because
+    the two are independently present: footage that carries its own burned
+    subtitles has the captions dropped from the plan and still gets a hook."""
+    runner = StubRunner()
+
+    _render(storage, policy, runner, plan=_hook_plan())
+
+    assert "ass=hook.ass" in runner.chain()
+    assert runner.hook is not None
+    assert HOOK in runner.hook
+
+
+def test_the_card_opens_the_clip_and_leaves(
+    storage: InMemoryStorage, policy: RenderPolicy
+) -> None:
+    """From zero, because the plan's ``end_s`` is on the finished clip's clock -
+    and to exactly where the plan says, because a card that never leaves is a
+    watermark."""
+    runner = StubRunner()
+
+    _render(storage, policy, runner, plan=_hook_plan())
+
+    assert runner.hook is not None
+    assert "Dialogue: 0,0:00:00.00,0:00:02.25," in runner.hook
+
+
+def test_the_cards_clock_is_not_the_trims(
+    storage: InMemoryStorage, policy: RenderPolicy
+) -> None:
+    """The one arithmetic slip available here. A trim's captions are rebased by
+    its start; the card was never on a source's clock, so subtracting the same
+    start would push it ten seconds into a clip it is supposed to open."""
+    runner = StubRunner()
+
+    _render(storage, policy, runner, plan=_hook_plan())
+
+    assert runner.hook is not None
+    assert "0:00:10." not in runner.hook
+
+
+def test_a_card_and_captions_are_both_burned(
+    storage: InMemoryStorage, policy: RenderPolicy
+) -> None:
+    """Two ``ass`` filters in one chain, each with its own file and its own
+    style. The template keeps them in different bands, so they do not overlap."""
+    runner = StubRunner()
+
+    plan = _hook_plan(
+        BurnCaptions(
+            position=Position.BOTTOM,
+            font_size_ratio=Decimal("0.045"),
+            max_chars_per_line=42,
+            max_lines=2,
+            box_colour="#000000",
+            text_colour="#FFFFFF",
+        )
+    )
+    _render(
+        storage,
+        policy,
+        runner,
+        plan=plan,
+        captions=(CaptionCue(Decimal("10.500"), Decimal("13.000"), "Most people think focus."),),
+    )
+
+    chain = runner.chain()
+    assert "ass=hook.ass" in chain
+    assert "ass=captions.ass" in chain
+    assert runner.hook is not None and runner.captions is not None
+    assert HOOK in runner.hook
+    assert HOOK not in runner.captions
+
+
+def test_an_edit_burns_its_card_after_the_join(
+    two_sources: InMemoryStorage, policy: RenderPolicy
+) -> None:
+    """Where the captions go, and for the same reason: before the join there is
+    no clip for a card to be at the start of."""
+    runner = StubRunner()
+
+    _render(
+        two_sources,
+        policy,
+        runner,
+        plan=_assembled_plan(
+            BurnHookCard(
+                text=HOOK,
+                end_s=Decimal("2.250"),
+                position=Position.CENTER,
+                font_size_ratio=Decimal("0.075"),
+                box_colour="#000000",
+                text_colour="#FFFFFF",
+            )
+        ),
+    )
+
+    graph = runner.chain("-filter_complex")
+    assert "ass=hook.ass" in graph
+    assert runner.hook is not None
+    assert "Dialogue: 0,0:00:00.00,0:00:02.25," in runner.hook
+
+
+def test_the_card_is_set_against_the_output_frame(
+    storage: InMemoryStorage, policy: RenderPolicy
+) -> None:
+    """libass scales its font against ``PlayResY``, which defaults to 288 when
+    nothing declares one - the defect that once put three words across a whole
+    frame. The card declares the frame like the captions do."""
+    runner = StubRunner()
+
+    _render(storage, policy, runner, plan=_hook_plan())
+
+    assert runner.hook is not None
+    assert "PlayResX: 1080" in runner.hook
+    assert "PlayResY: 1920" in runner.hook
+    # 7.5% of 1920 is 144 points, where a caption's 4.5% is 86: read at a
+    # glance, not alongside the speech it belongs to.
+    style = next(line for line in runner.hook.splitlines() if line.startswith("Style:"))
+    assert style.split(",")[2] == "144"
+
+
+def test_the_cards_braces_are_neutralised_like_any_other_burned_text(
+    storage: InMemoryStorage, policy: RenderPolicy
+) -> None:
+    """``{...}`` is an override block in this format. The hook is written by a
+    model, which makes it exactly the kind of text that must not be code."""
+    runner = StubRunner()
+
+    _render(
+        storage,
+        policy,
+        runner,
+        plan=_plan(
+            Trim(start_s=Decimal("10.000"), end_s=Decimal("40.000")),
+            BurnHookCard(
+                text="{\\an8}gone",
+                end_s=Decimal("2.000"),
+                position=Position.CENTER,
+                font_size_ratio=Decimal("0.075"),
+                box_colour="#000000",
+                text_colour="#FFFFFF",
+            ),
+        ),
+    )
+
+    assert runner.hook is not None
+    assert "{" not in runner.hook.split("[Events]")[1]

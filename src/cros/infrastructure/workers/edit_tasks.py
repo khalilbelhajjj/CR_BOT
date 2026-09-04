@@ -34,7 +34,8 @@ from sqlalchemy.orm import Session
 
 from cros.core.clock import Clock, SystemClock
 from cros.core.content.edit_planner import EditBudget, decide_edit, find_angles
-from cros.core.content.editor import SourceTranscript, segments_of
+from cros.core.content.editor import EditPiece, SourceTranscript, segments_of
+from cros.core.content.pacing import Pacing
 from cros.core.domain.enums import AssetState
 from cros.core.errors import CrosError
 from cros.core.logging import get_logger
@@ -117,6 +118,24 @@ def edit_campaign(
         min_total_s=Decimal(policy.output.hard_min_duration_s),
         max_total_s=ceiling,
         min_piece_s=Decimal(policy.output.min_piece_duration_s),
+        # Asked for only when the template being cut for burns one. A hook
+        # written for a template that shows no card is a paid-for sentence
+        # nothing will ever display, and requiring it would refuse an otherwise
+        # good edit over a field the render was never going to read.
+        max_hook_chars=(policy.hook_card.max_characters if spec.hook_card is not None else None),
+        # The cut points move to the speech inside the chosen segments. Passed
+        # from the render policy rather than defaulted in the editor, so that
+        # the numbers deciding where a clip is cut live in the one file that is
+        # digested and recorded against every render.
+        pacing=Pacing(
+            lead_in_s=policy.pacing.lead_in_s,
+            tail_out_s=policy.pacing.tail_out_s,
+            min_trim_s=policy.pacing.min_trim_s,
+            max_trim_s=policy.pacing.max_trim_s,
+            min_pause_s=policy.pacing.min_pause_s,
+            keep_pause_s=policy.pacing.keep_pause_s,
+            min_span_s=policy.pacing.min_span_s,
+        ),
     )
 
     # Outside the transaction: the call takes seconds and holds no row.
@@ -141,23 +160,11 @@ def edit_campaign(
             asset_id=assets_by_number[decision.pieces[0].source_number],
             moment_id=None,
             assembled_from=[
-                {
-                    "asset_id": str(assets_by_number[piece.source_number]),
-                    "start_s": str(piece.start_s),
-                    "end_s": str(piece.end_s),
-                    "role": piece.role.value,
-                    "why": piece.why,
-                    # The words in this cut. Stored because the clip row is
-                    # then self-describing - a reviewer reads what is said
-                    # rather than a pair of timestamps - and because tag
-                    # suggestion works from the clip's own text, which for an
-                    # edited clip exists nowhere else: there is no moment row
-                    # behind these cuts to carry an excerpt.
-                    "text": piece.text,
-                }
+                _piece_payload(piece, assets_by_number[piece.source_number])
                 for piece in decision.pieces
             ],
             template_id=template.id,
+            hook_card=decision.hook_card,
             renderer_version=policy.renderer_version,
             reason=decision.describe(),
         )
@@ -187,6 +194,7 @@ def edit_campaign(
         "angle": angle or "",
         "premise": decision.premise,
         "caption": decision.caption,
+        "hook_card": decision.hook_card,
         "cuts": [
             {
                 "role": piece.role.value,
@@ -198,6 +206,43 @@ def edit_campaign(
         ],
     }
 
+
+def _piece_payload(piece: EditPiece, asset_id: uuid.UUID) -> dict[str, Any]:
+    """One chosen cut, as the clip row records it.
+
+    A function rather than a literal inside the call because the row is the
+    lasting record of an editorial decision, and it now carries four things
+    beyond "where in the file this is" - each of which a reviewer months later
+    would otherwise have to take on trust.
+    """
+    return {
+        "asset_id": str(asset_id),
+        # The piece's outer bounds. Still the first thing here, and still the
+        # answer to "where in the source is this passage" - which is what every
+        # reader of this row before spans existed was asking.
+        "start_s": str(piece.start_s),
+        "end_s": str(piece.end_s),
+        "role": piece.role.value,
+        "why": piece.why,
+        # The words in this cut. Stored because the clip row is then
+        # self-describing - a reviewer reads what is said rather than a pair of
+        # timestamps - and because tag suggestion works from the clip's own
+        # text, which for an edited clip exists nowhere else: there is no moment
+        # row behind these cuts to carry an excerpt.
+        "text": piece.text,
+        # How much silence was taken out of this cut. On the row rather than
+        # only in the reason line, because it is the one number that says the
+        # span here is not the span the segment boundaries gave - a reviewer
+        # comparing this against the transcript would otherwise find the two
+        # disagreeing with no record of why.
+        "trimmed_s": str(piece.trimmed_s),
+        # What this piece is actually rendered as: one span, or several with a
+        # beat where a pause was. Written even when there is one of them, so a
+        # reader never has to decide whether an absent key means "one span" or
+        # "written by an older version" - the two would be indistinguishable
+        # and only one of them is safe to assume.
+        "spans": [{"start_s": str(start), "end_s": str(end)} for start, end in piece.spans],
+    }
 
 def _transcripts_of(
     session: Session, campaign_id: uuid.UUID

@@ -130,7 +130,7 @@ class HttpMediaFetcher:
             with client.stream(
                 "GET",
                 _pin(url, address),
-                headers={"Host": validated.host, "Accept": "*/*"},
+                headers=_headers(validated.host, request.user_agent),
                 extensions={"sni_hostname": validated.host},
                 timeout=request.timeout_s,
             ) as response:
@@ -170,6 +170,21 @@ class HttpMediaFetcher:
         # Unreachable: the loop either returns, raises, or exhausts its hops on
         # the final iteration, which raises above.
         raise UnsafeUrlError("Too many redirects", url=request.url)  # pragma: no cover
+
+
+def _headers(host: str, user_agent: str | None) -> dict[str, str]:
+    """The request headers, with the caller's identity when it has one.
+
+    ``Host`` carries the name because the socket goes to the address; see the
+    module docstring. The user-agent is added rather than defaulted so that a
+    reader operating under a platform's written consent sends the name that
+    consent was granted to - the platform has to be able to identify and stop
+    the client it agreed to, and a default library string is not that.
+    """
+    headers = {"Host": host, "Accept": "*/*"}
+    if user_agent:
+        headers["User-Agent"] = user_agent
+    return headers
 
 
 def _read_body(

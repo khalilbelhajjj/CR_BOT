@@ -45,6 +45,13 @@ class FetchRequest:
     #: Redirects are followed only if every hop revalidates. Zero means the
     #: caller wants the final URL and nothing else.
     max_redirects: int = 3
+    #: What the server is told this client is. ``None`` sends whatever the HTTP
+    #: library defaults to, which is right for fetching a file the operator
+    #: linked and wrong for reading a platform under written consent: consent is
+    #: granted to an identifiable reader, and a request that will not say who it
+    #: is has not been authorised by anybody. The value is the caller's because
+    #: only the caller knows what was promised to whom.
+    user_agent: str | None = None
 
     def __post_init__(self) -> None:
         if self.max_bytes <= 0:

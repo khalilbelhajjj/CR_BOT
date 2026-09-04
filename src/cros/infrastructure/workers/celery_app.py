@@ -150,6 +150,21 @@ def _beat_schedule(settings: Settings) -> dict[str, dict[str, Any]]:
             "schedule": timedelta(minutes=minutes),
             "options": {"expires": minutes * 60},
         }
+
+    # **Gated on a switch and on a grant, and the grant is checked at run time
+    # rather than here.** Whether a platform's written consent is live is a row
+    # somebody edits, not a setting read at start-up, so this entry is present
+    # whenever the operator turned listing discovery on and the task itself
+    # reads nothing when no consent covers anything. The alternative - deciding
+    # here - would keep a schedule pinned to whatever was true when the worker
+    # booted, which for a permission is the wrong moment to ask.
+    if settings.listing_discovery_enabled:
+        minutes = settings.listing_discovery_interval_minutes
+        schedule["poll_listings"] = {
+            "task": "cros.critical.poll_listings",
+            "schedule": timedelta(minutes=minutes),
+            "options": {"expires": minutes * 60},
+        }
     return schedule
 
 

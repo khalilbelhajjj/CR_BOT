@@ -29,12 +29,12 @@
 # a plausible name attached to that question would be the most expensive kind of
 # fabrication: one that looks like it replaces the human review it cannot.
 
-policy_version: "1.1"
+policy_version: "1.3"
 
 # Recorded on every clip and on every render plan. Change it whenever the output
 # bytes change, including when an encode setting below changes: two renders that
 # disagree must not claim to be the same renderer.
-renderer_version: "ffmpeg-1.1"
+renderer_version: "ffmpeg-1.3"
 
 # =============================================================================
 # Output frame
@@ -132,6 +132,123 @@ encode:
   loudness_target_lufs: "-14.0"
 
 # =============================================================================
+# Framing
+# =============================================================================
+#
+# **Where the crop goes, when the picture says something about it.**
+#
+# Every crop CROS makes has been centred. A 16:9 source into a 9:16 frame keeps
+# the middle 32% of the width; a blurred fill at `fill_zoom` 1.8 keeps 56% and
+# throws away the left and right edges, always the same ones, whatever is in
+# them. When the speaker stands off-centre, or the content of a screen recording
+# sits in a column, the crop removes the thing the clip is about - and QC cannot
+# see it, because the frame is exactly the size that was planned.
+#
+# So the picture is measured (`cros.infrastructure.video.salience_scanner`: where
+# it moves, where the detail is) and the crop is placed there instead.
+#
+# **Almost all of these numbers exist to stop it moving.** A crop that follows a
+# measurement frame by frame is worse than one that never moves - it is handheld
+# footage nobody asked for, and on a phone it reads as a fault in the video.
+
+framing:
+  # How often the picture is measured. The crop moves slowly by design, so this
+  # is about *finding* the subject rather than following it frame by frame - and
+  # it is what keeps a scan cheap enough to run on every cut of every clip.
+  samples_per_second: 2
+
+  # How far, as a fraction of the width, the picture has to be from where the
+  # crop is before moving is considered at all. Inside this, the crop is already
+  # showing them.
+  dead_zone_ratio: "0.08"
+  # And how long it has to stay there. Somebody leaning across to reach
+  # something is not a reason to reframe; somebody who has walked to the other
+  # side of the shot is.
+  settle_s: "0.80"
+  # How long the move itself takes, linearly. A cut to a new framing is a jump;
+  # a slow slide is a camera operator.
+  move_s: "0.50"
+
+  # A frame holding less than this share of its energy in the winning window has
+  # no opinion, and is ignored. The share is measured *above* an even spread, so
+  # a uniformly busy frame scores zero rather than scoring its own width.
+  min_share: "0.15"
+  # And unless this fraction of a cut's frames have an opinion, no path is
+  # produced at all and the crop stays centred. This is the number that makes
+  # the feature safe on footage the measurement does not suit: it declines
+  # rather than guessing.
+  min_coverage: "0.50"
+
+# =============================================================================
+# Pacing
+# =============================================================================
+#
+# **How much silence a cut is allowed to carry at its ends.**
+#
+# A cut is chosen by transcript segment, and a segment's boundaries sit in the
+# pause either side of the speech - the decoder waits to be sure a sentence has
+# ended before it closes one. So every piece of an edit begins with a fraction
+# of a second of nothing and ends with more of it, and a six-piece montage
+# carries eleven of those. None of it is visible in any record CROS keeps: the
+# span is right, the plan is right, QC passes, and the clip hesitates before
+# every cut.
+#
+# These two numbers are what is left around the speech after the rest is taken
+# off, and they are not a safety margin - they are the sound. A cut landing
+# exactly on a word's measured start clips the attack of it, because the
+# decoder's boundary is where the vowel is confidently voiced rather than where
+# the lips opened. A cut landing on a word's measured end truncates the trailing
+# consonant and the room tone under it, which is why the tail is the larger of
+# the two: a sentence cut off at that boundary sounds like a dropout, and one
+# given a fifth of a second sounds finished.
+#
+# Nothing here can lengthen a cut. The segment range the editor chose is the
+# outer limit and this tightens inside it.
+
+pacing:
+  lead_in_s: "0.12"
+  tail_out_s: "0.22"
+  # Below this the boundary is left alone. The reason is the record rather than
+  # the sound: three hundredths of a second is inaudible either way, and a clip
+  # reporting that it trimmed 0.02s of dead air is a clip whose report stops
+  # being read.
+  min_trim_s: "0.08"
+  # And above this the boundary is left alone as well - not clamped to the cap,
+  # left where it was. The pause this removes is the decoder's own boundary
+  # padding, which is a fraction of a second. Several seconds of "pause" is
+  # something else: a mistimed word from the aligner, a span of music the
+  # transcript has no words for, or a silence the editor chose on purpose. None
+  # of those is dead air at a join, and moving a cut by seconds because of one
+  # is how a single bad word timing costs a whole edit - which is exactly what
+  # a test did to a four-second cut before this number existed.
+  max_trim_s: "2.0"
+
+  # --- The pauses inside a cut ------------------------------------------------
+  #
+  # The three above move the two ends of a cut. These three break it into
+  # several, which is a different claim about the clip: the speech is continuous
+  # and the file is not.
+  #
+  # This is the only thing in the pipeline that makes a clip shorter than the
+  # speech inside it is long, and it is what a talking head needs most. Somebody
+  # pauses to think, to breathe, to let a point land - and every one of those
+  # seconds is a second in which a viewer with a thumb on the screen has nothing
+  # holding them.
+
+  # The line between a pause and the rhythm of a sentence. Under it, taking the
+  # gap out does not tighten speech, it clips it.
+  min_pause_s: "0.60"
+  # What is left where a pause was, and deliberately not zero. Two sentences
+  # butted directly together sound like one with a word missing, and then the
+  # join is what a viewer notices instead of the pace. This is the beat a human
+  # editor leaves.
+  keep_pause_s: "0.18"
+  # The shortest span a split may leave behind. Cutting either side of three
+  # words is a stutter rather than a cut - and each span is its own decode at
+  # render time, so the splits that are made should be worth making.
+  min_span_s: "0.90"
+
+# =============================================================================
 # Captions
 # =============================================================================
 #
@@ -143,6 +260,58 @@ captions:
   max_font_size_ratio: "0.090"
   max_chars_per_line: 42
   max_lines: 2
+
+  # **What a page may hold when the caption follows the voice.**
+  #
+  # A still caption is a subtitle: it is read once, at the reader's pace, and 42
+  # characters over two lines is the broadcast shape for exactly that. A moving
+  # caption is not read - it is followed. The whole page has to be taken in at a
+  # glance so that the lit word is found without searching for it, and the eye
+  # cannot do that across eighty characters. Every short-form editor worth
+  # comparing against puts three to five words on screen at a time, and that is
+  # what these two numbers are.
+  #
+  # They NARROW a template rather than refusing it, which is why they are here
+  # and not expressed as `max_chars_per_line` being lowered. Every template
+  # written before the moving style existed states a subtitle's figure, and
+  # those templates are not wrong - they are answering the other question. The
+  # planner takes the smaller of the two and discloses that it did, so the
+  # operator can fix the template once and stop being told.
+  word_max_chars_per_line: 18
+  word_max_lines: 2
+
+# =============================================================================
+# The hook card
+# =============================================================================
+#
+# The line burned over the opening of the clip. Every clipping brief asks for a
+# hook in the first seconds and means the *footage* - the renderer's part is the
+# sentence on top of it, which is what a viewer with the sound off reads before
+# deciding to keep watching.
+#
+# The numbers here are of the second kind described at the top of this file, and
+# one of them is not a number at all but a rate. `characters_per_second` is what
+# turns a hook's own text into how long it stays on screen: a card is not given
+# a duration, it is given the time its words take to read. 12 is deliberately
+# below the ~17 a broadcast subtitle standard allows, because a subtitle is read
+# by somebody watching the words and a hook card is read by somebody watching
+# the picture underneath it.
+#
+# The longest hook that can be written is therefore NOT stated here - it is
+# `max_seconds * characters_per_second`, computed by the loader. Two numbers
+# that have to agree are a defect waiting for the day somebody edits one.
+
+hook_card:
+  # The window the brief asks for. A card under a second is a flash nobody
+  # reads; over three it is a title card, and the clip has started without
+  # having started.
+  min_seconds: "1.0"
+  max_seconds: "3.0"
+  characters_per_second: 12
+  # Bigger than a caption on purpose: this is the one line on the clip that has
+  # to be legible in a scrolling feed at a glance.
+  min_font_size_ratio: "0.045"
+  max_font_size_ratio: "0.140"
 
 # =============================================================================
 # QC

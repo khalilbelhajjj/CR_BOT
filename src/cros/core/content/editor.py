@@ -38,11 +38,13 @@ from the brief and the policy - but nothing pads to reach them.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from enum import StrEnum
 from typing import Any, Final
 
 from cros.core.content.models import quantize_time
+from cros.core.content.pacing import Pacing, cut_pauses
+from cros.core.content.pacing import tighten as pacing_tighten
 from cros.core.errors import ProviderError
 
 #: How many transcript segments of one file are offered to the model. Enough to
@@ -75,6 +77,21 @@ class PieceRole(StrEnum):
 
 
 @dataclass(frozen=True, slots=True)
+class Word:
+    """One word inside a segment, where the transcriber placed it.
+
+    Not offered to the model and never will be: the whole design of this module
+    is that the model chooses *segments* and the timestamps come from the
+    transcriber, which is what makes a mid-word cut impossible rather than
+    unlikely. These are read afterwards, by :mod:`cros.core.content.pacing`, to
+    find where inside the chosen segments the speech actually starts and stops.
+    """
+
+    start_s: Decimal
+    end_s: Decimal
+
+
+@dataclass(frozen=True, slots=True)
 class Segment:
     """One transcript segment, as the transcriber recorded it."""
 
@@ -82,6 +99,9 @@ class Segment:
     start_s: Decimal
     end_s: Decimal
     text: str
+    #: Empty for a transcript decoded before word timings existed. Everything
+    #: that reads them treats empty as "unknown", never as "no speech".
+    words: tuple[Word, ...] = ()
 
     @property
     def duration_s(self) -> Decimal:
@@ -121,10 +141,37 @@ class EditPiece:
     #: What is said in it, joined. Carried so a human reviewing the decision
     #: reads the words rather than a pair of timestamps.
     text: str
+    #: Seconds of silence taken off the ends of this cut - see
+    #: :mod:`cros.core.content.pacing`. Zero when there was none to take, and
+    #: zero when the transcript carries no word timings to find it with. Kept on
+    #: the piece because it is the difference between the span the model chose
+    #: and the span that will be rendered, and a difference nobody records is a
+    #: difference nobody can review.
+    trimmed_s: Decimal = Decimal("0")
+    #: What this piece is actually rendered as. One span is the ordinary case
+    #: and equals ``(start_s, end_s)``; several means the long pauses inside it
+    #: were taken out and a beat left where each one was.
+    #:
+    #: ``start_s`` and ``end_s`` stay the piece's outer bounds either way, so
+    #: everything that only wants to know *where in the source this passage is*
+    #: - the audit, the review card, the stored row - keeps working unchanged.
+    spans: tuple[tuple[Decimal, Decimal], ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.spans:
+            object.__setattr__(self, "spans", ((self.start_s, self.end_s),))
 
     @property
     def duration_s(self) -> Decimal:
-        return quantize_time(self.end_s - self.start_s)
+        """**The time this piece occupies in the clip**, which is the sum of its
+        spans and not the distance between its ends. Once a pause is taken out
+        of the middle, those two numbers differ - and every ceiling, floor and
+        total in this module is about how long the clip runs."""
+        return quantize_time(sum((end - start for start, end in self.spans), Decimal(0)))
+
+    @property
+    def pauses_removed(self) -> int:
+        return len(self.spans) - 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,6 +184,10 @@ class EditDecision:
     premise: str
     #: The caption to post with it, honouring whatever the brief demands.
     caption: str
+    #: The line burned over the opening seconds, in the model's words. Empty
+    #: when the model was not asked for one - the field is the clip's, not the
+    #: template's, and a template that burns no card never asks.
+    hook_card: str = ""
     #: How many pieces were dropped to fit the ceiling. Recorded rather than
     #: absorbed: a clip that is not quite what the model chose should say so.
     dropped_for_ceiling: int = 0
@@ -145,11 +196,20 @@ class EditDecision:
     def duration_s(self) -> Decimal:
         return quantize_time(sum((piece.duration_s for piece in self.pieces), Decimal(0)))
 
+    @property
+    def trimmed_s(self) -> Decimal:
+        """Dead air taken off the ends of the cuts, across the whole edit."""
+        return quantize_time(sum((piece.trimmed_s for piece in self.pieces), Decimal(0)))
+
     def describe(self) -> str:
         roles = " -> ".join(piece.role.value for piece in self.pieces)
         head = f"{self.duration_s}s in {len(self.pieces)} cuts: {roles}."
         if self.dropped_for_ceiling:
             head += f" {self.dropped_for_ceiling} piece(s) dropped to fit the ceiling."
+        if self.trimmed_s:
+            pauses = sum(piece.pauses_removed for piece in self.pieces)
+            where = "off the joins" if not pauses else f"out of it, {pauses} from mid-sentence"
+            head += f" {self.trimmed_s}s of silence trimmed {where}."
         return f"{head} {self.premise}"
 
 
@@ -171,9 +231,35 @@ def segments_of(raw: list[dict[str, Any]]) -> tuple[Segment, ...]:
                 start_s=quantize_time(Decimal(str(entry["start_s"]))),
                 end_s=quantize_time(Decimal(str(entry["end_s"]))),
                 text=text,
+                words=_words_of(entry.get("words")),
             )
         )
     return tuple(out[:MAX_SEGMENTS_PER_SOURCE])
+
+
+def _words_of(raw: Any) -> tuple[Word, ...]:
+    """The stored word timings of one segment, and none where they are absent.
+
+    Unreadable entries are skipped rather than refused, which is the same call
+    the transcript store makes about the same data and for the same reason: a
+    word decides where a boundary is nudged to, so the cost of losing one is a
+    cut a tenth of a second looser than it could have been. Refusing would cost
+    the clip.
+    """
+    if not isinstance(raw, list):
+        return ()
+    words: list[Word] = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        try:
+            start = quantize_time(Decimal(str(entry["start_s"])))
+            end = quantize_time(Decimal(str(entry["end_s"])))
+        except (KeyError, TypeError, ValueError, InvalidOperation):
+            continue
+        if end >= start:
+            words.append(Word(start_s=start, end_s=end))
+    return tuple(words)
 
 
 def parse_decision(
@@ -183,6 +269,8 @@ def parse_decision(
     min_piece_s: Decimal,
     min_total_s: Decimal,
     max_total_s: Decimal,
+    max_hook_chars: int | None = None,
+    pacing: Pacing | None = None,
 ) -> EditDecision:
     """Turn the model's answer into cuts, or refuse and say what was wrong.
 
@@ -239,7 +327,35 @@ def parse_decision(
         # line that makes a mid-word cut impossible rather than unlikely.
         start_s = source.segments[first].start_s
         end_s = source.segments[last].end_s
-        duration = quantize_time(end_s - start_s)
+        # **Before the floor is checked, not after.** A four-second segment
+        # range holding two and a half seconds of speech is a two-and-a-half
+        # second piece, and the floor is there to keep a cut long enough to be
+        # heard as a cut. Checking the untightened span would let silence count
+        # towards it - which is the same as having no floor for the pieces that
+        # need one most.
+        trimmed = Decimal("0")
+        spans: tuple[tuple[Decimal, Decimal], ...] = ((start_s, end_s),)
+        if pacing is not None:
+            piece_words = [
+                word for segment in source.segments[first : last + 1] for word in segment.words
+            ]
+            chosen = pacing_tighten(
+                start_s=start_s, end_s=end_s, words=piece_words, pacing=pacing
+            )
+            start_s, end_s, trimmed = chosen.start_s, chosen.end_s, chosen.removed_s
+            # The ends first, then the middle. Order matters: cutting the
+            # pauses out of a span that still carries its leading silence would
+            # find that silence as a gap before the first word and leave a beat
+            # of it behind, when the whole of it should go.
+            spans = cut_pauses(
+                start_s=start_s, end_s=end_s, words=piece_words, pacing=pacing
+            )
+            trimmed = quantize_time(
+                trimmed
+                + (end_s - start_s)
+                - sum((span_end - span_start for span_start, span_end in spans), Decimal(0))
+            )
+        duration = quantize_time(sum((end - start for start, end in spans), Decimal(0)))
         if duration < min_piece_s:
             raise ProviderError(
                 f"Piece {position} runs {duration}s, below the {min_piece_s}s floor",
@@ -274,6 +390,8 @@ def parse_decision(
                 role=PieceRole(role),
                 why=why,
                 text=" ".join(segment.text for segment in source.segments[first : last + 1]),
+                trimmed_s=trimmed,
+                spans=spans,
             )
         )
 
@@ -331,10 +449,35 @@ def parse_decision(
     if not premise:
         raise ProviderError("The editor did not say what the clip is")
 
+    # **Refused rather than shortened, and only when one was asked for.**
+    # ``max_hook_chars`` is the render policy's, and it is a reading time
+    # expressed in characters - so an over-long hook is not a formatting problem
+    # to trim away, it is a promise that cannot be read before the clip has
+    # moved on. Cutting it here would produce a card ending mid-word, and the
+    # renderer would burn it faithfully.
+    hook = str(payload.get("hook_card") or "").strip()
+    if max_hook_chars is not None:
+        if not hook:
+            raise ProviderError(
+                "The editor did not write the hook card",
+                remediation=(
+                    "the template burns a line over the opening seconds and the words "
+                    "for it are the clip's; there is nowhere else to get them"
+                ),
+            )
+        if len(hook) > max_hook_chars:
+            raise ProviderError(
+                f"The hook card is {len(hook)} characters and at most "
+                f"{max_hook_chars} can be read while it is on screen",
+                hook_card=hook,
+                remediation="a shorter hook, not a smaller font",
+            )
+
     return EditDecision(
         pieces=tuple(pieces),
         premise=premise,
         caption=str(payload.get("caption") or "").strip(),
+        hook_card=hook,
         dropped_for_ceiling=dropped,
     )
 

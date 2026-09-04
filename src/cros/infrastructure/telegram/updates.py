@@ -43,6 +43,7 @@ from cros.control.render import (
     publish_queue_summary,
     queue_summary,
     refusal_line,
+    sources_card,
     status_card,
     sweep_card,
     waiting_card,
@@ -193,6 +194,11 @@ Send a video - just send it, no command. It is stored and indexed, and
              (niches takes several: niches=gaming,crypto,finance)
 /healthy <account-id> <reason> - declare a channel fit to publish.
              The reason is recorded and is not optional.
+/sources   - which platforms CROS is allowed to read by itself, and what
+             it reads. Nothing is read without a platform's written consent
+             on file; recording one is a keyboard job (cros.cli.discover).
+/stopreading <domain> <reason> - withdraw a platform's consent. Takes
+             effect from the next sweep. The reason is not optional.
 /status    - kill switch, and what is where
 /sweep [days] - what the automation picked up by itself, per campaign, and
              whether it achieved anything. Defaults to the last 7 days.
@@ -548,6 +554,10 @@ class TelegramUpdates:
             self._link(control, argument, user_id=user_id)
         elif command == "/healthy":
             self._assert_health(control, argument, user_id=user_id)
+        elif command == "/sources":
+            control.send(sources_card(control.sources()))
+        elif command == "/stopreading":
+            self._stop_reading(control, argument, user_id=user_id)
         elif command == "/waiting":
             control.send(waiting_card(control.waiting(), control.now()))
         elif command == "/status":
@@ -853,6 +863,32 @@ class TelegramUpdates:
             "KILL SWITCH ACTIVE. No critical work will run.\n"
             f"Reason: {state.reason}\n"
             "Release it with /resume <reason> when the cause is resolved."
+        )
+
+    def _stop_reading(self, control: ControlPlane, argument: str, *, user_id: int) -> None:
+        """Withdraw a platform's consent, with the reason, from a phone.
+
+        A reason is mandatory for the kill switch's reason and this is the same
+        kind of record: whoever reads it later is deciding whether it can be
+        undone, and "no reason recorded" is not something that person can act
+        on. "They asked us to stop" and "we are pausing while we renegotiate"
+        lead to opposite decisions.
+        """
+        domain, _, reason = argument.partition(" ")
+        if not domain or not reason.strip():
+            control.send(
+                "Usage: /stopreading <domain> <reason>\n"
+                "The reason is recorded and is not optional - it is what tells "
+                "'they asked us to stop' apart from 'paused while we renegotiate'."
+            )
+            return
+        stopped = control.stop_reading(
+            domain=domain, reason=reason.strip(), by_user_id=user_id
+        )
+        control.send(
+            f"Consent for {stopped} is withdrawn. Nothing on that host will be read "
+            "from the next sweep.\n"
+            f"Reason: {reason.strip()}"
         )
 
     def _resume(self, control: ControlPlane, reason: str, *, user_id: int) -> None:

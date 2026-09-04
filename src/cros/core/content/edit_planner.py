@@ -28,6 +28,7 @@ from cros.core.content.edit_prompt import (
     build_angles,
 )
 from cros.core.content.editor import EditDecision, SourceTranscript, parse_decision
+from cros.core.content.pacing import Pacing
 from cros.core.errors import ProviderError
 from cros.core.logging import get_logger
 from cros.core.ports.llm import LLMClient, LLMMessage, LLMRequest
@@ -48,6 +49,18 @@ class EditBudget:
     min_total_s: Decimal
     max_total_s: Decimal
     min_piece_s: Decimal
+    #: The longest hook card that can be read while it is on screen, from the
+    #: render policy. ``None`` asks for no card and enforces none - which is the
+    #: right answer for a template that burns none, and the default so that a
+    #: caller who has not thought about it does not get a requirement it cannot
+    #: satisfy.
+    max_hook_chars: int | None = None
+    #: How much silence a cut may keep at its ends, from the render policy.
+    #: ``None`` leaves every span exactly where the transcript's segment
+    #: boundaries put it, which is what happened before this existed and what a
+    #: caller that has not thought about it should still get - a caller who
+    #: quietly started moving cut points would be a caller nobody could audit.
+    pacing: Pacing | None = None
 
 
 def decide_edit(
@@ -84,6 +97,7 @@ def decide_edit(
                     min_total_s=budget.min_total_s,
                     max_total_s=budget.max_total_s,
                     min_piece_s=budget.min_piece_s,
+                    max_hook_chars=budget.max_hook_chars,
                     angle=angle,
                     coverage=coverage,
                 ),
@@ -118,6 +132,8 @@ def decide_edit(
         min_piece_s=budget.min_piece_s,
         min_total_s=budget.min_total_s,
         max_total_s=budget.max_total_s,
+        max_hook_chars=budget.max_hook_chars,
+        pacing=budget.pacing,
     )
     logger.info(
         "edit.decided",

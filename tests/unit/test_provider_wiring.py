@@ -208,6 +208,12 @@ class TestEveryMachineIsWired:
         assert asset_tasks._fetcher is not None
         assert asset_tasks._transcriber is not None
         assert clip_tasks._renderer is not None
+        # The scanner is the one provider whose absence is survivable - a clip
+        # without it is centre-cropped, which is what CROS always did. That is
+        # exactly why it needs asserting here: nothing downstream would ever
+        # complain, so an unwired scanner is a feature that silently is not
+        # there, which is the shape of defect this whole test class exists for.
+        assert clip_tasks._scanner is not None
 
     def test_the_asset_machine_no_longer_refuses_its_first_step(self) -> None:
         """The failure the live database showed, asserted as a refusal that is

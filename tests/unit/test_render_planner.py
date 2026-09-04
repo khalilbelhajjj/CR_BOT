@@ -22,6 +22,7 @@ from cros.core.domain.enums import ContentType
 from cros.core.domain.rules_spec import ContentConstraints, ModificationPolicy
 from cros.core.policies import RenderPolicy, load_render_policy
 from cros.core.render import (
+    AssemblyPiece,
     FitMode,
     PlanImpact,
     PlanResult,
@@ -81,6 +82,7 @@ def _plan(
     source: SourceMedia | None = None,
     template: TemplateSpec | None = None,
     constraints: ContentConstraints | None = None,
+    hook_card: str | None = None,
 ) -> PlanResult:
     return plan_clip(
         span=_span() if span is _UNSET else span,
@@ -91,6 +93,7 @@ def _plan(
         constraints=constraints,
         policy=policy,
         now=NOW,
+        hook_card=hook_card,
     )
 
 
@@ -615,11 +618,16 @@ def test_an_unadjusted_plan_does_not_pad_its_explanation(policy: RenderPolicy) -
 # =============================================================================
 
 
-def _assembly(policy: RenderPolicy, template: TemplateSpec | None = None) -> PlanResult:
+def _assembly(
+    policy: RenderPolicy,
+    template: TemplateSpec | None = None,
+    *,
+    hook_card: str | None = None,
+) -> PlanResult:
     return plan_assembly(
         pieces=[
-            (_source(), Span(start_s=Decimal("0"), end_s=Decimal("8"))),
-            (_source(), Span(start_s=Decimal("40"), end_s=Decimal("50"))),
+            AssemblyPiece.whole(_source(), Span(start_s=Decimal("0"), end_s=Decimal("8"))),
+            AssemblyPiece.whole(_source(), Span(start_s=Decimal("40"), end_s=Decimal("50"))),
         ],
         template=template or _template(),
         template_name="an-edit",
@@ -627,6 +635,7 @@ def _assembly(policy: RenderPolicy, template: TemplateSpec | None = None) -> Pla
         constraints=None,
         policy=policy,
         now=NOW,
+        hook_card=hook_card,
     )
 
 
@@ -743,8 +752,11 @@ def test_an_edit_keeps_captions_unless_every_piece_carries_its_own(
     clean half plays silent. The cue builder leaves the subtitled pieces out."""
     result = plan_assembly(
         pieces=[
-            (_source(carries_subtitles=True), Span(start_s=Decimal("0"), end_s=Decimal("8"))),
-            (_source(), Span(start_s=Decimal("40"), end_s=Decimal("50"))),
+            AssemblyPiece.whole(
+                _source(carries_subtitles=True),
+                Span(start_s=Decimal("0"), end_s=Decimal("8")),
+            ),
+            AssemblyPiece.whole(_source(), Span(start_s=Decimal("40"), end_s=Decimal("50"))),
         ],
         template=_template(captions={"enabled": True}),
         template_name="an-edit",
@@ -763,8 +775,14 @@ def test_an_edit_of_wholly_subtitled_footage_leaves_captions_off(
 ) -> None:
     result = plan_assembly(
         pieces=[
-            (_source(carries_subtitles=True), Span(start_s=Decimal("0"), end_s=Decimal("8"))),
-            (_source(carries_subtitles=True), Span(start_s=Decimal("40"), end_s=Decimal("50"))),
+            AssemblyPiece.whole(
+                _source(carries_subtitles=True),
+                Span(start_s=Decimal("0"), end_s=Decimal("8")),
+            ),
+            AssemblyPiece.whole(
+                _source(carries_subtitles=True),
+                Span(start_s=Decimal("40"), end_s=Decimal("50")),
+            ),
         ],
         template=_template(captions={"enabled": True}),
         template_name="an-edit",
@@ -776,3 +794,231 @@ def test_an_edit_of_wholly_subtitled_footage_leaves_captions_off(
 
     assert result.plan is not None
     assert not result.plan.has("burn_captions")
+
+
+# =============================================================================
+# The opening card
+#
+# The brief asks for a hook in the first seconds and until now the only part of
+# that CROS did was choose the footage. These are about the other part: the line
+# a viewer with the sound off reads before deciding to stay.
+# =============================================================================
+
+
+def _hooked(**kwargs: object) -> TemplateSpec:
+    """A template that burns a card, with captions kept out of its band."""
+    spec: dict[str, object] = {"hook_card": {}, "captions": {"enabled": True}}
+    spec.update(kwargs)
+    return _template(**spec)
+
+
+def test_a_hook_card_reaches_the_plan_with_its_words(policy: RenderPolicy) -> None:
+    result = _plan(policy, template=_hooked(), hook_card="$9,650 in four days")
+
+    assert result.plan is not None
+    card = next(op for op in result.plan.ops if op.kind == "burn_hook_card")
+    assert card.text == "$9,650 in four days"
+    assert card.end_s > 0
+
+
+def test_the_card_stays_up_as_long_as_its_words_take_to_read(
+    policy: RenderPolicy,
+) -> None:
+    """Not a fixed duration. A card is given the time its own text needs at the
+    policy's reading rate, so a five-character hook does not sit through three
+    seconds of a clip that has already started."""
+    short = _plan(policy, template=_hooked(), hook_card="Watch")
+    longer = _plan(policy, template=_hooked(), hook_card="x" * 30)
+
+    assert short.plan is not None and longer.plan is not None
+    brief_card = next(op for op in short.plan.ops if op.kind == "burn_hook_card")
+    long_card = next(op for op in longer.plan.ops if op.kind == "burn_hook_card")
+    assert brief_card.end_s == policy.hook_card.min_seconds
+    assert long_card.end_s > brief_card.end_s
+    assert long_card.end_s <= policy.hook_card.max_seconds
+
+
+def test_a_hook_nobody_could_read_in_the_window_is_refused(policy: RenderPolicy) -> None:
+    """The one judgement call in the feature. Shortening somebody's sentence is
+    a rewrite and leaving the card up longer makes it a title card, so neither
+    is done quietly: no clip, and a reason that says to write a shorter hook."""
+    too_long = "x" * (policy.hook_card.max_characters + 1)
+
+    result = _plan(policy, template=_hooked(), hook_card=too_long)
+
+    assert result.plan is None
+    assert "hook_card_too_long" in _codes(result, PlanImpact.REFUSAL)
+
+
+def test_the_longest_readable_hook_is_planned(policy: RenderPolicy) -> None:
+    """The boundary is inclusive, and it is the one the policy computes from its
+    own reading rate rather than a second number written down beside it."""
+    result = _plan(policy, template=_hooked(), hook_card="x" * policy.hook_card.max_characters)
+
+    assert result.plan is not None
+    assert result.plan.has("burn_hook_card")
+
+
+def test_a_template_that_asks_for_a_card_without_words_says_so(
+    policy: RenderPolicy,
+) -> None:
+    """An adjustment, not a refusal: the words are the clip's and a clip planned
+    from a detected moment has never had them. The template is still right about
+    every edited clip it will be used on."""
+    result = _plan(policy, template=_hooked())
+
+    assert result.plan is not None
+    assert not result.plan.has("burn_hook_card")
+    assert "no_hook_card_text" in _codes(result, PlanImpact.ADJUSTMENT)
+    assert result.plan.has("reframe")
+
+
+def test_a_template_with_no_card_ignores_a_hook_it_was_handed(
+    policy: RenderPolicy,
+) -> None:
+    """Silently, and that is right: a template with no ``hook_card`` block burns
+    no card, which is a decision somebody took rather than an omission."""
+    result = _plan(policy, hook_card="$9,650 in four days")
+
+    assert result.plan is not None
+    assert not result.plan.has("burn_hook_card")
+    assert "no_hook_card_text" not in _codes(result, PlanImpact.ADJUSTMENT)
+
+
+def test_a_card_the_clip_never_outlives_is_refused(policy: RenderPolicy) -> None:
+    """A card still on screen when the clip ends is a title card: there is
+    nothing left for it to have hooked the viewer into."""
+    result = _plan(
+        policy,
+        span=Span(start_s=Decimal("10.000"), end_s=Decimal("13.000")),
+        template=_hooked(),
+        hook_card="x" * policy.hook_card.max_characters,
+    )
+
+    assert result.plan is None
+    assert "hook_card_outlasts_the_clip" in _codes(result, PlanImpact.REFUSAL)
+
+
+def test_an_edit_carries_the_card_too(policy: RenderPolicy) -> None:
+    """The shape a hook card is actually for: the clip whose cuts a model chose,
+    which is the only thing in the system that has read the footage."""
+    result = _assembly(policy, _hooked(), hook_card="$9,650 in four days")
+
+    assert result.plan is not None
+    assert result.plan.has("burn_hook_card")
+    assert result.plan.has("assemble")
+
+
+def test_the_card_is_checked_against_the_whole_edit_not_its_first_cut(
+    policy: RenderPolicy,
+) -> None:
+    """An eight-second opening piece is not the clip the card opens. The clip is
+    every piece added up, and that is the length a card has to be shorter than."""
+    result = _assembly(policy, _hooked(), hook_card="x" * policy.hook_card.max_characters)
+
+    assert result.plan is not None
+    assert result.plan.has("burn_hook_card")
+
+
+def test_a_card_font_outside_the_policy_is_refused(policy: RenderPolicy) -> None:
+    """Its own bounds rather than the caption block's: the size that is right
+    for words read alongside speech is small for one read at a glance."""
+    result = _plan(
+        policy,
+        template=_hooked(hook_card={"font_size_ratio": Decimal("0.300")}),
+        hook_card="Look at this",
+    )
+
+    assert result.plan is None
+    assert "hook_card_font_outside_policy" in _codes(result, PlanImpact.REFUSAL)
+
+
+def test_burned_text_may_not_share_a_band_with_the_card() -> None:
+    """Refused where it is written rather than moved at plan time. Two pieces of
+    burned text aligned to one edge are drawn on top of each other, and this is
+    the one version of that defect decidable from the template alone."""
+    with pytest.raises(ValueError, match="does not stack"):
+        _template(
+            hook_card={"position": "BOTTOM"},
+            captions={"enabled": True, "position": "BOTTOM"},
+        )
+
+    with pytest.raises(ValueError, match="does not stack"):
+        _template(hook_card={"position": "TOP"}, overlays=({"text": "#ad"},))
+
+
+def test_a_no_modification_template_may_not_burn_a_card() -> None:
+    """TYPE D modifies nothing, and a card is a modification like any other."""
+    with pytest.raises(ValueError, match="hook card"):
+        _template(content_type=ContentType.NO_MODIFICATION, hook_card={})
+
+
+# =============================================================================
+# The moving caption's page ceiling
+# =============================================================================
+
+
+def _burn_captions(result: PlanResult) -> Any:
+    from cros.core.render import BurnCaptions
+
+    assert result.plan is not None
+    return next(op for op in result.plan.ops if isinstance(op, BurnCaptions))
+
+
+def test_a_subtitles_page_is_narrowed_for_the_moving_caption_and_said_out_loud() -> None:
+    """The one place a template's own number is overruled rather than refused.
+
+    42 characters over two lines is what a subtitle should be, and every
+    template in production says it because until now every caption was one.
+    Refusing them all would stop the pipeline over a figure that was correct
+    when it was written - so it is narrowed, and the adjustment names the fix.
+    """
+    from cros.core.render import CaptionSpec, CaptionStyle
+
+    policy = load_render_policy()
+    template = _template(
+        captions=CaptionSpec(enabled=True, style=CaptionStyle.WORD, max_chars_per_line=42)
+    )
+
+    result = plan_clip(
+        span=Span(start_s=Decimal("0"), end_s=Decimal("20")),
+        source=_source(),
+        template=template,
+        template_name="t",
+        template_version=1,
+        constraints=None,
+        policy=policy,
+        now=NOW,
+    )
+
+    op = _burn_captions(result)
+    assert op.max_chars_per_line == policy.captions.word_max_chars_per_line
+    codes = {factor.code for factor in result.adjustments}
+    assert "caption_page_narrowed_for_word_style" in codes
+
+
+def test_the_still_caption_keeps_the_page_its_template_asked_for() -> None:
+    """The ceiling is about a page being taken in at a glance while a highlight
+    crosses it. A still caption is read at the reader's pace and the broadcast
+    figure is right for it."""
+    from cros.core.render import CaptionSpec, CaptionStyle
+
+    result = plan_clip(
+        span=Span(start_s=Decimal("0"), end_s=Decimal("20")),
+        source=_source(),
+        template=_template(
+            captions=CaptionSpec(enabled=True, style=CaptionStyle.STATIC, max_chars_per_line=42)
+        ),
+        template_name="t",
+        template_version=1,
+        constraints=None,
+        policy=load_render_policy(),
+        now=NOW,
+    )
+
+    assert _burn_captions(result).max_chars_per_line == 42
+    assert not [
+        factor
+        for factor in result.adjustments
+        if factor.code == "caption_page_narrowed_for_word_style"
+    ]

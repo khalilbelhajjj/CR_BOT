@@ -1,5 +1,439 @@
 # Resume here
 
+**2026-09-04, nineteenth session: the clip now reads like one somebody edited -
+the caption follows the voice, the silence is gone, and the crop is where the
+picture is.**
+
+The ask was that the montage be at least as good as Opus Clip. Three things
+separated a CROS clip from one of theirs. Two of them were the same omission
+underneath - **the transcript knew where the sentences were and not where the
+words were** - and the third was that **nothing had ever looked at the
+picture**.
+
+Whisper is now asked for words, FFmpeg is now asked where the frame is busy,
+and all three are built:
+
+- **the caption lights the word being spoken**, timed from the decoder's own
+  word boundaries rather than from a duration divided by a word count;
+- **the silence comes out** - off the ends of every cut, and out of the middle
+  of one where the pause is long enough to be a pause;
+- **the crop is placed where the picture is** instead of always in the middle,
+  and moves like a camera operator rather than like a tracking box.
+
+Every one was verified on rendered files rather than on a plan. There are
+frames, there is an `ffmpeg silencedetect` run over a finished clip, and there
+are two side-by-side renders of the same source.
+
+---
+
+## 1. Words, and where they had to reach
+
+`word_timestamps=True` on every transcription call - not a request option, and
+that is the decision. A caller who could turn them off would be a caller who
+silently produces clips with still captions and untrimmed pauses, which is worse
+than being about a fifth slower on a step that is cached forever.
+
+They are carried the whole way down:
+
+| Layer | What holds a word |
+| --- | --- |
+| `ports/transcription.py` | `TranscriptWord`, and `TranscriptSegment.words` |
+| `postgres/transcripts.py` | nested inside the segment's JSONB, no migration |
+| `content/editor.py` | `Word`, read by `segments_of` |
+| `render/models.py` | `CueWord`, on `CaptionCue.words` |
+
+**`words` is empty rather than absent, everywhere.** A transcript decoded before
+this existed carries none, and every consumer says what it does instead: the
+caption falls back to the still one, the pacing declines to trim. Nothing
+anywhere estimates a word boundary from a duration and a word count - an
+estimated boundary moves a real cut by a guessed amount.
+
+**A transcript already cached does not gain words.** The cache key is
+`(asset, model_id)` and `model_id` is the weights, which have not changed. So
+every asset transcribed before today renders exactly as it did, and
+`ffmpeg.captions_not_timed_to_words` is logged with a count when that happens.
+Re-transcribe an asset to get the new behaviour on it.
+
+---
+
+## 2. The caption that follows the voice
+
+`CaptionStyle.WORD` is the default on `CaptionSpec` - a template written without
+thinking about it should get the caption that is watched.
+
+**How it is emitted.** ASS has no "recolour this word now", so a page of words
+is written as *one Dialogue per word*, each carrying the identical page text
+with a different word wrapped in a colour override. The text being identical is
+load-bearing: it is why the line does not re-wrap, re-centre or jump as the
+highlight travels. Verified on a rendered frame - the box is the same box in
+every state.
+
+Four rules, each of which was a defect before it was a rule:
+
+- **A state ends where the next word starts**, not where its own word stops
+  being spoken. A word's measured end is where the *sound* stops, and leaving
+  the page unlit through the pause after it makes the caption blink between
+  every word.
+- **Pages break on measured word starts.** The still caption shares a cue's
+  window between screenfuls by character count, because nothing knows when
+  anything was said. Here something does.
+- **The word that loses its highlight is the short one, not the one after it.**
+  Found by a test. The first version skipped the boundary that arrived too soon,
+  which left "a" lit while "lot" was being spoken - the same defect the rule was
+  written to prevent, one word along.
+- **A page is capped at 18 characters over 2 lines**, from the render policy, and
+  a template asking for more is **narrowed rather than refused**. Every template
+  in production says 42 over 2, because until now every caption was a subtitle,
+  and those templates are not wrong - they are answering the other question.
+  Refusing them would have stopped the pipeline over a number that was correct
+  when it was written. The adjustment names the fix
+  (`caption_page_narrowed_for_word_style`), so an operator who edits a template
+  once stops being told.
+
+**Colour only, and no scale pop.** `{\fscx}` on the lit word changes the line's
+measured width, which moves every word after it. The jitter is the thing the
+identical-text rule exists to prevent.
+
+---
+
+## 3. The silence
+
+`cros/core/content/pacing.py`, pure, and it does two separate things.
+
+**Off the ends.** A transcript segment is not a sentence's bounds - it is what
+the decoder emitted between two of its own boundaries, and those sit in the
+pause either side of the speech. So every piece of a montage began with a
+fraction of a second of nothing and ended with more of it, invisibly: the span
+was right, the plan was right, QC passed. The boundaries move to the words and
+only inward, with `lead_in_s: 0.12` and `tail_out_s: 0.22` left around them.
+The tail is the larger because a trailing consonant and the room tone under it
+both fall after the decoder's boundary.
+
+**Out of the middle.** A gap over `min_pause_s: 0.60` between two words is a
+pause rather than the rhythm of a sentence, and it comes out leaving
+`keep_pause_s: 0.18` - the beat a human editor leaves. Two sentences butted
+directly together sound like one with a word missing.
+
+**The cap that a test found.** `max_trim_s: 2.0`: above it the boundary is left
+alone, **not clamped to it**. A single word mistimed near the end of a
+four-second cut asked for 3.87s off the front, which left a 0.13s piece that the
+floor downstream would have refused - one bad word timing costing a whole edit.
+
+### What this cost structurally
+
+A piece is no longer a span. `AssemblyPiece` holds a source and *one or more*
+spans, because the floor `min_piece_duration_s: 4` exists so a cut does not land
+inside a spoken word - and a continuation resumed after a removed pause lands in
+silence by construction. So the floor is checked against the piece and the spans
+are what gets rendered. `plan_assembly` takes `Sequence[AssemblyPiece]`;
+`AssemblyPiece.whole(source, span)` is the old shape and still the common one.
+
+Cues are re-timed **per span**, not per piece, or every caption after a removed
+pause would be late by the length of it.
+
+Clip rows carry `spans` and `trimmed_s` per piece. `spans` is written even when
+there is one, so an absent key unambiguously means an older row.
+
+---
+
+## 4. The crop goes where the picture is
+
+**Every crop CROS has ever made was centred.** 16:9 into 9:16 keeps the middle
+32% of the width; a blurred fill at `fill_zoom` 1.8 keeps 56% and throws away
+the left and right edges - always the same edges, whatever is in them. When the
+speaker stands off-centre, or a screen recording's content sits in a column, the
+crop removes the thing the clip is about, and **QC cannot see it**: the frame is
+exactly the size that was planned.
+
+### What was not built, and why
+
+A face detector. OpenCV 5 no longer ships the Haar cascades, its successor wants
+an ONNX file fetched at runtime, and the alternatives are a 44MB wheel plus a
+model licence somebody has to read - all of it into a render container that
+today holds FFmpeg and nothing else that looks at pixels. Vendoring a model into
+the repo is a decision to take deliberately, not on the way past.
+
+### What was built
+
+`FfmpegSalienceScanner` decodes the span to **64-pixel-wide greyscale frames,
+two a second**, and adds up per column: motion against the previous frame
+(weight 3) plus detail against the neighbouring column (weight 1). Then it asks
+the question that is actually being asked - *which window of the crop's own
+width holds the most of that?*
+
+- **A sliding window, not a centroid.** The centroid of two speakers at opposite
+  edges is the gap between them, which is the one place a crop must not go.
+- **The centre reported is the energy inside the winning window, not the window
+  itself.** A subject narrower than the crop leaves the window under-determined,
+  and taking the first of the tied placements pins the subject against the
+  frame edge. Measured on a synthetic shot: the window answered 0.734 where the
+  subject was at 0.800.
+- **`share` can say "I do not know".** It is the winning window's energy *above
+  an even spread*, so a uniformly busy frame scores zero rather than scoring its
+  own width - and the planner reads zero as "leave the crop alone".
+
+**No new dependency.** numpy arrives only with the transcription extra, which
+the container deliberately does not install; at 2,304 bytes a frame, pure Python
+reads a twelve-second cut in microseconds. Whole scan: **156ms for a 12s span**,
+against a 7.8s render.
+
+`cros.core.render.framing` turns that into a path, and almost all of it is about
+*not moving*: a dead zone of 8% of the width, a settling time of 0.8s before a
+drift counts as a move, and a 0.5s linear ease when it does. A move begins when
+the drift began, not when it was confirmed - confirming takes `settle_s`, and
+starting then would leave the crop behind the subject by exactly that long.
+
+### The trap that would have shipped silently
+
+`crop`'s `x` is an expression in `t`, and **whether it re-evaluates per frame
+differs between the container's FFmpeg 5.1 and the host's 9.0**:
+
+- on **5.1** the option `eval=frame` exists and is required; without it the path
+  collapses to its value at `t=0` - a still crop, in the right place, that never
+  moves, renders fine and passes QC;
+- on **9.0** the option was *removed* (expressions are per-frame now) and
+  passing it fails the whole render: `Error applying option 'eval' to filter
+  'crop': Option not found`.
+
+Found by rendering, on the host, where the second half of it failed loudly. Both
+halves are handled by asking the binary once (`ffmpeg -h filter=crop`) and
+caching the answer - `_crop_eval_suffix`.
+
+### Where it applies
+
+`TemplateSpec.follow_picture` defaults **True**, and is safe by default because
+the measurement declines: no clear opinion means no path means the centred crop
+CROS always produced. It is skipped entirely - not run and discarded - when the
+template crops nothing horizontally (`PAD`, an unzoomed `BLUR`, a portrait
+source into a portrait frame). The path lives on the **`Cut`**, because an
+edit's pieces come from different files with the subject in different places.
+`plan_assembly` takes one per span via `AssemblyPiece.crop_paths`.
+
+The scanner is wired in `providers/wiring.py` and asserted in
+`test_provider_wiring.py`, because it is the one provider whose absence nothing
+downstream would ever complain about.
+
+---
+
+## 5. What was measured, not asserted
+
+A 24s file: speech, 2.0s of silence, speech, 3.0s of silence, speech, built with
+a tone under the words so the pauses are real audio.
+
+```
+source silences over 0.3s:  1.02s, 2.00s, 3.00s, 2.99s
+finished clip:              none
+```
+
+The plan: `19.920s at 1080x1920 from 4 cuts across 1 source; adjusted: 2
+silence(s) cut out of the middle of a piece`. The render came out at 20.000s,
+inside the 0.250s QC tolerance. The frame 4.4s in - just past the first removed
+pause - shows "and then proof" with "and" lit, which is the right words in the
+right place on the far side of a join.
+
+**The crop.** A 16:9 shot whose subject crosses from 18% to 78% of the width,
+rendered twice through the live blurred-fill template (`fill_zoom` 1.8):
+
+```
+centred:  the column is sliced at the left edge, then at the right edge
+follows:  the whole column is in frame at both moments
+```
+
+and again as a plain `CROP`, sampled at three moments: **subject in frame 1 of
+3 centred, 3 of 3 following.** The measured path was
+`0.195 -> 0.508 -> 0.789`, two eased moves.
+
+Frames and the ASS script are reproducible from the scripts in this session's
+scratchpad; they are not in the repo because they render synthetic footage
+rather than anything CROS owns.
+
+---
+
+## 6. Also done, because a second colour reached libass
+
+Every colour a template can state is now `#RRGGBB` and nothing else
+(`HexColour`). These end up spliced into an ASS override block by byte-reversed
+slices of themselves, and a template is a hand-edited JSONB document: six hex
+digits cannot close that block, `}{\fs99` can. Every colour in the codebase was
+already six hex digits, so nothing in production changes.
+
+---
+
+## 7. What is still not Opus Clip
+
+**The measurement is not a face detector, and says so.** It finds where the
+picture is busy and moving, which on a talking head and on a screen recording is
+the same answer a face detector would give. Where it would differ - a busy
+background behind a still speaker - `share` collapses and the crop stays
+centred, so the failure mode is "no better than before" rather than "worse". If
+a campaign's footage turns out to need real faces, the port is there
+(`SalienceScanner`) and a second adapter is the only new thing needed.
+
+**Nothing has been checked against the operator's own footage.** Every frame in
+this session is synthetic, because that is what was available. The three
+numbers most likely to want adjusting once a real clip is watched are
+`framing.min_share`, `framing.dead_zone_ratio` and `pacing.min_pause_s`.
+
+**No B-roll, no emoji, no keyword emphasis beyond the highlight.** Deliberate:
+each is a claim the campaign publishes on somebody's behalf.
+
+**Policy is `1.3`, renderer `ffmpeg-1.3`.** The bytes changed, so both moved.
+
+---
+
+
+**2026-09-01, eighteenth session: the clip finally says something in its first
+two seconds, and discovery has a door - locked, with the lock's key described.**
+
+Two things, and they are unrelated except that both were the same complaint:
+CROS makes the operator do the part that decides whether any of this earns.
+
+---
+
+## 1. The hook card
+
+**The brief has always demanded a hook in the first seconds and CROS only ever
+did half of it.** The editor opens on a `HOOK` piece and refuses an edit that
+opens on a greeting - that is the *footage*. What a viewer scrolling with the
+sound off actually reads was missing entirely, and that is the half that decides
+whether the other half is watched.
+
+So a clip now carries one line, burned over its opening, and the whole feature
+is arranged around four decisions:
+
+**The words belong to the clip, not the template.** A fixed hook is the same
+promise on every clip, which is the one thing a hook may not be. `HookCardSpec`
+therefore carries how the card is *set* and deliberately not what it says; the
+words come from the model that chose the cuts - the only thing in the system
+that has read the footage - and live in a new `clips.hook_card` column
+(migration `d4f8b1a63c50`). The prompt is told the card may only say something
+the chosen segments already say: it is burned into the video, so a claim
+invented for it is a claim the campaign publishes on somebody's behalf.
+
+**A card is given the time its words take to read, not a duration.** The policy
+states `characters_per_second: 12` - below the ~17 a broadcast subtitle standard
+allows, because a subtitle is read by somebody watching the words and a card is
+read by somebody watching the picture underneath it - and the longest writable
+hook is **computed** from it (`max_seconds × characters_per_second` = 36), never
+stated beside it. Two numbers that have to agree are a defect waiting for the
+day somebody edits one.
+
+**An over-long hook is refused, in three places, and never shortened.** The
+limit is a reading time expressed in characters, so trimming produces a card
+that ends mid-word and the renderer burns it faithfully. `parse_decision`
+refuses it, the planner refuses it, and both say to write a shorter hook.
+
+**The card does not paginate, and that is why it is not a caption.** This was
+found by a test rather than reasoned out: routed through the caption path, a
+19-character hook came out as `$9,650 in\Nfour days` and a 36-character one
+would have been split across two successive *screenfuls* sharing the cue's
+window. For speech that behaviour is right - phase 16 exists because the
+renderer used to throw away 65% of a transcript - and for a hook it is the wrong
+shape entirely: the viewer decides during the first screenful and never sees the
+second. So `_hook_ass` writes one cue, libass wraps it to the frame, and no
+character heuristic stands between the words and the picture.
+
+Two smaller things fell out. A template whose card shares a band with its
+captions or an overlay is refused **where it is written**, because two pieces of
+burned text aligned to one edge are drawn on top of each other - the third time
+this codebase has met "text present in the file, unreadable to the viewer", and
+the first time it was decidable from the template alone. And the card is a
+modification, so a TYPE D template carrying one is refused on its own terms.
+
+`policy_version` -> 1.2, `renderer_version` -> `ffmpeg-1.2`: the bytes change.
+
+---
+
+## 2. Discovery has a consent layer
+
+The operator reported that the platform had replied and authorised it. **Their
+mailbox was searched and holds no such correspondence**, and when asked, the
+answer was that it is a *different* platform - which one is still not named. So
+nothing is switched on, and what was built is the thing that is useful either
+way: the mechanism that turns "somebody said yes" into something checkable.
+
+**The 2026-08-27 research is not overturned; it is what this is built on.** That
+finding said there is no discovery endpoint, that the terms forbid automated
+reading *"without our written consent"*, and - the sentence this session acted
+on - that **the clause names the thing that lifts it**. Written consent is a
+fact about the world: somebody at a platform said yes, in writing, on a date, to
+a described scope. `CROS_DISCOVERY_ENABLED=true` would be a person's memory of a
+conversation encoded where nobody can check it.
+
+`fetch_grants` is therefore correspondence, transcribed: who granted it, when,
+**where the written reply can be read again**, which paths it covers, what rate
+CROS undertook, and under what user-agent the platform will see us. Recording
+one is a keyboard job (`python -m cros.cli.discover --grant`) and it refuses a
+grant with no evidence, no scope, or a rate above our own ceiling.
+
+Four properties, each a refusal somewhere:
+
+* **Default deny.** No grant, no request. That is the state of every platform
+  today, including the one that supposedly said yes.
+* **The scope binds *us*.** The rate limit and the user-agent are what the
+  operator offered in order to obtain the consent, so they are enforced from the
+  record. A permission system usually gets this backwards - it checks what we
+  are allowed and forgets what we undertook.
+* **`robots.txt` still applies** unless the grant says in so many words that it
+  supersedes it. Two instructions from one organisation disagreeing is something
+  a person resolves and writes down. An **unreadable** `robots.txt` disallows: a
+  timeout is evidence of nothing, and the crawler convention that a missing file
+  means "no restrictions" is wrong for a system reading under a specific
+  permission.
+* **Consent expires and can be withdrawn**, and a withdrawn grant says so rather
+  than looking absent - "consent ran out on the 30th" is the answer to "why is
+  nothing arriving", where an empty list says the opposite of the truth.
+
+What runs under it: `ListingIngestSource` reads a listing page, follows only the
+links a `CrawlPlan` names, and hands each campaign page's text to the same brief
+parser every other ingress feeds. It logs in to nothing, solves nothing, and
+parses nothing itself - a bespoke extractor per platform would rot into *wrong*
+rates rather than into no rates. Every request goes through the existing
+SSRF-pinned fetcher, which now sends a `User-Agent` because consent is granted
+to an identifiable reader. A campaign read this way is `VERIFIED`: a mailbox can
+be spoofed and a Drive folder can be shared with a stranger, an origin cannot.
+
+`--check` reads the listing pages only and prints which links a sweep would
+follow, so a pattern that matches the site's footer is found against a real page
+and not against a bill. On the phone, `/sources` says what CROS may read and
+`/stopreading <domain> <reason>` withdraws it - the half of consent that belongs
+on a phone, because a platform asking you to stop should not wait until you are
+at a desk.
+
+---
+
+**Counts: 2018 tests, exit 0** (1978 + 40), ruff and mypy clean on 205 source
+files. **The integration suite did not run**: Docker Desktop is not running on
+this machine, so PostgreSQL is unreachable.
+
+**Three things are therefore done in code and not in the world**, and they are
+the first three things to do next:
+
+1. `alembic upgrade head` against `cros` and `cros_test` - two migrations,
+   `d4f8b1a63c50` (the clip's hook line) and `e1c73b95d802` (grants and plans).
+2. Add `"hook_card": {}` to the `aixfunded-edit` template spec and bump it.
+   **Until that happens no clip gets a card**, because a template that does not
+   ask for one burns none - which is correct and is also why nothing visibly
+   changed.
+3. Rebuild the images. The renderer changed, and a command is not live until the
+   container carrying it is rebuilt (phase 9's lesson).
+
+Then: cut one clip and **look at the frames**, per the standing rule. The card's
+`CENTER` default has never been seen over real footage, and the two things only
+a frame will settle are whether 7.5% is legible at arm's length and whether a
+36-character hook wraps to two lines or three.
+
+**Still open, unchanged.** Word-level caption timing, which needs
+`word_timestamps` out of faster-whisper and is the only item that costs a
+re-transcription. And the calibrated EV: **the two public posts mature
+2026-09-02**, which is tomorrow.
+
+**And the one question this session could not answer:** which platform
+authorised what. Until that is named and its reply transcribed with
+`--grant`, discovery reads nothing - by design, and by default.
+
+---
+
 **2026-08-28, seventeenth session: phase 17 - the 70-second render was not the
 zoom and not the plan. Two `trim` filters fed from one input do not both hold
 their end.**
@@ -1749,7 +2183,16 @@ exists, and the rules still live on a page that may not be fetched
 automatically. So the mailbox can shorten "notice it" to zero and leaves "read
 the rules" where it already is.
 
-**The one real route to full automation is written consent.** The ToS clause
+**The one real route to full automation is written consent, and as of
+2026-09-01 that route is built.** See phase 18 at the top of this file:
+`fetch_grants` records what a platform agreed to, `ListingIngestSource` reads
+under it, and with no grant on file - which is the state Whop is in - nothing is
+fetched at all. Nothing below is overturned by that. What changed is that the
+sentence in the next paragraph is now the only thing standing between manual
+ingestion and automatic, rather than a paragraph plus a subsystem nobody had
+written.
+
+The ToS clause
 says "without our written consent", which means consent is a thing Whop grants.
 Asking is a business conversation, not an engineering task. It was asked on
 2026-08-27; support replied the same night, confirming the finding above in

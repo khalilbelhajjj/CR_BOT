@@ -142,8 +142,75 @@ class EncodeSettings(BaseModel):
             )
 
 
+class FramingBounds(BaseModel):
+    """When a crop may move, and how far it has to be pushed first.
+
+    Like :class:`PacingBounds`, not bounds in the refusing sense: they are the
+    rules :mod:`cros.core.render.framing` applies to a measurement of the
+    picture. They live here because they decide where a crop *is*, which is what
+    this file governs, and because a clip should be able to say which version of
+    them produced it.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    samples_per_second: Annotated[int, Field(ge=1, le=30)]
+    dead_zone_ratio: Decimal
+    settle_s: Decimal
+    move_s: Decimal
+    min_share: Decimal
+    min_coverage: Decimal
+
+    @field_validator(
+        "dead_zone_ratio", "settle_s", "move_s", "min_share", "min_coverage", mode="before"
+    )
+    @classmethod
+    def _as_decimal(cls, value: object) -> Decimal:
+        return _decimal(value, field="a framing rule")
+
+
+class PacingBounds(BaseModel):
+    """How much room a cut keeps around the speech inside it.
+
+    Not bounds in the sense the rest of this file uses the word - nothing is
+    refused for being outside them. They are the two durations
+    :mod:`cros.core.content.pacing` leaves at the ends of a cut once the silence
+    is off it, and they are here rather than in the content policy because they
+    decide where a cut *is*, which is what this file governs.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    lead_in_s: Decimal
+    tail_out_s: Decimal
+    min_trim_s: Decimal
+    max_trim_s: Decimal
+    min_pause_s: Decimal
+    keep_pause_s: Decimal
+    min_span_s: Decimal
+
+    @field_validator(
+        "lead_in_s",
+        "tail_out_s",
+        "min_trim_s",
+        "max_trim_s",
+        "min_pause_s",
+        "keep_pause_s",
+        "min_span_s",
+        mode="before",
+    )
+    @classmethod
+    def _as_decimal(cls, value: object) -> Decimal:
+        return _decimal(value, field="a pacing duration")
+
+
 class CaptionBounds(BaseModel):
-    """What a template's caption block must stay inside."""
+    """What a template's caption block must stay inside.
+
+    The first four are bounds in the ordinary sense: outside them the plan is
+    refused. The last two are a *ceiling on one style*, and they behave
+    differently on purpose - see :attr:`word_max_chars_per_line`.
+    """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -151,6 +218,16 @@ class CaptionBounds(BaseModel):
     max_font_size_ratio: Decimal
     max_chars_per_line: Annotated[int, Field(ge=8, le=120)]
     max_lines: Annotated[int, Field(ge=1, le=6)]
+
+    #: **A template asking for more is narrowed to this, not refused.** The two
+    #: numbers above bound what a caption may be at all; these two bound what a
+    #: *page* may be when the caption is the moving kind, and a template's own
+    #: figure was written for the still kind - 42 characters over two lines is a
+    #: sensible subtitle and a wall of text with one word lit somewhere in it.
+    #: Refusing would stop every clip from every template written before the
+    #: moving style existed, which is not a bound doing its job.
+    word_max_chars_per_line: Annotated[int, Field(ge=8, le=120)]
+    word_max_lines: Annotated[int, Field(ge=1, le=6)]
 
     @field_validator("min_font_size_ratio", "max_font_size_ratio", mode="before")
     @classmethod
@@ -163,6 +240,65 @@ class CaptionBounds(BaseModel):
                 "caption font ratios must satisfy 0 < min < max <= 1, got "
                 f"{self.min_font_size_ratio} and {self.max_font_size_ratio}"
             )
+
+
+class HookCardBounds(BaseModel):
+    """How long the opening card stays up, and what a template may ask of it.
+
+    The one bound nobody writes here is the longest hook that can be set:
+    :attr:`max_characters` derives it from the rate and the window, because a
+    stated maximum and a stated reading speed are two numbers that have to
+    agree, and the day they stop agreeing is the day a card is refused for
+    being too long while the file says it is not.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    min_seconds: Decimal
+    max_seconds: Decimal
+    #: How fast the card is assumed to be read. Below a subtitle standard's
+    #: figure on purpose - the viewer is watching the picture underneath.
+    characters_per_second: Annotated[int, Field(ge=1, le=60)]
+    min_font_size_ratio: Decimal
+    max_font_size_ratio: Decimal
+
+    @field_validator("min_seconds", "max_seconds", mode="before")
+    @classmethod
+    def _exact_seconds(cls, value: object) -> Decimal:
+        return _decimal(value, field="a hook card duration")
+
+    @field_validator("min_font_size_ratio", "max_font_size_ratio", mode="before")
+    @classmethod
+    def _exact_ratio(cls, value: object) -> Decimal:
+        return _decimal(value, field="a hook card font ratio")
+
+    def model_post_init(self, _context: object) -> None:
+        if not (0 < self.min_seconds <= self.max_seconds):
+            raise ValueError(
+                "hook card seconds must satisfy 0 < min <= max, got "
+                f"{self.min_seconds} and {self.max_seconds}"
+            )
+        if not (0 < self.min_font_size_ratio < self.max_font_size_ratio <= 1):
+            raise ValueError(
+                "hook card font ratios must satisfy 0 < min < max <= 1, got "
+                f"{self.min_font_size_ratio} and {self.max_font_size_ratio}"
+            )
+
+    @property
+    def max_characters(self) -> int:
+        """The longest hook that can be read in the window, computed not stated.
+
+        A card is given the time its words take to read, so the longest text is
+        whatever fills the widest window at the stated rate. One character is
+        the floor: a policy whose arithmetic came out at zero would refuse every
+        hook ever written, and silently.
+        """
+        return max(1, int(self.max_seconds * self.characters_per_second))
+
+    def seconds_for(self, text: str) -> Decimal:
+        """How long ``text`` stays on screen, clamped to the window."""
+        needed = Decimal(len(text)) / Decimal(self.characters_per_second)
+        return min(max(needed, self.min_seconds), self.max_seconds)
 
 
 class QCThresholds(BaseModel):
@@ -202,7 +338,10 @@ class RenderPolicy(BaseModel):
     renderer_version: str = Field(min_length=1, max_length=32)
     output: OutputBounds
     encode: EncodeSettings
+    framing: FramingBounds
+    pacing: PacingBounds
     captions: CaptionBounds
+    hook_card: HookCardBounds
     qc: QCThresholds
     #: SHA-256 of the file. ``policy_version`` is maintained by a human and can
     #: therefore be forgotten; the digest cannot.

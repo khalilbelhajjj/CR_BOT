@@ -59,7 +59,7 @@ here says the machine can earn. What is proven is that the machine runs.
 | **M2** | EconomicEngine, cost model, break-even, saturation, capacity, ranking, scoring CLI | ✅ **done** |
 | **M5** | Telegram control plane, action vocabulary, one-shot tokens, pipeline orchestration *(moved ahead of M3/M4 — see below)* | ✅ **done** |
 | **M3** | Asset ingestion, SSRF-pinned fetcher, local faster-whisper transcription, moment detection, indexing, asset CLI | ✅ **done** |
-| **M4** | Templates, content types A–D, render planner, FFmpeg, QC, clip CLI | ✅ **done** |
+| **M4** | Templates, content types A–D, render planner, FFmpeg, QC, clip CLI | ✅ **done** — an opening hook card was added 2026-09-01 |
 | **M6** | Publisher adapters, assisted mode, idempotent publication | ✅ **done for YouTube** — a real clip was uploaded automatically; TikTok and Instagram stay assisted, blocked on their own access |
 | **M7** | Metrics, submissions, payouts, reconciliation, disputes, quarantine | ✅ **done** — every number is entered by a person; automatic collectors need the same platform access M6's adapters do |
 | M8 | Prediction tracking, calibration, exploration, allocation optimisation | ⬜ |
@@ -129,6 +129,16 @@ Everything else needs nothing from outside:
    "Nothing moves unless somebody asks — unless you turn the sweeper on" below.
 6. **M8**, once there is history: calibration, exploration, allocation
    optimisation. Nothing to do until the median has posts behind it.
+7. ~~**Campaign discovery cannot be automatic**~~ — **the mechanism is built,
+   2026-09-01, and it reads nothing.** The platforms' terms forbid automated
+   reading of their pages "without our written consent", and that clause names
+   what lifts it. `fetch_grants` records a consent somebody received — who
+   granted it, when, where the reply can be read again, which paths it covers,
+   and the rate and user-agent CROS undertook in return — and
+   `ListingIngestSource` reads under it and refuses without it. **No grant is on
+   file**, so discovery is manual exactly as before; what changed is that the
+   day a platform says yes, the answer is a record rather than a rewrite. See
+   `python -m cros.cli.discover --show`.
 
 Two things are decided and not open: **TYPE E is out of scope**, and **earned
 automation is deferred behind M7** and reshaped from a boolean into a scoped,
@@ -1320,6 +1330,134 @@ The transcript was never the problem, which is worth stating because it was the
 first suspect: 143.8s of audio, 27 segments, 93% covered, no gap over 1.5
 seconds. What Whisper gets wrong is accuracy — "Annex generation" for "a next
 generation" — and that is a different fix.
+
+### A caption is followed, not read
+
+A short is watched with the sound off, which makes the caption the audio track -
+and a screenful of words arriving at once is a paragraph to read rather than a
+voice to follow. So the word being spoken is lit, and the caption moves at the
+speed of the speech. It is the single most recognisable property of short-form
+captioning and it is not a style: it is word timings, which the transcript did
+not carry until it was asked for them (`word_timestamps=True`, on every call).
+
+Three things follow from having the real boundaries rather than a guess:
+
+- **Nothing divides a duration by a word count.** A highlight interpolated
+  across a sentence is right on the first word and wrong by the fourth, which
+  reads as broken rather than as approximate.
+- **A page ends exactly where the next page's first word begins.** The still
+  caption shares a segment's window between screenfuls by character count,
+  because that is the best available guess when nothing knows when anything was
+  said. Here something does.
+- **A page holds 18 characters over 2 lines**, capped by the render policy. 42
+  over 2 is what a *subtitle* should be, and a template saying it is not wrong -
+  it is answering the other question - so it is narrowed and the plan discloses
+  it rather than being refused.
+
+The emitted form is one ASS `Dialogue` per word, each carrying the identical
+page text with a different word wrapped in a colour override. Identical text is
+what keeps the line from re-wrapping, re-centring or jumping as the highlight
+travels - and it is why the highlight is a colour and not a scale.
+
+A transcript decoded before word timings existed has none, and then the caption
+is the still one and `ffmpeg.captions_not_timed_to_words` says how often. The
+transcript cache is keyed on the model rather than on the options, so an asset
+has to be re-transcribed to gain them.
+
+### The silence between the words is the clip's worst enemy
+
+A cut is chosen by transcript segment, and a segment's boundaries sit in the
+pause either side of the speech - the decoder waits to be sure a sentence has
+ended before it closes one. Every piece of a montage therefore began with a
+fraction of a second of nothing and ended with more of it, and a six-piece
+montage carried eleven of them. **None of it was visible anywhere**: the span
+was right, the transcript was right, the plan was right, QC passed.
+
+`cros.core.content.pacing` moves the boundaries to the words and only inward,
+leaving `lead_in_s: 0.12` in front and `tail_out_s: 0.22` behind. Those pads are
+the sound rather than a safety margin: cutting on a word's measured start clips
+its attack, and cutting on its measured end truncates the trailing consonant and
+the room tone under it, which is why the tail is the larger.
+
+It also takes the pauses out of the *middle* of a cut - anything over
+`min_pause_s: 0.60`, leaving `keep_pause_s: 0.18` where each one was, because two
+sentences butted directly together sound like one with a word missing.
+
+That last one changes what a piece is. `AssemblyPiece` holds a source and one or
+more spans, and the policy's `min_piece_duration_s: 4` is checked against the
+*piece*: the floor exists so a cut does not land inside a spoken word, and a
+continuation resumed after a removed pause lands in silence by construction.
+Cues are re-timed per span, or every caption after a removed pause is late by
+the length of it.
+
+The guard worth knowing is `max_trim_s: 2.0`. Above it a boundary is left alone
+rather than clamped - a pause that long is not a decoder's boundary, it is a
+mistimed word, a span of music, or a silence somebody chose. A test found what
+the alternative costs: one word mistimed near the end of a four-second cut asked
+for 3.87s off the front, leaving a 0.13s piece that the floor would then refuse.
+One bad timing, one lost edit.
+
+Measured rather than argued. A file with 1.02s, 2.00s, 3.00s and 2.99s of real
+silence in it came out the far end with **no silent stretch over 0.3s**.
+
+### A crop was always in the middle, whatever was in the shot
+
+16:9 into 9:16 keeps the middle 32% of the width. A blurred fill at `fill_zoom`
+1.8 keeps 56% and throws away the left and right edges - **always the same
+edges**. When the speaker stands off-centre, or a screen recording's content
+sits in a column, the crop removes the thing the clip is about, and QC cannot
+see it: the frame is exactly the size that was planned.
+
+So the picture is measured and the crop is placed there instead. Not with a face
+detector - OpenCV 5 no longer ships the Haar cascades, its successor wants a
+model fetched at runtime, and the alternatives are a 44MB wheel plus a licence
+somebody has to read, all of it into a container that holds FFmpeg and nothing
+else that looks at pixels. Instead FFmpeg decodes the span to 64-pixel-wide
+greyscale frames, two a second, and per column adds up **motion** (the
+difference from the previous frame) and **detail** (the difference from the
+neighbouring column). Pure Python reads 2,304 bytes a frame; there is no new
+dependency, and a twelve-second span is measured in 156ms.
+
+Three things make the answer usable rather than merely available:
+
+- **A sliding window, not a centroid.** The question is "which window of the
+  crop's own width holds the most of this", because the centroid of two
+  speakers at opposite edges is the gap between them - the one place a crop must
+  not go.
+- **The centre is the energy inside that window, not the window itself.** A
+  subject narrower than the crop leaves the window under-determined, and taking
+  the first tied placement pins the subject against the frame edge. Measured:
+  the window answered 0.734 where the subject was at 0.800.
+- **A frame can say it does not know.** `share` is the winning window's energy
+  *above an even spread*, so a uniformly busy frame scores zero, and the planner
+  reads zero as "leave the crop alone". Unless half a cut's frames have an
+  opinion, no path is produced at all and the crop is centred exactly as before.
+
+`cros.core.render.framing` turns samples into a path, and almost every rule in
+it is about **not moving**: a crop that follows a measurement frame by frame is
+worse than one that never moves, because on a phone it reads as a fault in the
+video rather than as camera work. The subject has to be more than 8% of the
+width away, has to stay there for 0.8s, and the move then eases over 0.5s -
+beginning where the drift began rather than where it was confirmed, or the crop
+is behind the subject by exactly the settling time.
+
+`TemplateSpec.follow_picture` is on by default and safe by default, because the
+measurement declines. It is skipped entirely, rather than run and discarded,
+whenever the template crops nothing horizontally.
+
+### `crop`'s `eval` option exists on one of our two FFmpegs
+
+The crop's `x` is an expression in `t`, and whether it re-evaluates per frame
+differs between the container's FFmpeg 5.1 and a developer's 9.0. On 5.1 the
+`eval=frame` option exists and is **required** - without it the path collapses
+to its value at `t=0`, which is a still crop in the right place that renders
+fine and passes QC. On 9.0 the option was **removed**, expressions are per-frame
+now, and passing it fails the whole render.
+
+Either default is silently or loudly wrong on the other build, so the binary is
+asked once - `ffmpeg -h filter=crop` - and the answer cached. It is the second
+time this project has been caught by that version gap; the first cost a
+five-cut edit rendered at 70s instead of 40s.
 
 ### Some footage arrives with its words already in the picture
 

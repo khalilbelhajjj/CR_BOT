@@ -52,6 +52,11 @@ beats a padded 40. Do not fill to reach the ceiling.
 whatever was said next.
 - Cuts between different source videos are good. They are the scene changes \
 that keep attention, and they are what the campaign is paying for.
+- It carries a HOOK CARD: one short line burned over the picture for the \
+first seconds, which is what somebody scrolling with the sound off reads \
+before deciding whether to stop. It is not a title and not a description of \
+the video. It is the promise the clip keeps - the number, the claim, the \
+question the footage answers - in the fewest characters that carry it.
 
 Hard rules:
 
@@ -63,6 +68,10 @@ two sources.
 Never cut into the middle of an argument the viewer has not heard the start of.
 - Obey the campaign's content rules exactly. If it forbids a claim, no chosen \
 segment may make that claim.
+- The hook card may only say something the chosen segments already say. It \
+is burned into the video, so a claim invented for it is a claim the campaign \
+is publishing on somebody's behalf. Quote the footage or summarise it, never \
+add to it, and obey the content rules in it exactly as everywhere else.
 """
 
 #: The answer's shape. Requested as a schema rather than described in prose,
@@ -70,12 +79,20 @@ segment may make that claim.
 #: repaired by hand on the days it improvises.
 SCHEMA: Final[dict[str, Any]] = {
     "type": "object",
-    "required": ["premise", "pieces"],
+    "required": ["premise", "hook_card", "pieces"],
     "additionalProperties": False,
     "properties": {
         "premise": {
             "type": "string",
             "description": "One sentence: what this clip is and why it works.",
+        },
+        "hook_card": {
+            "type": "string",
+            "description": (
+                "The line burned over the first seconds of the clip, in as few "
+                "characters as it takes. A claim the chosen footage actually "
+                "makes - never a new one, and never a description of the video."
+            ),
         },
         "caption": {
             "type": "string",
@@ -125,6 +142,7 @@ def build(
     min_total_s: Decimal,
     max_total_s: Decimal,
     min_piece_s: Decimal,
+    max_hook_chars: int | None = None,
     angle: str | None = None,
     coverage: bool = False,
 ) -> str:
@@ -178,6 +196,15 @@ def build(
         "At least two pieces, and prefer cuts between different sources over "
         "several pieces of the same one."
     )
+    if max_hook_chars is not None:
+        # Stated, because the alternative is a hook written at a comfortable
+        # length, refused downstream for being unreadable in the seconds it has,
+        # and a whole call paid for twice.
+        lines.append(
+            f"The hook card is at most {max_hook_chars} characters - that is how "
+            "many can be read in the time it is on screen, not a style preference. "
+            "Count them."
+        )
 
     lines.append("")
     lines.append("# The footage")

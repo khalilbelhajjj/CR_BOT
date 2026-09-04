@@ -47,6 +47,7 @@ class ClipStore:
         parent_clip_id: uuid.UUID | None = None,
         renderer_version: str | None = None,
         assembled_from: Sequence[dict[str, str]] | None = None,
+        hook_card: str | None = None,
         reason: str | None = None,
     ) -> Clip:
         """Create a clip in ``MOMENT_DETECTED``. Does not commit.
@@ -68,6 +69,11 @@ class ClipStore:
             # NULL for a trim, a list for an edit. Stored as strings because
             # that is what JSONB holds; the caller reads them back as UUIDs.
             assembled_from=list(assembled_from) if assembled_from else None,
+            # Blank is stored as NULL rather than as an empty line: "nobody
+            # wrote a hook" and "the hook is the empty string" are the same
+            # fact, and two spellings of it would both have to be handled
+            # everywhere the card is read.
+            hook_card=(hook_card or "").strip() or None,
             template_id=template_id,
             parent_clip_id=parent_clip_id,
             content_type=content_type.value,

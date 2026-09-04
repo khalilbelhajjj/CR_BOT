@@ -26,9 +26,12 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from cros.core.errors import CrosError
+from cros.core.logging import get_logger
 from cros.core.ports.transcription import Transcript as DomainTranscript
-from cros.core.ports.transcription import TranscriptSegment
+from cros.core.ports.transcription import TranscriptSegment, TranscriptWord
 from cros.infrastructure.postgres.models import Transcript
+
+logger = get_logger(__name__)
 
 
 class TranscriptStore:
@@ -112,12 +115,33 @@ class TranscriptStore:
 
 
 def _segment_payload(segment: TranscriptSegment) -> dict[str, Any]:
-    return {
+    """One segment as JSON, with its words nested inside it.
+
+    Nested rather than a second column, and rather than a table of their own,
+    because a word only means anything as part of the segment it was aligned
+    against: it is read whenever that segment is read, never on its own, and
+    never joined to. The column is JSONB, so the key is simply absent on every
+    row written before this - which is what :func:`_segment_of` reads as "this
+    transcript has no word timings", the same answer it gives for a decoder
+    that produced none.
+    """
+    payload: dict[str, Any] = {
         "start_s": segment.start_s,
         "end_s": segment.end_s,
         "text": segment.text,
         "confidence": segment.confidence,
     }
+    if segment.words:
+        payload["words"] = [
+            {
+                "start_s": word.start_s,
+                "end_s": word.end_s,
+                "text": word.text,
+                "confidence": word.confidence,
+            }
+            for word in segment.words
+        ]
+    return payload
 
 
 def _segment_of(payload: dict[str, Any], transcript_id: uuid.UUID) -> TranscriptSegment:
@@ -138,7 +162,47 @@ def _segment_of(payload: dict[str, Any], transcript_id: uuid.UUID) -> Transcript
         end_s=end,
         text=text,
         confidence=None if confidence is None else float(confidence),
+        words=_words_of(payload.get("words"), transcript_id),
     )
+
+
+def _words_of(raw: Any, transcript_id: uuid.UUID) -> tuple[TranscriptWord, ...]:
+    """The segment's stored words, and nothing where there are none.
+
+    **A malformed word is dropped; a malformed segment is refused.** The
+    asymmetry is deliberate and is the same one the whisper adapter makes: a
+    segment's timings are where the clip is cut from, so a corrupt one would cut
+    the wrong part of the video and there is no safe reading of it. A word's
+    timings decide where a highlight sits inside a line that is on screen
+    either way, so the worst a missing one costs is that one word never lights
+    up - which is not worth refusing a transcript, and therefore a whole clip,
+    over.
+    """
+    if not isinstance(raw, list):
+        return ()
+    words: list[TranscriptWord] = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        try:
+            start = float(entry["start_s"])
+            end = float(entry["end_s"])
+            text = str(entry["text"])
+        except (KeyError, TypeError, ValueError):
+            logger.warning("transcript.word_unreadable", transcript_id=str(transcript_id))
+            continue
+        if not text.strip() or end < start or start < 0:
+            continue
+        confidence = entry.get("confidence")
+        words.append(
+            TranscriptWord(
+                start_s=start,
+                end_s=end,
+                text=text,
+                confidence=None if confidence is None else float(confidence),
+            )
+        )
+    return tuple(words)
 
 
 transcript_store = TranscriptStore()

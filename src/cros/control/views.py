@@ -13,8 +13,9 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 
+from cros.campaign.discovery import FetchGrant
 from cros.core.domain.enums import PostVisibility, Remedy
 from cros.core.economics import CampaignScore
 from cros.core.services.kill_switch import KillSwitchState
@@ -90,6 +91,11 @@ class ClipView:
     #: True when a fetchable URL for the file was produced. False means the
     #: card carries no video, and says so rather than implying one is above it.
     has_video: bool = False
+    #: The line burned over the clip's opening seconds, when there is one. The
+    #: exception to this view's "everything is measured" rule, and deliberately:
+    #: it is the one thing on the card the operator can judge *before* watching,
+    #: and the words are what a scrolling viewer decides on.
+    hook_card: str | None = None
 
     @property
     def frame(self) -> str | None:
@@ -224,3 +230,21 @@ class StatusView:
     @property
     def total(self) -> int:
         return sum(self.counts.values())
+
+
+@dataclass(frozen=True, slots=True)
+class SourcesView:
+    """What CROS may read automatically, as of one moment.
+
+    ``today`` is carried rather than looked up when the card is rendered, for
+    the reason every other view in this module carries its clock: whether a
+    grant has expired is a fact about a moment, and a card that decided it at
+    render time would answer a different question from the one the service was
+    asked.
+    """
+
+    grants: tuple[FetchGrant, ...]
+    #: The listing URLs actually swept - the active ones. A retired plan is on
+    #: file and is not read, and a card that showed it would suggest otherwise.
+    listings: tuple[str, ...]
+    today: date

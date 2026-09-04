@@ -41,7 +41,7 @@ from cros.infrastructure.publishing import ASSISTED_PLATFORMS, AssistedPublisher
 from cros.infrastructure.publishing.youtube import PLATFORM as YOUTUBE_PLATFORM
 from cros.infrastructure.publishing.youtube import YouTubePublisher
 from cros.infrastructure.storage.s3_storage import S3Storage
-from cros.infrastructure.video import FfmpegRenderer
+from cros.infrastructure.video import SCANNER_ID, FfmpegRenderer, FfmpegSalienceScanner
 
 logger = get_logger(__name__)
 
@@ -318,9 +318,19 @@ def configure_content_from_settings(settings: Settings | None = None) -> None:
             ffprobe_path=resolved.ffprobe_path,
             font_path=resolved.ffmpeg_font_path or None,
             caption_font=resolved.caption_font,
-        )
+        ),
+        # Wired here and not left optional in practice, because an adapter
+        # nobody wires is an adapter that does not exist - this codebase has
+        # met that six times. It needs the same FFmpeg and the same bucket the
+        # renderer beside it uses, and nothing else.
+        scanner=FfmpegSalienceScanner(storage=storage, ffmpeg_path=resolved.ffmpeg_path),
     )
-    logger.info("content.configured", storage="s3", transcriber="faster-whisper")
+    logger.info(
+        "content.configured",
+        storage="s3",
+        transcriber="faster-whisper",
+        scanner=SCANNER_ID,
+    )
 
 
 def configure_providers_from_settings(

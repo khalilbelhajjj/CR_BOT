@@ -36,10 +36,14 @@ from cros.core.domain.rules_spec import ContentConstraints, ModificationPolicy
 from cros.core.policies.render_loader import RenderPolicy
 from cros.core.render.models import (
     Assemble,
+    AssemblyPiece,
     BurnCaptions,
+    BurnHookCard,
+    CaptionStyle,
     Cut,
     DrawText,
     FitMode,
+    FramePoint,
     NormaliseAudio,
     Overlay,
     PlanFactor,
@@ -65,12 +69,26 @@ def plan_clip(
     constraints: ContentConstraints | None,
     policy: RenderPolicy,
     now: datetime,
+    hook_card: str | None = None,
+    crop_path: Sequence[FramePoint] = (),
 ) -> PlanResult:
     """Decide what to render, or refuse and say why.
 
     ``span`` is ``None`` for :attr:`ContentType.NO_MODIFICATION`, which posts
     the file as it is and therefore has no span to choose. Every other type
     needs one: a clip is a cut, and a cut needs somewhere to cut.
+
+    ``hook_card`` is the one input here that belongs to the *clip* rather than
+    to the template, the source or the brief: the sentence burned over the
+    opening seconds. It defaults to ``None`` because most callers have none -
+    a clip planned from a detected moment never had words written about it -
+    and a template that asks for a card without them says so and goes without.
+
+    ``crop_path`` is where the crop is centred over the cut, measured off the
+    file by :mod:`cros.core.render.framing`. Empty is the ordinary answer and
+    means the centred crop every clip has always had. The template still
+    decides: a path handed to a template with ``follow_picture`` off is dropped
+    here, because the template is the thing an operator edits and reads.
     """
     factors: list[PlanFactor] = []
 
@@ -110,6 +128,7 @@ def plan_clip(
 
     _check_geometry(template, policy, constraints, factors)
     _check_captions(template, policy, factors)
+    _check_hook_card(template, policy, factors)
     _check_brief_requirements(template, constraints, factors)
     if any(factor.impact is PlanImpact.REFUSAL for factor in factors):
         return PlanResult(None, tuple(factors), policy.version_tag, now)
@@ -121,11 +140,25 @@ def plan_clip(
         template=template,
         policy=policy,
         factors=factors,
+        hook_card=hook_card,
+        clip_duration_s=duration,
     )
+    # Asked again, because the hook card is planned in there and can refuse: a
+    # hook nobody can read in the seconds it is up is not fixed by rendering it.
+    if any(factor.impact is PlanImpact.REFUSAL for factor in factors):
+        return PlanResult(None, tuple(factors), policy.version_tag, now)
     _disclose(source, template, constraints, factors)
 
+    path = _crop_path(template, crop_path, factors)
     plan = RenderPlan(
-        cuts=(Cut(source_storage_key=source.storage_key, start_s=start_s, end_s=end_s),),
+        cuts=(
+            Cut(
+                source_storage_key=source.storage_key,
+                start_s=start_s,
+                end_s=end_s,
+                crop_path=path,
+            ),
+        ),
         content_type=template.content_type,
         width=template.width,
         height=template.height,
@@ -143,13 +176,14 @@ def plan_clip(
 
 def plan_assembly(
     *,
-    pieces: Sequence[tuple[SourceMedia, Span]],
+    pieces: Sequence[AssemblyPiece],
     template: TemplateSpec,
     template_name: str,
     template_version: int,
     constraints: ContentConstraints | None,
     policy: RenderPolicy,
     now: datetime,
+    hook_card: str | None = None,
 ) -> PlanResult:
     """Decide what to edit together, or refuse and say why.
 
@@ -171,6 +205,10 @@ def plan_assembly(
       asks for is real, but a chop out of the middle of a sentence is a scene
       change *and* a broken sentence - and the audio is what a viewer notices.
       Pieces here keep their own sound, so each has to survive being heard.
+      Checked against the *piece*, which may reach here as several spans: a
+      passage whose internal pauses were removed is still one passage, and its
+      continuations resume in silence rather than mid-word. See
+      :class:`~cros.core.render.models.AssemblyPiece`.
     Captions are **not** among them, and were until 2026-08-27. The refusal was
     true about the arithmetic - cues are timed against one source's clock and an
     assembly has none - and wrong about what to do with it: it left the one
@@ -201,9 +239,9 @@ def plan_assembly(
             now,
         )
 
-    first_source = pieces[0][0]
+    first_source = pieces[0].source
     early = _refuse_early(
-        span=pieces[0][1],
+        span=pieces[0].spans[0],
         source=first_source,
         template=template,
         constraints=constraints,
@@ -213,12 +251,23 @@ def plan_assembly(
         return PlanResult(None, (early,), policy.version_tag, now)
 
     cuts: list[Cut] = []
-    for index, (source, span) in enumerate(pieces, start=1):
-        bounded = _span(span, source, factors)
-        if bounded is None:
-            return PlanResult(None, tuple(factors), policy.version_tag, now)
-        start_s, end_s = bounded
-        piece_duration = quantize_time(end_s - start_s)
+    trimmed_pauses = 0
+    for index, piece in enumerate(pieces, start=1):
+        piece_cuts: list[Cut] = []
+        for position, span in enumerate(piece.spans):
+            bounded = _span(span, piece.source, factors)
+            if bounded is None:
+                return PlanResult(None, tuple(factors), policy.version_tag, now)
+            start_s, end_s = bounded
+            piece_cuts.append(
+                Cut(
+                    source_storage_key=piece.source.storage_key,
+                    start_s=start_s,
+                    end_s=end_s,
+                    crop_path=_crop_path(template, piece.path_for(position), factors),
+                )
+            )
+        piece_duration = quantize_time(sum((cut.duration_s for cut in piece_cuts), Decimal(0)))
         if piece_duration < policy.output.min_piece_duration_s:
             factors.append(
                 PlanFactor(
@@ -234,7 +283,25 @@ def plan_assembly(
                 )
             )
             return PlanResult(None, tuple(factors), policy.version_tag, now)
-        cuts.append(Cut(source_storage_key=source.storage_key, start_s=start_s, end_s=end_s))
+        trimmed_pauses += len(piece_cuts) - 1
+        cuts.extend(piece_cuts)
+
+    if trimmed_pauses:
+        # Disclosed rather than silent. These joins are inside what a viewer
+        # hears as one continuous passage, so they are the ones a reviewer would
+        # otherwise meet in the file with no idea they were deliberate.
+        factors.append(
+            PlanFactor(
+                code="pauses_removed_inside_pieces",
+                label=f"{trimmed_pauses} silence(s) cut out of the middle of a piece",
+                impact=PlanImpact.ADJUSTMENT,
+                detail=(
+                    "The speech in these pieces is continuous and the file is not: the "
+                    "long pauses inside them were taken out, leaving a beat where each "
+                    "one was. The words are all still there and in order."
+                ),
+            )
+        )
 
     total = quantize_time(sum((cut.duration_s for cut in cuts), Decimal(0)))
     bounds = _duration_bounds(constraints, template, policy)
@@ -294,6 +361,7 @@ def plan_assembly(
         return PlanResult(None, tuple(factors), policy.version_tag, now)
 
     _check_geometry(template, policy, constraints, factors)
+    _check_hook_card(template, policy, factors)
     _check_brief_requirements(template, constraints, factors)
     if any(factor.impact is PlanImpact.REFUSAL for factor in factors):
         return PlanResult(None, tuple(factors), policy.version_tag, now)
@@ -313,8 +381,15 @@ def plan_assembly(
         # mixes subtitled footage with clean footage still needs captions, or
         # the clean half is silent; the cue builder leaves the subtitled pieces
         # out, so the words appear exactly where they are missing.
-        carries_subtitles=all(piece.carries_subtitles for piece, _ in pieces),
+        carries_subtitles=all(piece.source.carries_subtitles for piece in pieces),
+        hook_card=hook_card,
+        # The finished clip's length, which for an edit is every piece added up.
+        # The first cut's duration would be the wrong number to check a card
+        # against: it is one piece of the clip the card opens.
+        clip_duration_s=total,
     )
+    if any(factor.impact is PlanImpact.REFUSAL for factor in factors):
+        return PlanResult(None, tuple(factors), policy.version_tag, now)
     ops: tuple[RenderOp, ...] = (
         Assemble(cuts=tuple(cuts)),
         *(op for op in tail if not isinstance(op, Trim)),
@@ -348,7 +423,7 @@ def plan_assembly(
         template_name=template_name,
         template_version=template_version,
         renderer_version=policy.renderer_version,
-        expects_audio=all(source.has_audio is not False for source, _ in pieces),
+        expects_audio=all(piece.source.has_audio is not False for piece in pieces),
     )
     return PlanResult(plan, tuple(factors), policy.version_tag, now)
 
@@ -630,6 +705,102 @@ def _check_geometry(
         )
 
 
+def _caption_op(
+    template: TemplateSpec,
+    policy: RenderPolicy,
+    factors: list[PlanFactor],
+) -> BurnCaptions:
+    """The caption operation, with the moving style's page ceiling applied.
+
+    **The one place a template's own number is overruled rather than refused.**
+    Everywhere else in this planner a template outside the policy is a refusal,
+    because a silently resized output satisfies nobody. This is the exception,
+    and it earns it: the template's figure is not wrong, it is an answer to the
+    other question. 42 characters over two lines is what a *subtitle* should be,
+    and every template in production states it because until now every caption
+    was one. Refusing them would stop the whole pipeline over a number that was
+    correct when it was written.
+
+    So it is narrowed and said out loud. The factor is an ADJUSTMENT because
+    that is exactly what it is - the clip is not the one the template asked for
+    - and it names the fix, so an operator who edits the template once stops
+    seeing it.
+    """
+    captions = template.captions
+    per_line = captions.max_chars_per_line
+    lines = captions.max_lines
+    if captions.style is CaptionStyle.WORD:
+        per_line = min(per_line, policy.captions.word_max_chars_per_line)
+        lines = min(lines, policy.captions.word_max_lines)
+        if (per_line, lines) != (captions.max_chars_per_line, captions.max_lines):
+            factors.append(
+                PlanFactor(
+                    code="caption_page_narrowed_for_word_style",
+                    label=f"Caption pages cut to {per_line} characters over {lines} line(s)",
+                    impact=PlanImpact.ADJUSTMENT,
+                    detail=(
+                        f"This template asks for {captions.max_chars_per_line} characters "
+                        f"over {captions.max_lines} line(s), which is a subtitle's shape. "
+                        "Its captions follow the spoken word, and a page of that size is "
+                        "one nobody can take in at a glance - the lit word has to be "
+                        "searched for. The render policy caps a moving caption's page at "
+                        f"{policy.captions.word_max_chars_per_line} characters over "
+                        f"{policy.captions.word_max_lines} line(s). Set those figures on "
+                        "the template to stop being told."
+                    ),
+                )
+            )
+    return BurnCaptions(
+        position=captions.position,
+        font_size_ratio=captions.font_size_ratio,
+        max_chars_per_line=per_line,
+        max_lines=lines,
+        box_colour=captions.box_colour,
+        text_colour=captions.text_colour,
+        style=captions.style,
+        highlight_colour=captions.highlight_colour,
+    )
+
+
+def _crop_path(
+    template: TemplateSpec,
+    path: Sequence[FramePoint],
+    factors: list[PlanFactor],
+) -> tuple[FramePoint, ...]:
+    """The path this cut will actually be cropped along, and the record of it.
+
+    **The template is the authority, not the caller.** A path measured for a
+    template that has ``follow_picture`` off is dropped here rather than
+    honoured, because the template is what an operator edits and reads, and a
+    clip that moved its crop against what the template says is a clip whose
+    template no longer describes it. The measurement was still worth taking -
+    it cost a decode - but it does not get to overrule the document.
+
+    A path that is used is **disclosed**, once, whatever its length. The crop
+    moving is visible in the output and invisible in every other record, which
+    is the exact shape of the defects this planner exists to prevent.
+    """
+    if not path or not template.follow_picture:
+        return ()
+    if not any(factor.code == "crop_follows_picture" for factor in factors):
+        moves = "does not move" if len(path) < 2 else f"moves {len(path) // 2} time(s)"
+        factors.append(
+            PlanFactor(
+                code="crop_follows_picture",
+                label=f"The crop is placed where the picture is, and {moves}",
+                impact=PlanImpact.DISCLOSURE,
+                detail=(
+                    "A crop into a vertical frame removes most of the width, and it "
+                    "removed the middle of it until now whatever was in the shot. The "
+                    "picture was measured - where it moves and where the detail is - "
+                    "and the crop is placed there instead. Where the measurement had "
+                    "no clear answer the crop stays centred, as before."
+                ),
+            )
+        )
+    return tuple(path)
+
+
 def _check_captions(
     template: TemplateSpec,
     policy: RenderPolicy,
@@ -676,6 +847,40 @@ def _check_captions(
         )
 
 
+def _check_hook_card(
+    template: TemplateSpec,
+    policy: RenderPolicy,
+    factors: list[PlanFactor],
+) -> None:
+    """The card's geometry, against the policy's bounds for a card.
+
+    Its own bounds rather than the caption block's, because the two are set to
+    different jobs: a caption is read while the speech it belongs to plays and
+    a card is read at a glance in a feed, so the size that is right for one is
+    small for the other. A template that asked for a caption-sized hook would
+    pass the caption bounds and fail the thing the card is for.
+    """
+    spec = template.hook_card
+    if spec is None:
+        return
+
+    bounds = policy.hook_card
+    if not (bounds.min_font_size_ratio <= spec.font_size_ratio <= bounds.max_font_size_ratio):
+        factors.append(
+            PlanFactor(
+                code="hook_card_font_outside_policy",
+                label=f"A hook card font ratio of {spec.font_size_ratio} is out of bounds",
+                impact=PlanImpact.REFUSAL,
+                detail=(
+                    f"The render policy allows {bounds.min_font_size_ratio} to "
+                    f"{bounds.max_font_size_ratio} of the output height for the opening "
+                    "card. Below that it is a caption nobody glances at; above it there "
+                    "is no clip left underneath it."
+                ),
+            )
+        )
+
+
 # =============================================================================
 # Operations
 # =============================================================================
@@ -690,6 +895,8 @@ def _operations(
     policy: RenderPolicy,
     factors: list[PlanFactor],
     carries_subtitles: bool | None = None,
+    hook_card: str | None = None,
+    clip_duration_s: Decimal | None = None,
 ) -> tuple[RenderOp, ...]:
     """The steps, in the order the renderer must apply them.
 
@@ -734,16 +941,16 @@ def _operations(
             )
         )
     elif template.captions.enabled:
-        ops.append(
-            BurnCaptions(
-                position=template.captions.position,
-                font_size_ratio=template.captions.font_size_ratio,
-                max_chars_per_line=template.captions.max_chars_per_line,
-                max_lines=template.captions.max_lines,
-                box_colour=template.captions.box_colour,
-                text_colour=template.captions.text_colour,
-            )
-        )
+        ops.append(_caption_op(template, policy, factors))
+
+    _plan_hook_card(
+        ops=ops,
+        template=template,
+        policy=policy,
+        factors=factors,
+        text=hook_card,
+        clip_duration_s=clip_duration_s,
+    )
 
     ops.extend(
         DrawText(
@@ -783,6 +990,104 @@ def _operations(
             ops.append(NormaliseAudio(target_lufs=policy.encode.loudness_target_lufs))
 
     return tuple(ops)
+
+
+def _plan_hook_card(
+    *,
+    ops: list[RenderOp],
+    template: TemplateSpec,
+    policy: RenderPolicy,
+    factors: list[PlanFactor],
+    text: str | None,
+    clip_duration_s: Decimal | None,
+) -> None:
+    """Put the opening card in the plan, or say why the clip goes without one.
+
+    Three things can be true here and only one of them produces a card.
+
+    **The template does not ask for one.** Nothing to say: a template with no
+    ``hook_card`` block is a template that burns no card, which is a decision
+    somebody took and not an omission worth a factor.
+
+    **The template asks and the clip brought no words.** An ADJUSTMENT, not a
+    refusal. The words are the clip's - they come from whoever chose the cuts -
+    and a clip planned from a detected moment has never had them. The template
+    is still right about every edited clip it will be used on, and a clip with
+    no card is publishable; a clip that cannot be planned is not.
+
+    **The words are longer than the window can carry.** A REFUSAL, and it is
+    the one judgement call in this function. Shortening somebody's sentence to
+    make it fit is a rewrite, not a fit, and the alternative - leaving the card
+    up past the window - is a title card rather than a hook. Both of those
+    silently produce something other than what was asked for, where a refusal
+    changes no state and is fixed by writing a shorter hook.
+    """
+    spec = template.hook_card
+    if spec is None:
+        return
+
+    hook = (text or "").strip()
+    if not hook:
+        factors.append(
+            PlanFactor(
+                code="no_hook_card_text",
+                label="The template burns an opening card and this clip has no hook line",
+                impact=PlanImpact.ADJUSTMENT,
+                detail=(
+                    "A hook card's words are the clip's, not the template's - a fixed "
+                    "hook would be the same promise on every clip, which is the one "
+                    "thing a hook may not be. This clip was planned without them, so "
+                    "the card is left off and everything else the template asks for "
+                    "still happens."
+                ),
+            )
+        )
+        return
+
+    bounds = policy.hook_card
+    if len(hook) > bounds.max_characters:
+        factors.append(
+            PlanFactor(
+                code="hook_card_too_long",
+                label=f"The hook is {len(hook)} characters and {bounds.max_characters} fit",
+                impact=PlanImpact.REFUSAL,
+                detail=(
+                    f"At {bounds.characters_per_second} characters a second this hook "
+                    f"needs {len(hook) / bounds.characters_per_second:.1f}s to read and "
+                    f"the card may stay {bounds.max_seconds}s. Cutting it down is a "
+                    "rewrite of somebody's sentence and leaving it up longer makes it a "
+                    "title card, so neither is done here: write a shorter hook."
+                ),
+            )
+        )
+        return
+
+    seconds = quantize_time(bounds.seconds_for(hook))
+    if clip_duration_s is not None and seconds >= clip_duration_s:
+        factors.append(
+            PlanFactor(
+                code="hook_card_outlasts_the_clip",
+                label=f"The card runs {seconds}s of a {clip_duration_s}s clip",
+                impact=PlanImpact.REFUSAL,
+                detail=(
+                    "A card still on screen when the clip ends is a title card, not a "
+                    "hook: nothing is left for it to have hooked the viewer into. "
+                    "Either the hook is shorter or the clip is longer."
+                ),
+            )
+        )
+        return
+
+    ops.append(
+        BurnHookCard(
+            text=hook,
+            end_s=seconds,
+            position=spec.position,
+            font_size_ratio=spec.font_size_ratio,
+            box_colour=spec.box_colour,
+            text_colour=spec.text_colour,
+        )
+    )
 
 
 # =============================================================================

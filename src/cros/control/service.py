@@ -72,6 +72,7 @@ from cros.control.views import (
     ChannelChoice,
     ClipView,
     PostView,
+    SourcesView,
     StatusView,
 )
 from cros.core.attention import Bucket, Waiting
@@ -127,6 +128,7 @@ from cros.infrastructure.postgres.actions import (
 from cros.infrastructure.postgres.audit import AuditLog, audit_log
 from cros.infrastructure.postgres.campaign_rules import campaign_rules_store
 from cros.infrastructure.postgres.clips import clip_store
+from cros.infrastructure.postgres.consent import consent_store
 from cros.infrastructure.postgres.kill_switch import PostgresKillSwitch
 from cros.infrastructure.postgres.metrics import metric_store
 from cros.infrastructure.postgres.models import Account, Campaign, Clip, Metric, Post, Template
@@ -522,6 +524,38 @@ class ControlPlane:
     def accounts(self) -> list[AccountView]:
         with session_scope() as session:
             return [self._account_view(row) for row in account_store.all(session)]
+
+    def sources(self) -> SourcesView:
+        """What CROS is permitted to read automatically, and what it reads.
+
+        Revoked and expired grants are included rather than filtered out. The
+        question this card answers is "why is nothing arriving", and "consent
+        for that host ran out on the 30th" is the answer, where an empty list
+        would say the opposite of the truth.
+        """
+        with session_scope() as session:
+            grants = consent_store.grants(session)
+            listings = tuple(plan.listing_url for plan in consent_store.plans(session))
+        return SourcesView(grants=grants, listings=listings, today=self.now().date())
+
+    def stop_reading(self, *, domain: str, reason: str, by_user_id: int) -> str:
+        """Withdraw consent for one host, from a phone.
+
+        The one half of consent that belongs on a phone. Recording a grant is
+        transcription of a reply and wants a keyboard; withdrawing one is urgent
+        and wants whatever is in your hand - a platform that has asked you to
+        stop should not have to wait until you are at a desk.
+
+        Takes effect on the next sweep rather than mid-sweep, and that is the
+        honest granularity: the source reads the grants once when it is built,
+        which is what stops a permission changing halfway through a run.
+        """
+        self.authorise(by_user_id)
+        with session_scope() as session:
+            row = consent_store.revoke_grant(
+                session, domain=domain, at=self.now(), reason=reason
+            )
+            return row.domain
 
     def link_account(
         self, *, platform: str, handle: str, by_user_id: int, **fields: Any
@@ -1681,6 +1715,7 @@ class ControlPlane:
             campaign_title=campaign_title,
             state_reason=row.state_reason,
             has_video=self._video_url(row.id, storage_key=row.storage_key) is not None,
+            hook_card=row.hook_card,
         )
 
     def _video_bytes(self, clip_id: uuid.UUID) -> bytes | None:

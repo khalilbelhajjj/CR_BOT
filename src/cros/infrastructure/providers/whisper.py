@@ -65,6 +65,7 @@ from cros.core.ports.transcription import (
     Transcript,
     TranscriptionRequest,
     TranscriptSegment,
+    TranscriptWord,
 )
 from cros.core.ports.usage import Money, ProviderCall, Usage
 
@@ -91,6 +92,12 @@ _DEFAULT_SUFFIX: Final[str] = ".media"
 # =============================================================================
 
 
+class WhisperWord(Protocol):
+    start: float
+    end: float
+    word: str
+
+
 class WhisperSegment(Protocol):
     start: float
     end: float
@@ -111,6 +118,7 @@ class WhisperModel(Protocol):
         language: str | None,
         beam_size: int,
         vad_filter: bool,
+        word_timestamps: bool,
     ) -> tuple[Iterable[WhisperSegment], WhisperInfo]: ...
 
 
@@ -185,6 +193,15 @@ class WhisperTranscriber:
                     language=language,
                     beam_size=request.beam_size,
                     vad_filter=request.vad_filter,
+                    # Asked for always, and the cost is why that is a decision
+                    # rather than a default. Word timings make faster-whisper
+                    # run its alignment pass, which is roughly a fifth again on
+                    # top of the decode - paid once per asset, cached forever,
+                    # and the thing two features downstream are built on. The
+                    # alternative is a flag whose "off" setting silently
+                    # produces clips with static captions and untrimmed pauses,
+                    # which is a worse failure than being slower.
+                    word_timestamps=True,
                 )
                 # faster-whisper decodes lazily: the generator is where the
                 # work actually happens, so it is consumed inside the guard
@@ -232,6 +249,7 @@ class WhisperTranscriber:
                 "compute_type": self._compute_type,
                 "beam_size": str(request.beam_size),
                 "vad_filter": str(request.vad_filter).lower(),
+                "word_timestamps": "true",
                 "language_requested": language or "auto",
             },
         )
@@ -242,6 +260,11 @@ class WhisperTranscriber:
             model=self.model_id,
             language=transcript.language,
             segments=len(segments),
+            # Counted, because zero here is the one failure this adapter cannot
+            # raise on: a build of faster-whisper that ignores the flag returns
+            # a perfectly good transcript with no word timings in it, and the
+            # captions two layers down quietly go back to being static.
+            words=sum(len(segment.words) for segment in segments),
             duration_s=duration_s,
             latency_ms=latency_ms,
         )
@@ -396,7 +419,54 @@ def _segment(raw: WhisperSegment, position: int) -> TranscriptSegment:
         end_s=end,
         text=str(raw.text).strip(),
         confidence=_from_logprob(getattr(raw, "avg_logprob", None)),
+        words=_words(getattr(raw, "words", None), start=start, end=end),
     )
+
+
+def _words(
+    raw_words: Iterable[WhisperWord] | None, *, start: float, end: float
+) -> tuple[TranscriptWord, ...]:
+    """The segment's words, or none at all - never a fabricated distribution.
+
+    Three things are guarded, and each one has to be, because the alignment pass
+    is a separate model from the decoder and is wrong in its own ways:
+
+    **An absent list is absent.** ``getattr`` rather than ``raw.words``: a build
+    that ignores ``word_timestamps``, and every stub in the test suite written
+    before this existed, has no attribute at all. The answer is an empty tuple,
+    which every consumer already handles.
+
+    **A word outside its segment is clamped into it, not dropped.** The aligner
+    occasionally puts the first word a few milliseconds before the segment it
+    belongs to. Dropping it loses a word from the caption; trusting it puts a
+    highlight on screen before the line it is part of.
+
+    **A word with impossible timings is dropped, and drops nothing else.** One
+    bad word out of four hundred is not a reason to refuse a transcript - which
+    is the difference between this and :func:`_segment`, where an impossible
+    span is the cut itself and there is nothing to salvage.
+    """
+    if raw_words is None:
+        return ()
+    words: list[TranscriptWord] = []
+    for raw in raw_words:
+        text = str(getattr(raw, "word", "")).strip()
+        if not text:
+            continue
+        try:
+            word_start = max(start, min(end, float(raw.start)))
+            word_end = max(word_start, min(end, float(raw.end)))
+        except (TypeError, ValueError):
+            continue
+        words.append(
+            TranscriptWord(
+                start_s=word_start,
+                end_s=word_end,
+                text=text,
+                confidence=_confidence(getattr(raw, "probability", None)),
+            )
+        )
+    return tuple(words)
 
 
 def _from_logprob(avg_logprob: float | None) -> float | None:

@@ -30,6 +30,7 @@ from cros.control.views import (
     ChannelChoice,
     ClipView,
     PostView,
+    SourcesView,
     StatusView,
 )
 from cros.core.attention import Waiting
@@ -278,6 +279,14 @@ def clip_card(view: ClipView) -> str:
     shown = [part for part in measured if part]
     lines.append(f"File: {' - '.join(shown)}" if shown else "File: nothing was measured.")
 
+    if view.hook_card:
+        # Above the video line rather than below it, because it is the one part
+        # of the card that can be judged without watching anything - and because
+        # a viewer scrolling past decides on these words before they hear a
+        # syllable of the clip they are attached to.
+        lines.append("")
+        lines.append(f'Opens with: "{_clip(view.hook_card)}"')
+
     if not view.has_video:
         lines.append("")
         lines.append(_NO_VIDEO)
@@ -303,6 +312,55 @@ def clip_queue_summary(views: list[ClipView]) -> str:
         f"{'' if view.campaign_title is None else '  ' + view.campaign_title}"
         for view in views
     )
+    return "\n".join(lines)
+
+
+def sources_card(view: SourcesView) -> str:
+    """What CROS is permitted to read automatically, and what it reads.
+
+    Read-only except for the one command beside it, and the split is deliberate.
+    Recording a grant is transcription of a reply - six fields, copied
+    carefully, at a keyboard - and a phone is the wrong instrument for it.
+    *Withdrawing* one is the opposite: it is urgent, it is one word of
+    justification, and the moment it is needed is the moment somebody is
+    holding a phone.
+    """
+    if not view.grants:
+        return (
+            "Nothing is read automatically.\n"
+            "\n"
+            "The platforms that list clipping campaigns prohibit automated reading "
+            "of their pages without their written consent, so CROS reads none of "
+            "them until that consent is on file. Asking for it is a conversation, "
+            "not a setting.\n"
+            "\n"
+            "When a reply arrives, record it at a keyboard:\n"
+            "  python -m cros.cli.discover --grant DOMAIN --by ... --evidence ..."
+        )
+
+    lines: list[str] = [f"{len(view.grants)} platform(s) on file:"]
+    for grant in view.grants:
+        status = "live"
+        if grant.revoked_at is not None:
+            status = f"withdrawn {grant.revoked_at.date()}"
+        elif grant.expires_on is not None and view.today > grant.expires_on:
+            status = f"expired {grant.expires_on}"
+        lines.append("")
+        lines.append(f"{grant.domain}  [{status}]")
+        lines.append(f"  by {grant.granted_by} on {grant.granted_on}")
+        lines.append(f"  {grant.requests_per_minute}/min, scope {' '.join(grant.scope_prefixes)}")
+        if grant.revoked_reason:
+            lines.append(f"  {grant.revoked_reason}")
+
+    lines.append("")
+    if view.listings:
+        lines.append(f"{len(view.listings)} listing(s) swept:")
+        lines.extend(f"  {listing}" for listing in view.listings)
+    else:
+        lines.append("No listings are configured, so nothing is swept.")
+
+    lines.append("")
+    lines.append("Stop reading a platform: /stopreading <domain> <reason>")
     return "\n".join(lines)
 
 

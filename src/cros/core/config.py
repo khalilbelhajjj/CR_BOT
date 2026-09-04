@@ -356,6 +356,19 @@ class Settings(BaseSettings):
     #: enough that a folder nobody touches produces six log lines an hour.
     discovery_poll_interval_minutes: Annotated[int, Field(ge=1, le=1440)] = 10
 
+    #: **Off by default, and a switch is not the permission.** Turning this on
+    #: schedules a sweep of the campaign listings CROS has *written consent* to
+    #: read; with no consent on file the sweep reads nothing and says so. The
+    #: two are separate on purpose: the switch is the operator deciding to run
+    #: it, and the grant is a platform agreeing to be read, and neither one
+    #: substitutes for the other. See ``cros.campaign.discovery.consent``.
+    listing_discovery_enabled: bool = False
+    #: Longer than the mailbox poll, deliberately. A folder is the operator's
+    #: own and costs nothing to look at; this is a request against somebody
+    #: else's server under a rate the operator promised, and campaigns do not
+    #: appear minute by minute.
+    listing_discovery_interval_minutes: Annotated[int, Field(ge=5, le=1440)] = 60
+
     # --- Credential encryption ---------------------------------------------
     credential_encryption_key: SecretStr = SecretStr("")
 

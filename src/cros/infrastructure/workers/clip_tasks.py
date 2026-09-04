@@ -49,11 +49,21 @@ from cros.core.domain.rules_spec import ContentConstraints
 from cros.core.economics.budget import BudgetVerdict, check_render_budget
 from cros.core.errors import CrosError
 from cros.core.logging import get_logger
-from cros.core.policies import EconomicPolicy, load_economic_policy, load_render_policy
+from cros.core.policies import (
+    EconomicPolicy,
+    RenderPolicy,
+    load_economic_policy,
+    load_render_policy,
+)
+from cros.core.ports.salience import SalienceRequest, SalienceScanner
+from cros.core.ports.transcription import TranscriptSegment
 from cros.core.ports.usage import Money
 from cros.core.ports.video import RenderRequest, VideoRenderer
 from cros.core.render import (
+    AssemblyPiece,
     CaptionCue,
+    CueWord,
+    FramePoint,
     PlanResult,
     SourceMedia,
     Span,
@@ -64,6 +74,7 @@ from cros.core.render import (
     plan_from_payload,
     retime,
 )
+from cros.core.render.framing import FramingRules, crop_window_ratio, plan_path
 from cros.infrastructure.postgres.assets import asset_store
 from cros.infrastructure.postgres.campaign_rules import campaign_rules_store
 from cros.infrastructure.postgres.clips import clip_store
@@ -89,22 +100,40 @@ STORAGE_PREFIX: Final[str] = "clips"
 # =============================================================================
 
 _renderer: VideoRenderer | None = None
+_scanner: SalienceScanner | None = None
 _clock: Clock = SystemClock()
 
 
-def configure_clips(*, renderer: VideoRenderer | None = None, clock: Clock | None = None) -> None:
-    """Inject the providers the clip pipeline runs against."""
-    global _renderer, _clock
+def configure_clips(
+    *,
+    renderer: VideoRenderer | None = None,
+    scanner: SalienceScanner | None = None,
+    clock: Clock | None = None,
+) -> None:
+    """Inject the providers the clip pipeline runs against.
+
+    ``scanner`` is the one that may legitimately stay unwired. Every other
+    provider here is something without which no clip exists; this one measures
+    where the picture is so the crop can be placed there, and a pipeline without
+    it produces the centred crop it always did. So there is no
+    ``_require_scanner``, and that asymmetry is deliberate rather than an
+    oversight - it is what lets a deployment adopt the feature by wiring an
+    adapter rather than by changing how clips are made.
+    """
+    global _renderer, _scanner, _clock
     if renderer is not None:
         _renderer = renderer
+    if scanner is not None:
+        _scanner = scanner
     if clock is not None:
         _clock = clock
 
 
 def reset_clips() -> None:
     """Unwire everything, so the pipeline refuses to run. Tests and shutdown."""
-    global _renderer, _clock
+    global _renderer, _scanner, _clock
     _renderer = None
+    _scanner = None
     _clock = SystemClock()
 
 
@@ -283,6 +312,7 @@ def generate_clip(clip_id: uuid.UUID) -> dict[str, Any]:
     choosing another one and re-driving this clip - not by throwing it away.
     """
     renderer = _require_renderer()
+    scanner = _scanner
     policy = load_render_policy()
 
     with session_scope() as session:
@@ -297,7 +327,13 @@ def generate_clip(clip_id: uuid.UUID) -> dict[str, Any]:
         # were shot differently, and a plan made against one file's geometry
         # would be a plan made against a guess for all the others.
         measured = tuple(
-            (_measure_source(renderer, piece_source), span) for piece_source, span in inputs.pieces
+            _followed(
+                replace(piece, source=_measure_source(renderer, piece.source)),
+                template=inputs.spec,
+                scanner=scanner,
+                policy=policy,
+            )
+            for piece in inputs.pieces
         )
         result = plan_assembly(
             pieces=measured,
@@ -307,9 +343,21 @@ def generate_clip(clip_id: uuid.UUID) -> dict[str, Any]:
             constraints=inputs.constraints,
             policy=policy,
             now=_clock.now(),
+            hook_card=inputs.hook_card,
         )
     else:
         result = plan_clip(
+            crop_path=(
+                _crop_path_for(
+                    source,
+                    span=inputs.span,
+                    template=inputs.spec,
+                    scanner=scanner,
+                    policy=policy,
+                )
+                if inputs.span is not None
+                else ()
+            ),
             span=inputs.span,
             source=source,
             template=inputs.spec,
@@ -318,6 +366,7 @@ def generate_clip(clip_id: uuid.UUID) -> dict[str, Any]:
             constraints=inputs.constraints,
             policy=policy,
             now=_clock.now(),
+            hook_card=inputs.hook_card,
         )
 
     if result.plan is None:
@@ -423,6 +472,7 @@ def preview_plan(clip_id: uuid.UUID) -> PlanResult:
         constraints=inputs.constraints,
         policy=policy,
         now=_clock.now(),
+        hook_card=inputs.hook_card,
     )
 
 
@@ -620,7 +670,11 @@ class _Inputs:
     captions: tuple[CaptionCue, ...]
     #: The pieces of an edited clip, in playing order, when there are several.
     #: Empty for an ordinary trim, which ``source`` and ``span`` describe.
-    pieces: tuple[tuple[SourceMedia, Span], ...] = ()
+    pieces: tuple[AssemblyPiece, ...] = ()
+    #: The line burned over the opening seconds, when somebody wrote one. The
+    #: only input to a plan that belongs to the clip rather than to the asset,
+    #: the template or the brief.
+    hook_card: str | None = None
 
 
 def _gather(session: Session, clip: Clip) -> _Inputs:
@@ -662,7 +716,7 @@ def _gather(session: Session, clip: Clip) -> _Inputs:
             content_type=spec.content_type.value,
         )
 
-    pieces: list[tuple[SourceMedia, Span]] = []
+    pieces: list[AssemblyPiece] = []
     #: Each piece's cues, on its *own* source's clock, paired with the span
     #: being taken. ``retime`` turns the list into one timeline below.
     piece_cues: list[tuple[tuple[CaptionCue, ...], Span]] = []
@@ -684,27 +738,25 @@ def _gather(session: Session, clip: Clip) -> _Inputs:
                 entity_id=str(clip.id),
                 asset_id=str(piece_asset.id),
             )
-        piece_span = Span(
-            start_s=Decimal(str(entry["start_s"])),
-            end_s=Decimal(str(entry["end_s"])),
+        piece_source = SourceMedia(
+            storage_key=piece_asset.storage_key,
+            duration_s=_source_duration(piece_asset),
+            media_type=piece_asset.media_type,
+            carries_subtitles=piece_asset.carries_subtitles,
         )
-        pieces.append(
-            (
-                SourceMedia(
-                    storage_key=piece_asset.storage_key,
-                    duration_s=_source_duration(piece_asset),
-                    media_type=piece_asset.media_type,
-                    carries_subtitles=piece_asset.carries_subtitles,
-                ),
-                piece_span,
+        pieces.append(AssemblyPiece(source=piece_source, spans=_spans_of(entry)))
+        # **Per span, not per piece.** A piece whose pauses were removed plays
+        # as several spans with material missing between them, and the cues have
+        # to be re-timed against what plays rather than against the passage the
+        # editor chose - otherwise every caption after the first removed pause
+        # is late by the length of it.
+        for span in pieces[-1].spans:
+            piece_cues.append(
+                (
+                    () if piece_asset.carries_subtitles else _cues(session, piece_asset.id, span),
+                    span,
+                )
             )
-        )
-        piece_cues.append(
-            (
-                () if piece_asset.carries_subtitles else _cues(session, piece_asset.id, piece_span),
-                piece_span,
-            )
-        )
 
     return _Inputs(
         asset_id=asset.id,
@@ -731,6 +783,81 @@ def _gather(session: Session, clip: Clip) -> _Inputs:
             else () if asset.carries_subtitles else _cues(session, asset.id, span)
         ),
         pieces=tuple(pieces),
+        hook_card=clip.hook_card,
+    )
+
+
+def _followed(
+    piece: AssemblyPiece,
+    *,
+    template: TemplateSpec,
+    scanner: SalienceScanner | None,
+    policy: RenderPolicy,
+) -> AssemblyPiece:
+    """The piece with a crop path per span, or exactly the piece it was given."""
+    paths = tuple(
+        _crop_path_for(piece.source, span=span, template=template, scanner=scanner, policy=policy)
+        for span in piece.spans
+    )
+    return piece if not any(paths) else replace(piece, crop_paths=paths)
+
+
+def _crop_path_for(
+    source: SourceMedia,
+    *,
+    span: Span,
+    template: TemplateSpec,
+    scanner: SalienceScanner | None,
+    policy: RenderPolicy,
+) -> tuple[FramePoint, ...]:
+    """Where the crop should sit across one span, or nothing at all.
+
+    **Every failure here is "nothing at all", and that is the whole design.**
+    A crop that is centred is what CROS has always produced; a clip that did not
+    render is not. So a missing scanner, a decoder that will not start, a span
+    the measurement has no opinion about and a template that asks for no
+    horizontal crop all arrive at the same answer, and only the ones worth
+    knowing about are logged.
+
+    The scan is skipped entirely - not run and discarded - whenever the template
+    turns it off or crops nothing horizontally. It costs a decode pass, and a
+    decode nobody uses is the render budget spent on a still frame.
+    """
+    if scanner is None or not template.follow_picture:
+        return ()
+    window = crop_window_ratio(template, source)
+    if window is None:
+        return ()
+    try:
+        scan = scanner.scan(
+            SalienceRequest(
+                storage_key=source.storage_key,
+                start_s=span.start_s,
+                end_s=span.end_s,
+                samples_per_second=Decimal(policy.framing.samples_per_second),
+                window_ratio=window,
+            )
+        ).result
+    except CrosError as exc:
+        # Warned rather than raised. The clip is fine and will be centred; what
+        # is not fine is a render failing over a measurement it does not need.
+        logger.warning(
+            "clip.salience_scan_failed",
+            storage_key=source.storage_key,
+            error=str(exc),
+        )
+        return ()
+    return plan_path(
+        scan.samples,
+        start_s=span.start_s,
+        end_s=span.end_s,
+        rules=FramingRules(
+            dead_zone_ratio=policy.framing.dead_zone_ratio,
+            settle_s=policy.framing.settle_s,
+            move_s=policy.framing.move_s,
+            min_share=policy.framing.min_share,
+            min_coverage=policy.framing.min_coverage,
+        ),
     )
 
 
@@ -789,11 +916,70 @@ def _cues(session: Session, asset_id: uuid.UUID, span: Span | None) -> tuple[Cap
             start_s=Decimal(str(segment.start_s)),
             end_s=Decimal(str(segment.end_s)),
             text=segment.text,
+            words=_cue_words(segment),
         )
         for segment in transcript.segments
         if Decimal(str(segment.end_s)) > span.start_s
         and Decimal(str(segment.start_s)) < span.end_s
         and segment.text.strip()
+    )
+
+
+def _cue_words(segment: TranscriptSegment) -> tuple[CueWord, ...]:
+    """The segment's word timings as cue words, or none at all.
+
+    **Not clipped to the span here, and that is not an oversight.** A trim's
+    cues stay on the source's clock all the way to the renderer, which rebases
+    them against the trim; an edit's go through ``retime``, which clips them to
+    each piece. Clipping in this function would do it a third time, in the one
+    place that does not know which of the two shapes the clip is.
+
+    Whitespace-only words are dropped rather than refused. Some decoders emit a
+    timed token for the pause between sentences, and a highlight on an empty
+    string is a highlight that appears to be on nothing.
+    """
+    return tuple(
+        CueWord(
+            start_s=Decimal(str(word.start_s)),
+            end_s=Decimal(str(word.end_s)),
+            text=word.text,
+        )
+        for word in segment.words
+        if word.text.strip()
+    )
+
+
+def _spans_of(entry: dict[str, Any]) -> tuple[Span, ...]:
+    """What one stored piece is rendered as.
+
+    ``spans`` is written by every version that can remove a pause, and its
+    absence therefore means an older row: one span, the piece's own bounds. A
+    row whose ``spans`` is unreadable falls back to the same thing rather than
+    failing the clip - the bounds are always there, and a clip rendered with its
+    pauses left in is a worse clip, not a wrong one.
+    """
+    raw = entry.get("spans")
+    if isinstance(raw, list) and raw:
+        spans: list[Span] = []
+        for item in raw:
+            try:
+                spans.append(
+                    Span(
+                        start_s=Decimal(str(item["start_s"])),
+                        end_s=Decimal(str(item["end_s"])),
+                    )
+                )
+            except (KeyError, TypeError, ValueError, ArithmeticError):
+                logger.warning("clip.piece_span_unreadable", span=item)
+                spans = []
+                break
+        if spans:
+            return tuple(spans)
+    return (
+        Span(
+            start_s=Decimal(str(entry["start_s"])),
+            end_s=Decimal(str(entry["end_s"])),
+        ),
     )
 
 

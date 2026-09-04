@@ -25,7 +25,7 @@ two never diverge.
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 
@@ -33,6 +33,7 @@ from sqlalchemy import (
     BigInteger,
     Boolean,
     CheckConstraint,
+    Date,
     Float,
     ForeignKey,
     Index,
@@ -603,6 +604,15 @@ class Clip(Base):
     #: self-contained passage, and a piece of an edit is a few seconds because
     #: several have to fit in one post.
     assembled_from: Mapped[list[dict[str, str]] | None] = mapped_column(JSONB)
+    #: The line burned over the opening seconds, in the words of whoever chose
+    #: the cuts. On the clip and not on the template because a fixed hook is the
+    #: same promise on every clip, and not on the plan because the plan is
+    #: written at render time and this is decided when the edit is.
+    #:
+    #: NULL is a clip nobody wrote one for - every clip cut before hook cards
+    #: existed, and every clip planned from a detected moment rather than an
+    #: edit. A template that burns a card discloses that it went without.
+    hook_card: Mapped[str | None] = mapped_column(Text)
 
     created_at: Mapped[datetime] = created_at_column()
     updated_at: Mapped[datetime] = updated_at_column()
@@ -1053,6 +1063,89 @@ class IdempotencyRecord(Base):
     created_at: Mapped[datetime] = created_at_column()
 
 
+# =============================================================================
+# Reading a platform automatically
+# =============================================================================
+
+
+class FetchGrantRow(Base):
+    """One platform's written consent to be read by machine.
+
+    A record of correspondence, not configuration. Everything in it was
+    transcribed from a reply somebody received, and the reason it is a table
+    rather than an environment variable is that the day it matters - a
+    complaint, a suspended account, a letter - the question is *who agreed to
+    what, when, and where can I read it*. An env var answers none of those.
+
+    See ``cros.campaign.discovery.consent`` for what each column means and why
+    the scope, the rate and the user-agent are constraints on **us**.
+    """
+
+    __tablename__ = "fetch_grants"
+
+    id: Mapped[uuid.UUID] = pk_column()
+    #: One grant per host, and the uniqueness is the point: two rows for one
+    #: domain would mean two answers to "may we", and the code would take
+    #: whichever the query happened to order first.
+    domain: Mapped[str] = mapped_column(String(253), nullable=False, unique=True)
+    granted_by: Mapped[str] = mapped_column(Text, nullable=False)
+    granted_on: Mapped[date] = mapped_column(Date, nullable=False)
+    #: Where the written consent can be read. Not verifiable by anything here,
+    #: and required anyway: a grant nobody can produce evidence for is the
+    #: situation this table exists to prevent.
+    evidence: Mapped[str] = mapped_column(Text, nullable=False)
+    #: Path prefixes, as a JSON array. A whole-site grant is ``["/"]`` and has
+    #: to be written out, so that it is a thing somebody decided rather than a
+    #: default nobody noticed.
+    scope_prefixes: Mapped[list[str]] = mapped_column(JSONB, nullable=False)
+    requests_per_minute: Mapped[int] = mapped_column(Integer, nullable=False)
+    user_agent: Mapped[str] = mapped_column(Text, nullable=False)
+    expires_on: Mapped[date | None] = mapped_column(Date)
+    revoked_at: Mapped[datetime | None] = timestamp_column()
+    revoked_reason: Mapped[str | None] = mapped_column(Text)
+    #: Whether the consent supersedes the site's own ``robots.txt``. False
+    #: unless somebody recorded otherwise: two instructions from one
+    #: organisation disagreeing is a thing a person resolves, not the code.
+    overrides_robots: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
+    notes: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+
+    created_at: Mapped[datetime] = created_at_column()
+    updated_at: Mapped[datetime] = updated_at_column()
+
+
+class CrawlPlanRow(Base):
+    """Which page CROS reads on a granted host, and which links it follows.
+
+    Separate from :class:`FetchGrantRow` because they are different kinds of
+    fact. The grant is what somebody at the platform agreed to and is evidence
+    in a disagreement; this is what CROS chose to do with that permission, and
+    changes whenever a menu moves. A plan whose domain has no live grant is
+    simply never run - which is why a plan can be written before consent
+    arrives, and does nothing until it does.
+    """
+
+    __tablename__ = "crawl_plans"
+
+    id: Mapped[uuid.UUID] = pk_column()
+    domain: Mapped[str] = mapped_column(String(253), nullable=False, index=True)
+    listing_url: Mapped[str] = mapped_column(Text, nullable=False)
+    #: A regular expression matched against a link's path. Without it a listing
+    #: page's links to its own terms, its login and its blog would each be
+    #: fetched, parsed and turned into a campaign nobody wants.
+    campaign_path_pattern: Mapped[str] = mapped_column(Text, nullable=False)
+    max_campaigns: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("25"))
+    #: Off is the way a plan is retired. Deleting one would lose which listing
+    #: a campaign on file came from.
+    active: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("true"))
+
+    created_at: Mapped[datetime] = created_at_column()
+    updated_at: Mapped[datetime] = updated_at_column()
+
+    __table_args__ = (UniqueConstraint("listing_url", name="uq_crawl_plans_listing_url"),)
+
+
 #: Every model, in dependency order. Used by the schema-parity test.
 ALL_MODELS = (
     Campaign,
@@ -1077,4 +1170,6 @@ ALL_MODELS = (
     TelegramAction,
     SystemFlag,
     IdempotencyRecord,
+    FetchGrantRow,
+    CrawlPlanRow,
 )

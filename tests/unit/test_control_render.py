@@ -27,6 +27,7 @@ from cros.control.render import (
     queue_summary,
     refusal_line,
     score_lines,
+    sources_card,
     status_card,
     sweep_card,
     unparsed_clause_messages,
@@ -873,3 +874,86 @@ class TestTheWaitingCard:
 
         assert "today" in card
         assert "0d" not in card
+
+
+class TestSourcesCard:
+    """What CROS is allowed to read by itself, on a phone.
+
+    The card an operator opens to answer "why is nothing arriving", so the two
+    interesting cases are both the ones where the answer is "it is not allowed
+    to" - and each has to say which kind of not-allowed it is.
+    """
+
+    @staticmethod
+    def _grant(**overrides):
+        from datetime import date
+
+        from cros.campaign.discovery import FetchGrant
+
+        defaults = {
+            "domain": "example.com",
+            "granted_by": "legal@example.com",
+            "granted_on": date(2026, 8, 30),
+            "evidence": "message id <abc123@example.com>",
+            "scope_prefixes": ("/campaigns",),
+            "requests_per_minute": 20,
+            "user_agent": "CROS/1.0 (+mailto:operator@example.org)",
+        }
+        defaults.update(overrides)
+        return FetchGrant(**defaults)
+
+    @staticmethod
+    def _view(*grants, listings=(), today=None):
+        from datetime import date
+
+        from cros.control.views import SourcesView
+
+        return SourcesView(
+            grants=tuple(grants), listings=tuple(listings), today=today or date(2026, 9, 1)
+        )
+
+    def test_no_consent_explains_itself_rather_than_looking_broken(self) -> None:
+        """The state this system ships in, and the operator opening this card is
+        usually asking whether something is wrong. Nothing is."""
+        card = sources_card(self._view())
+
+        assert "written consent" in card
+        assert "cros.cli.discover" in card
+
+    def test_a_live_grant_shows_what_it_permits_and_what_we_promised(self) -> None:
+        card = sources_card(self._view(self._grant(), listings=("https://example.com/campaigns",)))
+
+        assert "example.com  [live]" in card
+        assert "20/min" in card
+        assert "/campaigns" in card
+
+    def test_a_withdrawn_grant_says_so_instead_of_disappearing(self) -> None:
+        """"Consent was withdrawn on the 31st" is the answer to "why is nothing
+        arriving"; an empty card would say the opposite of the truth."""
+        from datetime import UTC, datetime
+
+        card = sources_card(
+            self._view(
+                self._grant(
+                    revoked_at=datetime(2026, 8, 31, 9, 0, tzinfo=UTC),
+                    revoked_reason="they asked us to stop",
+                )
+            )
+        )
+
+        assert "withdrawn 2026-08-31" in card
+        assert "they asked us to stop" in card
+
+    def test_an_expired_grant_is_not_reported_as_live(self) -> None:
+        from datetime import date
+
+        card = sources_card(self._view(self._grant(expires_on=date(2026, 8, 31))))
+
+        assert "[expired 2026-08-31]" in card
+
+    def test_consent_with_no_listing_says_nothing_is_swept(self) -> None:
+        """A grant on file and no plan is a real state: permission arrived and
+        nobody has said which page to read."""
+        card = sources_card(self._view(self._grant()))
+
+        assert "nothing is swept" in card
