@@ -406,8 +406,19 @@ class TemplateSpec(BaseModel):
         if self.hook_card is None:
             return self
         clashes: list[str] = []
-        if self.captions.enabled and self.captions.position is self.hook_card.position:
-            clashes.append("the captions")
+        # A stacked template's captions are drawn on the seam whatever this spec
+        # says, because the bottom of a stacked frame is a face - see the
+        # planner. So the position they will *end up* at is what the card has to
+        # avoid, not the one written here.
+        caption_position = (
+            Position.CENTER if self.fit is FitMode.STACK else self.captions.position
+        )
+        if self.captions.enabled and caption_position is self.hook_card.position:
+            clashes.append(
+                "the captions"
+                if self.fit is not FitMode.STACK
+                else "the captions, which a stacked template draws on the seam"
+            )
         if any(overlay.position is self.hook_card.position for overlay in self.overlays):
             clashes.append("a text overlay")
         if clashes:

@@ -50,6 +50,7 @@ from cros.core.render.models import (
     PlanFactor,
     PlanImpact,
     PlanResult,
+    Position,
     Reframe,
     RenderOp,
     RenderPlan,
@@ -740,6 +741,33 @@ def _caption_op(
     captions = template.captions
     per_line = captions.max_chars_per_line
     lines = captions.max_lines
+
+    position = captions.position
+    if template.fit is FitMode.STACK and position is not Position.CENTER:
+        # **A stacked frame has two faces and one seam, and the seam is the only
+        # place text belongs.** Every template says BOTTOM because until now
+        # there was one picture and the bottom of it was a chest; the bottom of
+        # a *stacked* frame is the lower speaker's face, which is what the
+        # operator saw and called serious. The seam is the middle of the output,
+        # which is also outside both bands a phone's own interface covers - so
+        # the one line that is not the middle of a picture is also the one line
+        # nothing else sits on.
+        position = Position.CENTER
+        factors.append(
+            PlanFactor(
+                code="captions_moved_to_the_seam",
+                label="Captions moved to the join between the two speakers",
+                impact=PlanImpact.ADJUSTMENT,
+                detail=(
+                    f"This template puts captions at {captions.position.value}, which is "
+                    "right for one picture and is a face when two are stacked. They are "
+                    "drawn on the join instead: the bottom of the upper speaker and the "
+                    "top of the lower one, which is the only horizontal line in a "
+                    "stacked frame that is not the middle of somebody."
+                ),
+            )
+        )
+
     if captions.style is CaptionStyle.WORD:
         per_line = min(per_line, policy.captions.word_max_chars_per_line)
         lines = min(lines, policy.captions.word_max_lines)
@@ -765,7 +793,7 @@ def _caption_op(
                 )
             )
     return BurnCaptions(
-        position=captions.position,
+        position=position,
         font_size_ratio=captions.font_size_ratio,
         max_chars_per_line=per_line,
         max_lines=lines,
