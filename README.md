@@ -1472,9 +1472,27 @@ width away, has to stay there for 0.8s, and the move then eases over 0.5s -
 beginning where the drift began rather than where it was confirmed, or the crop
 is behind the subject by exactly the settling time.
 
-`TemplateSpec.follow_picture` is on by default and safe by default, because the
-measurement declines. It is skipped entirely, rather than run and discarded,
-whenever the template crops nothing horizontally.
+`TemplateSpec.follow_picture` is **off by default, and it shipped on.** The
+argument for on was that the measurement declines when it has no clear opinion,
+so the worst case was the centred crop CROS already produced. Rendering a real
+clip showed the hole in that argument.
+
+On the operator's own footage — a produced interview, with screen-shared
+newspaper articles, b-roll and cutaways — the measurement had a clear opinion on
+almost every frame and it was the wrong one. It found the headline, the pot
+plant, the moving arm. On one cut the crop sat on a blank wall while the centred
+crop of the same instant held a face.
+
+The measurement is not broken. It answers what it is asked — where the picture
+is busiest — and that is only a proxy for "where the speaker is" on footage that
+is one person talking. Which makes the failure silent by construction: the clip
+renders, QC passes, the subject is out of frame. So it is asked for rather than
+assumed: on for a plain talking head, off for anything cut, shared or
+composited. Measuring faces instead would be a second `SalienceScanner`, and the
+port is there for it.
+
+It is skipped entirely, rather than run and discarded, whenever the template
+does not ask for it or crops nothing horizontally.
 
 ### `crop`'s `eval` option exists on one of our two FFmpegs
 

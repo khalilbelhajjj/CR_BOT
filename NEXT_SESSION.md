@@ -320,10 +320,26 @@ centred, so the failure mode is "no better than before" rather than "worse". If
 a campaign's footage turns out to need real faces, the port is there
 (`SalienceScanner`) and a second adapter is the only new thing needed.
 
-**Nothing has been checked against the operator's own footage.** Every frame in
-this session is synthetic, because that is what was available. The three
-numbers most likely to want adjusting once a real clip is watched are
-`framing.min_share`, `framing.dead_zone_ratio` and `pacing.min_pause_s`.
+**A real clip was cut, and it changed one default.** 100s of the operator's own
+ACE interview, transcribed by the real adapter (333 words, 71s on CPU), three
+passages chosen by hand, rendered through the real planner and renderer.
+
+* **The captions are right.** The highlight lands on the word being said, over
+  real speech, at a readable size. Nothing to change.
+* **The pause cutting fired**: 0.96s taken out of the middle of one piece, and
+  the plan disclosed it. The head/tail trimming took nothing, correctly — this
+  is continuous conversation and whisper's boundaries sit tight against it.
+* **The crop was wrong, and worse than centred.** The footage is produced -
+  screen-shared newspaper articles, b-roll of falling money, cutaways - so the
+  busiest part of the frame was a headline, a pot plant, a moving arm. On one
+  cut the crop held a blank wall while the centred crop of the same instant held
+  a face. `follow_picture` is now **off by default**; see the reasoning on
+  `TemplateSpec`, which is the argument that failed rather than a note that it
+  did.
+
+The two numbers still unexercised by a real render are `framing.min_share` -
+which never had to decline, because the measurement was confident and wrong -
+and `pacing.min_pause_s`, which fired once.
 
 **No B-roll, no emoji, no keyword emphasis beyond the highlight.** Deliberate:
 each is a claim the campaign publishes on somebody's behalf.

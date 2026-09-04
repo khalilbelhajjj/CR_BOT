@@ -166,7 +166,11 @@ def test_a_crop_is_measured_and_the_path_reaches_the_caller() -> None:
     scanner = FakeSalienceScanner(centre_x=Decimal("0.20"))
 
     path = _crop_path_for(
-        SOURCE, span=SPAN, template=_template(fit="CROP"), scanner=scanner, policy=POLICY
+        SOURCE,
+        span=SPAN,
+        template=_template(fit="CROP", follow_picture=True),
+        scanner=scanner,
+        policy=POLICY,
     )
 
     assert len(scanner.requests) == 1
@@ -174,21 +178,20 @@ def test_a_crop_is_measured_and_the_path_reaches_the_caller() -> None:
     assert [str(point.centre_x) for point in path] == ["0.20"]
 
 
-def test_a_template_that_turns_it_off_is_not_scanned_at_all() -> None:
-    """Skipped rather than run and discarded. It costs a decode pass, and a
-    decode nobody uses is the render budget spent on a still frame."""
+def test_a_template_that_does_not_ask_for_it_is_not_scanned_at_all() -> None:
+    """Which is **every template that has not thought about it**, because the
+    default is off. Skipped rather than run and discarded: it costs a decode
+    pass, and a decode nobody uses is the render budget spent on a still frame.
+    """
     scanner = FakeSalienceScanner(centre_x=Decimal("0.20"))
 
     path = _crop_path_for(
-        SOURCE,
-        span=SPAN,
-        template=_template(fit="CROP", follow_picture=False),
-        scanner=scanner,
-        policy=POLICY,
+        SOURCE, span=SPAN, template=_template(fit="CROP"), scanner=scanner, policy=POLICY
     )
 
     assert path == ()
     assert scanner.requests == []
+    assert _template().follow_picture is False, "the default is off, and that is the point"
 
 
 def test_a_template_that_crops_nothing_sideways_is_not_scanned() -> None:
@@ -208,7 +211,7 @@ def test_a_scanner_that_fails_leaves_the_crop_centred_rather_than_failing_the_cl
         _crop_path_for(
             SOURCE,
             span=SPAN,
-            template=_template(fit="CROP"),
+            template=_template(fit="CROP", follow_picture=True),
             scanner=FakeSalienceScanner(fails=True),
             policy=POLICY,
         )
@@ -219,7 +222,11 @@ def test_a_scanner_that_fails_leaves_the_crop_centred_rather_than_failing_the_cl
 def test_an_unwired_scanner_is_survivable() -> None:
     assert (
         _crop_path_for(
-            SOURCE, span=SPAN, template=_template(fit="CROP"), scanner=None, policy=POLICY
+            SOURCE,
+            span=SPAN,
+            template=_template(fit="CROP", follow_picture=True),
+            scanner=None,
+            policy=POLICY,
         )
         == ()
     )
@@ -243,7 +250,12 @@ def test_every_span_of_a_piece_is_measured_separately() -> None:
         ),
     )
 
-    followed = _followed(piece, template=_template(fit="CROP"), scanner=scanner, policy=POLICY)
+    followed = _followed(
+        piece,
+        template=_template(fit="CROP", follow_picture=True),
+        scanner=scanner,
+        policy=POLICY,
+    )
 
     assert len(scanner.requests) == 2
     assert [call.start_s for call in scanner.requests] == [Decimal("0"), Decimal("8")]

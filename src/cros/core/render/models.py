@@ -288,15 +288,32 @@ class TemplateSpec(BaseModel):
     #: brief and the policy decide alone.
     max_duration_s: Annotated[int, Field(gt=0)] | None = None
     #: **Whether the crop is placed where the picture is, instead of always in
-    #: the middle.** On by default, and safe by default for the same reason:
-    #: when the measurement has no clear opinion about a piece of footage - and
-    #: it says so rather than guessing - the crop is centred, which is what
-    #: every CROS clip has always done. Turning it off is for a template that
-    #: must produce the identical frame every time, whatever is in the shot.
+    #: the middle.**
+    #:
+    #: **Off by default, and it shipped on.** The argument for on was that the
+    #: measurement declines when it has no clear opinion, so the worst case was
+    #: the centred crop CROS always produced. Rendering a real clip showed the
+    #: hole in that: on the operator's own footage - a produced interview, with
+    #: screen-shared articles, b-roll and cutaways - the measurement had a clear
+    #: opinion on almost every frame and it was the wrong one. It found the
+    #: newspaper headline, the pot plant, the moving arm. The crop landed on a
+    #: blank wall while the centred crop of the same instant held a face.
+    #:
+    #: The measurement was not broken; it answered the question it is asked -
+    #: where the picture is busiest - and that question is only a proxy for
+    #: "where the speaker is" on footage that is one person talking. So the
+    #: failure is silent by construction: the clip renders, QC passes, and the
+    #: subject is out of frame. A feature that quietly degrades some footage has
+    #: to be asked for.
+    #:
+    #: Turn it on for a plain talking head, where it is a real improvement, and
+    #: leave it off for anything cut, shared or composited. See
+    #: :mod:`cros.infrastructure.video.salience_scanner` for what is actually
+    #: being measured, and the port it would take to measure faces instead.
     #:
     #: It costs one extra decode pass per cut, at two frames a second and 64
     #: pixels wide.
-    follow_picture: bool = True
+    follow_picture: bool = False
 
     @model_validator(mode="after")
     def _even_dimensions(self) -> TemplateSpec:
