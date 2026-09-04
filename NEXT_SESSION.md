@@ -249,7 +249,58 @@ rather than anything CROS owns.
 
 ---
 
-## 6. Also done, because a second colour reached libass
+## 6. And the phone now says what the edit did
+
+**The card an operator approves on carried the file and nothing about how it was
+made.** Size, shape, duration, the hook - and no way to tell that silence had
+been cut out of the middle of a sentence, that the crop had moved, or that the
+captions were timed to the voice. All three are visible in the video and were
+visible nowhere else, which is the shape of defect this project has now met
+four times: decided, written to the row, never shown.
+
+`edit_notes_of` reads it back off the stored plan - never recomputed, because a
+template edited since would make a recomputed answer a description of a clip
+nobody rendered - and the card gains:
+
+```
+How it was cut:
+- Cut from 3 pieces across 2 sources; every join is audible.
+- 3.5s of silence removed, 1 of them mid-sentence.
+- Captions follow the spoken word.
+- The crop is placed where the picture is, and moves once.
+- Caption pages cut to 18 characters over 2 lines
+```
+
+Four content lines and then the **adjustments only** - not the disclosures. A
+disclosure is CROS saying what it did; an adjustment is CROS saying the clip is
+not the one the template asked for, which is the half that names an action. A
+card listing both is a log, and a card nobody reads to the end hides its own
+last line.
+
+Two things it deliberately does not do. It never repeats a fact the lines above
+already state, even though the plan's factor and the note are not strictly
+duplicates - the factor counts what the plan did to the spans, the note counts
+what the decision took out of the footage - because a card printing both asks
+the reader to reconcile two numbers about one thing. And it never raises: every
+input is a JSONB column written by a version of this code that no longer exists,
+so a card that cannot describe the edit is still sent, and eleven parametrised
+cases hold that.
+
+## 7. The wiring nothing was testing
+
+`_spans_of`, `_cue_words`, `_crop_path_for` and `_followed` sit between a JSONB
+column and a render plan, and they are the ones nothing downstream can catch: a
+bad planner is refused by its own factors, a bad renderer fails QC, and these
+quietly produce a *valid* plan for the wrong thing. Eighteen tests now cover
+them, including every shape of unreadable row.
+
+`FakeSalienceScanner` joins the fakes package, with the three answers a real
+scan gives - held off-centre, crossing, and **no opinion**. The last one is why
+it is a fake rather than a stub returning a fixed list: the measurement
+declining is the ordinary case for footage it does not suit, and a test that
+never exercises it never checks the fallback everything is built on.
+
+## 8. Also done, because a second colour reached libass
 
 Every colour a template can state is now `#RRGGBB` and nothing else
 (`HexColour`). These end up spliced into an ASS override block by byte-reversed
@@ -259,7 +310,7 @@ already six hex digits, so nothing in production changes.
 
 ---
 
-## 7. What is still not Opus Clip
+## 9. What is still not Opus Clip
 
 **The measurement is not a face detector, and says so.** It finds where the
 picture is busy and moving, which on a talking head and on a screen recording is

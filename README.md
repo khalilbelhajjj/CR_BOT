@@ -1400,6 +1400,37 @@ One bad timing, one lost edit.
 Measured rather than argued. A file with 1.02s, 2.00s, 3.00s and 2.99s of real
 silence in it came out the far end with **no silent stretch over 0.3s**.
 
+### A clip card said what the file was and not what the edit did
+
+Approving a clip is a claim that a person watched it. The card carried its size,
+its shape, its duration and its hook - and nothing that told the person what to
+watch *for*. A montage whose silence had been cut out of the middle of a
+sentence, whose crop moved, and whose captions followed the voice looked exactly
+like one where none of that happened.
+
+All of it was on the row: `clips.render_plan` holds the whole planning result,
+factors included, and `clips.assembled_from` holds what each piece cost. It was
+simply never read. So the card gains a block, derived from the stored plan
+rather than recomputed - a template edited since would make a recomputed answer
+a description of a clip nobody rendered:
+
+```
+How it was cut:
+- Cut from 3 pieces across 2 sources; every join is audible.
+- 3.5s of silence removed, 1 of them mid-sentence.
+- Captions follow the spoken word.
+- The crop is placed where the picture is, and moves once.
+```
+
+Followed by the plan's **adjustments and not its disclosures**. A disclosure is
+CROS saying what it did; an adjustment is CROS saying the clip is not the one
+the template asked for, and only the second names something to fix. A card that
+lists both is a log.
+
+It never raises. Every input is JSONB written by a version of this code that no
+longer exists, and a card that cannot describe the edit is still a card worth
+sending - one that fails while formatting is a decision nobody gets to make.
+
 ### A crop was always in the middle, whatever was in the shot
 
 16:9 into 9:16 keeps the middle 32% of the width. A blurred fill at `fill_zoom`

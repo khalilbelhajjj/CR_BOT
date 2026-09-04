@@ -293,7 +293,10 @@ def plan_assembly(
         factors.append(
             PlanFactor(
                 code="pauses_removed_inside_pieces",
-                label=f"{trimmed_pauses} silence(s) cut out of the middle of a piece",
+                label=(
+                    f"{trimmed_pauses} silence{'' if trimmed_pauses == 1 else 's'} "
+                    "cut out of the middle of a piece"
+                ),
                 impact=PlanImpact.ADJUSTMENT,
                 detail=(
                     "The speech in these pieces is continuous and the file is not: the "
@@ -736,7 +739,10 @@ def _caption_op(
             factors.append(
                 PlanFactor(
                     code="caption_page_narrowed_for_word_style",
-                    label=f"Caption pages cut to {per_line} characters over {lines} line(s)",
+                    label=(
+                        f"Caption pages cut to {per_line} characters over "
+                        f"{lines} line{'' if lines == 1 else 's'}"
+                    ),
                     impact=PlanImpact.ADJUSTMENT,
                     detail=(
                         f"This template asks for {captions.max_chars_per_line} characters "
@@ -783,7 +789,12 @@ def _crop_path(
     if not path or not template.follow_picture:
         return ()
     if not any(factor.code == "crop_follows_picture" for factor in factors):
-        moves = "does not move" if len(path) < 2 else f"moves {len(path) // 2} time(s)"
+        count = len(path) // 2
+        moves = (
+            "does not move"
+            if count == 0
+            else {1: "moves once", 2: "moves twice"}.get(count, f"moves {count} times")
+        )
         factors.append(
             PlanFactor(
                 code="crop_follows_picture",

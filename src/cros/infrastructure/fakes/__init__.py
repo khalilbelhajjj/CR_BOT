@@ -28,6 +28,7 @@ from cros.infrastructure.fakes.providers import (
     FakeTranscriptionClient,
     FakeVoiceClient,
 )
+from cros.infrastructure.fakes.salience import FakeSalienceScanner
 from cros.infrastructure.fakes.storage import InMemoryStorage
 from cros.infrastructure.fakes.video import FakeVideoRenderer
 
@@ -41,6 +42,7 @@ __all__ = [
     "FakeNotificationProvider",
     "FakeOfficialPublisher",
     "FakePayoutProvider",
+    "FakeSalienceScanner",
     "FakeTranscriptionClient",
     "FakeUnsupportedPublisher",
     "FakeVideoRenderer",

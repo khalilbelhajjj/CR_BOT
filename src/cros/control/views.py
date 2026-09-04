@@ -14,6 +14,7 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass
 from datetime import date, datetime
+from typing import Any
 
 from cros.campaign.discovery import FetchGrant
 from cros.core.domain.enums import PostVisibility, Remedy
@@ -96,6 +97,14 @@ class ClipView:
     #: it is the one thing on the card the operator can judge *before* watching,
     #: and the words are what a scrolling viewer decides on.
     hook_card: str | None = None
+    #: **What the edit did to the footage**, in a line each - see
+    #: :func:`edit_notes_of`. The clip card carried the file's size and shape
+    #: and nothing at all about how it was made, so an operator approving a
+    #: montage could not tell that silence had been cut out of the middle of a
+    #: sentence, or that the crop had moved. Both are visible in the video and
+    #: were visible nowhere else, which is the shape of defect this project has
+    #: met four times: on file, never shown.
+    edit_notes: tuple[str, ...] = ()
 
     @property
     def frame(self) -> str | None:
@@ -248,3 +257,156 @@ class SourcesView:
     #: file and is not read, and a card that showed it would suggest otherwise.
     listings: tuple[str, ...]
     today: date
+
+
+# =============================================================================
+# What an edit did, read back off the plan
+# =============================================================================
+
+
+def edit_notes_of(render_plan: object, assembled_from: object = None) -> tuple[str, ...]:
+    """The handful of lines that say how a clip was cut.
+
+    Read off the stored plan rather than recomputed, because the plan is what
+    actually ran: a template edited since, or a policy bumped since, would make
+    a recomputed answer a description of a clip nobody rendered.
+
+    **Only what a viewer could notice.** Not the encode settings, not the frame
+    size - the card already carries those and they are the file rather than the
+    edit. What is here is the four things that changed the *footage*: how many
+    pieces it was cut from, how much silence came out of it, whether the
+    captions follow the voice, and whether the crop moved. Each one is something
+    the operator is about to watch and would otherwise have to guess at.
+
+    Silently returns nothing for a plan that is missing, refused or unreadable.
+    A clip card that cannot describe the edit is still a card worth sending; one
+    that raises while formatting is a decision nobody gets to make.
+
+    Both arguments are typed ``object`` rather than as the dictionaries they
+    usually are, and that is the honest type: they are JSONB columns, written by
+    versions of this code that no longer exist and readable only by checking.
+    Declaring the shape here would let the checker prove guards unnecessary that
+    are the entire point of the function.
+    """
+    if not isinstance(render_plan, dict):
+        return ()
+    plan_document: dict[str, Any] = render_plan
+    plan = plan_document.get("plan")
+    if not isinstance(plan, dict):
+        return ()
+    ops = plan.get("ops")
+    ops = ops if isinstance(ops, list) else []
+    cuts = plan.get("cuts")
+    cuts = cuts if isinstance(cuts, list) else []
+
+    notes: list[str] = []
+
+    assemble = next(
+        (op for op in ops if isinstance(op, dict) and op.get("kind") == "assemble"), None
+    )
+    if assemble is not None:
+        sources = len({str(cut.get("source_storage_key")) for cut in cuts if isinstance(cut, dict)})
+        notes.append(
+            f"Cut from {len(cuts)} pieces across {_count(sources, 'source')}; "
+            "every join is audible."
+        )
+
+    trimmed, mid_sentence = _silence_removed(assembled_from)
+    if trimmed:
+        where = "" if not mid_sentence else f", {mid_sentence} of them mid-sentence"
+        notes.append(f"{trimmed}s of silence removed{where}.")
+
+    captions = next(
+        (op for op in ops if isinstance(op, dict) and op.get("kind") == "burn_captions"), None
+    )
+    if captions is not None and str(captions.get("style", "STATIC")) == "WORD":
+        notes.append("Captions follow the spoken word.")
+
+    moving = [
+        cut
+        for cut in cuts
+        if isinstance(cut, dict) and isinstance(cut.get("crop_path"), list) and cut["crop_path"]
+    ]
+    if moving:
+        # Counted in moves rather than in keyframes: a move is two points, and
+        # "4 points" is a number about the file format rather than about the
+        # picture. Points with no move in them are a crop placed off-centre and
+        # held there, which is worth saying and is not a move.
+        moves = sum(max(0, len(cut["crop_path"]) - 1) // 2 for cut in moving)
+        held = "and holds there" if not moves else f"and moves {_times(moves)}"
+        notes.append(f"The crop is placed where the picture is, {held}.")
+
+    notes.extend(_adjustments(plan_document))
+    return tuple(notes)
+
+
+def _count(number: int, noun: str) -> str:
+    """``1 source`` / ``2 sources``. English, not ``source(s)``.
+
+    Worth the four lines. These notes sit above the video on a phone, and every
+    ``(s)`` on a card is the reader being asked to do the agreement themselves -
+    on a card whose whole job is to be read in one glance before a decision.
+    """
+    return f"{number} {noun}" if number == 1 else f"{number} {noun}s"
+
+
+def _times(number: int) -> str:
+    return {1: "once", 2: "twice"}.get(number, f"{number} times")
+
+
+def _silence_removed(assembled_from: object) -> tuple[str, int]:
+    """How much dead air came off the cuts, and how much of it was internal.
+
+    Both from the clip row rather than the plan: the plan holds the spans that
+    were rendered, and "how much shorter than the footage this is" only exists
+    beside the decision that made them.
+    """
+    if not isinstance(assembled_from, list):
+        return "", 0
+    total = 0.0
+    mid_sentence = 0
+    for piece in assembled_from:
+        if not isinstance(piece, dict):
+            continue
+        try:
+            total += float(str(piece.get("trimmed_s", "0")))
+        except ValueError:
+            continue
+        spans = piece.get("spans")
+        if isinstance(spans, list) and len(spans) > 1:
+            mid_sentence += len(spans) - 1
+    return (f"{total:.1f}" if total >= 0.05 else ""), mid_sentence
+
+
+#: Adjustments the lines above already state, in their own words and from their
+#: own source. Listed rather than deduplicated by text, because the two are
+#: *not* duplicates in the strict sense - the factor counts what the plan did to
+#: the spans and the note counts what the decision took out of the footage - and
+#: a card printing both invites the reader to reconcile two numbers about one
+#: thing. The note is the one kept: it is the seconds, which is what a viewer
+#: experiences, rather than the count of edits, which is what the renderer did.
+_ALREADY_SAID: frozenset[str] = frozenset(
+    {"pauses_removed_inside_pieces", "assembled_from_pieces", "crop_follows_picture"}
+)
+
+
+def _adjustments(render_plan: dict[str, Any]) -> list[str]:
+    """The plan's adjustments, which are the things the operator can fix.
+
+    Adjustments only - not disclosures. A disclosure is CROS saying what it did;
+    an adjustment is CROS saying the clip is not the one the template asked for,
+    which is the half that names an action. Showing both would make the card a
+    log, and a card nobody reads to the end is a card that hides its own last
+    line.
+    """
+    factors = render_plan.get("factors")
+    if not isinstance(factors, list):
+        return []
+    return [
+        str(factor.get("label"))
+        for factor in factors
+        if isinstance(factor, dict)
+        and factor.get("impact") == "ADJUSTMENT"
+        and factor.get("label")
+        and factor.get("code") not in _ALREADY_SAID
+    ]

@@ -74,6 +74,7 @@ from cros.control.views import (
     PostView,
     SourcesView,
     StatusView,
+    edit_notes_of,
 )
 from cros.core.attention import Bucket, Waiting
 from cros.core.clock import Clock, SystemClock, ensure_utc
@@ -1716,6 +1717,7 @@ class ControlPlane:
             state_reason=row.state_reason,
             has_video=self._video_url(row.id, storage_key=row.storage_key) is not None,
             hook_card=row.hook_card,
+            edit_notes=edit_notes_of(row.render_plan, row.assembled_from),
         )
 
     def _video_bytes(self, clip_id: uuid.UUID) -> bytes | None:

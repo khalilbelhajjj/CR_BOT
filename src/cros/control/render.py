@@ -50,6 +50,10 @@ from cros.core.services.sweep_report import SweepWorkReport
 #: Kept short: Telegram truncates a message at 4096 characters, and a card that
 #: needs scrolling is a card whose buttons are off screen.
 _MAX_REASON = 300
+#: One line about the edit. Shorter than a reason on purpose: there are up to
+#: five of them and they sit above the video, which is the thing the card is
+#: for. A note that wraps three times pushes the video off the screen.
+_MAX_NOTE = 140
 #: What one message may carry, under Telegram's 4096 with room to spare. The
 #: margin is for the header a continuation gets and for the entity encoding
 #: making a character cost more than one; a message over the limit is not
@@ -286,6 +290,14 @@ def clip_card(view: ClipView) -> str:
         # syllable of the clip they are attached to.
         lines.append("")
         lines.append(f'Opens with: "{_clip(view.hook_card)}"')
+
+    if view.edit_notes:
+        # Above the video line and below the hook, which is the order they are
+        # used in: the hook is judged without watching, this says what to watch
+        # *for*, and then comes the video or the reason there is none.
+        lines.append("")
+        lines.append("How it was cut:")
+        lines.extend(f"- {_clip(note, limit=_MAX_NOTE)}" for note in view.edit_notes)
 
     if not view.has_video:
         lines.append("")
