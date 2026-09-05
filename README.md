@@ -1431,6 +1431,32 @@ It never raises. Every input is JSONB written by a version of this code that no
 longer exists, and a card that cannot describe the edit is still a card worth
 sending - one that fails while formatting is a decision nobody gets to make.
 
+### One template, and it is in the repository
+
+`templates/vertical.json` is the standard vertical clip, and until 2026-09-05
+there was no such file: every clip was assembled from settings chosen at the
+time, which is why two clips could differ for reasons that had nothing to do
+with the footage.
+
+```bash
+python -m cros.cli.clips --add-template vertical --spec templates/vertical.json
+```
+
+**Nothing in it is decided per clip.** Two things depend on the source and both
+are measured rather than set — whether a cut is two people side by side, and
+where the words fall. Everything else is the same file every time, so two clips
+that differ do so because the footage differed.
+
+It covers both kinds of footage on its own, which is why there is one template
+and not two: `fit: STACK` stacks the two speakers when a cut is a two-shot, and
+falls back to the blurred fill at `fill_zoom` on every cut that is not — per
+cut, disclosed, without anybody choosing.
+
+JSON has no comments, and a template is the one file here a person is expected
+to read before editing. So **a key starting with `_` is a comment** and is
+dropped on the way in. That does not weaken `extra="forbid"`, which is
+load-bearing: `_capttions` is a comment, `capttions` is a refusal.
+
 ### Cropping is the wrong verb for footage that was already edited
 
 A recording of a video call is not a camera shot. It is a composed frame: a

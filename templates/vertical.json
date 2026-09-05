@@ -1,0 +1,105 @@
+{
+  "_": [
+    "THE standard vertical clip. One template, every campaign, every source.",
+    "",
+    "Install or revise it with:",
+    "    python -m cros.cli.clips --add-template vertical --spec templates/vertical.json",
+    "",
+    "Nothing here is decided per clip. What changes between one clip and the next",
+    "is the footage, and the two things that depend on it are measured rather than",
+    "set: whether the source is two people side by side (fit STACK, below) and",
+    "where the words fall (the captions). Everything else is the same file every",
+    "time, which is the point - two clips that differ should differ because the",
+    "footage differed."
+  ],
+
+  "content_type": "B_CREATIVE_CLIP",
+
+  "_frame": [
+    "1080x1920 is what all three platforms serve, and 30fps is what they play.",
+    "Stated rather than inherited from the source, because an edit joins pieces",
+    "from files shot at different rates and the join needs one answer."
+  ],
+  "width": 1080,
+  "height": 1920,
+  "fps": 30,
+
+  "_fit": [
+    "STACK, and it covers both kinds of footage on its own - which is the whole",
+    "reason there is one template and not two.",
+    "",
+    "An interview recorded as a video call is two people side by side inside a",
+    "composed frame: a strip along the top, the participants, a sponsor banner",
+    "along the bottom. Cropping that keeps 29% of the width and lands wherever it",
+    "lands; filling it puts the picture in a fifth of the screen. STACK does what",
+    "an editor does instead - the two speakers, one above the other, each at full",
+    "width, no bars anywhere.",
+    "",
+    "When a cut is NOT two people side by side - a single camera, a screen share,",
+    "a full-frame graphic - the planner falls back to the blurred fill at the zoom",
+    "below and says so. That is why fill_zoom is set on a stacked template: it is",
+    "the setting the fallback uses, per cut, without anybody choosing."
+  ],
+  "fit": "STACK",
+  "fill_zoom": "1.8",
+  "background": "#000000",
+
+  "_follow_picture": [
+    "Off, and it was on until a real clip was watched. It places the crop where",
+    "the picture is busiest, which is the speaker on plain talking-head footage",
+    "and is a newspaper headline, a pot plant or a moving arm on footage that was",
+    "already edited. The failure is silent - the clip renders and QC passes with",
+    "the subject out of frame - so it is asked for rather than assumed.",
+    "",
+    "Turn it on for a template cutting one fixed camera on one person, and leave",
+    "it off here."
+  ],
+  "follow_picture": false,
+
+  "_captions": [
+    "A short is watched with the sound off, so the words are the audio track.",
+    "",
+    "WORD lights the word being spoken, timed from the transcript's own word",
+    "boundaries. 18 characters over 2 lines is three to five words on screen - the",
+    "render policy caps a moving caption there and this states the same number, so",
+    "no clip has to report having been narrowed.",
+    "",
+    "BOTTOM is right for one picture and is a face when two are stacked, so the",
+    "planner draws them on the seam instead and discloses it. Left as BOTTOM here",
+    "on purpose: it is what this template means on footage that is not stacked,",
+    "and the seam is not a position that exists until there is one."
+  ],
+  "captions": {
+    "enabled": true,
+    "style": "WORD",
+    "position": "BOTTOM",
+    "font_size_ratio": "0.048",
+    "max_chars_per_line": 18,
+    "max_lines": 2,
+    "box_colour": "#101820",
+    "text_colour": "#FFFFFF",
+    "highlight_colour": "#FFE24D"
+  },
+
+  "_hook_card": [
+    "One line over the opening seconds - what somebody scrolling with the sound",
+    "off reads before deciding to stop. The words are the clip's, written by",
+    "whatever chose the cuts; this only says how they are set.",
+    "",
+    "TOP, because a stacked template's captions are on the seam and two pieces of",
+    "burned text do not stack - they overlap. A template that put both in the",
+    "middle is refused where it is written."
+  ],
+  "hook_card": {
+    "position": "TOP",
+    "font_size_ratio": "0.070",
+    "box_colour": "#101820",
+    "text_colour": "#FFFFFF"
+  },
+
+  "_audio": [
+    "Every platform normalises on ingest anyway. Doing it here means the file that",
+    "was reviewed is the file whose levels were checked."
+  ],
+  "normalise_audio": true
+}

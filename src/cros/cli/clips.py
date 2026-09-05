@@ -44,6 +44,7 @@ import sys
 import uuid
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 from cros.core.config import get_settings
 from cros.core.domain.enums import ClipState
@@ -218,6 +219,22 @@ def _templates() -> int:
     return 0
 
 
+def _without_comments(document: dict[str, Any]) -> dict[str, Any]:
+    """A template document with its comments dropped: keys starting with ``_``.
+
+    JSON has no comments and a template is the one file in this system a person
+    is expected to read before editing - what every setting is for, and which of
+    them were chosen against a rendered frame rather than guessed. Keeping that
+    beside the values is worth a rule.
+
+    **It does not weaken ``extra="forbid"``**, which is load-bearing: a
+    misspelled key still fails, because the rule is "a leading underscore is a
+    comment", not "unknown keys are ignored". ``_capttions`` is a comment;
+    ``capttions`` is a refusal.
+    """
+    return {key: value for key, value in document.items() if not key.startswith("_")}
+
+
 def _add_template(name: str, spec_path: Path | None) -> int:
     if spec_path is None:
         print("error: --add-template needs --spec pointing at a JSON file", file=sys.stderr)
@@ -230,7 +247,7 @@ def _add_template(name: str, spec_path: Path | None) -> int:
 
     # Validated here rather than at first render: a template with a misspelled
     # key is a watermark that silently is not there.
-    spec = TemplateSpec(**document)
+    spec = TemplateSpec(**_without_comments(document))
     with session_scope() as session:
         row = template_store.create(session, name=name, spec=spec)
         print(
