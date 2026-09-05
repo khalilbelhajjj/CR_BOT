@@ -1431,6 +1431,38 @@ It never raises. Every input is JSONB written by a version of this code that no
 longer exists, and a card that cannot describe the edit is still a card worth
 sending - one that fails while formatting is a decision nobody gets to make.
 
+### The scenarios, and what each one gets
+
+One template, and the footage decides. Nothing below is chosen per clip.
+
+| The source is | It gets | Decided by |
+|---|---|---|
+| Two people side by side | **Stacked** — each at full width, one above the other | measured, per cut |
+| A cut of that clip that is *not* two people | Blurred fill | measured, per cut |
+| One camera, a screen share, a full-frame graphic | Blurred fill — nothing is cropped away | measured |
+| Already as tall as the output, or taller | **Left alone** — scaled to fit, nothing composed | geometry |
+| Square, or anything wider than 9:16 | Blurred fill | geometry |
+| Geometry nobody measured | Blurred fill | the safe answer |
+| Carrying its own burned-in subtitles | **No captions of ours** | `--subtitled`, by a person |
+| A montage mixing subtitled and clean footage | Captions, on the clean pieces only | measured, per piece |
+
+Two of those rows were silently wrong until every scenario was rendered
+together. An already-upright source went through the fill, which draws it wider
+than the frame and takes the sides off — it came out blown up with the top of a
+head missing and nothing in the plan said so. And the caption sat at the bottom
+of a stacked frame, which is the lower speaker's face.
+
+`tests/unit/test_scenarios.py` is the table above, checked against the template
+in the repository rather than against settings written in the test. A change
+that improves one row and breaks another fails it.
+
+**The one row a person still has to answer** is burned-in subtitles. No probe
+can see them — they are pixels — so it is recorded once on the asset:
+
+```bash
+python -m cros.cli.assets --subtitled <asset-id>
+```
+
 ### One template, and it is in the repository
 
 `templates/vertical.json` is the standard vertical clip, and until 2026-09-05

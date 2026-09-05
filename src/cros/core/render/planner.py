@@ -804,6 +804,19 @@ def _caption_op(
     )
 
 
+def _already_upright(source: SourceMedia, template: TemplateSpec) -> bool:
+    """Whether the source is at least as tall, in proportion, as the output.
+
+    ``False`` when the geometry was never measured, which is the safe answer:
+    an unprobed file treated as upright would be scaled to fill a frame it does
+    not fit, and the difference would be black bars nobody planned.
+    """
+    if not source.geometry_known or not source.width or not source.height:
+        return False
+    source_ratio = Decimal(source.width) / Decimal(source.height)
+    return source_ratio <= Decimal(template.width) / Decimal(template.height)
+
+
 def _crop_path(
     template: TemplateSpec,
     path: Sequence[FramePoint],
@@ -961,7 +974,33 @@ def _operations(
         return tuple(ops)
 
     fit, tiles = template.fit, tile_band
-    if fit is FitMode.STACK and tiles is None and not any_tiles:
+
+    if fit in (FitMode.STACK, FitMode.BLUR) and _already_upright(source, template):
+        # **A source that is already at least as tall as the output needs no
+        # composing at all**, and both fills actively damage it: the blur draws
+        # it wider than the frame and crops the sides off, and the stack halves
+        # a picture that was never two pictures. A plain crop is exact here - it
+        # fills the frame and discards nothing, because there is nothing to
+        # discard.
+        #
+        # Found by rendering an already-vertical source through the standard
+        # template: it came out blown up with the top of a head cut off, and
+        # nothing in the plan said anything was wrong.
+        fit = FitMode.CROP
+        factors.append(
+            PlanFactor(
+                code="source_already_upright",
+                label="The source is already this tall; nothing was composed",
+                impact=PlanImpact.DISCLOSURE,
+                detail=(
+                    "This template stacks or fills a wide source into a tall frame, and "
+                    "this source is already at least as tall as the frame in proportion. "
+                    "It is scaled to fit and nothing is cropped away sideways - composing "
+                    "it would only take the edges off a picture that already fits."
+                ),
+            )
+        )
+    elif fit is FitMode.STACK and tiles is None and not any_tiles:
         # **Fallen back, not refused.** A span that turned out not to be a
         # two-shot is ordinary footage, and a blurred fill is what CROS has
         # always made of ordinary footage. Refusing would throw away a clip over
