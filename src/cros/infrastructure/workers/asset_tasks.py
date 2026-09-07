@@ -719,6 +719,82 @@ def _read_local(path: Path) -> tuple[BinaryIO, str, int, str]:
     return io.BytesIO(payload), hashlib.sha256(payload).hexdigest(), len(payload), media_type
 
 
+def retry_asset(asset_id: uuid.UUID, *, by: str) -> dict[str, Any]:
+    """FAILED -> STORED, for an operator who fixed whatever broke.
+
+    **Only where the bytes are still in the bucket.** That is the whole
+    precondition, and it is checked against object storage rather than against
+    ``storage_key`` being non-empty: a key that names an object somebody has
+    since deleted would put the asset back in ``STORED`` and fail again at the
+    next step, one download later, with a worse message.
+
+    Nothing automatic reaches this. The walk has no step keyed on ``FAILED``,
+    so an asset only ever comes back here because a person typed its id -
+    which is also why the reason recorded names them.
+
+    A ``FAILED`` row with no stored object is refused rather than reset: the
+    remedy there is to register the source again, which is what
+    :func:`_fail_asset` has always said, and a reset would only produce a
+    ``STORED`` asset with nothing under it.
+    """
+    storage = _require_storage()
+    with session_scope() as session:
+        asset = asset_store.get(session, asset_id)
+        _require_asset_state(asset, AssetState.FAILED)
+        if not asset.storage_key or not storage.exists(asset.storage_key):
+            raise CrosError(
+                "That asset has no stored media, so there is nothing to retry",
+                remediation=(
+                    "register the source again - `--file`, `--url` or `--from-drive` - "
+                    "or `--discard` this row if the media is gone for good"
+                ),
+                entity_type="asset",
+                entity_id=str(asset_id),
+            )
+        was = asset.state_reason or "no reason recorded"
+        transition_service.transition(
+            session,
+            entity_type="asset",
+            entity_id=asset_id,
+            to_state=AssetState.STORED,
+            expected_from=AssetState.FAILED,
+            actor=Actor.human(by),
+            reason=f"Retried by hand. It had failed with: {was}",
+        )
+    logger.info("asset.retried", asset_id=str(asset_id), by=by)
+    return {"asset_id": str(asset_id), "state": AssetState.STORED.value, "was": was}
+
+
+def discard_asset(asset_id: uuid.UUID, *, reason: str, by: str) -> dict[str, Any]:
+    """FAILED -> PURGED, for a row whose media is never coming back.
+
+    Not a "mark as seen" button, which the announcer refuses on purpose and
+    which would turn a fault into a chore. ``PURGED`` already means *the bytes
+    are gone*, and for these rows it is simply true: four of the first ones to
+    use this had been registered, refused at ingestion for an extension bug
+    fixed a fortnight earlier, and never stored a byte.
+
+    The reason is required rather than defaulted. A closed fault with no
+    account of why is indistinguishable a month later from one that was
+    swept under the carpet.
+    """
+    with session_scope() as session:
+        asset = asset_store.get(session, asset_id)
+        _require_asset_state(asset, AssetState.FAILED)
+        was = asset.state_reason or "no reason recorded"
+        transition_service.transition(
+            session,
+            entity_type="asset",
+            entity_id=asset_id,
+            to_state=AssetState.PURGED,
+            expected_from=AssetState.FAILED,
+            actor=Actor.human(by),
+            reason=f"Closed by hand: {reason}. It had failed with: {was}",
+        )
+    logger.info("asset.discarded", asset_id=str(asset_id), by=by, reason=reason)
+    return {"asset_id": str(asset_id), "state": AssetState.PURGED.value, "was": was}
+
+
 def _fail_asset(
     asset_id: uuid.UUID,
     *,
@@ -728,9 +804,12 @@ def _fail_asset(
 ) -> dict[str, Any]:
     """Move an asset to FAILED, in the caller's transaction or its own.
 
-    ``FAILED`` is terminal for the asset, not for the media: re-registering the
-    same source creates a new asset. That is the same rule as a rejected clip -
-    the failed row stays as the record that this attempt happened.
+    ``FAILED`` is where the pipeline stops and not where the operator does.
+    Nothing automatic leaves it - no step is keyed on it - but
+    :func:`retry_asset` puts one back to ``STORED`` when the bytes survived,
+    and :func:`discard_asset` closes one whose media is gone. The failed row
+    itself is never rewritten: both of those are transitions with their own
+    audit events, so what happened stays on the record.
     """
 
     def _apply(active: Session) -> None:

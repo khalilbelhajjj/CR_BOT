@@ -624,6 +624,26 @@ file* fails the asset. There is still no default transcriber inside the
 pipeline: one that produced an empty transcript would produce an asset with no
 moments and no reason why.
 
+An asset that *did* fail stops there for the pipeline and not for you. Where the
+bytes are still in the bucket — a transcription that choked, a step run before
+its dependency was installed — `--retry` puts it back to `STORED` and walks it
+again, on the media already downloaded:
+
+```bash
+python -m cros.cli.assets --retry <asset-id>
+python -m cros.cli.assets --discard <asset-id> --reason "the source folder is empty"
+```
+
+`--discard` is for the other case: a row whose media is gone and is not coming
+back. It moves the asset to `PURGED`, which is what that state has always meant,
+and the failure leaves the *Broken* card without leaving the audit log. It is not
+a "mark as seen" button — there is deliberately no such thing — and it insists on
+a reason, because a closed fault with no account of why is indistinguishable a
+month later from one swept under the carpet.
+
+Nothing automatic takes either step. The walk has no step keyed on `FAILED`, so
+an asset only ever leaves it because somebody typed its id.
+
 **An empty index says which kind of empty it is.** `--advance` prints what the
 detector concluded, not just the arrows it walked — six real assets went
 `STORED -> TRANSCRIBED -> INDEXED` and indexed nothing, and the command that did

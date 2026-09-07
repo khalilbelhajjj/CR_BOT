@@ -11,9 +11,11 @@ whether there is anything to do about it.
 
 from __future__ import annotations
 
+import uuid
+
 import pytest
 
-from cros.cli.assets import _guidance
+from cros.cli.assets import _discard, _guidance
 
 pytestmark = pytest.mark.unit
 
@@ -43,3 +45,17 @@ class TestWhatToSayAboutAnEmptyIndex:
         """Defensive rather than reachable today: a detector that some day ranks
         something other than words must not be told its output is a mistake."""
         assert _guidance(moments=3, segments=0) is None
+
+
+class TestClosingAFaultNeedsAnAccountOfWhy:
+    def test_discard_without_a_reason_refuses_before_it_touches_anything(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """The store is never reached, so this needs no database: the check is
+        the point. A closed fault with no reason is indistinguishable a month
+        later from one swept under the carpet, and the only moment anybody
+        knows why is the moment they type the command."""
+        code = _discard(uuid.uuid4(), None)
+
+        assert code == 2
+        assert "--reason" in capsys.readouterr().err

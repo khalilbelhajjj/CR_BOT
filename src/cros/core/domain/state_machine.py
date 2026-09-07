@@ -302,6 +302,24 @@ POST_MACHINE: Final[StateMachine] = StateMachine(
 
 _A = AssetState
 
+#: **``FAILED`` is a dead end for the machine and not for the operator**, and
+#: that distinction is the only thing that changed here.
+#:
+#: It was terminal, on the rule that nothing should resurrect a dead entity,
+#: and the rule was right about the *pipeline*: an automatic retry of a step
+#: that already failed is a loop that spends money. What it was wrong about is
+#: the person. A transcription that failed because the model was not installed
+#: left twenty-four megabytes of downloaded video in object storage and no way
+#: on earth to run the step again - the media had to be fetched a second time,
+#: and for footage that came from a Drive folder somebody has since emptied,
+#: not at all. Meanwhile every such row counted for ever on the Broken card,
+#: whose whole value is that it is normally empty.
+#:
+#: Nothing automatic can take either of these edges: ``ASSET_STEPS`` has no
+#: entry keyed on ``FAILED``, which a test in ``test_asset_pipeline_steps``
+#: pins, so the walk still stops there exactly as it did. They exist for
+#: ``cros.cli.assets --retry`` and ``--discard``, both of which record a human
+#: actor and a reason.
 ASSET_MACHINE: Final[StateMachine] = StateMachine(
     entity_type="asset",
     initial=_A.REGISTERED,
@@ -312,9 +330,13 @@ ASSET_MACHINE: Final[StateMachine] = StateMachine(
             (_A.STORED, [_A.TRANSCRIBED, _A.FAILED, _A.PURGED]),
             (_A.TRANSCRIBED, [_A.INDEXED, _A.PURGED]),
             (_A.INDEXED, [_A.PURGED]),
+            # Back to STORED only where the bytes are still in the bucket -
+            # a condition the machine cannot see and the command checks - and
+            # to PURGED for a row whose media is gone and will not come back.
+            (_A.FAILED, [_A.STORED, _A.PURGED]),
         ]
     ),
-    terminal=frozenset({_A.FAILED, _A.PURGED}),
+    terminal=frozenset({_A.PURGED}),
 )
 
 

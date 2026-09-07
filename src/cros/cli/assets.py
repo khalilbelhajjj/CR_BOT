@@ -6,6 +6,8 @@
     python -m cros.cli.assets --list                              # what is where
     python -m cros.cli.assets --show <asset-id>                   # one asset and its moments
     python -m cros.cli.assets --advance <asset-id>                # carry it as far as it goes
+    python -m cros.cli.assets --retry <asset-id>                  # a failed asset, bytes intact
+    python -m cros.cli.assets --discard <asset-id> --reason "..."  # close a dead failed row
     python -m cros.cli.assets --preview <asset-id>                # re-detect, write nothing
 
 This is the operator's way into M3 for the same reason ``cli.score`` was the way
@@ -49,11 +51,13 @@ from cros.infrastructure.postgres.session import session_scope
 from cros.infrastructure.postgres.transcripts import transcript_store
 from cros.infrastructure.providers.wiring import configure_content_from_settings
 from cros.infrastructure.workers.asset_tasks import (
+    discard_asset,
     ingest_asset_guarded,
     ingest_from_drive,
     media_type_for,
     preview_moments,
     register_asset,
+    retry_asset,
 )
 from cros.infrastructure.workers.pipeline import advance_asset
 
@@ -74,6 +78,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _set_subtitled(args.not_subtitled, carries=False)
 
         _wire()
+        if args.retry:
+            return _retry(args.retry)
+        if args.discard:
+            return _discard(args.discard, args.reason)
         if args.advance:
             return _advance(args.advance)
         if args.drive:
@@ -101,6 +109,18 @@ def _parser() -> argparse.ArgumentParser:
     action.add_argument("--show", type=uuid.UUID, help="one asset, with its moments")
     action.add_argument("--advance", type=uuid.UUID, help="walk one asset as far as it can go")
     action.add_argument(
+        "--retry",
+        type=uuid.UUID,
+        metavar="ASSET_ID",
+        help="put a failed asset back to STORED and walk it, if its media is still stored",
+    )
+    action.add_argument(
+        "--discard",
+        type=uuid.UUID,
+        metavar="ASSET_ID",
+        help="close a failed asset whose media is gone; needs --reason",
+    )
+    action.add_argument(
         "--preview", type=uuid.UUID, help="re-run the detector on one asset, writing nothing"
     )
     action.add_argument(
@@ -120,6 +140,7 @@ def _parser() -> argparse.ArgumentParser:
     )
 
     parser.add_argument("--campaign", type=uuid.UUID, help="the campaign this asset is for")
+    parser.add_argument("--reason", help="why, for --discard; recorded with the transition")
     parser.add_argument("--note", help="where this came from, for the audit trail")
     parser.add_argument(
         "--register-only",
@@ -185,6 +206,33 @@ def _ingest(args: argparse.Namespace) -> int:
 
     ingest_asset_guarded(asset_id, local_path=args.file)
     return _show(asset_id)
+
+
+def _retry(asset_id: uuid.UUID) -> int:
+    """Reopen one failed asset and carry it as far as it now goes.
+
+    The walk is not optional. An operator who fixed a missing model wants the
+    asset transcribed, not parked one state further on - and a retry that
+    stopped at ``STORED`` would need a second command whose absence is exactly
+    how seven assets once sat there for a fortnight.
+    """
+    outcome = retry_asset(asset_id, by="cli")
+    print(f"{asset_id}: back to STORED. It had failed with: {outcome['was']}")
+    return _advance(asset_id)
+
+
+def _discard(asset_id: uuid.UUID, reason: str | None) -> int:
+    if not reason:
+        print(
+            "error: --discard needs --reason. A closed fault with no account of why "
+            "is indistinguishable a month later from one swept under the carpet.",
+            file=sys.stderr,
+        )
+        return 2
+    outcome = discard_asset(asset_id, reason=reason, by="cli")
+    print(f"{asset_id}: closed as PURGED. It had failed with: {outcome['was']}")
+    print("It leaves the Broken card. The failed row and its reason stay in the audit log.")
+    return 0
 
 
 def _advance(asset_id: uuid.UUID) -> int:

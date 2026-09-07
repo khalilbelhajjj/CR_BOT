@@ -658,3 +658,120 @@ def test_the_fake_fetcher_refuses_an_unregistered_url() -> None:
     ingestion appear to work against a source that does not exist."""
     with pytest.raises(ProviderError):
         FakeMediaFetcher().fetch(FetchRequest(url="https://nowhere.example.com/a.mp4"))
+
+
+# =============================================================================
+# A failed asset is the end of the attempt, not of the media
+# =============================================================================
+
+
+@pytest.mark.usefixtures("wired")
+def test_a_transcription_that_failed_can_be_retried_on_the_stored_bytes(
+    factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+) -> None:
+    """The case this was built for: twenty-four megabytes downloaded, stored,
+    and then a transcriber that raised. Before this the only way back was to
+    fetch the same video again - and for footage from a Drive folder somebody
+    has since emptied, there was no way back at all."""
+    asset_id = _register(cleanup)
+    asset_tasks.configure_content(transcriber=FakeTranscriptionClient(fail_with=ProviderError("boom")))
+    pipeline.advance_asset(asset_id)
+
+    session = factory()
+    try:
+        asset = session.get(Asset, asset_id)
+        assert asset is not None and asset.state == AssetState.FAILED.value
+        assert asset.storage_key
+    finally:
+        session.close()
+
+    asset_tasks.configure_content(transcriber=FakeTranscriptionClient(segments=_segments()))
+    outcome = asset_tasks.retry_asset(asset_id, by="tester")
+
+    assert outcome["state"] == AssetState.STORED.value
+    assert "Transcription failed" in outcome["was"]
+
+    walk = pipeline.advance_asset(asset_id)
+
+    assert walk.finished_in == AssetState.INDEXED.value
+
+
+@pytest.mark.usefixtures("wired")
+def test_a_retry_of_an_asset_with_no_stored_media_is_refused(
+    factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+) -> None:
+    """The four assets that prompted this had failed at *ingestion*: no bytes
+    were ever stored. Resetting one would produce a STORED asset with nothing
+    under it, which fails again a download later with a worse message."""
+    asset_id = asset_tasks.register_asset(
+        media_type="video/mp4", source_url="https://media.example.com/missing.mp4"
+    )
+    cleanup.append(asset_id)
+    asset_tasks.ingest_asset(asset_id)
+
+    with pytest.raises(CrosError, match="nothing to retry"):
+        asset_tasks.retry_asset(asset_id, by="tester")
+
+    session = factory()
+    try:
+        asset = session.get(Asset, asset_id)
+        assert asset is not None and asset.state == AssetState.FAILED.value
+    finally:
+        session.close()
+
+
+@pytest.mark.usefixtures("wired")
+def test_a_retry_of_an_asset_that_did_not_fail_is_refused(cleanup: list[uuid.UUID]) -> None:
+    asset_id = _register(cleanup)
+    pipeline.advance_asset(asset_id)
+
+    with pytest.raises(CrosError):
+        asset_tasks.retry_asset(asset_id, by="tester")
+
+
+@pytest.mark.usefixtures("wired")
+def test_a_discarded_asset_leaves_the_fault_and_keeps_the_record(
+    factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+) -> None:
+    """PURGED already means the bytes are gone, which for these rows is simply
+    true. What must survive is why: the transition carries both the operator's
+    reason and the failure it closes, and the events table is append-only."""
+    asset_id = asset_tasks.register_asset(
+        media_type="video/mp4", source_url="https://media.example.com/missing.mp4"
+    )
+    cleanup.append(asset_id)
+    asset_tasks.ingest_asset(asset_id)
+
+    outcome = asset_tasks.discard_asset(asset_id, reason="the Drive folder is empty", by="tester")
+
+    assert outcome["state"] == AssetState.PURGED.value
+    session = factory()
+    try:
+        asset = session.get(Asset, asset_id)
+        assert asset is not None and asset.state == AssetState.PURGED.value
+        assert asset.state_reason is not None
+        assert "the Drive folder is empty" in asset.state_reason
+        assert "Ingestion failed" in asset.state_reason
+    finally:
+        session.close()
+
+    reasons = [event.reason for event in _events(factory, asset_id)]
+    assert any(reason and "Ingestion failed" in reason for reason in reasons)
+
+
+@pytest.mark.usefixtures("wired")
+def test_nothing_automatic_moves_an_asset_out_of_failed(
+    factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+) -> None:
+    """The reason FAILED could stop being terminal. The walk has no step keyed
+    on it, so an asset only ever leaves by somebody typing its id."""
+    asset_id = asset_tasks.register_asset(
+        media_type="video/mp4", source_url="https://media.example.com/missing.mp4"
+    )
+    cleanup.append(asset_id)
+    asset_tasks.ingest_asset(asset_id)
+
+    walk = pipeline.advance_asset(asset_id)
+
+    assert walk.visited == (AssetState.FAILED.value,)
+    assert walk.finished_in == AssetState.FAILED.value

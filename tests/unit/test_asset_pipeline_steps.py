@@ -156,3 +156,15 @@ def test_an_unknown_extension_is_refused_rather_than_guessed() -> None:
     obvious than here."""
     with pytest.raises(CrosError, match="extension"):
         media_type_for(Path("notes.txt"))
+
+
+def test_a_failed_asset_moves_only_where_a_person_can_take_it() -> None:
+    """``FAILED`` stopped being terminal so an operator could retry an asset
+    whose bytes are still stored, or close one whose media is gone. The safety
+    that replaced terminality is this: the walk has no step keyed on the state,
+    so nothing automatic can take either edge."""
+    assert ASSET_MACHINE.allowed_from(AssetState.FAILED.value) == frozenset(
+        {AssetState.STORED.value, AssetState.PURGED.value}
+    )
+    assert AssetState.FAILED.value not in ASSET_STEPS
+    assert asset_stops_at(AssetState.FAILED.value)
