@@ -1,0 +1,113 @@
+# =============================================================================
+# CROS - production overlay, for the always-free Oracle Cloud ARM box.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+#
+# Layered on the base file rather than replacing it, because the base is
+# already production-safe in the way that matters: **nothing but the API is
+# published, and the API is published on 127.0.0.1 only.** That stays true
+# here. The dashboard reaches a phone through `tailscale serve`, which proxies
+# to that loopback port and exposes it on the tailnet alone - so the page keeps
+# its "no authentication because nothing off-box can reach it" posture, which
+# would be false the moment anything bound 0.0.0.0.
+#
+# The development override (`docker-compose.override.yml`) publishes Postgres
+# and MinIO for the host test suite. It is gitignored and must not exist on the
+# server; compose loads it automatically if it does, and it would put a
+# database on the public internet.
+#
+# What this file adds, and nothing else:
+#
+#   * memory ceilings, because the free tier is 12 GB shared by everything and
+#     an unbounded worker rendering a long clip takes the database down with it;
+#   * production environment, which turns off the interactive API docs;
+#   * a keepalive, because of Oracle's idle-reclamation policy (see below).
+# =============================================================================
+
+services:
+  postgres:
+    deploy:
+      resources:
+        limits: {memory: 2g}
+    # The free tier's boot volume is a network disk with modest IOPS. These are
+    # the two settings that matter most on one, and they are set here rather
+    # than in the image so a different host can leave them alone.
+    command: >
+      postgres
+      -c shared_buffers=512MB
+      -c effective_cache_size=1536MB
+      -c random_page_cost=1.5
+      -c max_connections=60
+
+  redis:
+    deploy:
+      resources:
+        limits: {memory: 512m}
+
+  minio:
+    deploy:
+      resources:
+        limits: {memory: 1g}
+
+  api:
+    environment:
+      # Turns off /docs and /openapi.json. The dashboard is reachable on the
+      # tailnet and a schema browser beside it is an invitation nobody needs.
+      CROS_ENV: production
+    deploy:
+      resources:
+        limits: {memory: 768m}
+
+  control:
+    environment:
+      CROS_ENV: production
+    deploy:
+      resources:
+        limits: {memory: 768m}
+
+  beat:
+    environment:
+      CROS_ENV: production
+    deploy:
+      resources:
+        limits: {memory: 512m}
+
+  worker:
+    environment:
+      CROS_ENV: production
+    deploy:
+      resources:
+        # The largest ceiling on the box, because this is the one that runs
+        # FFmpeg. Two ARM cores render a 60-second vertical clip in well under
+        # a minute; what it needs is headroom, not speed.
+        limits: {memory: 4g}
+
+  # ---------------------------------------------------------------------------
+  # Keepalive
+  #
+  # **This exists because of a hosting policy, not because CROS needs it, and
+  # it should be deleted on any other host.**
+  #
+  # Oracle stops an always-free instance that stays under 5% CPU for 24 hours.
+  # CROS's own schedule does not reliably clear that bar: the sweeper and the
+  # metrics collector each wake every ten minutes, do a handful of queries and
+  # go back to sleep, and Postgres at rest is close to zero. An instance
+  # reclaimed for idleness would take the whole point of moving off the laptop
+  # with it - the machine that was supposed to be always on would be off, and
+  # the first symptom would be silence, which is the one failure this system
+  # has spent a session learning to notice.
+  #
+  # One core, one second in twenty. That is ~5% of one of two cores, which
+  # clears the threshold with margin and costs nothing that matters on a box
+  # whose work is bursty anyway.
+  keepalive:
+    image: busybox:1.36
+    command:
+      - /bin/sh
+      - -c
+      - 'while true; do timeout 1 sh -c "while :; do :; done"; sleep 19; done'
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits: {memory: 32m}
+    networks: [cros-internal]

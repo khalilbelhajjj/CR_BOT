@@ -58,7 +58,11 @@ fi
 # after the first copies only what is new. That is what makes this affordable
 # to run as often as the database dump.
 if mc mirror --quiet "$@" "cros/${BUCKET}" "${target_dir}"; then
-    objects="$(find "${target_dir}" -type f | wc -l | tr -d ' ')"
+    # `mc ls`, not `find`: this runs in the `minio/mc` image, which carries no
+    # findutils. `find` here reported "objects":0 after mirroring 2.45 GiB -
+    # a log line that says the backup did nothing is worse than no log line,
+    # because it is the line somebody checks to decide the backup is broken.
+    objects="$(mc ls --recursive "${target_dir}" 2>/dev/null | wc -l | tr -d ' ')"
     bytes="$(du -sk "${target_dir}" | cut -f1)"
     echo "{\"event\":\"backup_media.done\",\"objects\":${objects},\"kilobytes\":${bytes}}"
 else
