@@ -1666,6 +1666,101 @@ is unknown, it is not eligible. An unknown safety state is not a safe one.
 
 ## Operations
 
+### Running somewhere that is always on
+
+Everything CROS does by itself happens only while the machine it is on is
+running, and a laptop is not. **[`DEPLOY.md`](DEPLOY.md)** moves the always-on
+half to an Oracle Cloud always-free ARM box — 2 cores, 12 GB, $0 forever — with
+`scripts/deploy.sh` and `docker-compose.prod.yml`.
+
+Two properties are worth knowing without opening it. **Nothing is exposed to
+the internet**: the API keeps its `127.0.0.1` bind and reaches a phone through
+`tailscale serve`, which is what lets the dashboard go on having no password.
+And **transcription stays on the laptop**, because the image has never shipped
+faster-whisper — so briefs arrive, gates run, clips publish and posts get
+measured with nobody at the keyboard, while new footage waits for the machine
+with the GPU.
+
+### What needs you, and what has broken
+
+Two questions, two commands, and the second did not exist until 2026-09-07:
+
+```
+/waiting     decisions only you can take, and how long they have waited
+/broken      everything that stopped and is waiting on nobody
+/attention   both, in one message - the same text the nudge sends by itself
+```
+
+**They are different kinds of news and they are kept apart.** A waiting line
+names the command that *clears* it; a broken line names the command that
+*shows* it. Nothing in the second list is cleared by pressing anything, and
+offering a button that only marked a failure as seen would turn a fault into a
+chore.
+
+The digest goes out by itself when `CROS_NUDGE_ENABLED=true`, at most as often
+as what it would say changes. Eight things reach it:
+
+| Bucket | What it means |
+|---|---|
+| `sources` | a way in has stopped working |
+| `assets` | ingestion or transcription failed |
+| `clips` | a clip failed QC, or failed to upload |
+| `posts` | the platform refused a post |
+| `submissions` | the campaign rejected the work |
+| `payouts` | money is missing or disputed |
+| `accounts` | a channel is in quarantine |
+
+**`sources` is first because it is the only one that is an absence.** Every
+other bucket counts rows somebody can go and look at. A campaign source that
+has stopped letting anything through produces *no rows at all*, and an empty
+campaigns table is indistinguishable from a quiet week. That is not
+hypothetical: the first poll after the source registry learned to hold both
+sources reported that Google had been refusing the Drive refresh token, for an
+unknown number of days, in silence.
+
+### The money, on one page
+
+```
+http://127.0.0.1:8000/dashboard        the page
+http://127.0.0.1:8000/dashboard.json   the same numbers, for anything else
+```
+
+Spent, received, outstanding, net, credited views and cost per thousand views,
+then one row per campaign, biggest net loss first — with the two attention
+panels above the table, so the page answers "is this making money" and "does
+anything need me" in one screen.
+
+**Loopback only, and it has no authentication.** That is the same posture the
+rest of the API takes, and it is deliberate: the compose file binds port 8000
+to `127.0.0.1`. This page carries advertiser names and amounts, so **if the
+service is ever published wider it needs auth before it needs anything else.**
+
+Three rules keep the numbers honest, and each one is a test:
+
+* **An estimate is not a receipt.** `costs` carries `amount_estimated` and
+  `amount_actual`, and the page keeps them apart; a row resting on an estimate
+  is marked `*`.
+* **`Expected` is a claim, not income.** It is what a brief's own terms owe
+  against the views on file, and it never counts towards `Net`.
+* **A dash is not a zero.** A campaign nobody has measured shows `—`; a post
+  measured at zero shows `0`.
+
+### Two ways in, not one
+
+`poll_source` polls **every** configured source. The registry held exactly one
+until 2026-09-07, and Drive won: an operator who had set up a folder *and* a
+mailbox was having the mailbox silently ignored — announced once at INFO at
+start-up, and nowhere anybody looks when asking why a brief never arrived.
+
+That mattered more than it looked. The mailbox is the only ingress a campaign
+platform can reach **without anybody's written consent** — the platform sends
+its own notifications to an address the operator owns — and it was the half
+that was off. Reading a platform's listing pages still requires a `FetchGrant`
+and still reads nothing without one; see "Discovery is manual by default".
+
+A source that fails no longer costs the others their poll, and its failure is
+recorded and counted rather than logged and forgotten.
+
 ### Kill switch
 
 ```python

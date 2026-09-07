@@ -33,11 +33,14 @@ class TestSchema:
         assert not missing, f"tables declared by the ORM but absent from the database: {missing}"
 
     def test_table_count(self, db_engine) -> None:
-        """22 domain tables: 15 from SPEC 12, 5 from the V7 corrections,
-        ``campaign_scores`` from M2, and ``ethical_clearances`` - the one row
-        that records a human releasing a deterministic finding, which SPEC 5.3
-        allowed for and nothing implemented."""
-        assert len(ALL_MODELS) == 22
+        """24 domain tables: 15 from SPEC 12, 5 from the V7 corrections,
+        ``campaign_scores`` from M2, ``ethical_clearances`` - the one row that
+        records a human releasing a deterministic finding, which SPEC 5.3
+        allowed for and nothing implemented - and the two the consent layer
+        added on 2026-09-01, ``fetch_grants`` and ``crawl_plans``, which are
+        what makes reading a platform's own listing a record rather than a
+        setting."""
+        assert len(ALL_MODELS) == 24
 
     def test_alembic_version_is_stamped(self, db_session: Session) -> None:
         version = db_session.execute(text("SELECT version_num FROM alembic_version")).scalar_one()

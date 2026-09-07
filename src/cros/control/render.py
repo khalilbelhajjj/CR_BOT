@@ -33,11 +33,12 @@ from cros.control.views import (
     SourcesView,
     StatusView,
 )
-from cros.core.attention import Waiting
+from cros.core.attention import Attention, Broken, Waiting
 from cros.core.control import CLIP_ENTITY, POST_ENTITY, ActionSpec, PromptSpec
 from cros.core.domain.enums import ConfidenceLevel, PostState, Remedy, SaturationLevel
 from cros.core.domain.rules_spec import PayoutModel
 from cros.core.economics import CampaignScore, rank_key
+from cros.core.economics.runway import Runway
 from cros.core.errors import (
     ActionAlreadyConsumedError,
     ActionExpiredError,
@@ -45,6 +46,8 @@ from cros.core.errors import (
     CrosError,
     KillSwitchActiveError,
 )
+from cros.core.notify import Batch
+from cros.core.notify import label as announcement_label
 from cros.core.services.sweep_report import SweepWorkReport
 
 #: Kept short: Telegram truncates a message at 4096 characters, and a card that
@@ -632,6 +635,193 @@ def waiting_card(waiting: Waiting, now: datetime) -> str:
         lines.append(f"- {bucket.count} {label}  ({waited})  {command}")
 
     return "\n".join(lines)
+
+
+#: What each fault is called, and where to go and look at it. The order is how
+#: far the work got before it stopped - an asset that never ingested cost a
+#: download, a payout that never arrived cost everything upstream of it.
+_BROKEN_LABELS: Final[tuple[tuple[str, str, str], ...]] = (
+    ("sources", "way(s) in that have stopped working", "/sources"),
+    ("assets", "asset(s) that failed to ingest", "cli.assets --list"),
+    ("clips", "clip(s) that failed QC or upload", "/clips"),
+    ("posts", "post(s) the platform refused", "/posts"),
+    ("submissions", "submission(s) the campaign rejected", "cli.measure --submissions"),
+    ("payouts", "payout(s) missing or disputed", "cli.measure --payouts"),
+    ("accounts", "channel(s) in quarantine", "/accounts"),
+)
+
+
+def broken_card(broken: Broken, now: datetime) -> str:
+    """What stopped, and how long ago it stopped.
+
+    The counterpart of :func:`waiting_card`, and the difference is in the last
+    column: a waiting line names the command that *clears* it, and a broken line
+    names the command that *shows* it. Nothing here is cleared by pressing
+    anything, which is the honest shape - offering a button that only marks a
+    failure as seen would turn a fault into a chore.
+
+    Days are printed for the same reason as on the waiting card, and they carry
+    more here: a fault nobody has looked at for nine days is a different fact
+    from the same fault yesterday, and it is the one that should be uncomfortable
+    to read.
+    """
+    if broken.is_quiet:
+        return "Nothing has failed."
+
+    lines = [f"{broken.total} thing(s) failed and nobody has dealt with them:"]
+    for name, label, where in _BROKEN_LABELS:
+        bucket = getattr(broken, name)
+        if not bucket.count:
+            continue
+        days = bucket.days_waiting(now)
+        since = "today" if days == 0 else f"oldest {days}d"
+        lines.append(f"- {bucket.count} {label}  ({since})  {where}")
+
+    return "\n".join(lines)
+
+
+def runway_card(runway: Runway | None) -> str:
+    """What is about to run out of money, and nothing else.
+
+    Silent when nothing needs a top-up - unlike the two cards beside it, which
+    say so out loud. The difference is what an empty answer means: "nothing has
+    failed" is worth reading because a failure could have happened, whereas
+    "every provider has credit" is the ordinary state of a working system, and
+    a line saying so every day is the noise this digest is designed against.
+
+    A provider nobody has recorded a balance for is named separately. It is not
+    an emergency, but it is the reason there is no warning to give, and an
+    operator who believes they are being watched should be told they are not.
+    """
+    if runway is None:
+        return ""
+
+    lines: list[str] = []
+    for provider in runway.needing_top_up:
+        if provider.is_exhausted:
+            lines.append(f"- {provider.provider}: out of credit. Calls are failing now.")
+            continue
+        days = provider.days_left
+        left = provider.remaining
+        amount = f"{left.currency} {left.amount:.2f}" if left else "?"
+        when = "today" if days == 0 else f"about {days} day(s)"
+        lines.append(f"- {provider.provider}: {amount} left, {when} at the current rate.")
+
+    if not lines:
+        return ""
+
+    unknown = ", ".join(p.provider for p in runway.unknown)
+    if unknown:
+        lines.append(f"(No balance on file for: {unknown} - nothing is watching those.)")
+
+    return "\n".join(["Top up before it stops:", *lines])
+
+
+def announcement_card(batch: Batch, now: datetime) -> str:
+    """What just happened, as one message.
+
+    Counts rather than one line per event: ten clips finishing is "10 clips
+    ready to watch", because ten identical lines is the shape a phone learns to
+    swipe away. The loud ones lead - money and safety - whatever order they
+    arrived in.
+
+    A single event of a kind carries its own reason, because "1 campaign
+    refused by a gate" without saying which is a message that forces a second
+    command. Several of a kind do not: five reasons is a wall.
+    """
+    lines: list[str] = ["Since the last message:"]
+    detail_by_type = {a.event_type: a.detail for a in batch.announcements}
+
+    for event_type, count in batch.ordered():
+        line = f"- {announcement_label(event_type, count)}"
+        detail = detail_by_type.get(event_type, "")
+        if count == 1 and detail:
+            line = f"{line}: {detail}"
+        lines.append(line)
+
+    if batch.overflow:
+        lines.append("")
+        lines.append(
+            f"({batch.overflow} more not listed - they are still on file and "
+            "come in the next message.)"
+        )
+
+    return "\n".join(lines)
+
+
+def credits_card(runway: Runway) -> str:
+    """Every paid provider, whether or not it needs anything.
+
+    The asked-for version of :func:`runway_card`, and it differs in one way:
+    this one lists providers that are fine, because somebody who typed
+    ``/credits`` wants the whole picture rather than only the alarming part of
+    it. The digest is the opposite - it says nothing unless something changed.
+
+    Local FFmpeg and local Whisper are absent by construction: the store lists
+    only providers that have cost something, and a panel with four lines of
+    "free, forever" above the one that matters is a panel nobody reads.
+    """
+    if not runway.providers:
+        return (
+            "Nothing has cost anything yet, so there is nothing to top up.\n"
+            "This fills in the first time a paid provider is called."
+        )
+
+    lines: list[str] = []
+    for provider in runway.providers:
+        left = provider.remaining
+        if left is None:
+            lines.append(
+                f"- {provider.provider}: no balance on file. "
+                f"Record one with /topup {provider.provider} <amount>"
+            )
+            continue
+
+        burn = provider.daily_burn
+        rate = f"{burn.amount:.4f}/day" if burn else "rate not measurable yet"
+        days = provider.days_left
+        if provider.is_exhausted:
+            horizon = "OUT OF CREDIT"
+        elif days is None:
+            horizon = "runway unknown"
+        else:
+            horizon = f"~{days}d left"
+        flag = "  <- top up" if provider.needs_top_up else ""
+        lines.append(
+            f"- {provider.provider}: {left.currency} {left.amount:.2f} left, "
+            f"{rate}, {horizon}{flag}"
+        )
+
+    lines.append("")
+    lines.append(
+        "Balances are what you last told CROS; the spend against them is measured. "
+        "Update one with /topup <provider> <amount>."
+    )
+    return "\n".join(["What the paid providers have left:", *lines])
+
+
+def attention_card(attention: Attention, now: datetime) -> str:
+    """The one message the nudge sends: decisions first, then faults.
+
+    Decisions first because they are the ones the operator can finish from the
+    phone in the next minute, and a message that opens with something unfixable
+    is a message that gets read later. The faults follow under their own
+    heading rather than mixed in, so a glance can tell "four things need me"
+    from "four things are broken" without reading the lines.
+
+    When one half is empty the message says so in one line rather than
+    omitting the heading: "Nothing has failed" is worth reading, and a card
+    that simply stopped mentioning failures would be indistinguishable from a
+    card that had stopped checking.
+    """
+    parts = [waiting_card(attention.waiting, now), broken_card(attention.broken, now)]
+    money = runway_card(attention.runway)
+    if money:
+        # Last, and only when it has something to say. It is the least urgent
+        # of the three on most days and the most urgent on one of them, which
+        # is exactly what a count of days remaining is for.
+        parts.append(money)
+    return "\n\n".join(parts)
 
 
 def publish_choice_card(clip: ClipView, choices: list[ChannelChoice]) -> str:

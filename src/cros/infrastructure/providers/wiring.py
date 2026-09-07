@@ -28,7 +28,7 @@ from typing import Final
 from cros.core.config import Settings, get_settings
 from cros.core.content.tagger import TagSuggester
 from cros.core.domain.enums import PublishMode
-from cros.core.errors import ConfigurationError
+from cros.core.errors import ConfigurationError, CrosError
 from cros.core.logging import get_logger
 from cros.core.policies import load_render_policy
 from cros.core.ports.llm import LLMClient
@@ -36,6 +36,7 @@ from cros.core.ports.publisher import Publisher
 from cros.core.risk.engine import RiskContext
 from cros.infrastructure.media import HttpMediaFetcher
 from cros.infrastructure.providers.anthropic_llm import AnthropicLLMClient
+from cros.infrastructure.providers.grants import Grant
 from cros.infrastructure.providers.whisper import WhisperTranscriber
 from cros.infrastructure.publishing import ASSISTED_PLATFORMS, AssistedPublisher
 from cros.infrastructure.publishing.youtube import PLATFORM as YOUTUBE_PLATFORM
@@ -96,7 +97,7 @@ def configure_publishing_from_settings(settings: Settings | None = None) -> Publ
 
     resolved = settings or get_settings()
     storage = S3Storage(resolved)
-    grant = resolved.youtube_grant()
+    grant = _google_grant(resolved, purpose="youtube")
 
     publishers: list[Publisher] = [
         AssistedPublisher(platform, storage=storage)
@@ -104,7 +105,7 @@ def configure_publishing_from_settings(settings: Settings | None = None) -> Publ
         if not (grant and platform == YOUTUBE_PLATFORM)
     ]
     if grant:
-        client_id, client_secret, refresh_token = grant
+        client_id, client_secret, refresh_token = grant.as_tuple()
         publishers.append(
             YouTubePublisher(
                 storage=storage,
@@ -126,6 +127,11 @@ def configure_publishing_from_settings(settings: Settings | None = None) -> Publ
         mode=mode.value,
         platforms=[p.platform for p in publishers],
         youtube=("official" if grant else "assisted"),
+        # Which of the two places answered. An operator who has imported their
+        # credentials and still sees "env" has an import that did not take, and
+        # the only other symptom would be publishing breaking the day they
+        # blanked the plaintext values.
+        grant_source=(grant.source if grant else None),
         # Worth a log line of its own: an operator who meant to go public and
         # left the default will otherwise learn it from an empty view count.
         youtube_privacy=(resolved.youtube_privacy_status if grant else None),
@@ -146,7 +152,7 @@ def _rung(mode: PublishMode) -> int:
     return _LADDER.index(mode)
 
 
-def configure_discovery_from_settings(settings: Settings | None = None) -> str | None:
+def configure_discovery_from_settings(settings: Settings | None = None) -> tuple[str, ...]:
     """Give the worker a campaign source, or leave it without one.
 
     **This is what a scheduled poll was missing.** ``poll_source`` has been a
@@ -155,18 +161,27 @@ def configure_discovery_from_settings(settings: Settings | None = None) -> str |
     the only callers were the two CLIs. A beat entry without this would fire
     every ten minutes into "No campaign source is configured".
 
-    Returns the source id it wired, or ``None``. Not raising is deliberate and
-    matches the model client above: a machine with no Drive grant should run a
-    worker that renders clips and refuses at ingestion, not a worker that will
-    not start.
+    Returns the source ids it wired, empty when there are none. Not raising is
+    deliberate and matches the model client above: a machine with no Drive
+    grant should run a worker that renders clips and refuses at ingestion, not
+    a worker that will not start.
 
-    **Only one source can be polled**, because the registry holds one. Drive
-    wins when both are configured, and the choice is logged rather than
-    silently made - an operator who set up a mailbox and sees it never polled
-    deserves a line saying why.
+    **Both sources, since 2026-09-07.** The registry used to hold one and Drive
+    won: an operator with a folder *and* a mailbox was having the mailbox
+    ignored, announced once at INFO at start-up and nowhere an operator would
+    look afterwards. That mattered more than it looked, because the mailbox is
+    the only ingress a campaign platform can reach without anybody's written
+    consent - the platform sends its own notifications to an address the
+    operator owns - and it was the half that was off.
+
+    One misconfigured source no longer costs the other: each is wired inside
+    its own ``try``, and a Drive grant that has expired leaves the mailbox
+    polling.
     """
     resolved = settings or get_settings()
     from cros.infrastructure.workers.discovery_tasks import configure_discovery
+
+    wired: list[str] = []
 
     if resolved.drive_folder_id:
         from cros.campaign.discovery import DriveIngestSource
@@ -180,34 +195,27 @@ def configure_discovery_from_settings(settings: Settings | None = None) -> str |
                 error=str(exc),
                 consequence="briefs in the folder will not be ingested on a timer",
             )
-            return None
-        configure_discovery(
-            DriveIngestSource(
-                folder=GoogleDriveFolder(
-                    folder_id=folder_id,
-                    client_id=client_id,
-                    client_secret=secret,
-                    refresh_token=refresh,
-                ),
-                allowed_contributors=sorted(resolved.drive_allowed_contributors),
-                trust_folder_contents=resolved.drive_trust_folder_contents,
+        else:
+            configure_discovery(
+                DriveIngestSource(
+                    folder=GoogleDriveFolder(
+                        folder_id=folder_id,
+                        client_id=client_id,
+                        client_secret=secret,
+                        refresh_token=refresh,
+                    ),
+                    allowed_contributors=sorted(resolved.drive_allowed_contributors),
+                    trust_folder_contents=resolved.drive_trust_folder_contents,
+                )
             )
-        )
-        if resolved.imap_host:
+            wired.append("drive")
             logger.info(
-                "discovery.one_source_only",
-                chosen="drive",
-                ignored="mailbox",
-                reason="the source registry holds one source at a time",
+                "discovery.configured",
+                source="drive",
+                folder_id=folder_id,
+                allowlisted=len(resolved.drive_allowed_contributors),
+                trusts_folder=resolved.drive_trust_folder_contents,
             )
-        logger.info(
-            "discovery.configured",
-            source="drive",
-            folder_id=folder_id,
-            allowlisted=len(resolved.drive_allowed_contributors),
-            trusts_folder=resolved.drive_trust_folder_contents,
-        )
-        return "drive"
 
     if resolved.imap_host:
         from cros.campaign.discovery import EmailIngestSource
@@ -216,20 +224,29 @@ def configure_discovery_from_settings(settings: Settings | None = None) -> str |
         try:
             host, port, username, password, folder = resolved.require_mailbox()
         except ConfigurationError as exc:
-            logger.warning("discovery.mailbox_unconfigured", error=str(exc))
-            return None
-        configure_discovery(
-            EmailIngestSource(
-                mailbox=ImapMailbox(
-                    host=host, port=port, username=username, password=password, folder=folder
-                ),
-                allowed_senders=sorted(resolved.email_allowed_senders),
+            logger.warning(
+                "discovery.mailbox_unconfigured",
+                error=str(exc),
+                consequence="briefs arriving by email will not be ingested on a timer",
             )
-        )
-        logger.info("discovery.configured", source="mailbox", host=host, folder=folder)
-        return "mailbox"
+        else:
+            configure_discovery(
+                EmailIngestSource(
+                    mailbox=ImapMailbox(
+                        host=host, port=port, username=username, password=password, folder=folder
+                    ),
+                    allowed_senders=sorted(resolved.email_allowed_senders),
+                )
+            )
+            wired.append("mailbox")
+            logger.info("discovery.configured", source="mailbox", host=host, folder=folder)
 
-    return None
+    if not wired:
+        logger.info(
+            "discovery.no_source",
+            consequence="nothing is polled; briefs arrive only when submitted by hand",
+        )
+    return tuple(wired)
 
 
 def configure_metrics_from_settings(settings: Settings | None = None) -> tuple[str, ...]:
@@ -384,3 +401,37 @@ def configure_providers_from_settings(
     edit_tasks.configure_editing(llm=client)
     logger.info("providers.llm_configured", model=client.model_id, effort=resolved.llm_effort)
     return True
+
+
+def _google_grant(settings: Settings, *, purpose: str) -> Grant | None:
+    """The Google grant, from the database if there is one, else the environment.
+
+    Opens its own short session rather than taking one, because this runs at
+    composition time - in an entrypoint, before anything else has a
+    transaction - and a wiring function that demanded a session would push that
+    requirement into every caller for one optional read.
+
+    A database that is not reachable yet is not a reason to refuse to start:
+    the entrypoint waits for Postgres before calling this, but a worker that
+    booted a second early should fall back to the environment and say so rather
+    than crash. That is the same judgement the rest of this module makes about
+    an absent credential.
+    """
+    from cros.infrastructure.postgres.session import session_scope
+    from cros.infrastructure.providers.grants import google_grant
+
+    try:
+        with session_scope() as session:
+            return google_grant(session, settings=settings, purpose=purpose)
+    except CrosError:
+        # An undecryptable row. Deliberately *not* falling through to the
+        # environment: publishing under whichever channel .env names, while a
+        # row says another, is the mismatch the upload guard exists to refuse.
+        raise
+    except Exception as exc:
+        logger.warning(
+            "grant.database_unavailable",
+            error=str(exc),
+            consequence="falling back to the environment for this boot",
+        )
+        return google_grant(None, settings=settings, purpose=purpose)

@@ -17,6 +17,8 @@ from typing import ClassVar
 import pytest
 
 from cros.control.render import (
+    attention_card,
+    broken_card,
     campaign_card,
     clip_card,
     clip_queue_summary,
@@ -34,7 +36,14 @@ from cros.control.render import (
     waiting_card,
 )
 from cros.control.views import CampaignView, ClipView, PostView, StatusView
-from cros.core.attention import NOTHING_WAITING, Bucket, Waiting
+from cros.core.attention import (
+    NOTHING_BROKEN,
+    NOTHING_WAITING,
+    Attention,
+    Broken,
+    Bucket,
+    Waiting,
+)
 from cros.core.domain.enums import (
     CampaignState,
     ClipState,
@@ -957,3 +966,90 @@ class TestSourcesCard:
         card = sources_card(self._view(self._grant()))
 
         assert "nothing is swept" in card
+
+
+class TestBrokenCard:
+    """What failed, said out loud. The card that did not exist while seven
+    terminal states could end a piece of work in silence."""
+
+    def test_silence_is_stated_rather_than_left_blank(self) -> None:
+        """A card that printed nothing when nothing had failed would be
+        indistinguishable from a card that had stopped checking."""
+        assert broken_card(NOTHING_BROKEN, NOW_LIVE) == "Nothing has failed."
+
+    def test_only_the_faults_that_happened_appear(self) -> None:
+        card = broken_card(
+            Broken(clips=Bucket(count=3, since=NOW_LIVE - timedelta(days=2))), NOW_LIVE
+        )
+
+        assert "3 clip(s) that failed QC or upload" in card
+        assert "payout(s)" not in card
+
+    def test_each_line_names_where_to_look_rather_than_a_button(self) -> None:
+        """The difference from the waiting card, and it is deliberate: nothing
+        here is cleared by pressing anything, and offering a button that only
+        marked a failure as seen would turn a fault into a chore."""
+        card = broken_card(
+            Broken(
+                payouts=Bucket(count=2, since=NOW_LIVE - timedelta(days=9)),
+                accounts=Bucket(count=1, since=NOW_LIVE),
+            ),
+            NOW_LIVE,
+        )
+
+        assert "cli.measure --payouts" in card
+        assert "/accounts" in card
+
+    def test_how_long_it_has_been_broken_is_on_the_card(self) -> None:
+        """Nine days of an unlooked-at failure is a different fact from
+        yesterday's, and it is the one that should be uncomfortable to read."""
+        card = broken_card(
+            Broken(posts=Bucket(count=1, since=NOW_LIVE - timedelta(days=9))), NOW_LIVE
+        )
+
+        assert "oldest 9d" in card
+
+    def test_the_total_leads(self) -> None:
+        card = broken_card(
+            Broken(
+                assets=Bucket(count=1, since=NOW_LIVE),
+                posts=Bucket(count=2, since=NOW_LIVE),
+            ),
+            NOW_LIVE,
+        )
+
+        assert card.startswith("3 thing(s) failed")
+
+
+class TestAttentionCard:
+    """The one message the nudge sends."""
+
+    def test_decisions_come_before_faults(self) -> None:
+        """Decisions first because they are what the operator can finish from
+        the phone in the next minute; a message opening with something
+        unfixable is a message that gets read later."""
+        card = attention_card(
+            Attention(
+                waiting=Waiting(clips=Bucket(count=1, since=NOW_LIVE)),
+                broken=Broken(posts=Bucket(count=1, since=NOW_LIVE)),
+            ),
+            NOW_LIVE,
+        )
+
+        assert card.index("clip(s) to watch") < card.index("post(s) the platform refused")
+
+    def test_both_halves_are_said_even_when_one_is_empty(self) -> None:
+        """Otherwise "nothing is waiting for you" is the whole message while a
+        post sits refused - which is the sentence that was true and wrong."""
+        card = attention_card(
+            Attention(broken=Broken(posts=Bucket(count=1, since=NOW_LIVE))), NOW_LIVE
+        )
+
+        assert "Nothing is waiting for you" in card
+        assert "1 post(s) the platform refused" in card
+
+    def test_an_all_clear_says_both(self) -> None:
+        card = attention_card(Attention(), NOW_LIVE)
+
+        assert "Nothing is waiting for you" in card
+        assert "Nothing has failed." in card

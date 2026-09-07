@@ -11,11 +11,21 @@ the second decision would be the one made without the message in hand.
 
 **Two entry points, and the difference is where the source comes from.**
 ``poll_source`` polls whatever was configured at start-up: the operator's
-mailbox or their Drive folder, both settings that do not change while the
-process runs. ``poll_listings`` builds its source from the database on every
-run, because what it may read is a written consent somebody records and can
-withdraw between sweeps - and a source pinned at start-up would go on reading a
-platform for as long as the worker lived after that.
+mailbox *and* their Drive folder, both settings that do not change while the
+process runs.
+
+**Several sources, not one.** The registry held exactly one until 2026-09-07,
+and configuring both meant the Drive folder silently won: an operator who had
+pointed CROS at a mailbox *and* a folder was having one of them read. The log
+line said so at INFO once at start-up, which is not where anybody looks when
+asking why a brief never arrived. Each configured source is now polled in turn,
+and one that fails does not stop the others - the same rule this module already
+applied to one malformed brief not blocking the mailbox behind it.
+
+``poll_listings`` builds its source from the database on every run, because
+what it may read is a written consent somebody records and can withdraw
+between sweeps - and a source pinned at start-up would go on reading a platform
+for as long as the worker lived after that.
 
 **A quarantined campaign is ingested, not withheld.** It walks the same
 pipeline, and it reaches the ethical gate and the human exactly as any other
@@ -42,28 +52,43 @@ from cros.infrastructure.workers.tasks import ingest_campaign
 
 logger = get_logger(__name__)
 
-_source: CampaignSource | None = None
+_sources: tuple[CampaignSource, ...] = ()
 
 
-def configure_discovery(source: CampaignSource | None = None) -> None:
-    """Declare the source to poll. Unset, polling refuses rather than guesses."""
-    global _source
-    if source is not None:
-        _source = source
+def configure_discovery(*sources: CampaignSource | None) -> None:
+    """Declare the sources to poll. Unset, polling refuses rather than guesses.
+
+    Additive across calls, keyed on ``source_id``: a composition root that
+    wires the mailbox and then the folder ends up with both, and one that wires
+    the same source twice ends up with the later one. ``None`` entries are
+    skipped so a caller can pass the result of a helper that had nothing to
+    build without testing it first.
+    """
+    global _sources
+    by_id = {source.source_id: source for source in _sources}
+    for source in sources:
+        if source is not None:
+            by_id[source.source_id] = source
+    _sources = tuple(by_id.values())
 
 
 def reset_discovery() -> None:
-    global _source
-    _source = None
+    global _sources
+    _sources = ()
 
 
-def _require_source() -> CampaignSource:
-    if _source is None:
+def configured_sources() -> tuple[CampaignSource, ...]:
+    """What would be polled, for anything that needs to say so out loud."""
+    return _sources
+
+
+def _require_sources() -> tuple[CampaignSource, ...]:
+    if not _sources:
         raise CrosError(
             "No campaign source is configured",
-            remediation="call configure_discovery(source=...) during start-up",
+            remediation="call configure_discovery(source, ...) during start-up",
         )
-    return _source
+    return _sources
 
 
 def poll_source(since: datetime | None = None) -> dict[str, Any]:
@@ -74,14 +99,44 @@ def poll_source(since: datetime | None = None) -> dict[str, Any]:
     - is stored once. Ingesting one campaign that fails does not stop the rest:
     a single malformed brief must not block the mailbox behind it.
     """
-    source = _require_source()
-    if not source.supports_polling():
+    sources = _require_sources()
+    pollable = [source for source in sources if source.supports_polling()]
+    if not pollable:
         raise CrosError(
-            "This source cannot be polled",
-            source=source.source_id,
+            "No configured source can be polled",
+            sources=", ".join(source.source_id for source in sources),
             remediation="submit campaigns by hand, or configure a source that polls",
         )
-    return _ingest_all(source, since)
+
+    ingested: list[str] = []
+    duplicates = 0
+    failures = 0
+    read: list[str] = []
+    for source in pollable:
+        try:
+            result = _ingest_all(source, since)
+        except (CrosError, OSError) as exc:
+            # A mailbox whose password expired must not stop the Drive folder
+            # being read. Counted as a failure and named, rather than raised:
+            # the tick's job is to bring in what it can, and a source that is
+            # down is a fault the digest carries.
+            failures += 1
+            logger.warning("poll_source.source_failed", source=source.source_id, error=str(exc))
+            _record_health(source.source_id, ok=False, error=str(exc))
+            continue
+        _record_health(source.source_id, ok=True)
+        read.append(source.source_id)
+        ingested.extend(result["ingested"])
+        duplicates += int(result["duplicates"])
+        failures += int(result["failures"])
+
+    return {
+        "source": ",".join(read),
+        "sources": read,
+        "ingested": ingested,
+        "duplicates": duplicates,
+        "failures": failures,
+    }
 
 
 def poll_listings(since: datetime | None = None) -> dict[str, Any]:
@@ -115,6 +170,24 @@ def poll_listings(since: datetime | None = None) -> dict[str, Any]:
         )
         return {"source": source.source_id, "ingested": [], "duplicates": 0, "failures": 0}
     return _ingest_all(source, since)
+
+
+def _record_health(source_id: str, *, ok: bool, error: str | None = None) -> None:
+    """Write down how this source's poll went, in its own transaction.
+
+    Its own, because the poll above has already committed campaigns and this
+    must not be able to roll them back. And swallowing its errors, because a
+    status board that took the poll down with it would be a monitor causing the
+    outage it exists to report.
+    """
+    from cros.infrastructure.postgres.discovery_health import discovery_health_store
+    from cros.infrastructure.postgres.session import session_scope
+
+    try:
+        with session_scope() as session:
+            discovery_health_store.record(session, source_id, ok=ok, error=error)
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.warning("poll_source.health_unrecorded", source=source_id, error=str(exc))
 
 
 def _listing_source(

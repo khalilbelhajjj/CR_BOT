@@ -12,7 +12,15 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from cros.core.attention import NOTHING_WAITING, Bucket, Waiting
+from cros.core.attention import (
+    ALL_QUIET,
+    NOTHING_BROKEN,
+    NOTHING_WAITING,
+    Attention,
+    Broken,
+    Bucket,
+    Waiting,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -89,3 +97,134 @@ class TestSayingItTwice:
         campaigns = Waiting(campaigns=Bucket(count=1, since=NOW))
 
         assert clips.fingerprint(NOW) != campaigns.fingerprint(NOW)
+
+
+class TestBroken:
+    """Faults, which are the half that had no card at all until 2026-09-07.
+
+    Everything here guards one property: a failure must be *countable*, so it
+    can reach the digest, and must not be confused with a decision, so the
+    operator can tell "four things need me" from "four things are broken".
+    """
+
+    def test_nothing_broken_is_quiet(self) -> None:
+        assert NOTHING_BROKEN.is_quiet
+        assert NOTHING_BROKEN.total == 0
+
+    def test_quiet_is_not_the_same_as_successful(self) -> None:
+        """A system that has done nothing has broken nothing, and the digest
+        must not read that as an all-clear about work that never ran."""
+        assert Broken().is_quiet
+        assert Waiting().is_quiet
+        assert Attention().is_quiet
+
+    def test_every_kind_of_fault_is_counted(self) -> None:
+        """Seven buckets, and a total over all of them. A fault in a bucket
+        nobody summed would be a fault nobody was told about - which is the
+        exact defect this class exists to close."""
+        broken = Broken(
+            sources=Bucket(count=1, since=NOW),
+            assets=Bucket(count=2, since=NOW),
+            clips=Bucket(count=3, since=NOW),
+            posts=Bucket(count=4, since=NOW),
+            submissions=Bucket(count=5, since=NOW),
+            payouts=Bucket(count=6, since=NOW),
+            accounts=Bucket(count=7, since=NOW),
+        )
+
+        assert len(broken.buckets) == 7
+        assert broken.total == 28
+        assert not broken.is_quiet
+
+    def test_a_dead_way_in_is_a_fault_like_any_other(self) -> None:
+        """The one bucket that counts an absence rather than rows. A source
+        that has stopped letting anything through produces no rows at all, so
+        without this the digest reads "nothing has failed" while the system
+        takes nothing in."""
+        broken = Broken(sources=Bucket(count=1, since=NOW))
+
+        assert not broken.is_quiet
+        assert broken.total == 1
+        assert broken.buckets[0][0] == "sources"
+
+    def test_a_new_fault_is_a_new_message(self) -> None:
+        one = Broken(clips=Bucket(count=1, since=NOW))
+        two = Broken(clips=Bucket(count=2, since=NOW))
+
+        assert one.fingerprint(NOW) != two.fingerprint(NOW)
+
+    def test_a_fault_nobody_deals_with_escalates_daily(self) -> None:
+        """The same rule as the waiting card, and it matters more here: these
+        states are terminal, so without the day count an unresolved failure
+        would be named once and then never again."""
+        stuck = Broken(clips=Bucket(count=1, since=NOW))
+
+        assert stuck.fingerprint(NOW) != stuck.fingerprint(NOW + timedelta(days=1))
+
+    def test_a_different_kind_of_fault_is_a_different_message(self) -> None:
+        """One failed asset and one failed payout are not the same news, and a
+        fingerprint over the total alone would say they were."""
+        asset = Broken(assets=Bucket(count=1, since=NOW))
+        payout = Broken(payouts=Bucket(count=1, since=NOW))
+
+        assert asset.fingerprint(NOW) != payout.fingerprint(NOW)
+
+
+class TestAttention:
+    """The pair, and the one thing that must be true of the pair: a change in
+    either half changes the message, because one message carries both."""
+
+    def test_all_quiet_is_quiet_in_both_halves(self) -> None:
+        assert ALL_QUIET.is_quiet
+        assert ALL_QUIET.total == 0
+        assert ALL_QUIET.waiting == NOTHING_WAITING
+        assert ALL_QUIET.broken == NOTHING_BROKEN
+
+    def test_the_total_is_both_halves(self) -> None:
+        attention = Attention(
+            waiting=Waiting(clips=Bucket(count=4, since=NOW)),
+            broken=Broken(posts=Bucket(count=3, since=NOW)),
+        )
+
+        assert attention.total == 7
+
+    def test_a_fault_alone_is_not_quiet(self) -> None:
+        """The defect this closes, stated as a test: with nothing waiting and a
+        post the platform refused, the old digest said "nothing is waiting for
+        you" and sent nothing. That sentence was true and the system was
+        broken."""
+        attention = Attention(broken=Broken(posts=Bucket(count=1, since=NOW)))
+
+        assert attention.waiting.is_quiet
+        assert not attention.is_quiet
+
+    def test_a_change_in_either_half_changes_the_message(self) -> None:
+        base = Attention(
+            waiting=Waiting(clips=Bucket(count=1, since=NOW)),
+            broken=Broken(posts=Bucket(count=1, since=NOW)),
+        )
+        more_waiting = Attention(
+            waiting=Waiting(clips=Bucket(count=2, since=NOW)),
+            broken=Broken(posts=Bucket(count=1, since=NOW)),
+        )
+        more_broken = Attention(
+            waiting=Waiting(clips=Bucket(count=1, since=NOW)),
+            broken=Broken(posts=Bucket(count=2, since=NOW)),
+        )
+
+        assert base.fingerprint(NOW) != more_waiting.fingerprint(NOW)
+        assert base.fingerprint(NOW) != more_broken.fingerprint(NOW)
+        assert more_waiting.fingerprint(NOW) != more_broken.fingerprint(NOW)
+
+    def test_the_same_state_is_the_same_message(self) -> None:
+        """Otherwise the digest repeats itself, which is how it gets muted."""
+        first = Attention(
+            waiting=Waiting(clips=Bucket(count=1, since=NOW)),
+            broken=Broken(posts=Bucket(count=1, since=NOW)),
+        )
+        again = Attention(
+            waiting=Waiting(clips=Bucket(count=1, since=NOW + timedelta(hours=3))),
+            broken=Broken(posts=Bucket(count=1, since=NOW + timedelta(hours=3))),
+        )
+
+        assert first.fingerprint(NOW) == again.fingerprint(NOW)

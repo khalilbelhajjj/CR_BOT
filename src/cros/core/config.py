@@ -383,6 +383,18 @@ class Settings(BaseSettings):
     #: only when what it would say has changed, so this bounds how *late* a
     #: change can be reported, not how often the phone buzzes.
     nudge_interval_minutes: Annotated[int, Field(ge=1, le=1440)] = 30
+
+    #: **Announcements: what happened, rather than what is still true.**
+    #:
+    #: Its own switch rather than riding on ``nudge_enabled``, because the two
+    #: are different appetites. An operator may want to be told the moment a
+    #: payout lands and not want a standing reminder about a backlog, or the
+    #: reverse. See :mod:`cros.control.announce`.
+    announce_enabled: bool = False
+    #: Minutes between drains. Shorter than the nudge's default on purpose:
+    #: this one never repeats itself, so a short interval makes it prompt
+    #: rather than noisy.
+    announce_interval_minutes: Annotated[int, Field(ge=1, le=1440)] = 5
     # --- Control plane (M5; inert in M0) ------------------------------------
     telegram_bot_token: SecretStr = SecretStr("")
     #: ``NoDecode`` is load-bearing. A collection field is a "complex" type to

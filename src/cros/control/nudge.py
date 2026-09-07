@@ -1,4 +1,4 @@
-"""Telling the operator that something is waiting, without becoming noise.
+"""Telling the operator that something needs them, without becoming noise.
 
 Every automatic path in CROS ends at a human gate, and until this nothing said
 so: eighteen finished clips sat for a day and a half while the phone stayed
@@ -25,6 +25,15 @@ thought to ask about*, which is not the same property.
 The fingerprint includes whole days waited (see :mod:`cros.core.attention`), so
 an untouched backlog still changes once a day. That is what stops "never
 repeat" turning into "said once, then silence".
+
+**It carries faults as well as gates, since 2026-09-07.** Seven states could end
+a piece of work and appear nowhere - a clip that failed QC, a post the platform
+refused, a payout that never arrived - so an operator told "nothing is waiting
+for you" could be looking at a system that had quietly stopped working. The
+digest now sends :class:`~cros.core.attention.Attention`, which is both halves
+under one fingerprint: what the message would say changes when either half
+does, and two fingerprints compared apart would send two messages about one
+screen.
 """
 
 from __future__ import annotations
@@ -33,7 +42,7 @@ from collections.abc import Callable, Iterable
 from datetime import datetime, timedelta
 from typing import Any, Final
 
-from cros.control.render import waiting_card
+from cros.control.render import attention_card
 from cros.control.service import ControlPlane
 from cros.core.clock import Clock, SystemClock
 from cros.core.errors import CrosError, ProviderError
@@ -90,20 +99,20 @@ class Nudge:
             # already refused to start.
             return {"checked": True, "sent": 0, "reason": "no recipients"}
 
-        waiting = self._control_for(self._recipients[0]).waiting()
-        fingerprint = waiting.fingerprint(now)
+        attention = self._control_for(self._recipients[0]).attention()
+        fingerprint = attention.fingerprint(now)
         if fingerprint == self._last_sent():
-            logger.debug("nudge.unchanged", total=waiting.total)
+            logger.debug("nudge.unchanged", total=attention.total)
             return {"checked": True, "sent": 0, "reason": "unchanged"}
 
-        if waiting.is_quiet and self._last_sent() is None:
+        if attention.is_quiet and self._last_sent() is None:
             # The first thing CROS ever says to somebody should not be that it
             # has nothing to say. A quiet digest is worth sending *after* a
             # busy one - it is the all-clear - and worth nothing before.
             self._remember(fingerprint, sent=False)
             return {"checked": True, "sent": 0, "reason": "quiet from the start"}
 
-        text = waiting_card(waiting, now)
+        text = attention_card(attention, now)
         sent = 0
         for user_id in self._recipients:
             try:
@@ -118,7 +127,13 @@ class Nudge:
 
         if sent:
             self._remember(fingerprint, sent=True)
-        return {"checked": True, "sent": sent, "total": waiting.total}
+        return {
+            "checked": True,
+            "sent": sent,
+            "total": attention.total,
+            "waiting": attention.waiting.total,
+            "broken": attention.broken.total,
+        }
 
     # --- What has already been said ----------------------------------------
 

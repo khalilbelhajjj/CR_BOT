@@ -20,12 +20,16 @@ from cros.control.dispatch import (
     TaskPostRecorder,
 )
 from cros.control.service import (
-    AWAITING_HUMAN,
     ControlPlane,
     PressOutcome,
     ReplyOutcome,
 )
 from cros.control.views import CampaignView, PostView, StatusView
+
+# From the store rather than through ``service``: the gates are defined where
+# they are counted, and passing the name through a second module would make
+# ``cros.control`` look like its owner.
+from cros.infrastructure.postgres.attention import AWAITING_HUMAN
 
 __all__ = [
     "AWAITING_HUMAN",

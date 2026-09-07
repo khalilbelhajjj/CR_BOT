@@ -76,7 +76,7 @@ from cros.control.views import (
     StatusView,
     edit_notes_of,
 )
-from cros.core.attention import Bucket, Waiting
+from cros.core.attention import Attention, Broken, Waiting
 from cros.core.clock import Clock, SystemClock, ensure_utc
 from cros.core.control import (
     CAMPAIGN_ENTITY,
@@ -100,6 +100,7 @@ from cros.core.domain.enums import (
 )
 from cros.core.domain.events import Actor, EntityType, EventType
 from cros.core.domain.rules_spec import RulesSpec
+from cros.core.economics.runway import ProviderRunway, Runway
 from cros.core.errors import (
     ActionStateMismatchError,
     CrosError,
@@ -114,6 +115,7 @@ from cros.core.ports.notification import (
     OutboundMessage,
 )
 from cros.core.ports.storage import StorageProvider
+from cros.core.ports.usage import Money
 from cros.core.services.kill_switch import KillSwitchState
 from cros.core.services.sweep_report import SweepWorkReport
 from cros.infrastructure.postgres.accounts import (
@@ -126,14 +128,23 @@ from cros.infrastructure.postgres.actions import (
     ConsumedAction,
     action_store,
 )
+from cros.infrastructure.postgres.attention import AWAITING_HUMAN, attention_store
 from cros.infrastructure.postgres.audit import AuditLog, audit_log
 from cros.infrastructure.postgres.campaign_rules import campaign_rules_store
 from cros.infrastructure.postgres.clips import clip_store
 from cros.infrastructure.postgres.consent import consent_store
 from cros.infrastructure.postgres.kill_switch import PostgresKillSwitch
 from cros.infrastructure.postgres.metrics import metric_store
-from cros.infrastructure.postgres.models import Account, Campaign, Clip, Metric, Post, Template
+from cros.infrastructure.postgres.models import (
+    Account,
+    Campaign,
+    Clip,
+    Metric,
+    Post,
+    Template,
+)
 from cros.infrastructure.postgres.posts import post_store
+from cros.infrastructure.postgres.runway import runway_store
 from cros.infrastructure.postgres.scores import score_store
 from cros.infrastructure.postgres.session import session_scope
 from cros.infrastructure.postgres.transitions import TransitionService, transition_service
@@ -147,14 +158,11 @@ logger = get_logger(__name__)
 #: video rather than pretending otherwise.
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 
-#: States in which a campaign is waiting for a person, in the order an operator
-#: should work through them: decide first, then act on what you decided, then
-#: unblock what is stuck.
-AWAITING_HUMAN: tuple[str, ...] = (
-    CampaignState.RECOMMENDED,
-    CampaignState.MANUAL_JOIN_REQUIRED,
-    CampaignState.REVIEW_REQUIRED,
-)
+# ``AWAITING_HUMAN`` is imported above rather than defined here. It moved to
+# :mod:`cros.infrastructure.postgres.attention` when the money dashboard began
+# counting the same gates: a second tuple would be a second answer to "is this
+# campaign waiting on me". Importing it keeps ``from cros.control import
+# AWAITING_HUMAN`` working for everything that already does.
 
 
 @dataclass(frozen=True, slots=True)
@@ -328,92 +336,65 @@ class ControlPlane:
     def waiting(self) -> Waiting:
         """Every human gate in the system, counted at one moment.
 
-        Counts, not views, and therefore not the ``queue`` / ``clip_queue``
-        methods above: those cap at ``limit`` because a card list has to fit on
-        a phone, and a digest that said "10 clips" when there were eighteen
-        would understate the backlog with the same number every time.
-
-        One transaction, so the counts describe one instant. Six separate reads
-        could produce a digest in which a clip was approved between two of them
-        and appears in neither column - arithmetic an operator notices once and
-        stops trusting afterwards.
+        One transaction, and the queries live in
+        :mod:`cros.infrastructure.postgres.attention` rather than here: the
+        money dashboard asks the same question, and two copies of six queries
+        is the defect this codebase has now found eight times.
         """
         with session_scope() as session:
-            return Waiting(
-                campaigns=self._bucket(session, Campaign, Campaign.state.in_(AWAITING_HUMAN)),
-                clips=self._bucket(
-                    session, Clip, Clip.state == ClipState.VIDEO_REVIEW_REQUIRED.value
-                ),
-                channels=self._bucket(session, Clip, Clip.state == ClipState.HUMAN_APPROVED.value),
-                uploads=self._bucket(session, Post, Post.state == PostState.PENDING.value),
-                unreachable=self._unreachable(session),
-                unmeasured=self._unmeasured(session),
+            return attention_store.waiting(session)
+
+    def broken(self) -> Broken:
+        """Everything that stopped without reaching a gate, counted at once.
+
+        The mirror of :meth:`waiting`. Nothing here has a button, which is why
+        it is a separate call and a separate card: offering one that only
+        marked a failure as seen would turn a fault into a chore.
+        """
+        with session_scope() as session:
+            return attention_store.broken(session)
+
+    def attention(self) -> Attention:
+        """Everything at once: gates, faults, and what is about to run out.
+
+        One transaction, so the parts describe one instant - the digest prints
+        them as one message and an operator who noticed the columns disagreeing
+        would stop trusting all of them.
+        """
+        with session_scope() as session:
+            return attention_store.attention(session)
+
+    def runway(self) -> Runway:
+        """What each paid provider has left, and how long that lasts."""
+        with session_scope() as session:
+            return runway_store.runway(session)
+
+    def record_balance(
+        self, provider: str, amount: str, *, currency: str = "USD", by_user_id: int
+    ) -> ProviderRunway:
+        """Write down what the operator read off a provider's billing page.
+
+        Takes a string rather than a float, like every other amount in CROS:
+        binary floating point cannot hold 0.10 and a balance is not the place
+        to discover that.
+
+        Returns the provider's standing *after* the write, so the caller can
+        say "43.20 recorded, about 12 days at the current rate" rather than
+        acknowledging silently - which is the difference between a command that
+        worked and a command that looks like it did.
+        """
+        self.authorise(by_user_id)
+        with session_scope() as session:
+            runway_store.record_balance(
+                session,
+                provider,
+                Money.of(amount, currency),
+                actor=str(by_user_id),
             )
+            after = runway_store.runway(session)
+        matching = [p for p in after.providers if p.provider == provider]
+        return matching[0]
 
-    def _bucket(self, session: Session, model: Any, condition: Any) -> Bucket:
-        """How many are waiting, and since when the oldest has been.
-
-        ``state_changed_at`` rather than ``created_at``: what the operator is
-        owed is how long this has been *stuck*, and a clip rendered on Monday
-        that only reached review on Friday has been waiting since Friday.
-        """
-        count, oldest = session.execute(
-            select(func.count(), func.min(model.state_changed_at)).where(condition)
-        ).one()
-        if not count:
-            return Bucket()
-        # A row whose state predates the column is not "waiting since never".
-        # Now is the only honest answer left: it has been waiting no time at
-        # all as far as anything on file can show.
-        return Bucket(count=int(count), since=ensure_utc(oldest) if oldest else self._clock.now())
-
-    def _unreachable(self, session: Session) -> Bucket:
-        """Live posts the platform will show nobody.
-
-        In Python rather than SQL, over the live posts only: the answer is the
-        newest reading that *carries* an audience, which is what
-        ``latest_visibility`` means, and a query that inlined a different
-        version of that rule would be a second opinion on the one question
-        phase 9 exists to have exactly one answer to.
-        """
-        stuck = [
-            row
-            for row in session.execute(
-                select(Post).where(Post.state == PostState.LIVE.value)
-            ).scalars()
-            if (seen := metric_store.latest_visibility(session, row.id)) and not seen.reachable
-        ]
-        return self._from_rows(stuck)
-
-    def _unmeasured(self, session: Session) -> Bucket:
-        """Live posts with no view count on file, ever.
-
-        Not "no observations": since publication records the audience by
-        itself, a post can carry a reading and still have had nobody count its
-        views. It is the view count that is missing, and the view count that
-        nothing can be forecast without.
-        """
-        rows = list(
-            session.execute(
-                select(Post).where(
-                    Post.state == PostState.LIVE.value,
-                    ~select(Metric.id)
-                    .where(Metric.post_id == Post.id, Metric.views.is_not(None))
-                    .exists(),
-                )
-            ).scalars()
-        )
-        return self._from_rows(rows)
-
-    def _from_rows(self, rows: list[Post]) -> Bucket:
-        if not rows:
-            return Bucket()
-        moments = [
-            ensure_utc(moment)
-            for row in rows
-            if (moment := row.published_at or row.state_changed_at) is not None
-        ]
-        return Bucket(count=len(rows), since=min(moments) if moments else self._clock.now())
 
     def campaign(self, campaign_id: uuid.UUID) -> CampaignView:
         with session_scope() as session:

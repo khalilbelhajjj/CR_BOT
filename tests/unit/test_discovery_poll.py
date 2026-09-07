@@ -20,19 +20,43 @@ pytestmark = pytest.mark.unit
 NOW = datetime(2026, 8, 17, 12, 0, tzinfo=UTC)
 
 
+@pytest.fixture(autouse=True)
+def _no_health_writes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the health record out of these tests, which have no database.
+
+    ``poll_source`` writes down how each source's poll went, in its own
+    transaction. That is right in a worker and wrong here: these are unit
+    tests, ``CROS_DATABASE_URL`` names a container hostname that does not
+    resolve from the host, and the first version of this stubbed nothing - so
+    the suite stopped dead at 48% instead of failing. Stubbed rather than
+    tolerated, for the same reason ``ingest_campaign`` is.
+    """
+    monkeypatch.setattr(discovery_tasks, "_record_health", lambda *a, **k: None)
+
+
 class StubSource:
-    def __init__(self, *campaigns: RawCampaign, polls: bool = True) -> None:
+    def __init__(
+        self,
+        *campaigns: RawCampaign,
+        polls: bool = True,
+        source_id: str = "stub",
+        raises: Exception | None = None,
+    ) -> None:
         self._campaigns = list(campaigns)
         self._polls = polls
+        self._source_id = source_id
+        self._raises = raises
 
     @property
     def source_id(self) -> str:
-        return "stub"
+        return self._source_id
 
     def supports_polling(self) -> bool:
         return self._polls
 
     def fetch(self, since: datetime | None = None) -> list[RawCampaign]:
+        if self._raises is not None:
+            raise self._raises
         return list(self._campaigns)
 
 
@@ -132,10 +156,86 @@ def test_a_source_that_cannot_poll_is_refused() -> None:
     around."""
     discovery_tasks.configure_discovery(StubSource(_campaign("a"), polls=False))
 
-    with pytest.raises(CrosError, match="cannot be polled"):
+    with pytest.raises(CrosError, match="can be polled"):
         discovery_tasks.poll_source()
 
 
 def test_polling_with_no_source_configured_refuses() -> None:
     with pytest.raises(CrosError, match="No campaign source"):
         discovery_tasks.poll_source()
+
+
+class TestSeveralSources:
+    """The registry holds more than one, since 2026-09-07.
+
+    It held exactly one before, and Drive won: an operator who had configured a
+    folder *and* a mailbox was having the mailbox ignored. That was announced
+    once at INFO at start-up and nowhere anybody looks when asking why a brief
+    never arrived - and the mailbox is the ingress a campaign platform can
+    reach without anybody's written consent, so it was the half that mattered.
+    """
+
+    def test_every_configured_source_is_polled(self, ingested: list[dict[str, Any]]) -> None:
+        discovery_tasks.configure_discovery(
+            StubSource(_campaign("a"), source_id="drive"),
+            StubSource(_campaign("b"), source_id="mailbox"),
+        )
+
+        result = discovery_tasks.poll_source()
+
+        assert sorted(result["sources"]) == ["drive", "mailbox"]
+        assert sorted(result["ingested"]) == ["id-a", "id-b"]
+
+    def test_sources_accumulate_across_calls(self) -> None:
+        """A composition root wires them one at a time; the second call must not
+        replace the first."""
+        discovery_tasks.configure_discovery(StubSource(source_id="drive"))
+        discovery_tasks.configure_discovery(StubSource(source_id="mailbox"))
+
+        assert {s.source_id for s in discovery_tasks.configured_sources()} == {
+            "drive",
+            "mailbox",
+        }
+
+    def test_configuring_the_same_source_twice_keeps_one(self) -> None:
+        discovery_tasks.configure_discovery(StubSource(source_id="drive"))
+        discovery_tasks.configure_discovery(StubSource(source_id="drive"))
+
+        assert len(discovery_tasks.configured_sources()) == 1
+
+    def test_a_source_that_fails_does_not_stop_the_others(
+        self, ingested: list[dict[str, Any]]
+    ) -> None:
+        """A mailbox whose password expired must not cost the Drive folder its
+        poll. The same rule one malformed brief already obeys, one level up."""
+        discovery_tasks.configure_discovery(
+            StubSource(source_id="mailbox", raises=ProviderError("IMAP login failed")),
+            StubSource(_campaign("a"), source_id="drive"),
+        )
+
+        result = discovery_tasks.poll_source()
+
+        assert result["sources"] == ["drive"]
+        assert result["ingested"] == ["id-a"]
+        assert result["failures"] == 1
+
+    def test_a_source_that_cannot_poll_is_skipped_rather_than_fatal(
+        self, ingested: list[dict[str, Any]]
+    ) -> None:
+        """A listing source with no consent reports ``supports_polling()``
+        False, and it must not take the mailbox down with it."""
+        discovery_tasks.configure_discovery(
+            StubSource(_campaign("x"), source_id="listing", polls=False),
+            StubSource(_campaign("a"), source_id="mailbox"),
+        )
+
+        result = discovery_tasks.poll_source()
+
+        assert result["sources"] == ["mailbox"]
+        assert result["ingested"] == ["id-a"]
+
+    def test_none_entries_are_skipped(self) -> None:
+        """So a composition root can pass a helper's result without testing it."""
+        discovery_tasks.configure_discovery(None, StubSource(source_id="drive"), None)
+
+        assert len(discovery_tasks.configured_sources()) == 1

@@ -1,8 +1,10 @@
 """FastAPI application (SPEC 33, SPEC 41).
 
-Deliberately minimal. The only endpoints are operational: liveness, readiness
-and a redacted status view. Every decision that matters goes through Telegram,
-where a human is on the other end (SPEC 4).
+Deliberately minimal, and it stays that way: the endpoints are operational -
+liveness, readiness, a redacted status view - plus one read-only page that adds
+up what has been spent and what has come back. Every decision that *matters*
+still goes through Telegram, where a human is on the other end (SPEC 4).
+Nothing here changes any state.
 """
 
 from __future__ import annotations
@@ -14,6 +16,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, Response
 
 from cros import __version__
+from cros.api.dashboard import router as dashboard_router
 from cros.api.health import router as health_router
 from cros.core.config import get_settings
 from cros.core.correlation import correlation_scope, new_correlation_id
@@ -72,6 +75,12 @@ def create_app() -> FastAPI:
             return response
 
     app.include_router(health_router)
+    # Loopback only, like everything else this app serves - the compose file
+    # binds it to 127.0.0.1. This page carries advertiser names and amounts,
+    # so if the service is ever published wider it needs auth before it needs
+    # anything else. Said in dashboard.py too, because that is where somebody
+    # reading the page's code will be.
+    app.include_router(dashboard_router)
     return app
 
 

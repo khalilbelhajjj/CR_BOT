@@ -33,6 +33,16 @@ def create_db_engine(settings: Settings | None = None) -> Engine:
         pool_pre_ping=True,
         future=True,
         echo=False,
+        # **A connection attempt must not be able to block forever.** Without
+        # this, an unreachable host - a container name that does not resolve
+        # from wherever the process is actually running - makes every caller
+        # hang instead of fail, and a command that hangs is diagnosed hours
+        # later than one that errors. Found on 2026-09-07, when a unit test
+        # suite stopped dead at 48% rather than reporting anything.
+        #
+        # Ten seconds is long enough for a cold container to answer and short
+        # enough that a person watching a terminal learns something.
+        connect_args={"connect_timeout": 10},
     )
 
     timeout_ms = settings.database_statement_timeout_ms

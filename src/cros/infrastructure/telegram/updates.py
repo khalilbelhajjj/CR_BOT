@@ -34,10 +34,14 @@ from dataclasses import dataclass
 from typing import Any, Final, Protocol
 
 from cros.control import ControlPlane
+from cros.control.announce import Announcer
 from cros.control.nudge import Nudge
 from cros.control.render import (
     accounts_card,
+    attention_card,
+    broken_card,
     clip_queue_summary,
+    credits_card,
     linked_line,
     live_queue_summary,
     publish_queue_summary,
@@ -180,6 +184,16 @@ Send a video - just send it, no command. It is stored and indexed, and
              A file link takes that file; a folder link takes every video
              in it. This is how most campaigns hand out their material.
 /waiting   - everything blocked on you, and how long it has been
+/broken    - everything that failed and is waiting on nobody: a clip that
+             failed QC, a post the platform refused, a payout that never
+             arrived. Nothing here has a button; it is what to go and look
+             at
+/attention - both of the above in one message. The same text the nudge
+             sends by itself
+/credits   - what each paid provider has left, how fast it is going, and
+             how many days that is
+/topup <provider> <amount> - record what the billing page says is left.
+             Typed in, because no provider exposes a balance to read
 /queue     - campaigns waiting on a decision, best first
 /campaign <id> - one campaign in full, with its buttons
 /clips     - clips waiting to be watched, oldest first
@@ -307,6 +321,7 @@ class TelegramUpdates:
         queue_limit: int = 5,
         sleep: Callable[[float], None] = time.sleep,
         nudge: Nudge | None = None,
+        announcer: Announcer | None = None,
     ) -> None:
         self._api = api
         self._control_for = control_for
@@ -319,6 +334,9 @@ class TelegramUpdates:
         #: ``None`` means nobody asked to be told anything, which is the
         #: default. See :mod:`cros.control.nudge`.
         self._nudge = nudge
+        #: The other half: what *happened*, rather than what is still true.
+        #: See :mod:`cros.control.announce` for why both exist.
+        self._announcer = announcer
 
     # --- The loop -----------------------------------------------------------
 
@@ -371,6 +389,7 @@ class TelegramUpdates:
                 wait = 0.0
 
             self._nudge_quietly()
+            self._announce_quietly()
 
     def _nudge_quietly(self) -> None:
         """Offer the digest a chance to go out, between polls.
@@ -396,6 +415,25 @@ class TelegramUpdates:
         except Exception as exc:
             logger.error(
                 "telegram.nudge_failed",
+                error=str(exc),
+                error_type=type(exc).__name__,
+            )
+
+    def _announce_quietly(self) -> None:
+        """Offer the announcer a chance to drain, between polls.
+
+        Beside the nudge and for the same reasons: this is the process holding
+        the Telegram connection, and a failure here must never stop the loop.
+        Separate from it because the two answer different questions and one
+        being broken should not silence the other.
+        """
+        if self._announcer is None:
+            return
+        try:
+            self._announcer.tick()
+        except Exception as exc:
+            logger.error(
+                "telegram.announce_failed",
                 error=str(exc),
                 error_type=type(exc).__name__,
             )
@@ -560,6 +598,14 @@ class TelegramUpdates:
             self._stop_reading(control, argument, user_id=user_id)
         elif command == "/waiting":
             control.send(waiting_card(control.waiting(), control.now()))
+        elif command == "/broken":
+            control.send(broken_card(control.broken(), control.now()))
+        elif command == "/attention":
+            control.send(attention_card(control.attention(), control.now()))
+        elif command == "/credits":
+            control.send(credits_card(control.runway()))
+        elif command == "/topup":
+            self._record_balance(control, argument, user_id=user_id)
         elif command == "/status":
             control.send(status_card(control.status()))
         elif command == "/sweep":
@@ -864,6 +910,46 @@ class TelegramUpdates:
             f"Reason: {state.reason}\n"
             "Release it with /resume <reason> when the cause is resolved."
         )
+
+    def _record_balance(self, control: ControlPlane, argument: str, *, user_id: int) -> None:
+        """Record what a provider's billing page says is left.
+
+        Typed in rather than read from an API, because Anthropic does not
+        expose a balance and a balance CROS reported would be a balance CROS
+        invented. The same rule as every other number in this system: a person
+        supplies the observation, CROS does the arithmetic on it.
+
+        The reply says what the figure *means* - days left at the measured burn
+        - rather than acknowledging silently, because "recorded" and "recorded
+        and you have four days" are different messages and only one of them
+        changes what the operator does next.
+        """
+        provider, _, amount = argument.strip().partition(" ")
+        amount = amount.strip()
+        if not provider or not amount:
+            control.send(
+                "Usage: /topup <provider> <amount>\n"
+                "Example: /topup anthropic 50\n"
+                "The amount is what the provider's billing page says is left "
+                "right now, not what you just paid."
+            )
+            return
+        try:
+            after = control.record_balance(provider, amount, by_user_id=user_id)
+        except (CrosError, ValueError, ArithmeticError) as exc:
+            control.send(f"Not recorded: {exc}")
+            return
+
+        lines = [f"{after.provider}: {amount} recorded."]
+        days = after.days_left
+        if days is None:
+            lines.append(
+                "No runway yet - it needs a few hours of spend before a burn "
+                "rate means anything. Ask again with /credits."
+            )
+        else:
+            lines.append(f"About {days} day(s) at the rate measured so far.")
+        control.send("\n".join(lines))
 
     def _stop_reading(self, control: ControlPlane, argument: str, *, user_id: int) -> None:
         """Withdraw a platform's consent, with the reason, from a phone.

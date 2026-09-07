@@ -30,6 +30,7 @@ from datetime import timedelta
 from types import FrameType
 
 from cros.control import CeleryDispatcher, ControlPlane, Dispatcher, InlineDispatcher
+from cros.control.announce import Announcer
 from cros.control.dispatch import (
     TaskBriefIntake,
     TaskClipDecider,
@@ -152,12 +153,30 @@ def main(argv: Sequence[str] | None = None) -> int:
             file=sys.stderr,
         )
 
+    announcer = (
+        Announcer(
+            control_for,
+            recipients=allowed,
+            interval=timedelta(minutes=settings.announce_interval_minutes),
+        )
+        if settings.announce_enabled
+        else None
+    )
+    if announcer is None:
+        print(
+            "Announcements are off: nothing will tell you when something happens.\n"
+            "Set CROS_ANNOUNCE_ENABLED=true to be told about payouts, posts going\n"
+            "live, campaigns found, and anything that fails.",
+            file=sys.stderr,
+        )
+
     updates = TelegramUpdates(
         api,
         control_for=control_for,
         allowed_user_ids=allowed,
         offsets=UpdateOffsetStore(),
         nudge=nudge,
+        announcer=announcer,
     )
 
     stopping = _StopFlag()
