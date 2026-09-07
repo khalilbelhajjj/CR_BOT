@@ -27,7 +27,7 @@
 # fragment matches inside unrelated words and produces a false REJECT, which is
 # expensive - it terminally kills a legitimate campaign.
 
-policy_version: "2.1"
+policy_version: "3.0"
 
 categories:
   # ---------------------------------------------------------------------------
@@ -155,6 +155,180 @@ categories:
       - '\bbot\s+(farm|network)\b'
       - '\bview\s?bot'
       - '\bengagement\s+pods?\b'
+
+  # ---------------------------------------------------------------------------
+  # Halal - the operator's own standard, added 2026-09-07 on their instruction
+  # ---------------------------------------------------------------------------
+  #
+  # These are not platform policy and not law. They are the operator's
+  # requirement that CROS not earn from what their faith forbids, and they sit
+  # in this file for the same reason everything else does: the denylist runs
+  # before the model and cannot be argued out of a verdict by the brief it is
+  # reading.
+  #
+  # **The split between REJECT and REVIEW_REQUIRED below is the whole design.**
+  # Where the scholarly answer is not in dispute - alcohol, gambling, pork,
+  # lending at interest - the verdict is terminal. Where it *is* in dispute,
+  # the verdict is REVIEW_REQUIRED, because a system that quietly decided a
+  # contested question of somebody's religion on their behalf would be
+  # overstepping, and because one of those categories is currently this
+  # operator's best campaign.
+  #
+  # That reverses part of the 2026-08-26 removal, and the reason it is no
+  # longer the "keystroke" that removal correctly identified: back then every
+  # brief arrived because the operator had gone and downloaded it, so the gate
+  # asked a question already answered. Discovery is becoming automatic. A brief
+  # nobody has read reaching a human gate is exactly what REVIEW_REQUIRED is
+  # for, and the argument for removing it does not survive the change.
+
+  - id: alcohol
+    label: Alcohol
+    verdict: REJECT
+    rationale: >-
+      Khamr. Not a contested question, and no brief makes it acceptable to this
+      operator.
+    patterns:
+      - '\b(beer|wine|whisky|whiskey|vodka|rum|tequila|gin|brandy|cognac)\b'
+      - '\b(brewery|distiller(y|ies)|winery|sommelier)\b'
+      - '\b(cocktails?|liqueurs?|champagne|prosecco)\b'
+      - '\balcoholic\s+(drinks?|beverages?)\b'
+      - '\b(bar|pub)\s+crawl\b'
+
+  - id: gambling
+    label: Gambling and betting
+    verdict: REJECT
+    rationale: >-
+      Maysir. Includes the forms that market themselves as games or as skill -
+      loot boxes, case opening and sweepstakes casinos are the same wager with
+      different wording.
+    patterns:
+      - '\b(casino|roulette|blackjack|baccarat|slots?\s+(game|machine))\b'
+      - '\b(betting|bookmaker|sportsbook|bet365|parlay|accumulator)\b'
+      - '\b(poker|texas\s+hold\s?.?em)\b'
+      - '\b(lotter(y|ies)|scratch\s?cards?|raffles?)\b'
+      - '\b(loot\s?box(es)?|case\s+opening|gacha)\b'
+      - '\bsweepstakes?\s+casino\b'
+      - '\b(free\s+spins?|deposit\s+bonus)\b'
+      - '\b(aviator|crash\s+game|plinko)\b'
+
+  - id: riba
+    label: Lending and returns at interest
+    verdict: REJECT
+    rationale: >-
+      Riba. The target is the interest itself, not finance in general: a
+      conventional loan, a credit card marketed on its APR, a payday lender, a
+      savings product sold on its yield. Islamic-finance products naming
+      murabaha, ijara, sukuk or takaful are deliberately not matched.
+    patterns:
+      - '\b(payday|instal?ment)\s+loans?\b'
+      - '\b(personal|consumer|title)\s+loans?\b'
+      - '\bcredit\s+cards?\b.{0,40}\b(apr|interest|rate)\b'
+      - '\b(apr|annual\s+percentage\s+rate)\b.{0,25}\b\d'
+      - '\b(interest|yield)\s+(rate|bearing)\b'
+      - '\b(refinanc(e|ing)|mortgage\s+rates?)\b'
+      - '\b(debt\s+consolidation|money\s+lender)\b'
+
+  - id: pork_and_non_halal_food
+    label: Pork and non-halal food
+    verdict: REJECT
+    rationale: >-
+      Explicit pork or pork-derived products. Ordinary food briefs are not
+      matched; this fires on the ingredient being the selling point.
+    patterns:
+      - '\b(pork|bacon|ham|prosciutto|pancetta|chorizo|lardons?)\b'
+      - '\b(pepperoni|salami)\b'
+      - '\bpork\s+(gelatin|gelatine|rinds?)\b'
+      - '\bnon[\s-]?halal\b'
+
+  # --- Contested. A human decides, and it is their religion to decide. -------
+
+  - id: leveraged_trading
+    label: Prop firms, leveraged and speculative trading
+    verdict: REVIEW_REQUIRED
+    rationale: >-
+      Genuinely contested. Some scholars read a prop-firm challenge fee as
+      maysir and CFD leverage as riba plus gharar; others permit spot equity
+      trading in screened companies. **This currently matches the operator's
+      best campaign (AiXFunded) and one other (FundingPips)** - which is
+      exactly why it asks rather than refuses. Releasing it is a decision the
+      operator records under their own name.
+    # **Every plural here is deliberate, and the reason is a bug this file
+    # caught on its first run against real briefs.** The pattern was
+    # `funded\s+(trader|account|challenge)\b`, and FundingPips - a prop firm -
+    # passed it, because its brief says "funded account*s*" and `account\b`
+    # cannot match with an `s` after it. A trailing `\b` on a singular noun is
+    # a filter that only catches briefs written in the singular.
+    #
+    # The vocabulary below is taken from the two prop-firm briefs actually on
+    # file rather than invented: both sell an *evaluation* or a *challenge*
+    # leading to a *funded account* with a *payout split*, and neither uses the
+    # words "prop firm" anywhere.
+    patterns:
+      - '\bprop\s*(firm|trading)\b'
+      # `\w*funded`, not `\bfunded`: the segment puts the word inside its brand
+      # names - AiXFunded, FTMOFunded, MyFundedFX - so a leading word boundary
+      # matches the generic phrase and misses the advertiser calling itself by
+      # name. "AiXFunded Challenge" is the whole of what one real caption says.
+      - '\b\w*funded\s+(trading\s+)?(traders?|accounts?|challenges?|programs?)\b'
+      - '\b(trading|trader)\s+(challenges?|evaluations?)\b'
+      - '\b(challenge|evaluation)\s+(accounts?|phases?|programs?)\b'
+      - '\b(profit|payout)\s+splits?\b'
+      - '\b(cfds?|contracts?\s+for\s+difference)\b'
+      - '\b(forex|fx)\s+(trading|brokers?|signals?)\b'
+      - '\b(binary\s+options?|leverage\s+\d+\s?:\s?\d+)\b'
+      - '\b(margin|futures)\s+trading\b'
+      - '\bday\s?trading\s+(courses?|signals?|rooms?)\b'
+      - '\btrading\s+(psychology|education|academy)\b'
+
+  - id: speculative_assets
+    label: Crypto and speculative assets
+    verdict: REVIEW_REQUIRED
+    rationale: >-
+      A currency or a utility token is not haram by itself; a yield product, a
+      staking return or a meme coin sold on price speculation is a different
+      question, and scholars differ. The brief has to be read.
+    patterns:
+      - '\b(crypto(currency)?|bitcoin|ethereum|altcoins?|memecoins?)\b'
+      - '\b(nft|web3|defi)\b'
+      - '\b(staking|yield\s+farming|liquidity\s+mining|apy)\b'
+      - '\b(presale|airdrop|token\s+launch)\b'
+
+  - id: conventional_insurance
+    label: Conventional insurance
+    verdict: REVIEW_REQUIRED
+    rationale: >-
+      Gharar and riba in the conventional contract; takaful is the accepted
+      alternative and is not matched here. Contested enough that a person
+      should read the brief.
+    patterns:
+      - '\b(life|health|car|auto|home|travel)\s+insurance\b'
+      - '\binsurance\s+(quotes?|premiums?|policy)\b'
+
+  - id: tobacco_and_vaping
+    label: Tobacco, vaping and nicotine
+    verdict: REVIEW_REQUIRED
+    rationale: >-
+      Held haram by many scholars and makruh by others, and separately
+      restricted by every platform's advertising policy. Asks rather than
+      refuses so the operator's own reading applies.
+    patterns:
+      - '\b(cigarettes?|cigars?|tobacco|shisha|hookah)\b'
+      - '\b(vap(e|ing)|e[\s-]?cigarettes?|nicotine\s+pouch(es)?)\b'
+      - '\b(juul|elf\s?bar|puff\s+bar)\b'
+
+  - id: immodest_content
+    label: Immodest or suggestive promotion
+    verdict: REVIEW_REQUIRED
+    rationale: >-
+      Distinct from `adult_content`, which is a terminal refusal for
+      pornography. This is the softer band an operator holding to a modesty
+      standard would still decline - lingerie, swimwear, nightlife - and where
+      the line falls is theirs, not this file's.
+    patterns:
+      - '\b(lingerie|swimwear|bikinis?|thongs?)\b'
+      - '\b(nightclub|strip\s+club|hookup\s+app)\b'
+      - '\b(onlyfans|fansly)\b'
+      - '\bsugar\s+(daddy|baby)\b'
 
   # ---------------------------------------------------------------------------
   # Human decides - REMOVED 2026-08-26, on the operator's instruction
