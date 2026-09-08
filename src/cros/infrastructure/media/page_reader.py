@@ -34,7 +34,20 @@ MAX_PAGE_BYTES: Final[int] = 4 * 1024 * 1024
 #: What a page may be. Deliberately narrow: a listing that answers with
 #: ``application/json`` is an API, and an API is a different conversation with
 #: the platform than the one that produced the consent to read pages.
-PAGE_MEDIA_TYPES: Final[tuple[str, ...]] = ("text/html", "text/plain", "application/xhtml+xml")
+#:
+#: **XML is here for sitemaps, and that is not a widening of the same rule.**
+#: A sitemap is the index a site publishes *for crawlers* and names in its own
+#: ``robots.txt`` - the most explicitly-offered document on a host, and on sites
+#: whose campaign links are drawn by client-side JavaScript it is the only
+#: listing a fetch can read at all. JSON stays out for exactly the reason above:
+#: nobody publishes an API endpoint by putting it in ``robots.txt``.
+PAGE_MEDIA_TYPES: Final[tuple[str, ...]] = (
+    "text/html",
+    "text/plain",
+    "application/xhtml+xml",
+    "application/xml",
+    "text/xml",
+)
 
 
 class HttpPageReader:

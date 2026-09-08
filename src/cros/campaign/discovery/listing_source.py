@@ -58,7 +58,12 @@ from urllib.parse import urlsplit
 from cros.campaign.discovery.consent import FetchGrant, may_fetch
 from cros.campaign.discovery.robots import RobotsCache
 from cros.campaign.discovery.trust import TrustLevel, truncate
-from cros.campaign.discovery.web_text import links_in, page_title, strip_html
+from cros.campaign.discovery.web_text import (
+    is_sitemap,
+    listing_links,
+    page_title,
+    strip_html,
+)
 from cros.core.clock import Clock, SystemClock
 from cros.core.errors import CrosError, UnsupportedCapabilityError
 from cros.core.logging import get_logger
@@ -239,14 +244,14 @@ class ListingIngestSource:
             return []
 
         matcher = plan.matcher
-        candidates = [
-            link
-            for link in links_in(listing, base_url=plan.listing_url)
-            if matcher.search(_path_of(link))
-        ]
+        # A sitemap and a page are both listings and neither is a special case:
+        # the document says which it is, and the same pattern filters both.
+        found = listing_links(listing, base_url=plan.listing_url)
+        candidates = [link for link in found if matcher.search(_path_of(link))]
         logger.info(
             "listing.read",
             listing_url=plan.listing_url,
+            kind="sitemap" if is_sitemap(listing) else "page",
             links=len(candidates),
             ceiling=plan.max_campaigns,
         )

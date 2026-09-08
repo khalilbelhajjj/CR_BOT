@@ -33,7 +33,13 @@ from cros.campaign.discovery.listing_source import (
 )
 from cros.campaign.discovery.robots import RobotsCache
 from cros.campaign.discovery.trust import TrustLevel
-from cros.campaign.discovery.web_text import links_in, page_title, strip_html
+from cros.campaign.discovery.web_text import (
+    is_sitemap,
+    links_in,
+    locations_in,
+    page_title,
+    strip_html,
+)
 from cros.core.clock import FrozenClock
 from cros.core.errors import UnsupportedCapabilityError
 
@@ -262,6 +268,50 @@ def test_links_are_absolutised_and_de_fragmented() -> None:
     assert links == (f"https://{HOST}/c/one", "https://other.example/c/two")
 
 
+_SITEMAP = f"""<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>https://{HOST}/c/spring</loc><lastmod>2026-09-01</lastmod></url>
+  <url><loc>https://{HOST}/c/spring#terms</loc></url>
+  <url><loc>https://{HOST}/terms</loc></url>
+  <url><loc>/c/summer</loc></url>
+  <url><loc></loc></url>
+</urlset>
+"""
+
+
+def test_a_sitemap_is_recognised_by_its_root_element_not_its_url() -> None:
+    """The extension is a convention; the element is the document saying what it
+    is."""
+    assert is_sitemap(_SITEMAP)
+    assert is_sitemap('<?xml version="1.0"?><sitemapindex><sitemap/></sitemapindex>')
+    assert not is_sitemap(_LISTING_PAGE)
+
+
+def test_prose_quoting_a_sitemap_tag_is_not_one() -> None:
+    """A page that mentions `<urlset` a hundred kilobytes down is prose about
+    sitemaps, and reading its `<loc>`s would find links nobody can see."""
+    page = "<html><body>" + ("padding " * 500) + "&lt;urlset&gt; explained</body></html>"
+
+    assert not is_sitemap(page)
+
+
+def test_locations_are_absolutised_and_de_fragmented_like_links() -> None:
+    found = locations_in(_SITEMAP, base_url=f"https://{HOST}/sitemap.xml")
+
+    assert found == (
+        f"https://{HOST}/c/spring",
+        f"https://{HOST}/terms",
+        f"https://{HOST}/c/summer",
+    )
+
+
+def test_a_sitemap_yields_no_links_through_the_html_reader() -> None:
+    """The reason these are two functions rather than one wider regex: an
+    extractor that matched both would find links on documents that carry none of
+    the kind it was asked for."""
+    assert links_in(_SITEMAP, base_url=f"https://{HOST}/sitemap.xml") == ()
+
+
 def test_scripts_and_styles_are_dropped_whole() -> None:
     """A minified stylesheet inlined into a brief is a thousand tokens of noise
     a model will try to make sense of."""
@@ -363,6 +413,43 @@ def test_a_sweep_follows_only_the_links_the_plan_names() -> None:
         f"https://{HOST}/c/summer",
     ]
     assert f"https://{HOST}/terms" not in site.requested
+
+
+def test_a_plan_may_point_at_a_sitemap_and_follows_its_locations() -> None:
+    """The listing the site publishes for machines, and on some platforms the
+    only one that works: their campaign pages are linked by client-side
+    JavaScript, so a fetched page carries no `href` to them at all."""
+    sitemap_url = f"https://{HOST}/sitemap.xml"
+    site = _site(**{sitemap_url: _SITEMAP})
+    plan = CrawlPlan(listing_url=sitemap_url, campaign_path_pattern=r"^/c/")
+    source = _source(
+        site,
+        grants=(_grant(scope_prefixes=("/c/", "/sitemap.xml")),),
+        plans=(plan,),
+    )
+
+    campaigns = source.fetch()
+
+    assert [campaign.url for campaign in campaigns] == [
+        f"https://{HOST}/c/spring",
+        f"https://{HOST}/c/summer",
+    ]
+    assert f"https://{HOST}/terms" not in site.requested
+
+
+def test_a_sitemap_listing_outside_the_grant_is_refused_like_any_other_page() -> None:
+    """Reading the index is a fetch too. A grant that covers the campaigns and
+    not the sitemap does not quietly cover the sitemap."""
+    sitemap_url = f"https://{HOST}/sitemap.xml"
+    site = _site(**{sitemap_url: _SITEMAP})
+    source = _source(
+        site,
+        grants=(_grant(scope_prefixes=("/c/",)),),
+        plans=(CrawlPlan(listing_url=sitemap_url, campaign_path_pattern=r"^/c/"),),
+    )
+
+    assert source.fetch() == []
+    assert sitemap_url not in site.requested
 
 
 def test_a_link_outside_the_granted_scope_is_not_fetched_even_if_it_matches() -> None:

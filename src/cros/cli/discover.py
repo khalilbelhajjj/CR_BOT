@@ -36,7 +36,7 @@ from datetime import date
 from urllib.parse import urlsplit
 
 from cros.campaign.discovery import ListingIngestSource, PageReader, may_fetch
-from cros.campaign.discovery.web_text import links_in
+from cros.campaign.discovery.web_text import listing_links
 from cros.core.clock import SystemClock
 from cros.core.errors import CrosError
 from cros.infrastructure.media.http_fetcher import HttpMediaFetcher
@@ -293,7 +293,7 @@ def _check() -> int:
             print()
             continue
         matcher = plan.matcher
-        links = links_in(page, base_url=plan.listing_url)
+        links = listing_links(page, base_url=plan.listing_url)
         matched = [link for link in links if matcher.search(_path(link))]
         print(
             f"    {len(links)} link(s) on the page, "
