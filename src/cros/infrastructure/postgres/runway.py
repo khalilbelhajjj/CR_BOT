@@ -69,6 +69,10 @@ class RunwayStore:
             "currency": balance.currency,
             "at": self._clock.now().isoformat(),
             "note": note,
+            # A new balance is the only evidence that a refusal is over, so it
+            # clears it. Anything else - a call that happened to succeed, a
+            # timer - would be CROS deciding the money question by itself.
+            "refused_at": None,
         }
         flag_store.set(
             session,
@@ -76,6 +80,38 @@ class RunwayStore:
             stored,
             reason=f"balance recorded for {provider}",
             actor=actor,
+        )
+
+    def record_refusal(
+        self, session: Session, provider: str, *, detail: str | None = None
+    ) -> None:
+        """Write down that the provider refused a call for want of money.
+
+        **The first refusal keeps its moment**, like an outage in
+        ``discovery_health`` and for the same reason: a provider called every
+        ten minutes whose timestamp was rewritten each attempt would report a
+        ten-minute-old problem forever, and the digest would never escalate.
+
+        Recorded even for a provider nobody has ever entered a balance for -
+        which is the case this exists for. Until now the only path to a top-up
+        warning ran through a figure somebody had typed in, so an account that
+        had never been measured could go unpaid indefinitely with every call
+        failing and nothing saying why.
+        """
+        stored = self._raw(session)
+        entry = dict(stored.get(provider) or {})
+        if entry.get("refused_at"):
+            return
+        entry["refused_at"] = self._clock.now().isoformat()
+        if detail:
+            entry["refused_detail"] = detail[:200]
+        stored[provider] = entry
+        flag_store.set(
+            session,
+            CREDITS_FLAG,
+            stored,
+            reason=f"{provider} refused a call for want of credit",
+            actor="provider",
         )
 
     # --- Reading --------------------------------------------------------
@@ -110,7 +146,9 @@ class RunwayStore:
     ) -> ProviderRunway:
         balance: Money | None = None
         balance_at: datetime | None = None
+        refused_at: datetime | None = None
         if entry:
+            refused_at = _moment(entry.get("refused_at"))
             try:
                 balance = Money(Decimal(str(entry.get("amount"))), str(entry.get("currency")))
                 balance_at = ensure_utc(datetime.fromisoformat(str(entry.get("at"))))
@@ -131,6 +169,7 @@ class RunwayStore:
             spent_since=spent,
             at=now,
             warn_days=warn_days,
+            refused_at=refused_at,
         )
 
     def _spend_since(
@@ -173,6 +212,21 @@ class RunwayStore:
     def _raw(self, session: Session) -> dict[str, Any]:
         stored = flag_store.get(session, CREDITS_FLAG) or {}
         return {key: value for key, value in stored.items() if isinstance(value, dict)}
+
+
+def _moment(raw: object) -> datetime | None:
+    """Read a stored timestamp, or nothing. Never raises.
+
+    Same defensiveness as the balance above: this flag is a JSONB column a
+    person can edit, and a status board that raised would take the digest down
+    with it.
+    """
+    if not isinstance(raw, str):
+        return None
+    try:
+        return ensure_utc(datetime.fromisoformat(raw))
+    except ValueError:
+        return None
 
 
 runway_store = RunwayStore()

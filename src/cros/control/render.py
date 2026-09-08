@@ -770,6 +770,18 @@ def credits_card(runway: Runway) -> str:
     lines: list[str] = []
     for provider in runway.providers:
         left = provider.remaining
+        if provider.refused_at is not None:
+            # **Before the balance, and regardless of it.** The provider
+            # refusing outranks any figure - including no figure at all, which
+            # is the case this line exists for: an account nobody ever recorded
+            # a balance for would otherwise print "no balance on file" while
+            # every call was failing for want of payment.
+            lines.append(
+                f"- {provider.provider}: OUT OF CREDIT - refused a call on "
+                f"{provider.refused_at:%Y-%m-%d %H:%M} UTC. Top up, then "
+                f"/topup {provider.provider} <amount> to clear this."
+            )
+            continue
         if left is None:
             lines.append(
                 f"- {provider.provider}: no balance on file. "

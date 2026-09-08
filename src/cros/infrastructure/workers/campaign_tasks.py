@@ -56,7 +56,7 @@ from cros.core.domain.enums import (
 from cros.core.domain.events import Actor, EntityType, EventType
 from cros.core.domain.rules_spec import RulesSpec
 from cros.core.economics import AccountCapacity, CampaignScore, ScoreContext, best_of
-from cros.core.errors import CrosError, ProviderError
+from cros.core.errors import CrosError, ProviderCreditError, ProviderError
 from cros.core.ethical import MODEL_JUDGEMENT, EthicalGate, EthicalVerdict
 from cros.core.legal import LegalVerdict, legal_gate
 from cros.core.logging import get_logger
@@ -81,6 +81,7 @@ from cros.infrastructure.postgres.ethical_reviews import (
 )
 from cros.infrastructure.postgres.metrics import metric_store
 from cros.infrastructure.postgres.models import Account, Campaign, CampaignRules, Event
+from cros.infrastructure.postgres.runway import runway_store
 from cros.infrastructure.postgres.scores import score_store
 from cros.infrastructure.postgres.session import session_scope
 from cros.infrastructure.postgres.transitions import transition_service
@@ -275,6 +276,20 @@ def parse_campaign(campaign_id: uuid.UUID) -> dict[str, Any]:
         )
         usage = None
         failure = exc
+
+    if isinstance(failure, ProviderCreditError) and failure.context.get("provider"):
+        # **Written down here, not just logged.** An unpaid account fails every
+        # call the same way, so without this the operator's only evidence is a
+        # growing pile of campaigns that "could not be parsed" - which reads as
+        # a model problem and sends them to look at the wrong thing. Recorded,
+        # it becomes a top-up on the same Telegram digest as everything else.
+        #
+        # The provider is read off the error rather than named here, so this
+        # stays true the day a second paid model is wired.
+        with session_scope() as session:
+            runway_store.record_refusal(
+                session, str(failure.context["provider"]), detail=failure.message
+            )
 
     with session_scope() as session:
         campaign_rules_store.save(session, campaign_id=campaign_id, result=result)

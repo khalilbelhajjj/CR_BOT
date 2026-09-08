@@ -37,6 +37,7 @@ def _provider(
     spent: str = "10.00",
     ago: timedelta = timedelta(days=10),
     warn_days: int = 7,
+    refused_at: datetime | None = None,
 ) -> ProviderRunway:
     return ProviderRunway(
         provider="anthropic",
@@ -45,6 +46,7 @@ def _provider(
         spent_since=_usd(spent),
         at=NOW,
         warn_days=warn_days,
+        refused_at=refused_at,
     )
 
 
@@ -124,6 +126,43 @@ class TestWhenToSaySomething:
 
         assert provider.is_exhausted
         assert provider.days_left == 0
+
+
+class TestWhenTheProviderItselfSaysNo:
+    """The case the arithmetic could never reach.
+
+    Every warning above is computed from a balance somebody typed in. On
+    2026-09-08 nobody ever had - so the subtraction had nothing to subtract
+    from, the whole feature stayed silent, and an account sat unpaid while
+    every call failed. A refusal from the provider needs no balance to be true.
+    """
+
+    def test_a_refusal_is_exhausted_with_no_balance_on_file(self) -> None:
+        provider = _provider(balance=None, refused_at=NOW)
+
+        assert provider.is_exhausted
+        assert provider.needs_top_up
+        assert provider.remaining is None
+
+    def test_a_refused_provider_is_not_filed_under_unknown(self) -> None:
+        """Unknown means "no warning is possible". This one is a warning."""
+        provider = _provider(balance=None, refused_at=NOW)
+
+        assert not provider.is_unknown
+        assert Runway(at=NOW, providers=(provider,)).unknown == ()
+
+    def test_a_refusal_outranks_a_balance_that_still_looks_healthy(self) -> None:
+        """The balance was read off a page at some past moment; the refusal is
+        the provider answering now. Cash spent outside CROS - another key, a
+        console session - is exactly how the two disagree."""
+        provider = _provider(balance="50.00", spent="10.00", refused_at=NOW)
+
+        assert provider.remaining == _usd("40.00")
+        assert provider.is_exhausted
+        assert provider.needs_top_up
+
+    def test_without_a_refusal_nothing_changes(self) -> None:
+        assert not _provider(balance="50.00", spent="10.00").is_exhausted
 
 
 class TestTheRunwayAsAWhole:

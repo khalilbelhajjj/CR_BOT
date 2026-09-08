@@ -52,7 +52,12 @@ from decimal import Decimal
 from typing import Any, Final
 
 from cros.core.domain.enums import CostCategory
-from cros.core.errors import ConfigurationError, ProviderError, ProviderUnavailableError
+from cros.core.errors import (
+    ConfigurationError,
+    ProviderCreditError,
+    ProviderError,
+    ProviderUnavailableError,
+)
 from cros.core.logging import get_logger
 from cros.core.ports.llm import LLMRequest, LLMResponse
 from cros.core.ports.usage import Money, ProviderCall, Usage
@@ -434,6 +439,18 @@ def _build_sdk_client(api_key: str, *, timeout_s: float, max_retries: int) -> An
     return Anthropic(api_key=api_key, timeout=timeout_s, max_retries=max_retries)
 
 
+#: What an exhausted account says. Anthropic returns this as a 400 with the
+#: reason in the message, so there is no code to switch on. Kept lowercase and
+#: matched as substrings against the lowered message.
+_CREDIT_PHRASES: Final[tuple[str, ...]] = (
+    "credit balance is too low",
+    "insufficient credit",
+    "purchase credits",
+    "plans & billing",
+    "payment required",
+)
+
+
 def _translate(exc: Exception, *, model: str, purpose: str) -> ProviderError:
     """Map an SDK exception onto the port's two failure kinds.
 
@@ -446,6 +463,26 @@ def _translate(exc: Exception, *, model: str, purpose: str) -> ProviderError:
     so this stays importable and testable with the package absent.
     """
     name = type(exc).__name__
+    detail_lower = str(exc).lower()
+    # A rate limit is checked first and deliberately: an organisation that has
+    # hit a spend cap is throttled, not broke, and calling that "out of credit"
+    # would send the operator to a billing page to fix something a wait fixes.
+    if name != "RateLimitError" and any(phrase in detail_lower for phrase in _CREDIT_PHRASES):
+        # **Matched on the message, because the status code does not say it.**
+        # An exhausted account is an ordinary 400 `invalid_request_error` with
+        # the reason in prose, indistinguishable by status from a malformed
+        # request - so the prose is what there is to read. A phrase that stops
+        # matching costs a credit refusal its own name and nothing else: it
+        # falls back to the ProviderError below, which is where it used to go.
+        return ProviderCreditError(
+            "Anthropic refused the call: the account is out of credit",
+            provider=PROVIDER,
+            model=model,
+            purpose=purpose,
+            error=name,
+            detail=str(exc),
+            remediation="top up at console.anthropic.com, then /topup anthropic <balance>",
+        )
     transient = {
         "APIConnectionError",
         "APITimeoutError",

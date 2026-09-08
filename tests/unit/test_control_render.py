@@ -22,6 +22,7 @@ from cros.control.render import (
     campaign_card,
     clip_card,
     clip_queue_summary,
+    credits_card,
     expected_value_line,
     live_queue_summary,
     post_card,
@@ -55,6 +56,7 @@ from cros.core.domain.enums import (
 )
 from cros.core.domain.rules_spec import PayoutModel
 from cros.core.economics.models import CampaignScore, ScoreFactor, ScoreImpact
+from cros.core.economics.runway import ProviderRunway, Runway
 from cros.core.errors import (
     ActionAlreadyConsumedError,
     ActionExpiredError,
@@ -1053,3 +1055,65 @@ class TestAttentionCard:
 
         assert "Nothing is waiting for you" in card
         assert "Nothing has failed." in card
+
+
+class TestTheCreditsCard:
+    """What an unpaid account looks like on a phone.
+
+    The line matters more than the flag behind it: an operator reading "no
+    balance on file" while every call is failing for want of payment has been
+    told the truth and sent to the wrong page.
+    """
+
+    @staticmethod
+    def _runway(**kwargs: object) -> Runway:
+        provider = ProviderRunway(
+            provider="anthropic",
+            balance=kwargs.get("balance"),  # type: ignore[arg-type]
+            balance_at=kwargs.get("balance_at"),  # type: ignore[arg-type]
+            spent_since=Money(Decimal("0"), "USD"),
+            at=NOW_LIVE,
+            refused_at=kwargs.get("refused_at"),  # type: ignore[arg-type]
+        )
+        return Runway(at=NOW_LIVE, providers=(provider,))
+
+    def test_a_refusal_is_shown_even_with_no_balance_on_file(self) -> None:
+        card = credits_card(self._runway(refused_at=NOW_LIVE))
+
+        assert "OUT OF CREDIT" in card
+        assert "no balance on file" not in card
+        assert "/topup anthropic" in card
+
+    def test_a_refusal_outranks_a_balance_that_still_reads_healthy(self) -> None:
+        card = credits_card(
+            self._runway(
+                balance=Money(Decimal("4.83"), "USD"),
+                balance_at=NOW_LIVE - timedelta(days=2),
+                refused_at=NOW_LIVE,
+            )
+        )
+
+        assert "OUT OF CREDIT" in card
+        assert "4.83 left" not in card
+
+    def test_a_healthy_provider_reads_as_before(self) -> None:
+        card = credits_card(
+            self._runway(
+                balance=Money(Decimal("4.83"), "USD"),
+                balance_at=NOW_LIVE - timedelta(days=2),
+            )
+        )
+
+        assert "OUT OF CREDIT" not in card
+        assert "USD 4.83 left" in card
+
+
+class TestTheDigestSaysItToo:
+    def test_a_refused_provider_reaches_the_attention_card(self) -> None:
+        """The whole point: it lands on the same message as everything else,
+        rather than in a log nobody reads."""
+        runway = TestTheCreditsCard._runway(refused_at=NOW_LIVE)
+
+        card = attention_card(Attention(runway=runway), NOW_LIVE)
+
+        assert "out of credit" in card.lower()

@@ -23,6 +23,7 @@ import pytest
 from cros.core.errors import (
     ConfigurationError,
     CrosError,
+    ProviderCreditError,
     ProviderError,
     ProviderUnavailableError,
 )
@@ -164,6 +165,43 @@ class TestFailureIsNeverApproval:
         exc = type(error_name, (Exception,), {})("boom")
         with pytest.raises(ProviderUnavailableError):
             _client(exc).complete(_request())
+
+    def test_an_unpaid_account_is_named_as_one(self) -> None:
+        """The message the operator gets decides where they go to fix it.
+
+        An exhausted account is an ordinary 400 with the reason in prose, so
+        without this it reads as "the API refused the request" - which sends
+        somebody to look at the brief, the schema, the model, and never at the
+        billing page. Found on 2026-09-08 from the other end: an account sat
+        0.17 USD unpaid and the only evidence was campaigns stuck at a gate.
+        """
+        exc = type("APIStatusError", (Exception,), {})(
+            "Your credit balance is too low to access the Anthropic API"
+        )
+        exc.status_code = 400  # type: ignore[attr-defined]
+
+        with pytest.raises(ProviderCreditError) as caught:
+            _client(exc).complete(_request())
+        assert caught.value.context["provider"] == "anthropic"
+        assert "console.anthropic.com" in str(caught.value.context["remediation"])
+
+    def test_a_spend_cap_is_a_rate_limit_and_not_a_debt(self) -> None:
+        """An organisation throttled by its own cap is not broke, and sending
+        the operator to a billing page to fix something a wait fixes is the
+        false alarm that would make the real one ignorable."""
+        exc = type("RateLimitError", (Exception,), {})("quota exceeded, please purchase credits")
+
+        with pytest.raises(ProviderUnavailableError) as caught:
+            _client(exc).complete(_request())
+        assert not isinstance(caught.value, ProviderCreditError)
+
+    def test_an_ordinary_bad_request_is_still_just_a_refusal(self) -> None:
+        exc = type("APIStatusError", (Exception,), {})("messages.0: text content blocks required")
+        exc.status_code = 400  # type: ignore[attr-defined]
+
+        with pytest.raises(ProviderError) as caught:
+            _client(exc).complete(_request())
+        assert not isinstance(caught.value, ProviderCreditError)
 
     def test_a_client_error_is_not_reported_as_transient(self) -> None:
         """A 400 will fail identically forever; retrying it just spends money."""

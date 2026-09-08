@@ -57,6 +57,13 @@ class ProviderRunway:
     spent_since: Money
     at: datetime
     warn_days: int = DEFAULT_WARN_DAYS
+    #: When the provider itself last refused a call for want of money.
+    #: ``None`` until one does. **This outranks every figure above it**: a
+    #: balance is what somebody read off a page at some past moment, and this
+    #: is the provider answering, now, that there is nothing left. Cleared by
+    #: recording a new balance, which is the only evidence that the refusal is
+    #: over.
+    refused_at: datetime | None = None
 
     @property
     def remaining(self) -> Money | None:
@@ -106,7 +113,16 @@ class ProviderRunway:
 
     @property
     def is_exhausted(self) -> bool:
-        """The recorded balance has been spent. Calls are probably failing."""
+        """Nothing is left. Either the arithmetic says so, or the provider did.
+
+        The second is not a refinement of the first. Arithmetic can only be as
+        right as the balance somebody last typed in - and on 2026-09-08 nobody
+        ever had, so the subtraction had nothing to subtract from and the whole
+        warning stayed silent while an account sat unpaid. A refusal needs no
+        balance to be true.
+        """
+        if self.refused_at is not None:
+            return True
         remaining = self.remaining
         return remaining is not None and remaining.amount <= 0
 
@@ -125,8 +141,14 @@ class ProviderRunway:
 
     @property
     def is_unknown(self) -> bool:
-        """Nobody has ever told CROS what this provider's balance is."""
-        return self.balance is None
+        """Nobody has ever told CROS what this provider's balance is.
+
+        A provider that has *refused* is not unknown, whatever nobody typed in:
+        the amount is unknown, the situation is not, and listing it under "no
+        balance recorded, no warning possible" would bury the one line on the
+        card that needs acting on.
+        """
+        return self.balance is None and self.refused_at is None
 
 
 @dataclass(frozen=True, slots=True)

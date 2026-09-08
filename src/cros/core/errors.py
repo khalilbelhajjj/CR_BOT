@@ -151,6 +151,23 @@ class ProviderUnavailableError(ProviderError):
     code = "PROVIDER_UNAVAILABLE"
 
 
+class ProviderCreditError(ProviderError):
+    """The provider refused because the account is out of money (SPEC 30).
+
+    A subclass rather than a flag, because the caller does something different
+    with it: every other ``ProviderError`` means "this request was bad and
+    asking again will not help", and this one means "every request will fail
+    until somebody pays". Nothing about the brief is wrong, and routing it to
+    human review as an unparseable campaign would put the operator in front of
+    the wrong question entirely.
+
+    Found on 2026-09-08, from the other end: an account sat 0.17 USD unpaid and
+    the only thing that would have said so was a campaign stuck at a gate.
+    """
+
+    code = "PROVIDER_CREDIT_EXHAUSTED"
+
+
 class UnsupportedCapabilityError(ProviderError):
     """The authorised path for this action does not exist (SPEC 6.1).
 
