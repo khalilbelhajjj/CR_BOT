@@ -168,8 +168,27 @@ def poll_listings(since: datetime | None = None) -> dict[str, Any]:
             grants=len(grants),
             plans=len(plans),
         )
+        # Nothing is being watched, so there is nothing to report - and any
+        # standing fault from an earlier sweep is retired here rather than left
+        # to alarm forever about a platform whose consent has since lapsed.
+        # Withdrawal is a designed action, not an accident, and a status board
+        # that keeps reporting the last thing it saw is one nobody trusts.
+        _forget_health(source.source_id)
         return {"source": source.source_id, "ingested": [], "duplicates": 0, "failures": 0}
-    return _ingest_all(source, since)
+
+    # **Recorded here as well as raised.** The listing sweep is the ingress that
+    # runs without anybody's mailbox in it, so its failure is an absence of
+    # campaigns and nothing else - exactly the shape `discovery_health` exists
+    # to make visible. Raising alone would put one exception on the phone at the
+    # moment it happened; the row is what still says so an hour later, and what
+    # `/broken` and the dashboard read.
+    try:
+        result = _ingest_all(source, since)
+    except (CrosError, OSError) as exc:
+        _record_health(source.source_id, ok=False, error=str(exc))
+        raise
+    _record_health(source.source_id, ok=True)
+    return result
 
 
 def _record_health(source_id: str, *, ok: bool, error: str | None = None) -> None:
@@ -186,6 +205,23 @@ def _record_health(source_id: str, *, ok: bool, error: str | None = None) -> Non
     try:
         with session_scope() as session:
             discovery_health_store.record(session, source_id, ok=ok, error=error)
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.warning("poll_source.health_unrecorded", source=source_id, error=str(exc))
+
+
+def _forget_health(source_id: str) -> None:
+    """Drop this source's standing, on the same terms as :func:`_record_health`.
+
+    Not a success and not a failure: an ingress nobody is permitted to read any
+    more has no standing to report, and ``ok=True`` would be a claim that a
+    sweep worked when none was made.
+    """
+    from cros.infrastructure.postgres.discovery_health import discovery_health_store
+    from cros.infrastructure.postgres.session import session_scope
+
+    try:
+        with session_scope() as session:
+            discovery_health_store.forget(session, source_id)
     except Exception as exc:  # pragma: no cover - defensive
         logger.warning("poll_source.health_unrecorded", source=source_id, error=str(exc))
 

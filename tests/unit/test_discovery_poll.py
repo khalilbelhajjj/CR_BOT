@@ -6,7 +6,9 @@ message in a mailbox is bad, and what happens to a message nobody has verified.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -239,3 +241,100 @@ class TestSeveralSources:
         discovery_tasks.configure_discovery(None, StubSource(source_id="drive"), None)
 
         assert len(discovery_tasks.configured_sources()) == 1
+
+
+class TestTheListingSweepReportsItself:
+    """``poll_listings`` is the ingress with nobody's mailbox in it.
+
+    Its failure is an absence of campaigns and nothing else, which is the exact
+    shape `discovery_health` exists to make visible - and until 2026-09-08 it
+    was the one poll that wrote no health row at all, so a sweep that had been
+    refused for a week looked the same on the phone as a week with no new
+    campaigns.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _health(self, monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, Any]]:
+        """Capture health writes instead of dropping them, unlike the fixture
+        above - here they are the thing under test."""
+        calls: list[tuple[str, Any]] = []
+        monkeypatch.setattr(
+            discovery_tasks,
+            "_record_health",
+            lambda source_id, *, ok, error=None: calls.append(("record", source_id, ok, error)),
+        )
+        monkeypatch.setattr(
+            discovery_tasks,
+            "_forget_health",
+            lambda source_id: calls.append(("forget", source_id, None, None)),
+        )
+        return calls
+
+    @staticmethod
+    def _consent(monkeypatch: pytest.MonkeyPatch, *, plans: int) -> None:
+        """Stand in for the two rows poll_listings reads before it sweeps."""
+        from cros.infrastructure.postgres import consent as consent_module
+        from cros.infrastructure.postgres import session as session_module
+
+        @contextmanager
+        def _scope() -> Any:
+            yield None
+
+        monkeypatch.setattr(session_module, "session_scope", _scope)
+        monkeypatch.setattr(
+            consent_module,
+            "consent_store",
+            SimpleNamespace(grants=lambda _s: (), plans=lambda _s: tuple(range(plans))),
+        )
+
+    def test_a_sweep_that_worked_says_so(
+        self, monkeypatch: pytest.MonkeyPatch, ingested: list[dict[str, Any]], _health: list[Any]
+    ) -> None:
+        self._consent(monkeypatch, plans=1)
+        monkeypatch.setattr(
+            discovery_tasks,
+            "_listing_source",
+            lambda grants, plans: StubSource(_campaign("a"), source_id="listing"),
+        )
+
+        result = discovery_tasks.poll_listings()
+
+        assert result["ingested"] == ["id-a"]
+        assert _health == [("record", "listing", True, None)]
+
+    def test_a_refused_sweep_is_recorded_before_it_is_raised(
+        self, monkeypatch: pytest.MonkeyPatch, _health: list[Any]
+    ) -> None:
+        """Raising alone puts one exception on the phone at the moment it
+        happens; the row is what still says so an hour later."""
+        self._consent(monkeypatch, plans=1)
+        monkeypatch.setattr(
+            discovery_tasks,
+            "_listing_source",
+            lambda grants, plans: StubSource(
+                source_id="listing", raises=CrosError("the platform answered 403")
+            ),
+        )
+
+        with pytest.raises(CrosError):
+            discovery_tasks.poll_listings()
+
+        assert _health[0][:3] == ("record", "listing", False)
+        assert "403" in str(_health[0][3])
+
+    def test_nothing_permitted_retires_the_standing_fault(
+        self, monkeypatch: pytest.MonkeyPatch, _health: list[Any]
+    ) -> None:
+        """Consent withdrawn is not a fault. A status board that kept reporting
+        the last thing it saw would alarm about a platform nobody is watching."""
+        self._consent(monkeypatch, plans=0)
+        monkeypatch.setattr(
+            discovery_tasks,
+            "_listing_source",
+            lambda grants, plans: StubSource(source_id="listing", polls=False),
+        )
+
+        result = discovery_tasks.poll_listings()
+
+        assert result["ingested"] == []
+        assert _health == [("forget", "listing", None, None)]

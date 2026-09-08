@@ -114,6 +114,56 @@ class TestTheAgeOfAnOutage:
         assert bucket.days_waiting(NOW + timedelta(days=2)) == 0
 
 
+class TestForgetting:
+    """An ingress nobody is permitted to read any more has no standing.
+
+    Consent withdrawal is a designed action here - the survey in
+    ``docs/consent/`` says a grant is wrong from the day a site changes its
+    robots.txt - so the sweep that finds nothing permitted has to retire the
+    row it wrote last week, or the phone goes on reporting a platform nobody is
+    watching.
+    """
+
+    def test_forgetting_a_failing_source_clears_the_fault(self, db_session: Session) -> None:
+        store = _store()
+        store.record(db_session, "listing", ok=False, error="403 from the platform")
+
+        store.forget(db_session, "listing")
+
+        assert store.all(db_session) == ()
+        assert store.bucket(db_session).count == 0
+
+    def test_forgetting_is_not_the_same_as_succeeding(self, db_session: Session) -> None:
+        """Never polled and polled successfully are different claims, and only
+        the first one is being made."""
+        store = _store()
+        store.record(db_session, "listing", ok=True)
+
+        store.forget(db_session, "listing")
+
+        assert [health.source_id for health in store.all(db_session)] == []
+
+    def test_forgetting_one_source_leaves_the_others_standing(
+        self, db_session: Session
+    ) -> None:
+        store = _store()
+        store.record(db_session, "drive", ok=False, error="boom")
+        store.record(db_session, "listing", ok=False, error="consent lapsed")
+
+        store.forget(db_session, "listing")
+
+        assert [health.source_id for health in store.failing(db_session)] == ["drive"]
+
+    def test_forgetting_a_source_never_recorded_is_not_an_error(
+        self, db_session: Session
+    ) -> None:
+        store = _store()
+
+        store.forget(db_session, "listing")
+
+        assert store.all(db_session) == ()
+
+
 class TestItReachesTheDigest:
     def test_a_dead_source_is_a_broken_bucket(self, db_session: Session) -> None:
         """The point of the whole thing: a way in that has closed must reach

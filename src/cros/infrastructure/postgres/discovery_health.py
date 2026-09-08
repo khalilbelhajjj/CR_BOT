@@ -102,6 +102,28 @@ class DiscoveryHealthStore:
             actor="discovery",
         )
 
+    def forget(self, session: Session, source_id: str) -> None:
+        """Remove a source's standing entirely.
+
+        For an ingress that is no longer being read at all - a consent
+        withdrawn, a folder unconfigured. Its last poll said something true
+        about a world that no longer exists, and leaving that row is how a
+        status board ends up reporting a platform nobody is watching. Absent
+        rather than ``ok``: never polled and polled successfully are different
+        claims and only one of them is being made here.
+        """
+        stored = self._raw(session)
+        if source_id not in stored:
+            return
+        del stored[source_id]
+        flag_store.set(
+            session,
+            HEALTH_FLAG,
+            stored,
+            reason=f"{source_id} is no longer an ingress being watched",
+            actor="discovery",
+        )
+
     def all(self, session: Session) -> tuple[SourceHealth, ...]:
         """Every source that has ever been polled, in name order."""
         return tuple(
