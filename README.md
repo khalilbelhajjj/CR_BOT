@@ -1690,16 +1690,21 @@ is unknown, it is not eligible. An unknown safety state is not a safe one.
 
 Everything CROS does by itself happens only while the machine it is on is
 running, and a laptop is not. **[`DEPLOY.md`](DEPLOY.md)** moves the always-on
-half to an Oracle Cloud always-free ARM box — 2 cores, 12 GB, $0 forever — with
-`scripts/deploy.sh` and `docker-compose.prod.yml`.
+half to a Hetzner CAX11 — 2 ARM cores, 4 GB, ~3.80 EUR/month — with
+`scripts/deploy.sh` and `docker-compose.prod.yml`. The size is measured, not
+chosen: the whole stack idles at 1.0 GB of RAM and 2.8 GB of disk, and the host
+costs less than the model calls it makes (~7 USD/month once discovery runs
+around the clock).
 
-Two properties are worth knowing without opening it. **Nothing is exposed to
+Three properties are worth knowing without opening it. **Nothing is exposed to
 the internet**: the API keeps its `127.0.0.1` bind and reaches a phone through
 `tailscale serve`, which is what lets the dashboard go on having no password.
-And **transcription stays on the laptop**, because the image has never shipped
+**Transcription stays on the laptop**, because the image has never shipped
 faster-whisper — so briefs arrive, gates run, clips publish and posts get
-measured with nobody at the keyboard, while new footage waits for the machine
-with the GPU.
+measured with nobody at the keyboard, while new footage waits for the laptop.
+And that last part needs a route back in: `docker-compose.tailnet.yml` publishes
+Postgres and MinIO to the tailnet address alone, because on the server they
+publish nothing at all and `cli.assets --advance` is a client of both.
 
 ### What needs you, and what has broken
 

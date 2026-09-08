@@ -2,11 +2,12 @@
 
 The laptop is not always on, and everything CROS does by itself — polling for
 briefs, measuring what posts got, telling you something broke — only happens
-while it is. This moves the always-on half to a box that costs nothing, and
-leaves on the laptop the one thing that has to stay there.
+while it is. This moves the always-on half to a box that costs about four euros
+a month, and leaves on the laptop the one thing that has to stay there.
 
-`scripts/deploy.sh` does the machine. This does the two things a script cannot:
-getting the box, and re-issuing the secrets.
+`scripts/deploy.sh` does the machine. This does the three things a script
+cannot: getting the box, re-issuing the secrets, and changing what the laptop
+is still running afterwards.
 
 ---
 
@@ -20,7 +21,7 @@ getting the box, and re-issuing the secrets.
 | Measurement, reconciliation | server | view counts are read on a schedule or not at all |
 | Dashboard | server | reachable from the phone over Tailscale |
 | Rendering (FFmpeg) | server | two ARM cores cut a 60-second vertical clip in well under a minute |
-| **Transcription (Whisper)** | **laptop** | see below |
+| **Transcription (Whisper)** | **laptop** | see below, and see §5 — it needs a route back in |
 
 Transcription staying behind is not a limitation this deployment introduces —
 **the container image has never shipped faster-whisper**, deliberately, because
@@ -40,51 +41,61 @@ nothing at all happens without it.
 
 ## 1. The box
 
-**Oracle Cloud Always Free.** 2 ARM cores, 12 GB RAM, 200 GB disk, 24/7, $0
-forever. It is the only free tier with enough memory to run this; Google's
-always-free `e2-micro` is 1 GB and cannot hold Postgres, Redis, MinIO and a
-worker at once, and Render/Railway/Fly free tiers sleep, which kills the
-Telegram long-poll and the scheduler.
+**Hetzner Cloud CAX11.** 2 ARM vCPU (Ampere), 4 GB RAM, 40 GB disk, ~3.80
+EUR/month, and it stays on.
 
-Three things to know before you rely on it — all real, none fatal:
-
-* **Oracle halved the free allowance in June 2026** (4 cores/24 GB → 2/12 GB)
-  with no announcement. They can do it again. Nothing here needs more than
-  what is left, but do not build on the assumption that it grows.
-* **An instance under 5% CPU for 24 hours is stopped automatically.** The
-  `keepalive` service in `docker-compose.prod.yml` exists only for this. It is
-  a hosting policy, not a CROS requirement; delete it on any other host.
-* **ARM capacity is often unavailable** in popular regions. If the console says
-  "Out of Capacity", pick a different availability domain or region, or retry —
-  it frees up.
+**The sizing is measured, not guessed.** The whole stack idles at **1.0 GB of
+RAM and 2.8 GB of disk**. An earlier version of this file specified 12 GB and
+200 GB; those were never CROS's requirements, they were one provider's free
+allowance written down as if they were.
 
 Create it with:
 
-* Shape: **VM.Standard.A1.Flex**, 2 OCPU, 12 GB
-* Image: **Ubuntu 22.04 (aarch64)**
-* Boot volume: 100–200 GB
-* **Do not open any ingress port.** Not 8000, not 80, not 443. Tailscale needs
-  none, and the dashboard has no password precisely because nothing off-box can
-  reach it.
+* Location: **Falkenstein** (any is fine; this one is cheapest and nothing here
+  is latency-sensitive)
+* Image: **Ubuntu 22.04**, arm64
+* Type: **CAX11** — on the Arm64 tab. The x86 tabs are a different price and a
+  different image.
+* SSH key: paste `~/.ssh/id_ed25519.pub`. Do not take a root password by email.
+* **Firewall: none. Do not open any ingress port.** Not 8000, not 80, not 443.
+  Tailscale needs none, and the dashboard has no password precisely because
+  nothing off-box can reach it.
 
-Oracle asks for a card to verify identity. It is not charged for always-free
-shapes.
+Then `ssh root@<ip>` — on Hetzner's Ubuntu image the default user is `root`,
+not `ubuntu`.
+
+### Why not the free tier
+
+Oracle Cloud Always Free was the plan and it did not work: the sign-up jammed
+after the 0.93 EUR card-verification hold. It also has two properties worth
+recording so nobody proposes it again — it **halved the free allowance in June
+2026** with no announcement, and it **stops an instance that stays under 5% CPU
+for 24 hours**, which is exactly what CROS looks like between its ten-minute
+wakeups. `docker-compose.prod.yml` used to carry a `keepalive` container solely
+to burn a core and look busy for that policy. It is deleted. Hetzner reclaims
+nothing.
+
+Four euros a month is also not the real cost of running this. **The model calls
+are**: roughly 7 USD/month once discovery runs 24/7, from CROS's own `costs`
+table (~0.07 USD per campaign discovered, parsed and gated; ~0.08 USD per
+model-planned clip). FFmpeg, Whisper and the YouTube API are all zero. The host
+is the cheap half.
 
 ---
 
 ## 2. The secrets, before anything is copied over
 
-Everything in `.env` currently lives in plaintext on a laptop, and one of them
-is known to have been written to logs. Moving the file as-is would put those
-same secrets on a public host. Re-issue each one — it is also the moment the
-Drive grant has to be redone anyway, because Google is already refusing it.
+Everything in the laptop's `.env` lives in plaintext there, and one of them is
+known to have been written to logs. Moving the file as-is would put those same
+secrets on a public host. Re-issue each one — it is also the moment the Drive
+grant has to be redone anyway, because Google is already refusing it.
 
 | Secret | Where | Note |
 |---|---|---|
 | `CROS_TELEGRAM_BOT_TOKEN` | BotFather → `/revoke` then `/token` | `httpx` logged this at INFO before that was fixed, and it was never rotated |
 | `CROS_IMAP_PASSWORD` | Google account → App passwords | revoke the old one after |
 | `CROS_DRIVE_REFRESH_TOKEN` | `python -m cros.cli.drive --authorize` | already dead — Google answers 400. Take the `drive.file` scope at the same time if you want CROS writing to Drive |
-| `CROS_YOUTUBE_REFRESH_TOKEN` | `python -m cros.cli.youtube --authorize` | same OAuth client as Drive; one consent covers both |
+| `CROS_YOUTUBE_REFRESH_TOKEN` | `python -m cros.cli.youtube --authorize` | same OAuth client as Drive; one consent covers both, and the client is not per-host — copy it |
 | `CROS_ANTHROPIC_API_KEY` | console.anthropic.com | this key was once pasted into a chat |
 | `CROS_CREDENTIAL_ENCRYPTION_KEY` | `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"` | new key for the new host |
 | `POSTGRES_PASSWORD`, `MINIO_ROOT_PASSWORD` | generate | never reuse the laptop's |
@@ -98,7 +109,7 @@ server's `.env`.
 ## 3. The machine
 
 ```sh
-ssh ubuntu@<ip>
+ssh root@<ip>
 git clone <repo> cros && cd cros
 cp .env.example .env && nano .env          # fill in section 2
 sudo sh scripts/deploy.sh
@@ -110,6 +121,11 @@ applied in silence, which has cost this project five sessions), builds,
 migrates and starts. It refuses to run if `docker-compose.override.yml` is
 present — that file publishes Postgres and MinIO, which is right behind a
 laptop's loopback and wrong on a public host.
+
+The swapfile matters more here than it did on a 12 GB box: the ceilings in
+`docker-compose.prod.yml` sum to more than 4 GB on purpose, because a
+`limits.memory` is a ceiling and not a reservation. Two gigabytes of swap is
+the difference between a slow render and a dead Postgres.
 
 Then, as it tells you:
 
@@ -124,7 +140,60 @@ account; the URL just works.
 
 ---
 
-## 4. Backups, and the thing this deployment makes worse
+## 4. The laptop, after the move
+
+Two things, and the first one breaks Telegram silently if it is skipped.
+
+**Stop the laptop's `control` container.** Two long-polls on one bot token steal
+each other's updates: roughly half your button presses reach the server and the
+other half reach a laptop that may be asleep, and nothing anywhere reports an
+error.
+
+```powershell
+docker compose stop control
+```
+
+**Leave the rest of the laptop stack down too**, except when you are running the
+test suite. The server is the system now; the laptop is a transcription worker
+and a development machine.
+
+---
+
+## 5. Transcription needs a route back in
+
+This is the gap the split creates, and it is not obvious until an asset parks.
+`cli.assets --advance` runs on the laptop but it is a *database and object-store
+client*, and on the server neither Postgres nor MinIO publishes a port at all.
+There is nothing for it to talk to.
+
+`docker-compose.tailnet.yml` is the opt-in overlay that publishes exactly those
+two, **to the tailnet address and nowhere else**. On the server, once
+`tailscale up` has run:
+
+```sh
+tailscale ip -4                  # 100.x.y.z
+nano .env                        # TAILNET_IP=100.x.y.z
+docker compose -f docker-compose.yml -f docker-compose.prod.yml \
+               -f docker-compose.tailnet.yml up -d
+```
+
+**Never the public IP.** Neither service has authentication worth the name;
+being reachable only from devices signed into the same tailnet is what stands
+in for it. Compose refuses to start rather than binding every interface when the
+variable is empty, which is the accident this would otherwise cause.
+
+Then on the laptop, for that one command, point the two URLs at the tailnet
+address — build them the way `scripts\check.ps1` builds the test URL rather
+than editing `.env`:
+
+```
+CROS_DATABASE_URL=postgresql+psycopg://cros:<pw>@100.x.y.z:5432/cros
+CROS_S3_ENDPOINT=http://100.x.y.z:9000
+```
+
+---
+
+## 6. Backups, and the thing this deployment makes worse
 
 On the laptop, `CROS_BACKUP_PATH` points at OneDrive — a different disk from
 the database, which is the whole rule. On a single cloud box there is no second
@@ -142,13 +211,19 @@ Until that exists, the honest statement is that the server has no backup.
 `docker compose exec backup /bin/sh /scripts/test_restore.sh` still proves the
 dumps are restorable, which is the other half and is worth running once.
 
+Keep `CROS_BACKUP_MEDIA_EXCLUDE=clips/*` on the server too, and on 40 GB it is
+not optional: clips are the regenerable half — a clip is re-rendered from a plan
+and the plans are in the dump — while `assets/*` is source footage fetched once
+from links that go dead.
+
 ---
 
-## 5. What to check a day later
+## 7. What to check a day later
 
 ```sh
 curl -s http://127.0.0.1:8000/dashboard.json | head -40
 docker compose -f docker-compose.yml -f docker-compose.prod.yml logs beat --tail 40
+df -h /                                    # 40 GB is not a lot of clips
 ```
 
 On the phone: `/attention` should answer, and `/credits` should show the

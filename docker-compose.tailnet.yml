@@ -1,0 +1,40 @@
+# =============================================================================
+# CROS - the tailnet overlay. **Only needed for transcription.**
+#
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml \
+#                  -f docker-compose.tailnet.yml up -d
+#
+# Not loaded automatically, and not part of the normal deployment. Add it only
+# once `tailscale up` has run on the server and the box has a 100.x.y.z
+# address.
+#
+# **Why it exists.** The server image has never shipped faster-whisper
+# (`docker/Dockerfile` says so, deliberately: CTranslate2 plus model weights),
+# so an asset that needs transcribing parks at `STORED` and is finished from the
+# laptop with `python -m cros.cli.assets --advance <asset-id>`. That command is
+# a *database and object-store client*. On the server neither Postgres nor MinIO
+# publishes a port at all - which is right, and which means the laptop has
+# nothing to talk to. This publishes exactly those two, to the tailnet and
+# nowhere else.
+#
+# **The bind address is mandatory and unset is a failure, not a default.**
+# `${TAILNET_IP}` alone would expand to nothing and `:5432:5432` binds
+# every interface, which on a public host is an open database - the exact
+# accident this file would otherwise cause. The `:?` form makes compose refuse
+# to start instead. Put the box's *tailnet* address in the server's `.env`:
+#
+#     TAILNET_IP=100.x.y.z      # `tailscale ip -4` on the server
+#
+# Never the public IP. The tailnet address is only routable to devices signed
+# into the same tailnet, which is what stands in for the authentication these
+# two services are not configured with.
+# =============================================================================
+
+services:
+  postgres:
+    ports:
+      - "${TAILNET_IP:?set TAILNET_IP to the box's tailscale ip -4 address}:5432:5432"
+
+  minio:
+    ports:
+      - "${TAILNET_IP:?set TAILNET_IP to the box's tailscale ip -4 address}:9000:9000"

@@ -1,8 +1,8 @@
 #!/bin/sh
 # =============================================================================
-# Bring CROS up on a fresh Ubuntu ARM box - the always-free Oracle shape.
+# Bring CROS up on a fresh Ubuntu ARM box - a Hetzner CAX11 or anything like it.
 #
-#   ssh ubuntu@<ip>
+#   ssh root@<ip>
 #   git clone <repo> cros && cd cros
 #   sudo sh scripts/deploy.sh
 #
@@ -58,9 +58,11 @@ fi
 
 # --- 3. Swap -----------------------------------------------------------------
 #
-# 12 GB of RAM and no swap is a box that OOM-kills a container rather than
-# slowing down. Two gigabytes is cheap insurance on a 200 GB boot volume, and
-# it is the difference between a slow render and a dead Postgres.
+# 4 GB of RAM and no swap is a box that OOM-kills a container rather than
+# slowing down, and the ceilings in `docker-compose.prod.yml` sum to more than
+# 4 GB on purpose - a limit is a ceiling, not a reservation. Two gigabytes is
+# cheap insurance on a 40 GB disk, and it is the difference between a slow
+# render and a dead Postgres.
 
 if [ ! -f /swapfile ]; then
     log "Creating a 2 GB swapfile"

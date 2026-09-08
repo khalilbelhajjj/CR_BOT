@@ -1,5 +1,5 @@
 # =============================================================================
-# CROS - production overlay, for the always-free Oracle Cloud ARM box.
+# CROS - production overlay, for the always-on ARM box.
 #
 #   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
 #
@@ -16,26 +16,37 @@
 # server; compose loads it automatically if it does, and it would put a
 # database on the public internet.
 #
-# What this file adds, and nothing else:
+# What this file adds, and nothing else: memory ceilings, and the production
+# environment that turns off the interactive API docs.
 #
-#   * memory ceilings, because the free tier is 12 GB shared by everything and
-#     an unbounded worker rendering a long clip takes the database down with it;
-#   * production environment, which turns off the interactive API docs;
-#   * a keepalive, because of Oracle's idle-reclamation policy (see below).
+# **The ceilings are sized for a 4 GB box** (Hetzner CAX11), which is what the
+# stack actually needs: measured on the laptop, the whole thing idles at
+# **1.0 GB of RAM and 2.8 GB of disk**. They sum to more than 4 GB on purpose -
+# a `limits.memory` is a ceiling, not a reservation, and nothing is reserved
+# until it is used. What they buy is that one container cannot take the others
+# down with it: an unbounded worker rendering a long clip is the case this is
+# written against, and `deploy.sh`'s 2 GB swapfile is the margin underneath.
+#
+# There is no `keepalive` service. One used to live here for Oracle's
+# idle-reclamation policy, which stopped an always-free instance that stayed
+# under 5% CPU for a day. Hetzner reclaims nothing, so burning a core to look
+# busy would be paying for nothing.
 # =============================================================================
 
 services:
   postgres:
     deploy:
       resources:
-        limits: {memory: 2g}
-    # The free tier's boot volume is a network disk with modest IOPS. These are
-    # the two settings that matter most on one, and they are set here rather
-    # than in the image so a different host can leave them alone.
+        limits: {memory: 1g}
+    # Tuned for the 1 GB ceiling above, not for the host: `shared_buffers` is
+    # taken *inside* the container, so it has to leave room for 60 backends and
+    # their work_mem in the same gigabyte. `effective_cache_size` is only a
+    # hint to the planner about what the OS is likely holding, and on a 4 GB
+    # box shared with five other services that is not much.
     command: >
       postgres
-      -c shared_buffers=512MB
-      -c effective_cache_size=1536MB
+      -c shared_buffers=256MB
+      -c effective_cache_size=768MB
       -c random_page_cost=1.5
       -c max_connections=60
 
@@ -78,36 +89,8 @@ services:
     deploy:
       resources:
         # The largest ceiling on the box, because this is the one that runs
-        # FFmpeg. Two ARM cores render a 60-second vertical clip in well under
-        # a minute; what it needs is headroom, not speed.
-        limits: {memory: 4g}
-
-  # ---------------------------------------------------------------------------
-  # Keepalive
-  #
-  # **This exists because of a hosting policy, not because CROS needs it, and
-  # it should be deleted on any other host.**
-  #
-  # Oracle stops an always-free instance that stays under 5% CPU for 24 hours.
-  # CROS's own schedule does not reliably clear that bar: the sweeper and the
-  # metrics collector each wake every ten minutes, do a handful of queries and
-  # go back to sleep, and Postgres at rest is close to zero. An instance
-  # reclaimed for idleness would take the whole point of moving off the laptop
-  # with it - the machine that was supposed to be always on would be off, and
-  # the first symptom would be silence, which is the one failure this system
-  # has spent a session learning to notice.
-  #
-  # One core, one second in twenty. That is ~5% of one of two cores, which
-  # clears the threshold with margin and costs nothing that matters on a box
-  # whose work is bursty anyway.
-  keepalive:
-    image: busybox:1.36
-    command:
-      - /bin/sh
-      - -c
-      - 'while true; do timeout 1 sh -c "while :; do :; done"; sleep 19; done'
-    restart: unless-stopped
-    deploy:
-      resources:
-        limits: {memory: 32m}
-    networks: [cros-internal]
+        # FFmpeg. Two ARM cores cut a 60-second vertical clip in well under a
+        # minute; what it needs is headroom, not speed. Transcription is not
+        # here - the image has never shipped faster-whisper - so the peak is an
+        # encode, not a model.
+        limits: {memory: 2g}
