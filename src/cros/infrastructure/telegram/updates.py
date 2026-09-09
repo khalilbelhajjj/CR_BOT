@@ -27,11 +27,13 @@ construction; ``/kill`` is not. That is what the durable offset in
 
 from __future__ import annotations
 
+import re
 import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Final, Protocol
+from urllib.parse import urlsplit
 
 from cros.campaign.discovery.screenshot import MAX_IMAGES
 from cros.control import ControlPlane
@@ -186,6 +188,32 @@ def _photo_of(message: dict[str, Any]) -> _Photo | None:
                 media_type=mime,
             )
     return None
+
+
+#: Hosts whose links CROS knows what to do with unaided.
+_DRIVE_HOSTS: Final[tuple[str, ...]] = ("drive.google.com", "docs.google.com")
+
+_URL = re.compile(r"https?://\S+")
+
+
+def _lone_link(text: str) -> str | None:
+    """The one URL in a message that is essentially just a URL.
+
+    Deliberately narrow. A message that *contains* a link among sentences is a
+    person talking, and answering it would make the bot chatty in exactly the
+    way the no-slash rule exists to prevent. A message that is a link, or a
+    link with a few words of caption, is somebody handing something over.
+    """
+    found = _URL.findall(text.strip())
+    if len(found) != 1:
+        return None
+    link = found[0]
+    remainder = text.replace(link, "").strip()
+    return link if len(remainder.split()) <= 6 else None
+
+
+def _is_drive_link(link: str) -> bool:
+    return (urlsplit(link).hostname or "").lower().removeprefix("www.") in _DRIVE_HOSTS
 
 
 def _drive_outcome(outcomes: list[dict[str, Any]]) -> str:
@@ -717,6 +745,24 @@ class TelegramUpdates:
             self._receive_video(control, media, message, user_id=user_id)
             return
 
+        # **A pasted link is an instruction, and silence is the wrong answer to
+        # one.** The rule below - no leading slash, no reply, nothing happens -
+        # is right for somebody talking in the chat and wrong for the operator
+        # sending the thing the system exists to read. They sent a Drive
+        # document, got nothing back, and had no way to tell "ignored" from
+        # "broken". Recognised links are routed to the command they obviously
+        # mean; anything else that is only a URL is answered rather than
+        # dropped.
+        bare = _lone_link(text) if text and not text.startswith("/") and not answering else None
+        if bare is not None:
+            control = self._control_for(chat_id)
+            try:
+                control.authorise(user_id)
+            except UnauthorisedError:
+                return
+            self._receive_link(control, bare, text, user_id=user_id)
+            return
+
         if not text or (not text.startswith("/") and not answering):
             return
 
@@ -1089,6 +1135,34 @@ class TelegramUpdates:
             return
 
         control.send(_asset_outcome(result, size=len(data)))
+
+    def _receive_link(self, control: ControlPlane, link: str, text: str, *, user_id: int) -> None:
+        """Do the obvious thing with a pasted link, or say why there isn't one.
+
+        A Drive or Docs link is ``/drive`` - the operator typing the command
+        would have changed nothing about what happens next, so requiring it
+        only meant the message did nothing.
+
+        Any other link gets an explanation rather than an attempt. CROS reads a
+        web page only where a platform has given written consent
+        (:mod:`cros.campaign.discovery.consent`), and fetching this one because
+        somebody pasted it would route around that. The reply says the thing
+        that actually works instead, which is a screenshot.
+        """
+        if _is_drive_link(link):
+            # The caption, if any, is not a campaign id here: somebody pasting
+            # a link with a word beside it is describing it, not addressing it.
+            self._ingest_drive(control, link, user_id=user_id)
+            return
+
+        control.send(
+            "I cannot read that page. CROS only reads a site that has given it "
+            "written permission, and this one has not - so fetching it would be "
+            "the one thing this system does not do.\n\n"
+            "Two things that work:\n"
+            "- send a screenshot of the page, and I read the campaign off it\n"
+            "- or paste the terms after /brief"
+        )
 
     def _receive_photo(
         self,

@@ -74,6 +74,7 @@ class StubControl:
         self.briefs: list[str] = []
         self.media: list[tuple[bytes, str, uuid.UUID | None]] = []
         self.sweep_days: list[int] = []
+        self.drive_links: list[str] = []
         self._press_error = press_error
         self._answers = answers
         self._reply_error = reply_error
@@ -136,6 +137,10 @@ class StubControl:
             "transcription": "Pays $6 per 1,000 views. Minimum payout: 2,000 views.",
             "is_campaign": True,
         }
+
+    def open_drive(self, link: str, *, by_user_id: int, campaign_id: Any = None) -> dict[str, Any]:
+        self.drive_links.append(link)
+        return {"brief": {}, "assets": [], "campaign_id": None}
 
     def status(self) -> Any:
         raise AssertionError("not used in these tests")
@@ -1115,3 +1120,96 @@ class TestAnAlbumIsOneCampaign:
         updates.poll_once()
 
         assert updates._albums == {}
+
+
+# =============================================================================
+# A pasted link is an instruction
+# =============================================================================
+
+
+def _link_message(text: str, *, user_id: int = OPERATOR, update_id: int = 1) -> dict[str, Any]:
+    return {
+        "update_id": update_id,
+        "message": {"from": {"id": user_id}, "chat": {"id": 42}, "text": text},
+    }
+
+
+class TestALinkOnItsOwn:
+    """The operator sent a Drive document and got nothing back.
+
+    The no-slash rule is right for somebody talking in the chat and wrong for
+    the one message the system exists to read. They had no way to tell
+    "ignored" from "broken".
+    """
+
+    def test_a_drive_link_is_taken_as_drive(self) -> None:
+        control = StubControl()
+        api = StubApi([_link_message("https://docs.google.com/document/d/abc123/edit")])
+
+        _updates(api, control).poll_once()
+
+        assert control.drive_links == ["https://docs.google.com/document/d/abc123/edit"]
+
+    def test_a_drive_link_with_a_word_beside_it_still_counts(self) -> None:
+        control = StubControl()
+        api = StubApi([_link_message("https://drive.google.com/file/d/xyz/view regarde ca")])
+
+        _updates(api, control).poll_once()
+
+        assert control.drive_links == ["https://drive.google.com/file/d/xyz/view"]
+
+    def test_a_link_cros_may_not_fetch_is_answered_not_dropped(self) -> None:
+        """Reading a page needs the platform's written consent. Fetching it
+        because somebody pasted it would route around that - but silence is
+        still the wrong way to say so."""
+        control = StubControl()
+        api = StubApi([_link_message("https://whop.com/c/boxer-ai")])
+
+        _updates(api, control).poll_once()
+
+        assert control.drive_links == []
+        assert any("screenshot" in message for message in control.sent)
+
+    def test_a_sentence_that_happens_to_contain_a_link_is_still_ignored(self) -> None:
+        """Otherwise the bot becomes chatty in exactly the way the no-slash
+        rule exists to prevent."""
+        control = StubControl()
+        api = StubApi(
+            [
+                _link_message(
+                    "i found this brief yesterday evening https://x.test/a have a look "
+                    "when you get a minute please"
+                )
+            ]
+        )
+
+        _updates(api, control).poll_once()
+
+        assert control.sent == []
+
+    def test_two_links_are_not_a_command(self) -> None:
+        control = StubControl()
+        api = StubApi([_link_message("https://a.test/x https://b.test/y")])
+
+        _updates(api, control).poll_once()
+
+        assert control.sent == []
+
+    def test_a_stranger_pasting_a_link_gets_nothing(self) -> None:
+        control = StubControl()
+        api = StubApi(
+            [_link_message("https://docs.google.com/document/d/a/edit", user_id=STRANGER)]
+        )
+
+        _updates(api, control).poll_once()
+
+        assert control.drive_links == []
+        assert control.sent == []
+
+    def test_an_ordinary_message_is_still_ignored(self) -> None:
+        control = StubControl()
+        api = StubApi([_link_message("morning")])
+
+        _updates(api, control).poll_once()
+
+        assert control.sent == []
