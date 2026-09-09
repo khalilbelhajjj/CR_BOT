@@ -294,6 +294,46 @@ class Settings(BaseSettings):
             return None
         return (self.youtube_client_id, secret, refresh)
 
+    # --- Instagram ----------------------------------------------------------
+    #: **The first platform CROS can publish to that actually pays.** A Meta app
+    #: in development mode, publishing to the account that owns it, needs no App
+    #: Review: review gates publishing on behalf of *other people's* accounts.
+    #: TikTok has no equivalent - an unaudited client there may only post
+    #: `SELF_ONLY`, and the audit is for apps "intended for a wide audience" -
+    #: so TikTok publishing stays assisted and that is a finding, not a gap.
+    #:
+    #: Unset means Instagram stays ASSISTED, exactly as YouTube does.
+    instagram_access_token: SecretStr = SecretStr("")
+    #: The Instagram professional account this token posts as. Required beside
+    #: the token rather than discovered from it, because a token can open more
+    #: than one and CROS must never guess which account it published to.
+    instagram_user_id: str = ""
+    #: `graph.instagram.com` for an app using Instagram Login;
+    #: `graph.facebook.com` for one using Facebook Login. Which applies depends
+    #: on how the operator registered the app, so it is configuration rather
+    #: than a constant somebody has to edit code to change.
+    instagram_api_base: str = "https://graph.instagram.com"
+    instagram_api_version: str = "v23.0"
+    #: Whether a published Reel also appears on the profile grid. A declaration
+    #: the operator makes; CROS does not infer it from a brief.
+    instagram_share_to_feed: bool = True
+
+    def instagram_grant(self) -> tuple[str, str] | None:
+        """``(access_token, user_id)``, or ``None`` to stay assisted.
+
+        Returns rather than raises, for the reason ``youtube_grant`` does.
+
+        **Both or neither.** A token with no user id cannot name where it
+        posts, and a user id with no token cannot post at all; wiring a
+        publisher on half of them would produce a failure at the first
+        publication rather than at start-up, which is the expensive place to
+        find out.
+        """
+        token = self.instagram_access_token.get_secret_value()
+        if not (token and self.instagram_user_id):
+            return None
+        return (token, self.instagram_user_id)
+
     # --- The sweeper (Known gaps #2) ----------------------------------------
     #: **Off by default, and that is a statement rather than caution.** "Nothing
     #: moves except because a human asked" has been a property of CROS since

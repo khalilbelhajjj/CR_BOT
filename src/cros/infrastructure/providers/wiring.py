@@ -39,6 +39,8 @@ from cros.infrastructure.providers.anthropic_llm import AnthropicLLMClient
 from cros.infrastructure.providers.grants import Grant
 from cros.infrastructure.providers.whisper import WhisperTranscriber
 from cros.infrastructure.publishing import ASSISTED_PLATFORMS, AssistedPublisher
+from cros.infrastructure.publishing.instagram import PLATFORM as INSTAGRAM_PLATFORM
+from cros.infrastructure.publishing.instagram import InstagramPublisher
 from cros.infrastructure.publishing.youtube import PLATFORM as YOUTUBE_PLATFORM
 from cros.infrastructure.publishing.youtube import YouTubePublisher
 from cros.infrastructure.storage.s3_storage import S3Storage
@@ -98,11 +100,18 @@ def configure_publishing_from_settings(settings: Settings | None = None) -> Publ
     resolved = settings or get_settings()
     storage = S3Storage(resolved)
     grant = _google_grant(resolved, purpose="youtube")
+    instagram = resolved.instagram_grant()
+
+    real: set[str] = set()
+    if grant:
+        real.add(YOUTUBE_PLATFORM)
+    if instagram:
+        real.add(INSTAGRAM_PLATFORM)
 
     publishers: list[Publisher] = [
         AssistedPublisher(platform, storage=storage)
         for platform in ASSISTED_PLATFORMS
-        if not (grant and platform == YOUTUBE_PLATFORM)
+        if platform not in real
     ]
     if grant:
         client_id, client_secret, refresh_token = grant.as_tuple()
@@ -117,6 +126,18 @@ def configure_publishing_from_settings(settings: Settings | None = None) -> Publ
                 made_for_kids=resolved.youtube_made_for_kids,
             )
         )
+    if instagram:
+        access_token, user_id = instagram
+        publishers.append(
+            InstagramPublisher(
+                storage=storage,
+                access_token=access_token,
+                user_id=user_id,
+                api_base=resolved.instagram_api_base,
+                api_version=resolved.instagram_api_version,
+                share_to_feed=resolved.instagram_share_to_feed,
+            )
+        )
 
     publish_tasks.configure_publishers(*publishers)
     mode = max((p.capability() for p in publishers), key=_rung, default=PublishMode.ASSISTED)
@@ -127,6 +148,7 @@ def configure_publishing_from_settings(settings: Settings | None = None) -> Publ
         mode=mode.value,
         platforms=[p.platform for p in publishers],
         youtube=("official" if grant else "assisted"),
+        instagram=("official" if instagram else "assisted"),
         # Which of the two places answered. An operator who has imported their
         # credentials and still sees "env" has an import that did not take, and
         # the only other symptom would be publishing breaking the day they
@@ -252,38 +274,62 @@ def configure_discovery_from_settings(settings: Settings | None = None) -> tuple
 def configure_metrics_from_settings(settings: Settings | None = None) -> tuple[str, ...]:
     """Wire every platform whose numbers CROS may read by itself.
 
-    Returns the platforms wired. Today that is YouTube and only YouTube - not
-    a limit of effort but of what an ordinary account is given: TikTok and
-    Instagram publish no equivalent, so their posts stay measured by hand and
-    the sweep skips them rather than logging a refusal per post per hour.
+    Returns the platforms wired. **Instagram joined YouTube here**, which is
+    what makes "measure the posts that earn" possible at all: YouTube was the
+    only automatic source and is the platform the operator is leaving.
 
-    Not raising when the grant is missing matches the model client above: a
-    machine with no YouTube credentials should still run everything else.
+    TikTok is not here and is not blocked by effort. Its Display API does
+    publish a creator's own ``view_count`` - it is the *posting* audit that
+    CROS cannot pass - so this is the next one to wire, and it needs its own
+    developer app rather than any code that already exists.
+
+    Not raising when a grant is missing matches the model client above: a
+    machine with no credentials at all should still run everything else, and
+    each platform is wired independently so one missing grant does not cost
+    the other its collector.
     """
     resolved = settings or get_settings()
+    from cros.infrastructure.measurement.instagram import InstagramMetrics
     from cros.infrastructure.measurement.youtube import YouTubeMetrics
     from cros.infrastructure.workers import measurement_tasks
+
+    wired: list[str] = []
 
     client_id = resolved.youtube_client_id
     client_secret = resolved.youtube_client_secret.get_secret_value()
     refresh_token = resolved.youtube_refresh_token.get_secret_value()
-    if not (client_id and client_secret and refresh_token):
+    if client_id and client_secret and refresh_token:
+        measurement_tasks.configure_metrics(
+            YouTubeMetrics(
+                client_id=client_id,
+                client_secret=client_secret,
+                refresh_token=refresh_token,
+            )
+        )
+        wired.append("youtube")
+
+    instagram = resolved.instagram_grant()
+    if instagram:
+        access_token, _user_id = instagram
+        measurement_tasks.configure_metrics(
+            InstagramMetrics(
+                access_token=access_token,
+                api_base=resolved.instagram_api_base,
+                api_version=resolved.instagram_api_version,
+            )
+        )
+        wired.append("instagram")
+
+    if not wired:
         logger.info(
             "metrics.no_automatic_source",
-            reason="no YouTube grant on this machine",
+            reason="no YouTube or Instagram grant on this machine",
             consequence="every post is measured by hand",
         )
         return ()
 
-    measurement_tasks.configure_metrics(
-        YouTubeMetrics(
-            client_id=client_id,
-            client_secret=client_secret,
-            refresh_token=refresh_token,
-        )
-    )
-    logger.info("metrics.configured", platforms=["youtube"])
-    return ("youtube",)
+    logger.info("metrics.configured", platforms=wired)
+    return tuple(wired)
 
 
 def configure_content_from_settings(settings: Settings | None = None) -> None:
