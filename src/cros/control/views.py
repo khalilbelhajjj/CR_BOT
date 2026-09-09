@@ -19,6 +19,7 @@ from typing import Any
 from cros.campaign.discovery import FetchGrant
 from cros.core.domain.enums import PostVisibility, Remedy
 from cros.core.economics import CampaignScore
+from cros.core.economics.market import MarketSnapshot, MarketVerdict
 from cros.core.services.kill_switch import KillSwitchState
 
 
@@ -223,6 +224,32 @@ class PostView:
         if self.last_observed_at is None:
             return None
         return max((now - self.last_observed_at).days, 0)
+
+
+@dataclass(frozen=True, slots=True)
+class MarketReadingView:
+    """A reading of a campaign's listing page, and what it changed.
+
+    Carries three things because the operator asked one question and needs
+    three answers: what was written down, what the page's numbers mean on their
+    own, and what the campaign is worth now that scoring can see them. A card
+    that reported only the first would be a receipt, and a receipt is exactly
+    the acknowledgement that makes somebody stop typing the numbers in.
+    """
+
+    campaign_id: uuid.UUID
+    title: str
+    snapshot: MarketSnapshot
+    verdict: MarketVerdict
+    #: The floor the assessment judged against - the hardest of the page's, the
+    #: brief's, and anything the operator typed. Shown because a verdict about
+    #: an unstated threshold is a verdict nobody can check.
+    floor: int | None
+    #: ``None`` when the campaign has no rules on file yet, which is normal for
+    #: one recorded before it was parsed. Not an error and not a zero.
+    score: CampaignScore | None = None
+    #: What the walk did after the numbers landed, when it did anything.
+    moved_to: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

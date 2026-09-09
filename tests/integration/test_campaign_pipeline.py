@@ -1284,6 +1284,118 @@ class TestRefusal:
 
 
 # =============================================================================
+# One campaign, two ways in
+# =============================================================================
+
+
+def _ingest_at(brief: str, url: str | None, created: list[uuid.UUID]) -> uuid.UUID:
+    """Ingest a campaign that came from a page, so dedup can see the page."""
+    result = ingest_campaign(
+        source="test-source",
+        external_id=f"ext-{uuid.uuid4().hex[:12]}",
+        title="Running shoe campaign",
+        raw_brief=brief,
+        url=url,
+        advertiser="Acme",
+    )
+    campaign_id = uuid.UUID(str(result["campaign_id"]))
+    created.append(campaign_id)
+    return campaign_id
+
+
+@pytest.mark.usefixtures("wired")
+class TestTheSamePageArrivingTwice:
+    """The defect that burned 1.80 USD in an hour on 2026-09-08.
+
+    Dedup hashed the brief's *text*. The routes into CROS do not produce the
+    same text for one campaign - a link the operator pastes and the same page
+    read by the sweep are two strings - so both were parsed and both were paid
+    for. The more ways in that work, the more often this fires.
+    """
+
+    def test_a_second_route_to_one_page_is_abandoned_before_it_is_parsed(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        first = _ingest_at(CLEAN_BRIEF, "https://example.test/c/shoes", cleanup)
+        assert campaign_tasks.dedupe_campaign(first)["state"] == CampaignState.DEDUPED.value
+
+        # The same page, extracted differently and linked with a tracking tag.
+        second = _ingest_at(
+            CLEAN_BRIEF + "\n\nRead the full terms on the campaign page.",
+            "https://www.example.test/c/shoes/?ref=telegram",
+            cleanup,
+        )
+
+        outcome = campaign_tasks.dedupe_campaign(second)
+
+        assert outcome["state"] == CampaignState.ABANDONED.value
+        assert _state(factory, second) == CampaignState.ABANDONED.value
+
+    def test_the_duplicate_names_the_campaign_it_lost_to(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        """Abandoned against a named winner, never quietly."""
+        first = _ingest_at(CLEAN_BRIEF, "https://example.test/c/named", cleanup)
+        campaign_tasks.dedupe_campaign(first)
+        second = _ingest_at(CLEAN_BRIEF + " (page copy)", "https://example.test/c/named", cleanup)
+        campaign_tasks.dedupe_campaign(second)
+
+        session = factory()
+        try:
+            campaign = session.get(Campaign, second)
+            assert campaign is not None
+            assert str(first) in str(campaign.state_reason)
+            assert "same page" in str(campaign.state_reason)
+        finally:
+            session.close()
+
+    def test_two_campaigns_on_one_host_are_still_two_campaigns(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        """The failure worth avoiding is the other one. Merging two live
+        campaigns abandons a real one against a stranger."""
+        first = _ingest_at(CLEAN_BRIEF, "https://example.test/c/shoes-a", cleanup)
+        campaign_tasks.dedupe_campaign(first)
+        second = _ingest_at(CLEAN_BRIEF + " (b)", "https://example.test/c/shoes-b", cleanup)
+
+        assert campaign_tasks.dedupe_campaign(second)["state"] == CampaignState.DEDUPED.value
+
+    def test_a_campaign_with_no_link_is_not_a_duplicate_of_every_other_one(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        first = _ingest_at(CLEAN_BRIEF, None, cleanup)
+        campaign_tasks.dedupe_campaign(first)
+        second = _ingest_at(CLEAN_BRIEF + " (pasted separately)", None, cleanup)
+
+        assert campaign_tasks.dedupe_campaign(second)["state"] == CampaignState.DEDUPED.value
+
+    def test_a_campaign_already_abandoned_does_not_block_a_resend(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        """Handing a dropped campaign over again is a deliberate act, and it
+        is allowed to cost a parse."""
+        first = _ingest_at(CLEAN_BRIEF, "https://example.test/c/resent", cleanup)
+        campaign_tasks.dedupe_campaign(first)
+        second = _ingest_at(CLEAN_BRIEF + " (again)", "https://example.test/c/resent", cleanup)
+        campaign_tasks.dedupe_campaign(second)
+        assert _state(factory, second) == CampaignState.ABANDONED.value
+
+        third = _ingest_at(CLEAN_BRIEF + " (third)", "https://example.test/c/resent", cleanup)
+        campaign_tasks.dedupe_campaign(third)
+
+        # Still abandoned - the *live* first campaign is what it lost to, and
+        # that is correct. What must not happen is losing to the dead one.
+        session = factory()
+        try:
+            campaign = session.get(Campaign, third)
+            assert campaign is not None
+            assert str(first) in str(campaign.state_reason)
+            assert str(second) not in str(campaign.state_reason)
+        finally:
+            session.close()
+
+
+# =============================================================================
 # Caching and re-entry
 # =============================================================================
 

@@ -27,6 +27,72 @@ class LLMMessage:
     content: str
 
 
+#: What a provider will accept as an image. A closed set, because an unknown
+#: type sent to the API fails at the provider with a message the operator never
+#: sees, and "your screenshot did nothing" is the worst possible answer to
+#: somebody who just sent one.
+IMAGE_MEDIA_TYPES: tuple[str, ...] = ("image/jpeg", "image/png", "image/gif", "image/webp")
+
+
+@dataclass(frozen=True, slots=True)
+class LLMImage:
+    """One image handed to the model, as bytes.
+
+    Bytes rather than a URL: the images CROS sends are screenshots the operator
+    took, which exist in a Telegram message and nowhere a provider could fetch
+    them from. A port that took a URL would force every caller to publish the
+    operator's screenshots somewhere first.
+    """
+
+    data: bytes
+    media_type: str = "image/jpeg"
+
+    def __post_init__(self) -> None:
+        if not self.data:
+            raise ValueError("an LLMImage with no bytes is not an image")
+        if self.media_type not in IMAGE_MEDIA_TYPES:
+            raise ValueError(
+                f"{self.media_type!r} is not an image type any provider accepts; "
+                f"expected one of {', '.join(IMAGE_MEDIA_TYPES)}"
+            )
+
+
+#: The document type a provider will read directly. One entry, because one is
+#: what is actually supported - and a list of hopeful types would fail at the
+#: provider rather than here, where the operator can be told.
+DOCUMENT_MEDIA_TYPES: tuple[str, ...] = ("application/pdf",)
+
+
+@dataclass(frozen=True, slots=True)
+class LLMDocument:
+    """One PDF handed to the model, as bytes.
+
+    Beside :class:`LLMImage` rather than folded into it, because a PDF is not
+    an image to any provider: it is a different content block, it carries its
+    own pages, and calling it an image would make the adapter guess which the
+    caller meant.
+
+    It exists because campaign instructions arrive as PDFs. Refusing them and
+    telling the operator to convert the file is technically a workaround and
+    practically a reason the campaign never gets entered.
+    """
+
+    data: bytes
+    media_type: str = "application/pdf"
+    #: What the file was called where it came from, for the record and for the
+    #: message the operator reads. Never used to decide anything.
+    name: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.data:
+            raise ValueError("an LLMDocument with no bytes is not a document")
+        if self.media_type not in DOCUMENT_MEDIA_TYPES:
+            raise ValueError(
+                f"{self.media_type!r} is not a document type any provider reads; "
+                f"expected one of {', '.join(DOCUMENT_MEDIA_TYPES)}"
+            )
+
+
 @dataclass(frozen=True, slots=True)
 class LLMRequest:
     """One completion request.
@@ -34,6 +100,12 @@ class LLMRequest:
     ``json_schema`` requests a structured response. Gates always use it: free
     prose from a model is not a verdict, it is an opinion that still has to be
     parsed by a regex nobody trusts.
+
+    ``images`` and ``documents`` are attached to the first non-system turn.
+    Kept beside the messages rather than inside them so that
+    ``LLMMessage.content`` stays a string: every gate, every parse and every
+    fake in the test suite reads that field, and widening it to a union to
+    serve one caller would be a change to all of them.
     """
 
     messages: tuple[LLMMessage, ...]
@@ -43,6 +115,13 @@ class LLMRequest:
     stop: tuple[str, ...] = ()
     purpose: str = "unspecified"
     metadata: dict[str, Any] = field(default_factory=dict)
+    images: tuple[LLMImage, ...] = ()
+    documents: tuple[LLMDocument, ...] = ()
+
+    @property
+    def attachments(self) -> int:
+        """How many files ride on this request, of either kind."""
+        return len(self.images) + len(self.documents)
 
     def __post_init__(self) -> None:
         if not self.messages:
@@ -51,6 +130,8 @@ class LLMRequest:
             raise ValueError("max_output_tokens must be positive")
         if not 0.0 <= self.temperature <= 2.0:
             raise ValueError("temperature must be in [0, 2]")
+        if self.attachments and all(m.role == "system" for m in self.messages):
+            raise ValueError("attachments need a user turn to attach to")
 
 
 @dataclass(frozen=True, slots=True)

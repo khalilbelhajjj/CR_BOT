@@ -45,6 +45,7 @@ permanent.
 
 from __future__ import annotations
 
+import base64
 import json
 import time
 from dataclasses import dataclass
@@ -282,7 +283,9 @@ class AnthropicLLMClient:
         mid-conversation operator instruction) and is not what the callers mean.
         """
         system = "\n\n".join(m.content for m in request.messages if m.role == "system")
-        turns = [
+        # ``content`` is a string for a text-only turn and a list of blocks once
+        # images are attached below, which is what this API accepts for both.
+        turns: list[dict[str, Any]] = [
             {"role": m.role, "content": m.content} for m in request.messages if m.role != "system"
         ]
         if not turns:
@@ -291,6 +294,37 @@ class AnthropicLLMClient:
                 provider=PROVIDER,
                 purpose=request.purpose,
             )
+
+        if request.attachments:
+            # Files before the text, which is what this API is documented to
+            # work best with, and on the first user turn because that is the
+            # one the caller wrote the instruction in.
+            first = turns[0]
+            first["content"] = [
+                *(
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": image.media_type,
+                            "data": base64.b64encode(image.data).decode("ascii"),
+                        },
+                    }
+                    for image in request.images
+                ),
+                *(
+                    {
+                        "type": "document",
+                        "source": {
+                            "type": "base64",
+                            "media_type": document.media_type,
+                            "data": base64.b64encode(document.data).decode("ascii"),
+                        },
+                    }
+                    for document in request.documents
+                ),
+                {"type": "text", "text": str(first["content"])},
+            ]
 
         output_config: dict[str, Any] = {"effort": self._effort}
         if request.json_schema is not None:

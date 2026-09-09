@@ -26,6 +26,7 @@ from typing import Any, NoReturn, Protocol, runtime_checkable
 
 from cros.core.domain.events import Actor
 from cros.core.errors import CrosError
+from cros.core.ports.llm import LLMImage
 
 
 @runtime_checkable
@@ -170,6 +171,51 @@ class RefusingBriefIntake:
         raise CrosError(
             "No brief intake is configured, so this brief cannot be accepted",
             remediation="construct ControlPlane(brief_intake=TaskBriefIntake())",
+        )
+
+
+@runtime_checkable
+class ScreenshotIntake(Protocol):
+    """How screenshots of a campaign page reach the code that reads them."""
+
+    def submit(
+        self, images: tuple[LLMImage, ...], *, actor: Actor, note: str = ""
+    ) -> dict[str, Any]:
+        """Transcribe and ingest. Returns ``{campaign_id, transcription, ...}``.
+
+        ``campaign_id`` is ``None`` with ``is_campaign`` false when the picture
+        turned out not to be a campaign page - a normal outcome, not an error.
+        """
+        ...
+
+
+class TaskScreenshotIntake:
+    """The real one: ``campaign_tasks.submit_screenshot``."""
+
+    def submit(
+        self, images: tuple[LLMImage, ...], *, actor: Actor, note: str = ""
+    ) -> dict[str, Any]:
+        from cros.infrastructure.workers.campaign_tasks import submit_screenshot
+
+        return submit_screenshot(images, actor=actor, note=note)
+
+
+class RefusingScreenshotIntake:
+    """Accepts nothing, and says so.
+
+    Worth its own refusal rather than sharing the brief intake's: a control
+    plane can perfectly well be wired for pasted briefs and not for screenshots
+    - reading one needs a vision model, which is a separate thing to have
+    configured - and an operator whose photo does nothing deserves to be told
+    which half is missing.
+    """
+
+    def submit(
+        self, images: tuple[LLMImage, ...], *, actor: Actor, note: str = ""
+    ) -> dict[str, Any]:
+        raise CrosError(
+            "No screenshot reader is configured, so this picture cannot be read",
+            remediation="construct ControlPlane(screenshot_intake=TaskScreenshotIntake())",
         )
 
 

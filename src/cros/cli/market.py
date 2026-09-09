@@ -42,7 +42,14 @@ from decimal import Decimal, InvalidOperation
 
 from sqlalchemy.orm import Session
 
-from cros.core.economics.market import MarketSnapshot, Reachability, assess
+from cros.core.economics.market import (
+    MarketSnapshot,
+    Reachability,
+    approval_fraction,
+    assess,
+    brief_floor,
+    hardest_floor,
+)
 from cros.core.errors import CrosError
 from cros.core.ports.usage import Money
 from cros.infrastructure.postgres.campaign_market import campaign_market_store
@@ -76,7 +83,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 def _record(campaign_id: uuid.UUID, args: argparse.Namespace) -> int:
     snapshot = MarketSnapshot(
-        approval_rate=_fraction(args.approval_rate),
+        approval_rate=approval_fraction(args.approval_rate),
         pool_total=_money(args.pool, args.currency),
         pool_spent=_money(args.spent, args.currency),
         submissions=args.submissions,
@@ -124,7 +131,7 @@ def _show(campaign_id: uuid.UUID | None, *, minimum_views: int | None = None) ->
         print("  python -m cros.cli.market --record <id> --top-views N --min-views N")
         return 0
 
-    floor = _hardest_floor(minimum_views, snapshot.minimum_views, _floor_from(payout))
+    floor = hardest_floor(minimum_views, snapshot.minimum_views, brief_floor(payout))
     rate = payout.rate if payout and payout.rate is not None else None
     verdict = assess(snapshot, minimum_views=floor, rate_per_thousand=rate)
 
@@ -145,37 +152,6 @@ def _require_campaign(session: Session, campaign_id: uuid.UUID) -> Campaign:
     if campaign is None:
         raise CrosError("campaign not found", entity_type="campaign", entity_id=str(campaign_id))
     return campaign
-
-
-def _hardest_floor(*floors: int | None) -> int | None:
-    """The floor a clip actually has to clear: the highest anybody stated.
-
-    Scoring compares against break-even as well, which this command cannot see.
-    So a campaign cleared here can still be refused there - never the reverse.
-    """
-    known = [floor for floor in floors if floor is not None]
-    return max(known) if known else None
-
-
-def _floor_from(payout: object) -> int | None:
-    """The brief's own payout floor, when it stated one."""
-    minimum = getattr(payout, "minimum_views", None)
-    return int(minimum) if minimum else None
-
-
-def _fraction(percent: float | None) -> Decimal | None:
-    """``14`` on the page becomes ``0.14`` in the record.
-
-    Taken as a percentage because that is how every campaign page writes it,
-    and converting at the boundary means nobody has to remember which form the
-    column holds.
-    """
-    if percent is None:
-        return None
-    value = Decimal(str(percent)) / Decimal(100)
-    if not 0 <= value <= 1:
-        raise ValueError(f"an approval rate is a percentage between 0 and 100, got {percent}")
-    return value
 
 
 def _money(amount: float | None, currency: str) -> Money | None:

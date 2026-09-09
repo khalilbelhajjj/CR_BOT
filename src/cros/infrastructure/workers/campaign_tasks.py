@@ -35,12 +35,13 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Sequence
-from datetime import datetime, timedelta
-from typing import Any
+from datetime import UTC, datetime, timedelta
+from typing import Any, Final
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from cros.campaign.discovery.screenshot import ScreenshotReader
 from cros.campaign.eligibility import AccountKPI, EligibilityResult
 from cros.campaign.eligibility import check as check_accounts
 from cros.campaign.parsing import LLMBriefParser
@@ -65,10 +66,11 @@ from cros.core.policies import EconomicPolicy, load_economic_policy
 from cros.core.policies.loader import EthicalPolicy
 from cros.core.ports.brief_parser import BriefParser, ParseResult
 from cros.core.ports.campaign_source import RawCampaign
-from cros.core.ports.llm import LLMClient
+from cros.core.ports.llm import LLMClient, LLMDocument, LLMImage
 from cros.core.ports.usage import Money
 from cros.core.risk import ACKNOWLEDGEABLE_FACTORS, RISK_PREFIX, RiskAssessment, RiskContext
 from cros.core.risk import assess as assess_risk
+from cros.core.services.idempotency import canonical_url
 from cros.core.services.idempotency import content_hash as hash_brief
 from cros.infrastructure.postgres.accounts import account_kpi
 from cros.infrastructure.postgres.audit import audit_log
@@ -112,6 +114,7 @@ _RISK_POLICY_VERSION = "risk"
 _llm: LLMClient | None = None
 _parser: BriefParser | None = None
 _gate: EthicalGate | None = None
+_reader: ScreenshotReader | None = None
 
 
 def configure_providers(
@@ -119,28 +122,32 @@ def configure_providers(
     llm: LLMClient | None = None,
     parser: BriefParser | None = None,
     gate: EthicalGate | None = None,
+    reader: ScreenshotReader | None = None,
 ) -> None:
     """Inject the providers the pipeline runs against.
 
-    Passing an ``llm`` builds a default parser and gate over it. Passing either
-    of those explicitly overrides that default, which is how a test substitutes
-    one layer while keeping the rest real.
+    Passing an ``llm`` builds a default parser, gate and screenshot reader over
+    it. Passing any of those explicitly overrides that default, which is how a
+    test substitutes one layer while keeping the rest real.
     """
-    global _llm, _parser, _gate
+    global _llm, _parser, _gate, _reader
     if llm is not None:
         _llm = llm
         _parser = LLMBriefParser(llm)
         _gate = EthicalGate(llm)
+        _reader = ScreenshotReader(llm)
     if parser is not None:
         _parser = parser
     if gate is not None:
         _gate = gate
+    if reader is not None:
+        _reader = reader
 
 
 def reset_providers() -> None:
     """Unwire everything, so the pipeline refuses to run. Tests and shutdown."""
-    global _llm, _parser, _gate
-    _llm = _parser = _gate = None
+    global _llm, _parser, _gate, _reader
+    _llm = _parser = _gate = _reader = None
 
 
 def _require_parser() -> BriefParser:
@@ -161,19 +168,44 @@ def _require_gate() -> EthicalGate:
     return _gate
 
 
+def _require_reader() -> ScreenshotReader:
+    if _reader is None:
+        raise CrosError(
+            "No screenshot reader is configured",
+            remediation="call configure_providers(llm=...) during start-up",
+        )
+    return _reader
+
+
 # =============================================================================
 # 1. Dedup
 # =============================================================================
 
 
 def dedupe_campaign(campaign_id: uuid.UUID) -> dict[str, Any]:
-    """DISCOVERED -> DEDUPED, or ABANDONED when the brief is already known.
+    """DISCOVERED -> DEDUPED, or ABANDONED when the campaign is already known.
 
-    ``campaigns.content_hash`` carries a unique constraint, so the duplicate
-    branch is close to unreachable - the second insert would have failed at
-    ingestion. It is checked anyway because the constraint is the guarantee and
-    this is the explanation: if it ever does fire, the campaign is abandoned
+    Two questions, because one of them was not enough.
+
+    ``campaigns.content_hash`` carries a unique constraint, so the *identical
+    brief* branch is close to unreachable - the second insert would have failed
+    at ingestion. It is checked anyway because the constraint is the guarantee
+    and this is the explanation: if it ever does fire, the campaign is abandoned
     against a named winner rather than quietly processed twice.
+
+    The second question is the one that was missing, and it cost real money.
+    A brief hash only recognises a campaign arriving twice as *the same text*,
+    and the routes into CROS do not produce the same text: a link the operator
+    pastes and the same page read by the listing sweep are one campaign and two
+    strings. Both parsed, both paid for - 1.80 USD in an hour on 2026-09-08, and
+    getting worse as more ways in start working. So the page's own address is
+    asked about too, canonicalised so that a tracking parameter or a trailing
+    slash is not a second campaign.
+
+    Deliberately after the text check and never instead of it. Two campaigns can
+    share a listing host and path and still be different - a page that lists by
+    query parameter, which is why ``canonical_url`` keeps those - and the text
+    check is the one with a database constraint behind it.
     """
     with session_scope() as session:
         campaign = _load(session, campaign_id)
@@ -185,6 +217,16 @@ def dedupe_campaign(campaign_id: uuid.UUID) -> dict[str, Any]:
                 Campaign.id != campaign_id,
             )
         ).scalar_one_or_none()
+        reason = f"Duplicate of campaign {duplicate.id} (identical brief)." if duplicate else ""
+
+        if duplicate is None:
+            duplicate = _same_page(session, campaign)
+            if duplicate is not None:
+                reason = (
+                    f"Duplicate of campaign {duplicate.id}: a different brief for the "
+                    f"same page ({canonical_url(campaign.url)}). Parsing it again would "
+                    "pay to read one campaign twice."
+                )
 
         if duplicate is not None:
             transition_service.transition(
@@ -194,7 +236,7 @@ def dedupe_campaign(campaign_id: uuid.UUID) -> dict[str, Any]:
                 to_state=CampaignState.ABANDONED,
                 expected_from=CampaignState.DISCOVERED,
                 actor=_SYSTEM,
-                reason=f"Duplicate of campaign {duplicate.id} (identical brief).",
+                reason=reason,
                 event_type=EventType.CAMPAIGN_DEDUPED,
                 output={"duplicate_of": str(duplicate.id)},
             )
@@ -483,7 +525,12 @@ def resume_ethical_review(campaign_id: uuid.UUID) -> dict[str, Any]:
 
 
 def submit_brief(
-    raw_brief: str, *, actor: Actor, title: str | None = None, source: str = "operator"
+    raw_brief: str,
+    *,
+    actor: Actor,
+    title: str | None = None,
+    source: str = "operator",
+    url: str | None = None,
 ) -> dict[str, Any]:
     """Take a brief an operator typed or pasted, and start it down the pipeline.
 
@@ -515,8 +562,228 @@ def submit_brief(
         external_id=digest,
         title=(title or _first_line(text))[:200],
         raw_brief=text,
+        url=url,
         extra={"submitted_by": actor.render()},
     )
+
+
+def submit_screenshot(
+    images: tuple[LLMImage, ...],
+    *,
+    actor: Actor,
+    note: str = "",
+    documents: tuple[LLMDocument, ...] = (),
+    also_text: str = "",
+    url: str | None = None,
+    title: str | None = None,
+) -> dict[str, Any]:
+    """Read a campaign off screenshots and start it down the pipeline.
+
+    The route that was missing. Campaigns are looked at on a phone, in an app,
+    and what comes out of that is a picture - so "the operator supplies the
+    campaign" meant "the operator retypes the campaign", which is a step that
+    quietly stops happening.
+
+    Two calls, deliberately, and the split is the point (see
+    :mod:`cros.campaign.discovery.screenshot`): this one transcribes, and the
+    parser downstream reads. The transcription is stored as ``raw_brief``, so
+    what CROS thought the page said is on the record and every existing rule
+    about not inventing what a brief does not say still applies to the parse.
+
+    The transcription is paid for whether or not a campaign comes out of it, so
+    it is booked before the outcome is known. A picture the model says is not a
+    campaign page stops here with the cost recorded and nothing ingested -
+    which is the honest accounting of somebody sending a photo by mistake, and
+    cheaper than parsing it.
+
+    ``note`` is the message's caption, kept with the brief because the operator
+    routinely writes the thing the screenshot does not show - "expires
+    tonight", "this is the second batch".
+
+    ``documents`` are PDFs, read in the same call and under the same
+    instruction: a campaign's rules document is a page somebody is looking at,
+    and it arrives as a PDF at least as often as as a picture.
+
+    ``url`` is where the file came from, when it came from somewhere - a Drive
+    link. It goes on the campaign so that the page-level deduplication in
+    :func:`dedupe_campaign` can see that the Doc in the folder and the link
+    pasted last week are one campaign.
+    """
+    reader = _require_reader()
+    call = reader.read(images, documents)
+    reading = call.result
+    text = reading.text
+
+    with session_scope() as session:
+        cost_store.record(
+            session,
+            call.usage,
+            fallback_identity={
+                "purpose": "screenshot_transcription",
+                "files": len(images) + len(documents),
+                "digest": hash_brief(text),
+            },
+        )
+
+    if not reading.is_campaign:
+        # Not an error. Somebody sent a photo, and the useful answer is to say
+        # so rather than to ingest a campaign nobody will recognise.
+        return {
+            "campaign_id": None,
+            "created": False,
+            "transcription": text,
+            "is_campaign": False,
+        }
+
+    # Three sections, each labelled for what it is. ``also_text`` is a document
+    # Drive exported itself - part of the campaign's terms, not a remark about
+    # them - and filing it under the operator's note would tell the parser that
+    # a human wrote the payout table.
+    sections = [text]
+    if also_text.strip():
+        sections.append(also_text.strip())
+    if note.strip():
+        sections.append(f"Operator's note: {note.strip()}")
+    body = "\n\n".join(sections)
+    result = submit_brief(body, actor=actor, source="screenshot", title=title, url=url)
+
+    # **Before the walk, not after.** Scoring reads the latest snapshot, and a
+    # reading recorded after the campaign has been priced is a reading that
+    # changes nothing until somebody asks for a re-score. Written here, the
+    # first score the operator ever sees already knows what the page said.
+    campaign_id = result.get("campaign_id")
+    if reading.market is not None and campaign_id:
+        with session_scope() as session:
+            campaign_market_store.record(
+                session,
+                uuid.UUID(str(campaign_id)),
+                reading.market,
+                observed_at=datetime.now(UTC),
+                note=f"Read off the page by {reader.model_id}",
+            )
+
+    return {
+        **result,
+        "transcription": text,
+        "is_campaign": True,
+        "market": reading.market,
+        "model_id": reader.model_id,
+    }
+
+
+#: The most bytes one Drive file may carry into a model call. A rules PDF is
+#: hundreds of kilobytes; anything past this is somebody's deck or a scan of a
+#: whole folder, and it is refused with its size named rather than sent.
+MAX_BRIEF_FILE_BYTES: Final[int] = 12 * 1024 * 1024
+
+
+def read_drive_brief(link: str, *, actor: Actor, note: str = "") -> dict[str, Any]:
+    """Read the campaign's instructions out of a Drive link.
+
+    **The gap this closes.** ``/drive`` pulled the *footage* behind a link and
+    silently skipped everything else, because a folder of source material also
+    holds thumbnails and notes and ingesting those as clips would be noise. But
+    campaign organisers put the rules in that folder too - a Doc, a PDF, a
+    screenshot of the terms - and skipping them meant the one file that says
+    what the campaign pays was the one file CROS would not look at.
+
+    Three shapes, one call. A Doc or a Sheet is exported to text by Google and
+    used as the brief directly, costing nothing. A PDF or an image goes to the
+    reader in :mod:`cros.campaign.discovery.screenshot`, under the same
+    transcribe-do-not-infer instruction as a phone screenshot. Videos are not
+    touched here; :func:`~cros.infrastructure.workers.asset_tasks.ingest_from_drive`
+    owns those, and one file must not become both a brief and a clip.
+
+    Every readable file in a folder is read into **one** brief, in the order
+    Drive listed them. An organiser who splits the terms across a Doc and a PDF
+    has one campaign, not two, and two campaigns each holding half the rules is
+    the worst available outcome - both look complete.
+    """
+    from cros.core.config import get_settings
+    from cros.infrastructure.drive import GoogleDriveMedia, parse_drive_link
+
+    target = parse_drive_link(link)
+    client_id, secret, refresh = get_settings().require_drive_grant()
+
+    texts: list[str] = []
+    images: list[LLMImage] = []
+    documents: list[LLMDocument] = []
+    skipped: list[dict[str, str]] = []
+    names: list[str] = []
+
+    with GoogleDriveMedia(
+        client_id=client_id, client_secret=secret, refresh_token=refresh
+    ) as drive:
+        for item in drive.resolve_all(target):
+            if item.is_video:
+                # Not a skip worth reporting: the footage path takes these, and
+                # naming them here would read as a failure on a folder that
+                # worked exactly as intended.
+                continue
+            if not item.is_brief:
+                skipped.append({"name": item.name, "reason": f"{item.mime_type} is not readable"})
+                continue
+            if item.size is not None and item.size > MAX_BRIEF_FILE_BYTES:
+                skipped.append(
+                    {
+                        "name": item.name,
+                        "reason": f"{item.size // (1024 * 1024)} MB is over the cap",
+                    }
+                )
+                continue
+
+            try:
+                if item.is_text:
+                    texts.append(f"--- {item.name} ---\n{drive.text_of(item)}")
+                elif item.is_document:
+                    documents.append(LLMDocument(data=drive.bytes_of(item.file_id), name=item.name))
+                else:
+                    images.append(
+                        LLMImage(data=drive.bytes_of(item.file_id), media_type=item.mime_type)
+                    )
+            except (CrosError, ValueError) as exc:
+                skipped.append({"name": item.name, "reason": str(exc)})
+                continue
+            names.append(item.name)
+
+    if not (texts or images or documents):
+        return {
+            "campaign_id": None,
+            "created": False,
+            "is_campaign": False,
+            "read": [],
+            "skipped": skipped,
+            "transcription": "",
+        }
+
+    transcribed = ""
+    if images or documents:
+        result = submit_screenshot(
+            tuple(images),
+            documents=tuple(documents),
+            actor=actor,
+            note=note,
+            also_text="\n\n".join(texts),
+            url=link,
+            title=names[0] if names else None,
+        )
+        # The exported text rode along in the same brief, so returning here
+        # keeps one campaign rather than two halves of one.
+        return {**result, "read": names, "skipped": skipped}
+
+    # Text only, and no model call at all - Drive exported it, which is free.
+    body = "\n\n".join([*texts, f"Operator's note: {note.strip()}" if note.strip() else ""]).strip()
+    transcribed = body
+    outcome = submit_brief(
+        body, actor=actor, source="drive", url=link, title=names[0] if names else None
+    )
+    return {
+        **outcome,
+        "is_campaign": True,
+        "transcription": transcribed,
+        "read": names,
+        "skipped": skipped,
+    }
 
 
 def _first_line(text: str) -> str:
@@ -1382,6 +1649,38 @@ def _load(session: Session, campaign_id: uuid.UUID) -> Campaign:
     if campaign is None:
         raise CrosError("campaign not found", entity_type="campaign", entity_id=str(campaign_id))
     return campaign
+
+
+def _same_page(session: Session, campaign: Campaign) -> Campaign | None:
+    """An earlier campaign pointing at the same page, or ``None``.
+
+    The comparison is done in Python rather than in SQL because the canonical
+    form is not a column: the database holds the URL exactly as it arrived, and
+    rewriting stored input to make a query easier is the one thing this system
+    does not do to the record of what it was given. The host narrows the scan to
+    a handful of rows first, which is the whole of the cost at one operator's
+    volume.
+
+    Campaigns already abandoned are not candidates. Matching against one would
+    point the operator at a dead end, and it would mean a campaign that was
+    dropped could never be handed over again - re-sending one is a deliberate
+    act, and it is allowed to cost a parse.
+    """
+    canonical = canonical_url(campaign.url)
+    if canonical is None:
+        return None
+
+    host = canonical.split("/", 1)[0]
+    candidates = session.execute(
+        select(Campaign).where(
+            Campaign.id != campaign.id,
+            Campaign.url.isnot(None),
+            Campaign.url.ilike(f"%{host}%"),
+            Campaign.state != CampaignState.ABANDONED,
+        )
+    ).scalars()
+
+    return next((row for row in candidates if canonical_url(row.url) == canonical), None)
 
 
 def _require_state(campaign: Campaign, expected: CampaignState) -> None:

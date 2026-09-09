@@ -12,6 +12,7 @@ import uuid
 import pytest
 
 from cros.core.services.idempotency import (
+    canonical_url,
     content_hash,
     cost_key,
     derive_key,
@@ -131,3 +132,62 @@ def test_payout_key_dedups_reimported_statements() -> None:
     """Re-importing the same statement must not double-count revenue."""
     assert payout_key("whop", "txn-8891") == payout_key("whop", "txn-8891")
     assert payout_key("whop", "txn-8891") != payout_key("whop", "txn-8892")
+
+
+# --- the page's identity, which is what a brief hash cannot see ---------------
+
+
+class TestCanonicalUrl:
+    """One campaign reached by two links must be one campaign.
+
+    The defect: dedup hashed the brief's *text*, so a link the operator pasted
+    and the same page read by the sweep were two campaigns and two paid parses.
+    1.80 USD in an hour on 2026-09-08.
+    """
+
+    def test_a_tracking_parameter_is_not_a_different_campaign(self) -> None:
+        assert canonical_url("https://whop.com/c/boxer-ai?ref=twitter") == canonical_url(
+            "https://whop.com/c/boxer-ai"
+        )
+
+    def test_a_trailing_slash_is_not_a_different_campaign(self) -> None:
+        assert canonical_url("https://whop.com/c/boxer-ai/") == canonical_url(
+            "https://whop.com/c/boxer-ai"
+        )
+
+    def test_www_and_the_scheme_do_not_decide_identity(self) -> None:
+        assert canonical_url("http://www.whop.com/c/boxer-ai") == canonical_url(
+            "https://whop.com/c/boxer-ai"
+        )
+
+    def test_a_fragment_never_decides_identity(self) -> None:
+        assert canonical_url("https://whop.com/c/boxer-ai#terms") == canonical_url(
+            "https://whop.com/c/boxer-ai"
+        )
+
+    def test_a_campaign_id_in_a_query_parameter_is_kept(self) -> None:
+        """The failure worth avoiding is the other one: dropping every query
+        parameter would merge two real campaigns into one and abandon a live
+        campaign against a stranger."""
+        assert canonical_url("https://whop.com/campaign?id=42") != canonical_url(
+            "https://whop.com/campaign?id=43"
+        )
+
+    def test_parameter_order_does_not_decide_identity(self) -> None:
+        assert canonical_url("https://x.com/c?b=2&a=1") == canonical_url("https://x.com/c?a=1&b=2")
+
+    def test_two_different_pages_stay_different(self) -> None:
+        assert canonical_url("https://whop.com/c/boxer-ai") != canonical_url(
+            "https://whop.com/c/aixfunded"
+        )
+
+    def test_no_url_is_none_rather_than_a_value_that_matches_everything(self) -> None:
+        """A campaign with no link is normal, and it is not a duplicate of
+        every other campaign that also has none."""
+        assert canonical_url(None) is None
+        assert canonical_url("") is None
+        assert canonical_url("   ") is None
+
+    def test_something_that_is_not_a_url_is_none(self) -> None:
+        assert canonical_url("boxer ai campaign") is None
+        assert canonical_url("/c/boxer-ai") is None

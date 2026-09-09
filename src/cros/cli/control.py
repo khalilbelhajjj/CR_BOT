@@ -37,6 +37,7 @@ from cros.control.dispatch import (
     TaskEthicalReleaser,
     TaskMediaIntake,
     TaskPostRecorder,
+    TaskScreenshotIntake,
 )
 from cros.control.nudge import Nudge
 from cros.core.config import get_settings
@@ -131,6 +132,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             ethical_releaser=TaskEthicalReleaser(),
             brief_intake=TaskBriefIntake(),
             media_intake=TaskMediaIntake(),
+            screenshot_intake=TaskScreenshotIntake(),
             storage=storage,
         )
 

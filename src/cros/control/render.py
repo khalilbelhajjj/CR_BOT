@@ -29,6 +29,7 @@ from cros.control.views import (
     CampaignView,
     ChannelChoice,
     ClipView,
+    MarketReadingView,
     PostView,
     SourcesView,
     StatusView,
@@ -38,6 +39,7 @@ from cros.core.control import CLIP_ENTITY, POST_ENTITY, ActionSpec, PromptSpec
 from cros.core.domain.enums import ConfidenceLevel, PostState, Remedy, SaturationLevel
 from cros.core.domain.rules_spec import PayoutModel
 from cros.core.economics import CampaignScore, rank_key
+from cros.core.economics.market import Reachability
 from cros.core.economics.runway import Runway
 from cros.core.errors import (
     ActionAlreadyConsumedError,
@@ -154,6 +156,16 @@ _CLAUSE_HEADER = (
 )
 
 
+#: How a reachability verdict is marked, so an operator scanning a phone can
+#: stop reading at the first token. The same four words the market CLI prints.
+_REACHABILITY: Final[dict[Reachability, str]] = {
+    Reachability.CLEARED: "OK",
+    Reachability.MARGINAL: "??",
+    Reachability.UNREACHABLE: "NO",
+    Reachability.UNKNOWN: "--",
+}
+
+
 def campaign_card(view: CampaignView, now: datetime) -> str:
     """One campaign, everything needed to approve or reject it."""
     lines = [view.title]
@@ -188,6 +200,59 @@ def campaign_card(view: CampaignView, now: datetime) -> str:
 
     lines.append("")
     lines.append(f"id {view.campaign_id}")
+    return "\n".join(lines)
+
+
+def market_card(reading: MarketReadingView) -> str:
+    """What the page said, what it means, and what the campaign is worth now.
+
+    The verdict leads and the arithmetic follows, because the operator typing
+    numbers into a phone is asking one question - do I spend a clip on this -
+    and every line under the answer exists to let them disagree with it.
+
+    ``UNREACHABLE`` gets a sentence of its own rather than a marker alone. It is
+    the verdict that saves the money, and it is the one that looks wrong: a
+    campaign paying six dollars a thousand reads like a good campaign right up
+    until somebody notices nobody is clearing the threshold.
+    """
+    lines = [reading.title, ""]
+
+    verdict = reading.verdict
+    lines.append(f"{_REACHABILITY[verdict.reachability]} {verdict.reachability.value}")
+    lines.extend(f"  {reason}" for reason in verdict.reasons)
+
+    if reading.floor is not None:
+        lines.append(f"  Judged against a floor of {reading.floor:,} views.")
+    else:
+        lines.append(
+            "  No payout floor is on file, from the page or the brief - so this "
+            "says what the field is doing, not whether it clears anything."
+        )
+
+    if not verdict.worth_attempting:
+        lines.append("")
+        lines.append(
+            "CROS would not spend a clip on this. The threshold is not the rate - "
+            "it is what the field is achieving against it."
+        )
+
+    if reading.score is not None:
+        lines.append("")
+        lines.append("Priced with the page's numbers:")
+        lines.extend(score_lines(reading.score))
+    else:
+        lines.append("")
+        lines.append(
+            "Not priced: this campaign has no parsed rules yet. The reading is "
+            "on file and scoring will use it when it runs."
+        )
+
+    if reading.moved_to:
+        lines.append("")
+        lines.append(f"State: {reading.moved_to}")
+
+    lines.append("")
+    lines.append(f"id {reading.campaign_id}")
     return "\n".join(lines)
 
 

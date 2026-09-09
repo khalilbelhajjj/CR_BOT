@@ -25,9 +25,11 @@ from urllib.parse import quote
 
 import httpx
 
+from cros.campaign.discovery.drive_source import GOOGLE_DOC, GOOGLE_FOLDER, GOOGLE_SHEET
 from cros.core.clock import Clock, SystemClock
 from cros.core.errors import ProviderError, ProviderUnavailableError
 from cros.core.logging import get_logger
+from cros.core.ports.llm import DOCUMENT_MEDIA_TYPES, IMAGE_MEDIA_TYPES
 from cros.infrastructure.drive.google_drive import DRIVE_API, SCOPE, _raise_for
 from cros.infrastructure.drive.links import DriveLink, DriveTarget
 from cros.infrastructure.google import GoogleOAuth
@@ -48,10 +50,21 @@ _FIELDS: Final[str] = "id,name,mimeType,size,modifiedTime"
 #: should get a bounded answer rather than a long one.
 DEFAULT_BATCH: Final[int] = 100
 
+#: What Drive will export as text on its own, through the documented API. The
+#: same short list :mod:`cros.campaign.discovery.drive_source` reads, and for
+#: the same reason: exporting is Google's job, and decoding a foreign binary
+#: format here would mean parsing hostile input on the operator's behalf.
+_TEXT_TYPES: Final[frozenset[str]] = frozenset(
+    {GOOGLE_DOC, GOOGLE_SHEET, "text/plain", "text/markdown", "text/x-markdown"}
+)
+
+#: What Drive is asked to convert each of its own formats into.
+_EXPORT_AS: Final[dict[str, str]] = {GOOGLE_DOC: "text/plain", GOOGLE_SHEET: "text/csv"}
+
 
 @dataclass(frozen=True, slots=True)
 class DriveMedia:
-    """One media file in Drive, before anything is downloaded."""
+    """One file in Drive, before anything is downloaded."""
 
     file_id: str
     name: str
@@ -61,6 +74,48 @@ class DriveMedia:
     @property
     def is_video(self) -> bool:
         return self.mime_type.startswith("video/")
+
+    @property
+    def is_image(self) -> bool:
+        """A picture, which for a campaign folder usually means a screenshot.
+
+        Only the types a model will actually read. A TIFF or a HEIC in the
+        folder is left alone and named, rather than downloaded and refused
+        after the bytes have been spent.
+        """
+        return self.mime_type in IMAGE_MEDIA_TYPES
+
+    @property
+    def is_document(self) -> bool:
+        """A PDF - the second most common shape a campaign's rules arrive in."""
+        return self.mime_type in DOCUMENT_MEDIA_TYPES
+
+    @property
+    def is_text(self) -> bool:
+        """Something Drive itself can hand over as text.
+
+        A Google Doc and a Sheet are on this list and a .docx is not, which
+        looks inconsistent and is not: Google exports its own formats to text
+        through the documented API, and a .docx would have to be decoded here
+        by a library parsing hostile input. A .docx goes to the model as a
+        file instead, or does not go at all.
+        """
+        return self.mime_type in _TEXT_TYPES
+
+    @property
+    def is_folder(self) -> bool:
+        return self.mime_type == GOOGLE_FOLDER
+
+    @property
+    def is_brief(self) -> bool:
+        """Whether this file could carry the campaign's terms.
+
+        The question ``/drive`` needs answered. A folder shared by an organiser
+        holds the footage *and* the rules, and until this the rules were
+        skipped in silence - so a campaign whose instructions were a Doc in the
+        folder simply never entered the system.
+        """
+        return self.is_text or self.is_document or self.is_image
 
 
 class GoogleDriveMedia:
@@ -106,6 +161,42 @@ class GoogleDriveMedia:
         if link.target is DriveTarget.FILE:
             return [self.describe(link.id)]
         return [item for item in self.list_folder(link.id) if item.is_video]
+
+    def resolve_all(self, link: DriveLink) -> list[DriveMedia]:
+        """Everything the link points at, footage and paperwork alike.
+
+        The counterpart to :meth:`resolve`, which answers "what should I cut
+        from" and therefore drops everything that is not a video. This answers
+        "what did the organiser actually share", which is the question
+        ``/drive`` has to ask: a campaign folder holds the clips *and* the
+        rules, and reading only the clips is why a campaign whose instructions
+        were a Doc in that folder never entered CROS at all.
+
+        Sub-folders are returned rather than descended into. One level is what
+        a shared campaign folder is, and walking a tree on a link somebody
+        pasted is how a command turns into a crawl.
+        """
+        if link.target is DriveTarget.FILE:
+            return [self.describe(link.id)]
+        return [item for item in self.list_folder(link.id) if not item.is_folder]
+
+    def text_of(self, file: DriveMedia) -> str:
+        """The file's text, exported by Drive when Drive owns the format.
+
+        Two genuinely different operations behind one name, and the MIME type
+        chooses: a Google Doc has no bytes to download and must be *exported*,
+        while a .txt is downloaded as it stands. Getting this wrong returns
+        Drive's own error page as though it were the brief.
+        """
+        file_id = quote(file.file_id, safe="")
+        export_as = _EXPORT_AS.get(file.mime_type)
+        if export_as is not None:
+            url = f"{DRIVE_API}/files/{file_id}/export"
+            params: dict[str, str] = {"mimeType": export_as}
+        else:
+            url = f"{DRIVE_API}/files/{file_id}"
+            params = {"alt": "media", "supportsAllDrives": "true"}
+        return self._get(url, params).text
 
     def describe(self, file_id: str) -> DriveMedia:
         """One file's metadata, without downloading it."""

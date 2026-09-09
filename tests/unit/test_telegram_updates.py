@@ -61,7 +61,10 @@ class StubControl:
         brief_created: bool = True,
         asset_state: str = "INDEXED",
         asset_error: str | None = None,
+        is_campaign: bool = True,
     ) -> None:
+        self.screenshots: list[tuple[tuple[Any, ...], str]] = []
+        self._is_campaign = is_campaign
         self.sent: list[str] = []
         self.presented: list[uuid.UUID] = []
         self.killed: list[str] = []
@@ -115,6 +118,24 @@ class StubControl:
             raise self._brief_error
         self.briefs.append(raw_brief)
         return {"campaign_id": str(BRIEF_CAMPAIGN), "created": self._brief_created}
+
+    def submit_screenshot(
+        self, images: tuple[Any, ...], *, by_user_id: int, note: str = ""
+    ) -> dict[str, Any]:
+        self.screenshots.append((images, note))
+        if not self._is_campaign:
+            return {
+                "campaign_id": None,
+                "created": False,
+                "transcription": "[not a campaign page]",
+                "is_campaign": False,
+            }
+        return {
+            "campaign_id": str(BRIEF_CAMPAIGN),
+            "created": self._brief_created,
+            "transcription": "Pays $6 per 1,000 views. Minimum payout: 2,000 views.",
+            "is_campaign": True,
+        }
 
     def status(self) -> Any:
         raise AssertionError("not used in these tests")
@@ -906,3 +927,191 @@ def test_a_stranger_cannot_read_the_sweep_record() -> None:
     _updates(api, control).poll_once()
 
     assert control.sweep_days == []
+
+
+# =============================================================================
+# Screenshots: the way a campaign is actually looked at
+# =============================================================================
+
+
+def _photo_message(
+    *,
+    user_id: int = OPERATOR,
+    update_id: int = 1,
+    group: str | None = None,
+    caption: str = "",
+    sizes: tuple[int, ...] = (900, 40_000),
+) -> dict[str, Any]:
+    """A Telegram photo message, with its several sizes of one picture."""
+    message: dict[str, Any] = {
+        "from": {"id": user_id},
+        "chat": {"id": 42},
+        "photo": [
+            {"file_id": f"file-{update_id}-{index}", "file_size": size, "width": size // 100}
+            for index, size in enumerate(sizes)
+        ],
+    }
+    if group:
+        message["media_group_id"] = group
+    if caption:
+        message["caption"] = caption
+    return {"update_id": update_id, "message": message}
+
+
+def test_a_screenshot_is_read_as_a_campaign() -> None:
+    control = StubControl()
+    api = StubApi([_photo_message()], file_bytes=b"jpeg-bytes")
+
+    _updates(api, control).poll_once()
+
+    assert len(control.screenshots) == 1
+    images, _note = control.screenshots[0]
+    assert len(images) == 1
+    assert control.presented == [BRIEF_CAMPAIGN]
+
+
+def test_the_largest_size_is_the_one_read() -> None:
+    """The smaller entries are thumbnails, and a model asked to read a
+    90-pixel-wide campaign page transcribes numbers that are not there."""
+    control = StubControl()
+    api = StubApi([_photo_message(sizes=(900, 12_000, 400_000))], file_bytes=b"jpeg")
+
+    _updates(api, control).poll_once()
+
+    assert api.downloaded == ["file-1-2"]
+
+
+def test_the_transcription_is_shown_before_the_verdict() -> None:
+    """Only the person who took the screenshot can tell whether CROS read it
+    right, and they cannot if they never see the reading."""
+    control = StubControl()
+    api = StubApi([_photo_message()], file_bytes=b"jpeg")
+
+    _updates(api, control).poll_once()
+
+    assert any("Minimum payout: 2,000 views" in message for message in control.sent)
+
+
+def test_a_caption_is_kept_as_the_operators_note() -> None:
+    control = StubControl()
+    api = StubApi([_photo_message(caption="expires tonight")], file_bytes=b"jpeg")
+
+    _updates(api, control).poll_once()
+
+    assert control.screenshots[0][1] == "expires tonight"
+
+
+def test_a_picture_that_is_not_a_campaign_ingests_nothing() -> None:
+    control = StubControl(is_campaign=False)
+    api = StubApi([_photo_message()], file_bytes=b"jpeg")
+
+    _updates(api, control).poll_once()
+
+    assert control.presented == []
+    assert any("not look like a campaign page" in message for message in control.sent)
+
+
+def test_a_stranger_cannot_send_a_screenshot() -> None:
+    control = StubControl()
+    api = StubApi([_photo_message(user_id=STRANGER)], file_bytes=b"jpeg")
+
+    _updates(api, control).poll_once()
+
+    assert control.screenshots == []
+    assert api.downloaded == []
+
+
+def test_an_oversized_image_is_refused_before_it_is_downloaded() -> None:
+    """Telegram reports the size on the message; spending somebody's
+    connection to learn what it already said is the wrong order."""
+    control = StubControl()
+    api = StubApi([_photo_message(sizes=(900, 40 * 1024 * 1024))], file_bytes=b"jpeg")
+
+    _updates(api, control).poll_once()
+
+    assert api.downloaded == []
+    assert control.screenshots == []
+    assert any("MB" in message for message in control.sent)
+
+
+class TestAnAlbumIsOneCampaign:
+    """Three screenshots of one page must not become three campaigns.
+
+    Each would be priced off a third of its terms - a payout table with no
+    threshold, a threshold with no rate - which is worse than not reading them
+    at all, because each one looks like a complete campaign.
+    """
+
+    def test_an_album_is_read_once_with_every_page(self) -> None:
+        control = StubControl()
+        api = StubApi(
+            [
+                _photo_message(update_id=1, group="album-1"),
+                _photo_message(update_id=2, group="album-1"),
+                _photo_message(update_id=3, group="album-1"),
+            ],
+            file_bytes=b"jpeg",
+        )
+
+        _updates(api, control).poll_once()
+
+        assert len(control.screenshots) == 1
+        images, _note = control.screenshots[0]
+        assert len(images) == 3
+        assert control.presented == [BRIEF_CAMPAIGN]
+
+    def test_a_caption_on_any_page_of_the_album_is_kept(self) -> None:
+        """Telegram puts the caption on one item, not always the first."""
+        control = StubControl()
+        api = StubApi(
+            [
+                _photo_message(update_id=1, group="album-2"),
+                _photo_message(update_id=2, group="album-2", caption="second batch"),
+            ],
+            file_bytes=b"jpeg",
+        )
+
+        _updates(api, control).poll_once()
+
+        assert control.screenshots[0][1] == "second batch"
+
+    def test_two_albums_in_one_batch_are_two_campaigns(self) -> None:
+        control = StubControl()
+        api = StubApi(
+            [
+                _photo_message(update_id=1, group="album-a"),
+                _photo_message(update_id=2, group="album-b"),
+            ],
+            file_bytes=b"jpeg",
+        )
+
+        _updates(api, control).poll_once()
+
+        assert len(control.screenshots) == 2
+
+    def test_the_reply_names_how_many_it_read(self) -> None:
+        """The mitigation for an album split across two poll batches: an
+        operator who sent four and is told three knows to resend."""
+        control = StubControl()
+        api = StubApi(
+            [
+                _photo_message(update_id=1, group="album-3"),
+                _photo_message(update_id=2, group="album-3"),
+            ],
+            file_bytes=b"jpeg",
+        )
+
+        _updates(api, control).poll_once()
+
+        assert any("2 screenshot(s)" in message for message in control.sent)
+
+    def test_nothing_is_held_after_the_batch(self) -> None:
+        """A half-read campaign waking up hours later with no context is worse
+        than a resend."""
+        control = StubControl()
+        api = StubApi([_photo_message(group="album-4")], file_bytes=b"jpeg")
+        updates = _updates(api, control)
+
+        updates.poll_once()
+
+        assert updates._albums == {}

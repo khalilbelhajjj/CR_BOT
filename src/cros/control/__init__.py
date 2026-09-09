@@ -14,10 +14,13 @@ from cros.control.dispatch import (
     MediaIntake,
     NullDispatcher,
     PostRecorder,
+    RefusingScreenshotIntake,
+    ScreenshotIntake,
     TaskBriefIntake,
     TaskEthicalReleaser,
     TaskMediaIntake,
     TaskPostRecorder,
+    TaskScreenshotIntake,
 )
 from cros.control.service import (
     ControlPlane,
@@ -45,10 +48,13 @@ __all__ = [
     "PostRecorder",
     "PostView",
     "PressOutcome",
+    "RefusingScreenshotIntake",
     "ReplyOutcome",
+    "ScreenshotIntake",
     "StatusView",
     "TaskBriefIntake",
     "TaskEthicalReleaser",
     "TaskMediaIntake",
     "TaskPostRecorder",
+    "TaskScreenshotIntake",
 ]

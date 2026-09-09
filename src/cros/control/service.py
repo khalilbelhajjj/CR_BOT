@@ -53,6 +53,8 @@ from cros.control.dispatch import (
     RefusingEthicalReleaser,
     RefusingMediaIntake,
     RefusingPostRecorder,
+    RefusingScreenshotIntake,
+    ScreenshotIntake,
 )
 from cros.control.render import (
     answered_line,
@@ -71,6 +73,7 @@ from cros.control.views import (
     CampaignView,
     ChannelChoice,
     ClipView,
+    MarketReadingView,
     PostView,
     SourcesView,
     StatusView,
@@ -100,6 +103,14 @@ from cros.core.domain.enums import (
 )
 from cros.core.domain.events import Actor, EntityType, EventType
 from cros.core.domain.rules_spec import RulesSpec
+from cros.core.economics import CampaignScore
+from cros.core.economics.market import (
+    MarketSnapshot,
+    MarketVerdict,
+    assess,
+    brief_floor,
+    hardest_floor,
+)
 from cros.core.economics.runway import ProviderRunway, Runway
 from cros.core.errors import (
     ActionStateMismatchError,
@@ -108,6 +119,7 @@ from cros.core.errors import (
     UnauthorisedError,
 )
 from cros.core.logging import get_logger
+from cros.core.ports.llm import LLMImage
 from cros.core.ports.notification import (
     ActionButton,
     DeliveredMessage,
@@ -130,6 +142,7 @@ from cros.infrastructure.postgres.actions import (
 )
 from cros.infrastructure.postgres.attention import AWAITING_HUMAN, attention_store
 from cros.infrastructure.postgres.audit import AuditLog, audit_log
+from cros.infrastructure.postgres.campaign_market import campaign_market_store
 from cros.infrastructure.postgres.campaign_rules import campaign_rules_store
 from cros.infrastructure.postgres.clips import clip_store
 from cros.infrastructure.postgres.consent import consent_store
@@ -152,6 +165,20 @@ from cros.infrastructure.workers.guards import ensure_operations_allowed
 from cros.infrastructure.workers.sweep_tasks import work_done
 
 logger = get_logger(__name__)
+
+#: Campaign states from which no clip will ever be cut. Footage for one of
+#: these is bandwidth and object storage spent on material nobody can use, so
+#: ``open_drive`` stops before the download rather than after it.
+_DEAD_CAMPAIGN_STATES: frozenset[str] = frozenset(
+    {
+        CampaignState.ABANDONED.value,
+        CampaignState.EXPIRED.value,
+        CampaignState.HUMAN_REJECTED.value,
+        CampaignState.REJECTED_ETHICAL.value,
+        CampaignState.REJECTED_LEGAL.value,
+        CampaignState.REJECTED_RISK.value,
+    }
+)
 
 #: Telegram's own ceiling on a bot upload. A clip above it falls back to the
 #: presigned link, which on a private store means the card says it has no
@@ -244,6 +271,7 @@ class ControlPlane:
         ethical_releaser: EthicalReleaser | None = None,
         brief_intake: BriefIntake | None = None,
         media_intake: MediaIntake | None = None,
+        screenshot_intake: ScreenshotIntake | None = None,
         storage: StorageProvider | None = None,
         audit: AuditLog | None = None,
     ) -> None:
@@ -264,6 +292,10 @@ class ControlPlane:
         self._ethics = ethical_releaser or RefusingEthicalReleaser()
         self._intake = brief_intake or RefusingBriefIntake()
         self._media = media_intake or RefusingMediaIntake()
+        #: Separate from the brief intake because reading a picture needs a
+        #: vision model, which is a separate thing to have configured. An
+        #: operator whose photo does nothing is told which half is missing.
+        self._screenshots = screenshot_intake or RefusingScreenshotIntake()
         #: Optional, and its absence is a normal configuration rather than a
         #: fault: without it a clip card carries no video and says so.
         self._storage = storage
@@ -395,6 +427,101 @@ class ControlPlane:
         matching = [p for p in after.providers if p.provider == provider]
         return matching[0]
 
+    def record_market(
+        self,
+        campaign_id: uuid.UUID,
+        snapshot: MarketSnapshot,
+        *,
+        note: str | None = None,
+        by_user_id: int,
+    ) -> MarketReadingView:
+        """Write down what the operator read off a campaign's listing page.
+
+        **Why this belongs on a phone.** The numbers that decide profitability -
+        the approval rate, what the best submission actually reached, how much
+        of the pool is left - are on the page and in no brief, and until now the
+        only way in was a CLI on the laptop. So the economic engine, which knows
+        exactly what to do with them, was scoring almost every campaign with
+        ``market=None`` and reporting ``acceptance_rate_unknown``: a judgement
+        withheld for want of a keyboard the operator was not sitting at. The
+        campaign is looked at on a phone; the reading has to be enterable there.
+
+        The reply carries the re-scored campaign, not just an acknowledgement.
+        Scoring reads the latest snapshot, so a reading recorded after a
+        campaign was already priced changes the price - and a card that said
+        "recorded" while leaving the stale verdict on screen would be showing
+        the operator a number this call had just invalidated.
+
+        The walk is attempted afterwards for the campaign still sitting in
+        ``SCORING`` because it had nothing to score against. For one already
+        past that point the walk does nothing, which is the correct amount.
+        """
+        self.authorise(by_user_id)
+        if snapshot.is_empty:
+            raise CrosError(
+                "a snapshot with no numbers in it is not a reading of the page",
+                entity_type="campaign",
+                entity_id=str(campaign_id),
+            )
+
+        with session_scope() as session:
+            row = session.get(Campaign, campaign_id)
+            if row is None:
+                raise CrosError(
+                    "campaign not found", entity_type="campaign", entity_id=str(campaign_id)
+                )
+            title = row.title
+            campaign_market_store.record(
+                session,
+                campaign_id,
+                snapshot,
+                observed_at=self._clock.now(),
+                note=note,
+            )
+            rules_row = campaign_rules_store.current(session, campaign_id)
+            payout = campaign_rules_store.spec_of(rules_row).payout if rules_row else None
+
+        floor = hardest_floor(snapshot.minimum_views, brief_floor(payout))
+        verdict = assess(
+            snapshot,
+            minimum_views=floor,
+            rate_per_thousand=payout.rate if payout and payout.rate is not None else None,
+        )
+
+        self._advance(campaign_id)
+
+        with session_scope() as session:
+            moved = session.get(Campaign, campaign_id)
+            moved_to = str(moved.state) if moved is not None else None
+
+        return MarketReadingView(
+            campaign_id=campaign_id,
+            title=title,
+            snapshot=snapshot,
+            verdict=verdict,
+            floor=floor,
+            score=self._preview(campaign_id),
+            moved_to=moved_to,
+        )
+
+    def _preview(self, campaign_id: uuid.UUID) -> CampaignScore | None:
+        """Price the campaign as it stands now, writing nothing.
+
+        Imported here rather than at module scope for the reason
+        :meth:`submit_media` imports its walk that way: the worker package
+        pulls in the whole pipeline, and the control plane must still import on
+        a machine where that is not installed. A preview that cannot run is a
+        missing section of a card, not a failed command.
+        """
+        try:
+            from cros.infrastructure.workers.campaign_tasks import preview_score
+
+            return preview_score(campaign_id, clock=self._clock)
+        except Exception as exc:
+            logger.warning(
+                "control.preview_score_failed", campaign_id=str(campaign_id), error=str(exc)
+            )
+            return None
 
     def campaign(self, campaign_id: uuid.UUID) -> CampaignView:
         with session_scope() as session:
@@ -534,9 +661,7 @@ class ControlPlane:
         """
         self.authorise(by_user_id)
         with session_scope() as session:
-            row = consent_store.revoke_grant(
-                session, domain=domain, at=self.now(), reason=reason
-            )
+            row = consent_store.revoke_grant(session, domain=domain, at=self.now(), reason=reason)
             return row.domain
 
     def link_account(
@@ -864,6 +989,28 @@ class ControlPlane:
                     self._actions.attach_message(session, button.action_id, delivered)
         return delivered
 
+    def submit_screenshot(
+        self, images: tuple[LLMImage, ...], *, by_user_id: int, note: str = ""
+    ) -> dict[str, Any]:
+        """Read a campaign off screenshots and walk it as far as it will go.
+
+        The same path as :meth:`submit_brief` with one step in front of it: the
+        picture is transcribed, and the transcription is the brief. It is a
+        separate method rather than a flag on that one because it can end
+        somewhere ``submit_brief`` cannot - "that is not a campaign page" - and
+        a caller has to be able to tell that outcome from a campaign.
+
+        The walk is only asked for when a campaign was actually created, for
+        the same reason ``submit_brief`` asks for it at all: a campaign handed
+        over and left at ``DISCOVERED`` is the silence this exists to end.
+        """
+        self.authorise(by_user_id)
+        result = self._screenshots.submit(images, actor=Actor.human(str(by_user_id)), note=note)
+        campaign_id = result.get("campaign_id")
+        if campaign_id:
+            self._advance(uuid.UUID(str(campaign_id)))
+        return result
+
     def submit_brief(self, raw_brief: str, *, by_user_id: int) -> dict[str, Any]:
         """Accept a brief from the operator and walk it as far as it will go.
 
@@ -944,6 +1091,132 @@ class ControlPlane:
                 logger.info("control.drive_walk_failed", asset_id=asset_id, error=str(exc))
                 outcome["error"] = str(exc)
         return outcomes
+
+    def open_drive(
+        self, link: str, *, by_user_id: int, campaign_id: uuid.UUID | None = None
+    ) -> dict[str, Any]:
+        """Take everything behind a Drive link: the footage and the rules.
+
+        **One link, two jobs, because that is what an organiser shares.** A
+        campaign folder holds the clips to cut from *and* the document that
+        says what the campaign pays, and until now ``/drive`` read only the
+        first - so a campaign whose instructions were a Doc in that folder was
+        a campaign CROS would not look at.
+
+        **The brief is read first, and the footage only if the brief survives.**
+        Not merely for ordering - though that matters too, since clips read
+        second attach to the campaign the link just created rather than to
+        nothing. It is because downloading is the expensive half: a campaign
+        folder is gigabytes, and CROS already knows after the cheap half
+        whether it would ever spend a clip on this campaign. Pulling the
+        footage for a campaign the economics have already refused is bandwidth
+        and object storage spent on material nobody will cut.
+
+        An operator who named a campaign explicitly keeps that one and gets the
+        footage without argument: they have decided, and this does not overrule
+        them.
+
+        Neither half's failure takes the other down. A folder of ten videos and
+        an unreadable rules PDF is nine good downloads and one named problem,
+        not an error message about a folder that mostly worked.
+        """
+        self.authorise(by_user_id)
+        brief: dict[str, Any] = {}
+        named = campaign_id is not None
+
+        if not named:
+            try:
+                brief = self._briefs_from_drive(link, by_user_id=by_user_id)
+                found = brief.get("campaign_id")
+                if found:
+                    campaign_id = uuid.UUID(str(found))
+            except CrosError as exc:
+                brief = {"error": str(exc)}
+
+            refusal = self._refused_before_download(campaign_id)
+            if refusal is not None:
+                return {
+                    "brief": brief,
+                    "assets": [],
+                    "campaign_id": campaign_id,
+                    "skipped_footage": refusal,
+                }
+
+        try:
+            assets = self.submit_drive(link, by_user_id=by_user_id, campaign_id=campaign_id)
+        except CrosError as exc:
+            # "No video in it" is the normal answer for a folder holding only
+            # the rules, and it must not discard the campaign just read.
+            assets = []
+            if not brief.get("campaign_id"):
+                raise
+            logger.info("control.drive_no_footage", error=str(exc))
+
+        return {"brief": brief, "assets": assets, "campaign_id": campaign_id}
+
+    def _refused_before_download(self, campaign_id: uuid.UUID | None) -> str | None:
+        """Why the footage should not be fetched, or ``None`` to fetch it.
+
+        Answered from what the campaign already is, after its walk. Three
+        outcomes are a no, and each says so in the operator's terms rather than
+        as a state name:
+
+        * nothing was read at all - there is no campaign to hold the material;
+        * the campaign is dead: abandoned as a duplicate, or refused by a gate;
+        * the economics say the threshold is out of reach.
+
+        Everything else downloads, including a campaign still waiting on a
+        human. **Silence is not a refusal here**: a campaign CROS could not
+        price is a campaign the operator may still want the footage for, and
+        withholding it would turn an absent number into a decision.
+        """
+        if campaign_id is None:
+            return "no campaign was read from that link, so there is nothing to attach it to"
+
+        with session_scope() as session:
+            row = session.get(Campaign, campaign_id)
+            if row is None:
+                return "the campaign did not survive its walk"
+            state = str(row.state)
+            reason = str(row.state_reason or "")
+
+        if state in _DEAD_CAMPAIGN_STATES:
+            return f"the campaign is {state}: {reason}" if reason else f"the campaign is {state}"
+
+        verdict = self._reachability(campaign_id)
+        if verdict is not None and not verdict.worth_attempting:
+            return f"the page's own numbers say this is unreachable - {verdict.reasons[0]}"
+        return None
+
+    def _reachability(self, campaign_id: uuid.UUID) -> MarketVerdict | None:
+        """What the page's numbers say, or ``None`` when nobody has read them.
+
+        The same assessment :meth:`record_market` reports, asked here so that a
+        campaign whose own page shows nobody clearing its threshold does not
+        cost a gigabyte of downloads to find that out.
+        """
+        with session_scope() as session:
+            snapshot = campaign_market_store.latest(session, campaign_id)
+            rules_row = campaign_rules_store.current(session, campaign_id)
+            payout = campaign_rules_store.spec_of(rules_row).payout if rules_row else None
+
+        if snapshot is None or snapshot.is_empty:
+            return None
+        return assess(
+            snapshot,
+            minimum_views=hardest_floor(snapshot.minimum_views, brief_floor(payout)),
+            rate_per_thousand=payout.rate if payout and payout.rate is not None else None,
+        )
+
+    def _briefs_from_drive(self, link: str, *, by_user_id: int) -> dict[str, Any]:
+        """Read the rules behind a link, and walk what comes of them."""
+        from cros.infrastructure.workers.campaign_tasks import read_drive_brief
+
+        result = read_drive_brief(link, actor=Actor.human(str(by_user_id)))
+        found = result.get("campaign_id")
+        if found:
+            self._advance(uuid.UUID(str(found)))
+        return result
 
     def send(self, text: str, buttons: Sequence[ActionButton] = ()) -> DeliveredMessage:
         """Deliver plain text - a queue summary, a status card, a refusal."""

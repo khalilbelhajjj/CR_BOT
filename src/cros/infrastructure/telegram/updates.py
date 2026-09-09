@@ -30,9 +30,10 @@ from __future__ import annotations
 import time
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Final, Protocol
 
+from cros.campaign.discovery.screenshot import MAX_IMAGES
 from cros.control import ControlPlane
 from cros.control.announce import Announcer
 from cros.control.nudge import Nudge
@@ -44,6 +45,7 @@ from cros.control.render import (
     credits_card,
     linked_line,
     live_queue_summary,
+    market_card,
     publish_queue_summary,
     queue_summary,
     refusal_line,
@@ -52,8 +54,11 @@ from cros.control.render import (
     sweep_card,
     waiting_card,
 )
+from cros.core.economics.market import MarketSnapshot, approval_fraction
 from cros.core.errors import CrosError, ProviderError, ProviderUnavailableError, UnauthorisedError
 from cros.core.logging import get_logger
+from cros.core.ports.llm import IMAGE_MEDIA_TYPES, LLMImage
+from cros.core.ports.usage import Money
 from cros.infrastructure.telegram.client import BotApi
 from cros.infrastructure.telegram.provider import TelegramNotificationProvider
 
@@ -115,6 +120,74 @@ def _video_of(message: dict[str, Any]) -> _Video | None:
     return None
 
 
+@dataclass(frozen=True, slots=True)
+class _Photo:
+    """The parts of a Telegram photo message this needs."""
+
+    file_id: str
+    size: int
+    media_type: str
+
+
+@dataclass(slots=True)
+class _Album:
+    """Screenshots of one campaign, arriving as several Telegram updates.
+
+    Held only between the update that starts it and the end of that poll batch,
+    so nothing here outlives a crash - which is correct: a lost album is a
+    resend, and a persisted one would be a half-read campaign waking up hours
+    later with no context.
+    """
+
+    chat_id: int
+    user_id: int
+    caption: str
+    photos: list[_Photo] = field(default_factory=list)
+
+
+def _photo_of(message: dict[str, Any]) -> _Photo | None:
+    """The screenshot on a message, however Telegram chose to send it.
+
+    Two shapes and one trap. ``photo`` is an array of the *same* picture at
+    several sizes, smallest first, and the last is the one to take: the others
+    are thumbnails, and a model asked to read a 90-pixel-wide thumbnail of a
+    campaign page will confidently transcribe numbers that are not there.
+
+    ``document`` with an image mime type is what Telegram sends when the
+    operator ticks "send as file", which is exactly what somebody does to avoid
+    the re-compression that makes small text unreadable - so it is the better
+    path, not an edge case.
+
+    A document that is not an image falls through to :func:`_video_of`. This
+    only claims pictures.
+    """
+    photos = message.get("photo")
+    if isinstance(photos, list) and photos:
+        largest = max(
+            (p for p in photos if isinstance(p, dict) and p.get("file_id")),
+            key=lambda p: int(p.get("file_size") or p.get("width") or 0),
+            default=None,
+        )
+        if largest is not None:
+            return _Photo(
+                file_id=str(largest["file_id"]),
+                size=int(largest.get("file_size") or 0),
+                # Telegram re-encodes ``photo`` to JPEG whatever was sent.
+                media_type="image/jpeg",
+            )
+
+    document = message.get("document")
+    if isinstance(document, dict) and document.get("file_id"):
+        mime = str(document.get("mime_type") or "")
+        if mime in IMAGE_MEDIA_TYPES:
+            return _Photo(
+                file_id=str(document["file_id"]),
+                size=int(document.get("file_size") or 0),
+                media_type=mime,
+            )
+    return None
+
+
 def _drive_outcome(outcomes: list[dict[str, Any]]) -> str:
     """One line per file, then what is left to do.
 
@@ -142,6 +215,32 @@ def _drive_outcome(outcomes: list[dict[str, Any]]) -> str:
         lines.append("")
         lines.append("Not indexed yet - transcription runs on your machine, not in Docker:")
         lines.extend(f"  python -m cros.cli.assets --advance {a}" for a in pending)
+    return "\n".join(lines)
+
+
+def _drive_brief_outcome(brief: dict[str, Any]) -> str:
+    """What the link's paperwork turned out to be.
+
+    Reported separately from the footage because the two answer different
+    questions - "what will I cut from" and "what does this campaign pay" - and
+    a single combined line would let the more interesting half disappear into
+    a list of filenames.
+    """
+    if brief.get("error"):
+        return f"Could not read the instructions in that link: {brief['error']}"
+
+    read = [str(name) for name in brief.get("read") or []]
+    skipped = brief.get("skipped") or []
+    lines: list[str] = []
+
+    if not read:
+        lines.append("No instructions in that link - only footage, or nothing readable.")
+    elif not brief.get("is_campaign"):
+        lines.append(f"Read {len(read)} file(s), and none of them is a campaign page.")
+    else:
+        lines.append(f"Instructions read from: {', '.join(read)}")
+
+    lines.extend(f"skipped  {s.get('name')}: {s.get('reason')}" for s in skipped)
     return "\n".join(lines)
 
 
@@ -177,12 +276,21 @@ HELP = """CROS control plane.
 /brief <text> - hand over a campaign. Paste the brief after the command,
              newlines and all. CROS parses it and runs every gate, then
              sends you the card when it needs you.
+Send a screenshot - just send it, no command. The campaign page is read off
+             the picture and goes through every gate as if you had pasted it.
+             Send the pages as one album and they are read as one campaign.
+             I show you what I read before anything is priced off it, and a
+             number I cannot see clearly comes back as [illegible] rather than
+             as a guess. Caption it with anything the page does not show.
 Send a video - just send it, no command. It is stored and indexed, and
              becomes the material clips are cut from. Caption it with a
              campaign id to attach it to that campaign.
-/drive <link> [campaign-id] - take the footage from a Google Drive link.
-             A file link takes that file; a folder link takes every video
-             in it. This is how most campaigns hand out their material.
+/drive <link> [campaign-id] - take everything behind a Google Drive link.
+             The videos become the material to cut from. A Doc, a PDF or a
+             screenshot of the terms becomes the campaign itself - which is
+             how organisers actually share one: the clips and the rules in
+             the same folder. Add a campaign id to attach the footage to a
+             campaign you already have.
 /waiting   - everything blocked on you, and how long it has been
 /broken    - everything that failed and is waiting on nobody: a clip that
              failed QC, a post the platform refused, a payout that never
@@ -196,6 +304,12 @@ Send a video - just send it, no command. It is stored and indexed, and
              Typed in, because no provider exposes a balance to read
 /queue     - campaigns waiting on a decision, best first
 /campaign <id> - one campaign in full, with its buttons
+/market <campaign-id> <k=v ...> - type in what the campaign's page says, and
+             hear what it is worth. k=v may be approval (a percentage),
+             top (views on the best submission shown), min (the payout
+             floor), subs, views, pool, spent, note. The rate is in the
+             brief; whether anybody is clearing the threshold is only ever
+             on the page, and it decides more than the rate does
 /clips     - clips waiting to be watched, oldest first
 /clip <id> - one clip in full, with its buttons
 /publish   - approved clips with no channel yet, and posts waiting to go up
@@ -261,6 +375,28 @@ _LINK_INTS = frozenset({"followers", "max_posts_per_day"})
 #: The one that is a list rather than a word.
 _LINK_LISTS = frozenset({"niches"})
 
+#: ``key=value`` keys ``/market`` accepts. Short on purpose: these are typed on
+#: a phone with the campaign's page open in the other app, and ``approval=14``
+#: is the difference between recording the number and not bothering.
+#:
+#: Closed, like ``_LINK_FIELDS``, and for the harder version of the same
+#: reason. A dropped account field makes a channel fail briefs until somebody
+#: notices; a dropped ``min=30000`` makes CROS score the campaign against no
+#: threshold at all and call it worth attempting - a silent yes, which is the
+#: expensive direction to be wrong in.
+_MARKET_INTS: Final[dict[str, str]] = {
+    "top": "top_submission_views",
+    "min": "minimum_views",
+    "subs": "submissions",
+    "views": "total_views",
+}
+
+#: The amounts, both in the policy currency. ``pool`` and ``spent`` are only
+#: meaningful together - what is left is the subtraction - but either alone is
+#: still recorded rather than refused, because a page that publishes one and
+#: not the other is common and half a reading beats none.
+_MARKET_MONEY: Final[frozenset[str]] = frozenset({"pool", "spent"})
+
 
 def _link_fields(pairs: list[str]) -> dict[str, object]:
     """Parse ``key=value`` arguments, refusing anything unrecognised."""
@@ -284,6 +420,59 @@ def _link_fields(pairs: list[str]) -> dict[str, object]:
         else:
             fields[_LINK_FIELDS[key]] = value
     return fields
+
+
+def _market_reading(pairs: list[str]) -> tuple[MarketSnapshot, str | None]:
+    """Parse ``/market`` arguments into a snapshot and its note.
+
+    ``note=`` is taken last and takes the rest of the line, because a note is a
+    sentence and a sentence has spaces in it. Everything before it is
+    ``key=value`` and is refused if it is not - a mistyped key here would be
+    recorded as nothing and change the verdict, so it is worth a refusal the
+    operator can see rather than a snapshot quietly missing its floor.
+    """
+    fields: dict[str, object] = {}
+    currency = "USD"
+    note: str | None = None
+
+    for index, pair in enumerate(pairs):
+        key, sep, value = pair.partition("=")
+        key = key.lower()
+        if key == "note":
+            # Everything from here on, spaces included.
+            rest = " ".join([value, *pairs[index + 1 :]]).strip()
+            note = rest or None
+            break
+        if not sep or not value:
+            raise ValueError(f"Could not read {pair!r}; expected key=value.")
+        if key == "currency":
+            currency = value.upper()
+            continue
+        if key == "approval":
+            fields["approval_rate"] = approval_fraction(value)
+            continue
+        if key in _MARKET_INTS:
+            try:
+                fields[_MARKET_INTS[key]] = int(value.replace(",", "").replace("_", ""))
+            except ValueError:
+                raise ValueError(f"{key} must be a whole number, got {value!r}.") from None
+            continue
+        if key in _MARKET_MONEY:
+            try:
+                fields["pool_total" if key == "pool" else "pool_spent"] = Money.of(value, currency)
+            except (ArithmeticError, ValueError):
+                raise ValueError(f"{key} must be an amount, got {value!r}.") from None
+            continue
+        raise ValueError(f"Unknown field {key!r}.")
+
+    # The currency may arrive after the amounts, and an operator typing on a
+    # phone should not have to know that. Restamped rather than refused.
+    for name in ("pool_total", "pool_spent"):
+        amount = fields.get(name)
+        if isinstance(amount, Money) and amount.currency != currency:
+            fields[name] = Money.of(str(amount.amount), currency)
+
+    return MarketSnapshot(**fields), note  # type: ignore[arg-type]
 
 
 class OffsetStore(Protocol):
@@ -337,6 +526,11 @@ class TelegramUpdates:
         #: The other half: what *happened*, rather than what is still true.
         #: See :mod:`cros.control.announce` for why both exist.
         self._announcer = announcer
+        #: Screenshots of one campaign, by Telegram's ``media_group_id``, held
+        #: between the updates that carry them and the end of the poll batch.
+        #: See :meth:`_receive_photo` - reading them one at a time would make
+        #: three campaigns out of one, each priced off a third of its terms.
+        self._albums: dict[str, _Album] = {}
 
     # --- The loop -----------------------------------------------------------
 
@@ -468,6 +662,8 @@ class TelegramUpdates:
             # After handling, and even after a failure: see the docstring.
             self._offsets.write(update_id)
             handled += 1
+
+        self._flush_albums()
         return handled
 
     # --- Dispatch -----------------------------------------------------------
@@ -496,8 +692,21 @@ class TelegramUpdates:
         text = str(message.get("text") or "").strip()
         answering = int((message.get("reply_to_message") or {}).get("message_id", 0))
 
-        # A video is a message with no text at all, so it has to be recognised
-        # before the "no text, nothing to do" rule below throws it away.
+        # A picture and a video are both messages with no text at all, so they
+        # have to be recognised before the "no text, nothing to do" rule below
+        # throws them away. The screenshot is asked about first: a campaign page
+        # sent as a file is an image document, and ``_video_of`` would not claim
+        # it, but the order is what makes that obvious rather than incidental.
+        photo = _photo_of(message)
+        if photo is not None:
+            control = self._control_for(chat_id)
+            try:
+                control.authorise(user_id)
+            except UnauthorisedError:
+                return
+            self._receive_photo(control, photo, message, chat_id=chat_id, user_id=user_id)
+            return
+
         media = _video_of(message)
         if media is not None:
             control = self._control_for(chat_id)
@@ -576,6 +785,8 @@ class TelegramUpdates:
             self._send_queue(control)
         elif command == "/campaign":
             self._send_campaign(control, argument, user_id=user_id)
+        elif command == "/market":
+            self._record_market(control, argument, user_id=user_id)
         elif command == "/clips":
             self._send_clip_queue(control)
         elif command == "/clip":
@@ -767,8 +978,11 @@ class TelegramUpdates:
         if not parts:
             control.send(
                 "Usage: /drive <link> [campaign-id]\n\n"
-                "Paste the Drive share link. A file link takes that file; a folder "
-                "link takes every video in it."
+                "Paste the Drive share link. I take everything behind it: the videos "
+                "become the material to cut from, and a Doc, a PDF or a screenshot of "
+                "the terms becomes the campaign.\n"
+                "Give a campaign id as well to attach the footage to a campaign you "
+                "already have."
             )
             return
 
@@ -783,14 +997,38 @@ class TelegramUpdates:
                 )
                 return
 
-        control.send("Reading the Drive link - this can take a few minutes for a folder.")
+        control.send(
+            "Reading the Drive link - the instructions first, then the footage. "
+            "This can take a few minutes for a folder."
+        )
         try:
-            outcomes = control.submit_drive(link, by_user_id=user_id, campaign_id=campaign_id)
+            outcome = control.open_drive(link, by_user_id=user_id, campaign_id=campaign_id)
         except CrosError as exc:
             control.send(refusal_line(exc))
             return
 
-        control.send(_drive_outcome(outcomes))
+        brief = outcome.get("brief") or {}
+        if brief:
+            control.send(_drive_brief_outcome(brief))
+            transcription = str(brief.get("transcription") or "")
+            if brief.get("is_campaign") and transcription:
+                control.send(f"This is what I read:\n\n{transcription}")
+
+        skipped = outcome.get("skipped_footage")
+        if skipped:
+            control.send(
+                f"I have not downloaded the footage: {skipped}.\n"
+                "Nothing was stored. Send the link again with a campaign id if you "
+                "want the material anyway."
+            )
+        else:
+            control.send(_drive_outcome(outcome.get("assets") or []))
+
+        found = outcome.get("campaign_id")
+        # The card last, so it is the message left on screen: the file list is
+        # a receipt and the campaign is the decision.
+        if found and brief.get("is_campaign"):
+            control.present(uuid.UUID(str(found)), to_user_id=user_id)
 
     def _receive_video(
         self,
@@ -852,6 +1090,137 @@ class TelegramUpdates:
 
         control.send(_asset_outcome(result, size=len(data)))
 
+    def _receive_photo(
+        self,
+        control: ControlPlane,
+        photo: _Photo,
+        message: dict[str, Any],
+        *,
+        chat_id: int,
+        user_id: int,
+    ) -> None:
+        """Take a screenshot of a campaign page and read the campaign out of it.
+
+        **Albums are held, not read one at a time.** Telegram sends a multi-page
+        screenshot as several separate updates tied together by
+        ``media_group_id``, and reading each on its own would create three
+        campaigns out of one - each priced off a third of its terms. So a photo
+        carrying a group id is buffered and the group is read once, at the end
+        of the poll batch it arrived in (see :meth:`_flush_albums`).
+
+        A lone photo is read immediately: there is nothing to wait for, and
+        making the common case wait on a timer to serve the rarer one is the
+        wrong trade.
+        """
+        group = message.get("media_group_id")
+        caption = str(message.get("caption") or "").strip()
+
+        if group:
+            album = self._albums.setdefault(
+                str(group), _Album(chat_id=chat_id, user_id=user_id, caption=caption)
+            )
+            album.photos.append(photo)
+            if caption and not album.caption:
+                # Telegram puts the caption on one item of the album, not
+                # always the first.
+                album.caption = caption
+            return
+
+        self._read_photos(control, (photo,), caption=caption, user_id=user_id)
+
+    def _flush_albums(self) -> None:
+        """Read every buffered album, once the batch that carried it is done.
+
+        **The limitation, said out loud.** An album split across two
+        ``getUpdates`` batches is read as two submissions. That is rare - a
+        client sends an album's items together and they come back together -
+        and the reply names how many screenshots were read, so an operator who
+        sent four and is told three knows to resend rather than finding out
+        from a campaign priced off half its terms.
+        """
+        pending, self._albums = self._albums, {}
+        for album in pending.values():
+            control = self._control_for(album.chat_id)
+            try:
+                self._read_photos(
+                    control,
+                    tuple(album.photos),
+                    caption=album.caption,
+                    user_id=album.user_id,
+                )
+            # Broad on purpose, like the poll loop: one album must not stop it.
+            except Exception as exc:
+                logger.error(
+                    "telegram.album_failed",
+                    error=str(exc),
+                    error_type=type(exc).__name__,
+                )
+
+    def _read_photos(
+        self,
+        control: ControlPlane,
+        photos: tuple[_Photo, ...],
+        *,
+        caption: str,
+        user_id: int,
+    ) -> None:
+        """Download the pictures, transcribe them, and say what came back.
+
+        The transcription is sent to the operator *before* the campaign card.
+        It is what CROS believes the page says, it is what everything after
+        this is priced off, and the only person who can tell whether it is
+        right is the one who took the screenshot. Sending only the verdict
+        would ask them to trust a reading they never saw.
+        """
+        too_big = [p for p in photos if p.size and p.size > MAX_UPLOAD_BYTES]
+        if too_big:
+            control.send(
+                f"One of those images is {too_big[0].size // (1024 * 1024)} MB. Telegram only "
+                f"lets a bot download up to {MAX_UPLOAD_BYTES // (1024 * 1024)} MB.\n"
+                "Send it as a photo rather than as a file, or crop it."
+            )
+            return
+
+        if len(photos) > MAX_IMAGES:
+            control.send(
+                f"That is {len(photos)} images. I read at most {MAX_IMAGES} as one campaign - "
+                "send the campaign's pages, not the whole album."
+            )
+            return
+
+        control.send(f"Reading {len(photos)} screenshot(s).")
+        images: list[LLMImage] = []
+        for photo in photos:
+            try:
+                data = self._api.download_file(photo.file_id)
+            except (ProviderError, ProviderUnavailableError) as exc:
+                control.send(refusal_line(exc))
+                return
+            images.append(LLMImage(data=data, media_type=photo.media_type))
+
+        try:
+            result = control.submit_screenshot(tuple(images), by_user_id=user_id, note=caption)
+        except CrosError as exc:
+            control.send(refusal_line(exc))
+            return
+
+        transcription = str(result.get("transcription") or "")
+        if not result.get("is_campaign"):
+            control.send(
+                "That does not look like a campaign page, so I have not ingested it.\n"
+                "Nothing is in the queue. Send the page with its terms on it - what it "
+                "pays, for what, and by when."
+            )
+            return
+
+        control.send(f"This is what I read, from {len(photos)} screenshot(s):\n\n{transcription}")
+        campaign_id = result.get("campaign_id")
+        if not campaign_id:
+            return
+        if not result.get("created", True):
+            control.send("I already have this campaign - here is where it got to.")
+        control.present(uuid.UUID(str(campaign_id)), to_user_id=user_id)
+
     def _submit_brief(self, control: ControlPlane, argument: str, *, user_id: int) -> None:
         """Accept a pasted brief and start it down the pipeline.
 
@@ -892,6 +1261,46 @@ class TelegramUpdates:
             control.send("Usage: /campaign <uuid>. The id is on the last line of each card.")
             return
         control.present(campaign_id, to_user_id=user_id)
+
+    def _record_market(self, control: ControlPlane, argument: str, *, user_id: int) -> None:
+        """Take the campaign's page numbers from the phone and re-price it.
+
+        The command that closes the gap between "CROS knows how to judge a
+        campaign" and "CROS judged this campaign": the inputs that decide it
+        are on a web page the operator is looking at on the same device, and
+        until this the only way to hand them over was a terminal.
+
+        The reply is the verdict and the new price, not a receipt. Recording a
+        number and saying nothing about what it changed is how a person stops
+        recording numbers.
+        """
+        head, _, rest = argument.strip().partition(" ")
+        try:
+            campaign_id = uuid.UUID(head)
+        except ValueError:
+            control.send(
+                "Usage: /market <campaign-id> <k=v ...>\n"
+                "Example: /market 3f2a... approval=14 top=205 min=30000 pool=2000 spent=63\n\n"
+                "approval is a percentage. top is the best submission the page shows - "
+                "the single most informative number on it. min is the payout floor, "
+                "which is routinely on the page and absent from the brief.\n"
+                "The id is on the last line of each card."
+            )
+            return
+
+        try:
+            snapshot, note = _market_reading(rest.split())
+        except ValueError as exc:
+            control.send(str(exc))
+            return
+
+        try:
+            reading = control.record_market(campaign_id, snapshot, note=note, by_user_id=user_id)
+        except CrosError as exc:
+            control.send(refusal_line(exc))
+            return
+
+        control.send(market_card(reading))
 
     def _kill(self, control: ControlPlane, reason: str, *, user_id: int) -> None:
         """A reason is mandatory.
@@ -968,9 +1377,7 @@ class TelegramUpdates:
                 "'they asked us to stop' apart from 'paused while we renegotiate'."
             )
             return
-        stopped = control.stop_reading(
-            domain=domain, reason=reason.strip(), by_user_id=user_id
-        )
+        stopped = control.stop_reading(domain=domain, reason=reason.strip(), by_user_id=user_id)
         control.send(
             f"Consent for {stopped} is withdrawn. Nothing on that host will be read "
             "from the next sweep.\n"

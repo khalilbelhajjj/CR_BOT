@@ -242,11 +242,52 @@ def _pool_reason(snapshot: MarketSnapshot, reasons: list[str]) -> None:
     reasons.append(f"{share}% of the reward pool is unspent.")
 
 
+def approval_fraction(percent: object) -> Decimal | None:
+    """``14`` on the page becomes ``0.14`` in the record.
+
+    Taken as a percentage because that is how every campaign page writes it,
+    and converting at the boundary means nobody downstream has to remember
+    which of the two forms a column holds. Lives here rather than in a
+    transport because the CLI and the phone must agree about what "14" means -
+    the same number read two ways is a campaign scored two ways.
+    """
+    if percent is None:
+        return None
+    value = Decimal(str(percent)) / Decimal(100)
+    if not 0 <= value <= 1:
+        raise ValueError(f"an approval rate is a percentage between 0 and 100, got {percent}")
+    return value
+
+
+def brief_floor(payout: object) -> int | None:
+    """The payout floor the brief itself stated, when it stated one."""
+    minimum = getattr(payout, "minimum_views", None)
+    return int(minimum) if minimum else None
+
+
+def hardest_floor(*floors: int | None) -> int | None:
+    """The floor a clip actually has to clear: the highest anybody stated.
+
+    The page and the brief routinely disagree, and they disagree in one
+    direction that matters - the page states a threshold the document left out.
+    Taking the highest is the only reading that cannot flatter a campaign.
+
+    Scoring compares against break-even as well, which the market assessment
+    cannot see. So a campaign cleared here can still be refused there - never
+    the reverse.
+    """
+    known = [floor for floor in floors if floor is not None]
+    return max(known) if known else None
+
+
 __all__ = [
     "COMFORTABLE_SHARE",
     "UNREACHABLE_SHARE",
     "MarketSnapshot",
     "MarketVerdict",
     "Reachability",
+    "approval_fraction",
     "assess",
+    "brief_floor",
+    "hardest_floor",
 ]

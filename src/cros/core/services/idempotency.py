@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 from typing import Any, Final
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 #: Bumped only if the derivation scheme itself changes. Bumping it invalidates
 #: every existing key, so it is a deliberate, breaking act.
@@ -71,6 +72,85 @@ def content_hash(text: str) -> str:
     """
     normalised = " ".join(text.split())
     return hashlib.sha256(normalised.encode("utf-8")).hexdigest()
+
+
+#: Query parameters that identify who sent the visitor, never which campaign is
+#: being looked at. Two links to one campaign differing only in these are one
+#: campaign, and treating them as two is what makes CROS pay to parse it twice.
+_TRACKING_PARAMS: Final[frozenset[str]] = frozenset(
+    {
+        "ref",
+        "referrer",
+        "referral",
+        "fbclid",
+        "gclid",
+        "igshid",
+        "mc_cid",
+        "mc_eid",
+        "source",
+        "src",
+        "utm_source",
+        "utm_medium",
+        "utm_campaign",
+        "utm_term",
+        "utm_content",
+        "utm_id",
+    }
+)
+
+
+def canonical_url(url: str | None) -> str | None:
+    """The identity of a campaign's page, with the noise taken off.
+
+    **The defect this exists for.** Deduplication hashed the brief's *text*, so
+    the same campaign arriving twice by two routes - a link the operator pasted
+    and the same page read by the listing sweep - produced two different hashes,
+    two campaigns and two paid LLM parses. On 2026-09-08 that cost 1.80 USD in
+    an hour, and it scales with how well the rest of the system works: the more
+    ways in there are, the more often one campaign comes through two of them.
+
+    Text and URL answer different questions and both are needed. The text hash
+    catches the same brief pasted twice with no link at all; this catches the
+    same *page* however its text was extracted, which is the case the text hash
+    structurally cannot see, because two extractions of one page are never
+    byte-identical.
+
+    Deliberately conservative. The scheme, host and path decide identity, the
+    fragment never does, and a query parameter is dropped only when it is a
+    known tracking tag - because a campaign id routinely lives in a query
+    parameter, and dropping those would merge two real campaigns into one.
+    That is the failure worth avoiding: paying twice is money, merging is a
+    campaign silently abandoned against a stranger.
+
+    ``None`` in, ``None`` out, and the same for anything with no host - a
+    campaign with no URL is normal and is not a campaign matching every other
+    campaign that also has none.
+    """
+    if not url or not url.strip():
+        return None
+
+    parsed = urlsplit(url.strip())
+    host = parsed.hostname
+    if not host or not parsed.scheme:
+        return None
+
+    host = host.removeprefix("www.")
+    if parsed.port and parsed.port not in (80, 443):
+        host = f"{host}:{parsed.port}"
+
+    # A trailing slash is a typing accident, not a different page.
+    path = parsed.path.rstrip("/") or "/"
+
+    kept = sorted(
+        (key, value)
+        for key, value in parse_qsl(parsed.query, keep_blank_values=True)
+        if key.lower() not in _TRACKING_PARAMS
+    )
+    query = urlencode(kept)
+
+    # The scheme is normalised away: http and https serve one page, and a
+    # campaign linked over each is not two campaigns.
+    return f"{host}{path}?{query}" if query else f"{host}{path}"
 
 
 # --- Canonical keys for the operations that must never happen twice ---------
