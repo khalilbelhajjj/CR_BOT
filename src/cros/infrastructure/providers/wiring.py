@@ -290,6 +290,7 @@ def configure_metrics_from_settings(settings: Settings | None = None) -> tuple[s
     """
     resolved = settings or get_settings()
     from cros.infrastructure.measurement.instagram import InstagramMetrics
+    from cros.infrastructure.measurement.tiktok import TikTokMetrics
     from cros.infrastructure.measurement.youtube import YouTubeMetrics
     from cros.infrastructure.workers import measurement_tasks
 
@@ -320,10 +321,22 @@ def configure_metrics_from_settings(settings: Settings | None = None) -> tuple[s
         )
         wired.append("instagram")
 
+    tiktok = resolved.tiktok_grant()
+    if tiktok:
+        client_key, client_secret, refresh_token = tiktok
+        measurement_tasks.configure_metrics(
+            TikTokMetrics(
+                client_key=client_key,
+                client_secret=client_secret,
+                refresh_token=refresh_token,
+            )
+        )
+        wired.append("tiktok")
+
     if not wired:
         logger.info(
             "metrics.no_automatic_source",
-            reason="no YouTube or Instagram grant on this machine",
+            reason="no YouTube, Instagram or TikTok grant on this machine",
             consequence="every post is measured by hand",
         )
         return ()

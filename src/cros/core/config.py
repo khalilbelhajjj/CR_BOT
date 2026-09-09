@@ -318,6 +318,38 @@ class Settings(BaseSettings):
     #: the operator makes; CROS does not infer it from a brief.
     instagram_share_to_feed: bool = True
 
+    # --- TikTok: read-only, and deliberately so --------------------------
+    #: **Measured automatically, published by hand, and that is not an
+    #: inconsistency.** Two separate permissions, and only one was ever
+    #: refused. The Content Posting API restricts an unaudited client to
+    #: `SELF_ONLY` posts, and its audit is for clients "intended for a wide
+    #: audience, not limited to internal groups/private use" - so publishing
+    #: stays assisted. The Display API's `video.list` scope has no such gate
+    #: and reports a creator's own view counts, which is the whole of what M7
+    #: was typing in by hand.
+    tiktok_client_key: str = ""
+    tiktok_client_secret: SecretStr = SecretStr("")
+    #: **TikTok rotates this on every refresh**, and its own documentation says
+    #: the new value must be used. A grant kept only here therefore has a
+    #: half-life: the first refresh works, TikTok issues a new token, and some
+    #: hours later every call fails in a way that reads as a revoked
+    #: authorisation. CROS writes the rotation back to the credential store
+    #: when one is available and warns loudly when it is not.
+    tiktok_refresh_token: SecretStr = SecretStr("")
+
+    def tiktok_grant(self) -> tuple[str, str, str] | None:
+        """The grant, or ``None`` when TikTok stays measured by hand.
+
+        All three or none, for the reason ``instagram_grant`` wants both of
+        its two: a partial grant fails at the first call rather than at
+        start-up, which is the expensive place to find out.
+        """
+        secret = self.tiktok_client_secret.get_secret_value()
+        refresh = self.tiktok_refresh_token.get_secret_value()
+        if not (self.tiktok_client_key and secret and refresh):
+            return None
+        return (self.tiktok_client_key, secret, refresh)
+
     def instagram_grant(self) -> tuple[str, str] | None:
         """``(access_token, user_id)``, or ``None`` to stay assisted.
 
