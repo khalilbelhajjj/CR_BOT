@@ -33,7 +33,12 @@ from cros.core.errors import ConfigurationError, CrosError
 from cros.infrastructure.postgres.credentials import credential_store
 from cros.infrastructure.postgres.models import Account
 from cros.infrastructure.postgres.session import session_scope
-from cros.infrastructure.providers.grants import GOOGLE_PROVIDER, google_grant
+from cros.infrastructure.providers.grants import (
+    GOOGLE_PROVIDER,
+    INSTAGRAM_PROVIDER,
+    TIKTOK_PROVIDER,
+    google_grant,
+)
 
 #: The `.env` lines `--import` makes redundant, named so the operator does not
 #: have to work out which of them the grant came from.
@@ -73,13 +78,113 @@ def main(argv: Sequence[str] | None = None) -> int:
         metavar="ACCOUNT_ID",
         help="mark an account's credential REVOKED, keeping the row as a record",
     )
+    parser.add_argument(
+        "--link",
+        metavar="ACCOUNT_ID",
+        help=(
+            "store an Instagram or TikTok credential against one account. This is "
+            "what makes a second account on a platform possible: .env holds one "
+            "grant per platform by construction, and a credential belongs to an "
+            "account"
+        ),
+    )
+    parser.add_argument(
+        "--provider",
+        choices=("instagram", "tiktok"),
+        help="which credential --link is storing",
+    )
+    parser.add_argument("--token", help="instagram: the long-lived access token")
+    parser.add_argument("--user-id", dest="user_id", help="instagram: the account it posts as")
+    parser.add_argument("--client-key", dest="client_key", help="tiktok: the app's client key")
+    parser.add_argument(
+        "--client-secret", dest="client_secret", help="tiktok: the app's client secret"
+    )
+    parser.add_argument(
+        "--refresh-token",
+        dest="refresh_token",
+        help="tiktok: the refresh token. It ROTATES, which is why it is stored here",
+    )
     args = parser.parse_args(argv)
 
     if args.do_import:
         return _do_import(args.account, args.purpose)
+    if args.link:
+        return _do_link(args)
     if args.revoke:
         return _do_revoke(args.revoke)
     return _do_status()
+
+
+def _do_link(args: argparse.Namespace) -> int:
+    """Store one account's Instagram or TikTok credential, encrypted.
+
+    Separate from ``--import``, which lifts a *Google* grant out of the
+    environment. There is nothing to lift here: a second Instagram account's
+    token never passes through ``.env``, because ``.env`` has one line for the
+    platform and this is the second account on it.
+    """
+    if not args.provider:
+        print("--link needs --provider instagram|tiktok.", file=sys.stderr)
+        return 2
+
+    try:
+        account_id = uuid.UUID(args.link)
+    except ValueError:
+        print(f"{args.link!r} is not an account id.", file=sys.stderr)
+        print("  python -m cros.cli.accounts --list", file=sys.stderr)
+        return 2
+
+    if args.provider == "instagram":
+        if not (args.token and args.user_id):
+            print("instagram needs --token and --user-id.", file=sys.stderr)
+            print(
+                "  The user id is the Instagram professional account the token posts as; "
+                "a token cannot say which account it opens and CROS will not guess.",
+                file=sys.stderr,
+            )
+            return 2
+        provider = INSTAGRAM_PROVIDER
+        payload: dict[str, object] = {"access_token": args.token, "user_id": args.user_id}
+    else:
+        if not (args.client_key and args.client_secret and args.refresh_token):
+            print(
+                "tiktok needs --client-key, --client-secret and --refresh-token.",
+                file=sys.stderr,
+            )
+            return 2
+        provider = TIKTOK_PROVIDER
+        payload = {
+            "client_key": args.client_key,
+            "client_secret": args.client_secret,
+            "refresh_token": args.refresh_token,
+        }
+
+    with session_scope() as session:
+        account = session.get(Account, account_id)
+        if account is None:
+            print(f"No account {account_id}.", file=sys.stderr)
+            print("  python -m cros.cli.accounts --list", file=sys.stderr)
+            return 1
+        if account.platform != args.provider:
+            # Refused rather than stored: a TikTok token on an Instagram account
+            # would wire a publisher that posts somewhere nobody named.
+            print(
+                f"That account is on {account.platform}, not {args.provider}.",
+                file=sys.stderr,
+            )
+            return 2
+        credential_store.put(session, account_id, provider, payload)
+        handle = account.handle
+
+    print(f"Stored a {args.provider} credential for {handle}.")
+    print()
+    print("It takes effect the next time the worker and the control plane start.")
+    if args.provider == "tiktok":
+        print(
+            "TikTok rotates this refresh token on every refresh; CROS writes the new "
+            "value back here, which is why it belongs in a row and not in .env."
+        )
+    return 0
 
 
 def _do_status() -> int:

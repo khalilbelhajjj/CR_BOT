@@ -79,20 +79,52 @@ def utc_now() -> datetime:
 # Provider wiring
 # =============================================================================
 
-#: Publishers by platform. Declared, never defaulted - the same rule the
-#: renderer and the LLM follow. An unset platform refuses rather than falling
-#: back to something that would produce a publication nobody specified.
+#: The fallback per platform: what publishes for an account with no credential
+#: of its own. Declared, never defaulted - the same rule the renderer and the
+#: LLM follow. An unset platform refuses rather than falling back to something
+#: that would produce a publication nobody specified. In practice this is the
+#: assisted publisher, which needs no token and serves any number of accounts
+#: because the final action is a person's.
 _publishers: dict[str, Publisher] = {}
+
+#: One publisher per *account*, for the accounts that have a credential.
+#:
+#: **The registry was per platform, and that was a one-account assumption
+#: wearing a platform's name.** Two Instagram accounts share a platform and do
+#: not share a token: publishing to either through one process-wide publisher
+#: puts both videos on whichever account issued it, while the audit trail, the
+#: campaign submission and the operator all name the other. The failure is
+#: silent and it is the expensive kind - the same one ``owner_channel`` exists
+#: to catch after the fact.
+#:
+#: Keyed by account rather than by (platform, handle) because the account row
+#: is what every caller already holds, and because two accounts on one platform
+#: are not distinguished by anything else CROS is sure of.
+_account_publishers: dict[uuid.UUID, Publisher] = {}
 
 
 def configure_publishers(*publishers: Publisher) -> None:
-    """Register the publishers this process may use, by platform."""
+    """Register the fallback publisher for each platform.
+
+    Unchanged in meaning: this is what serves an account nobody has linked a
+    credential for, which is every account until one is imported.
+    """
     for publisher in publishers:
         _publishers[publisher.platform] = publisher
 
 
+def configure_account_publisher(account_id: uuid.UUID, publisher: Publisher) -> None:
+    """Register the publisher that holds *this account's* credential.
+
+    Last registration wins, like the platform registry, so re-wiring after a
+    credential is rotated replaces rather than duplicates.
+    """
+    _account_publishers[account_id] = publisher
+
+
 def reset_publishers() -> None:
     _publishers.clear()
+    _account_publishers.clear()
 
 
 #: Optional, unlike the publishers. Unset means posts carry the tags the brief
@@ -113,7 +145,23 @@ def reset_tagger() -> None:
     _tagger = None
 
 
-def _require_publisher(platform: str) -> Publisher:
+def _require_publisher(platform: str, account_id: uuid.UUID | None = None) -> Publisher:
+    """The publisher for this account, or the platform's fallback.
+
+    **The account is asked about first**, because a credential belongs to an
+    account and not to a platform. With one linked account the two answers are
+    the same by luck; with two they are the same by assumption, and the failure
+    is a video on the wrong channel with every record naming the right one.
+
+    Falling back to the platform is not a compromise: an account with no
+    credential is exactly what the assisted publisher is for, and it serves any
+    number of accounts because the final action is a person's.
+    """
+    if account_id is not None:
+        owned = _account_publishers.get(account_id)
+        if owned is not None:
+            return owned
+
     publisher = _publishers.get(platform)
     if publisher is None:
         raise CrosError(
@@ -147,7 +195,7 @@ def prepare_publication(clip_id: uuid.UUID, account_id: uuid.UUID) -> dict[str, 
         _require_publishable(account)
         _require_brief_fit(session, clip, account)
         platform = account.platform
-        publisher = _require_publisher(platform)
+        publisher = _require_publisher(platform, account_id)
 
         key = publish_key(clip_id, account_id, platform)
         existing = post_store.find_by_key(session, key)
@@ -235,7 +283,7 @@ def publication_package(post_id: uuid.UUID) -> dict[str, Any]:
         # the file for a channel that has since been quarantined is exactly how
         # a post goes up from a channel nobody may post from.
         _require_publishable(account)
-        publisher = _require_publisher(post.platform)
+        publisher = _require_publisher(post.platform, post.account_id)
         _require_credential_matches(account, publisher)
         return _prepared(
             post,
@@ -284,7 +332,7 @@ def publish_now(post_id: uuid.UUID, *, actor: Actor) -> dict[str, Any]:
         post = post_store.get(session, post_id)
         _require_post_state(post, PostState.PENDING)
         platform = post.platform
-        publisher = _require_publisher(platform)
+        publisher = _require_publisher(platform, post.account_id)
 
         if publisher.capability() is not PublishMode.OFFICIAL_API:
             raise CrosError(

@@ -30,6 +30,7 @@ from cros.core.config import Settings, get_settings
 from cros.core.errors import ConfigurationError, CrosError
 from cros.core.logging import get_logger
 from cros.infrastructure.postgres.credentials import credential_store
+from cros.infrastructure.postgres.models import Account
 
 logger = get_logger(__name__)
 
@@ -38,6 +39,61 @@ logger = get_logger(__name__)
 #: falls silently back to the environment, which is the failure this whole
 #: module is arranged to make impossible.
 GOOGLE_PROVIDER = "google-oauth"
+
+#: Instagram's payload is a long-lived access token plus the id of the account
+#: it posts as. Both, because a token cannot say which account it opens and
+#: CROS must never guess that.
+INSTAGRAM_PROVIDER = "instagram-token"
+
+#: TikTok's is an OAuth triple like Google's, but its refresh token **rotates**
+#: on every refresh - which is precisely why storing it in a row rather than in
+#: ``.env`` matters here more than anywhere else: a rotated token can be
+#: written back, and a line in a file cannot.
+TIKTOK_PROVIDER = "tiktok-oauth"
+
+
+@dataclass(frozen=True, slots=True)
+class AccountGrant:
+    """One account's credential for one provider, decrypted.
+
+    Deliberately untyped in its ``payload``, like :class:`StoredGrant`: the
+    adapter that uses a credential already knows its shape, and a second place
+    that knows it is a second place to update when it changes.
+    """
+
+    account_id: uuid.UUID
+    handle: str
+    payload: dict[str, object]
+
+
+def account_grants(session: Session, platform: str, provider: str) -> list[AccountGrant]:
+    """Every usable credential on a platform, one per account.
+
+    **The call that makes more than one account possible.** Everything above
+    this line resolves *a* grant for a platform, which was the right shape while
+    one token served a process. With several accounts linked, the question is
+    not "which token do we have" but "which token belongs to this account", and
+    only the credential store can answer it - ``.env`` holds one value per
+    platform by construction.
+
+    A row that will not decrypt is logged and skipped rather than raised: one
+    account whose credential was written under a rotated key must not stop the
+    others being wired, and it is visible in
+    ``cros.cli.credentials --status`` where it can be fixed.
+    """
+    grants: list[AccountGrant] = []
+    for stored in credential_store.for_platform(session, platform, provider):
+        if not stored.is_usable or not stored.payload:
+            continue
+        account = session.get(Account, stored.account_id)
+        grants.append(
+            AccountGrant(
+                account_id=stored.account_id,
+                handle=str(getattr(account, "handle", "") or ""),
+                payload=stored.payload,
+            )
+        )
+    return grants
 
 
 @dataclass(frozen=True, slots=True)

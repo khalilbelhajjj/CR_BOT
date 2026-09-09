@@ -826,22 +826,45 @@ __all__ = [
 # Automatic collection
 # =============================================================================
 
+#: The fallback per platform: what measures an account with no credential of
+#: its own. Absent, a platform's posts are simply not swept - the honest
+#: behaviour, because the alternative is a refusal logged per post per hour.
 _metrics_providers: dict[str, MetricsProvider] = {}
+
+#: One collector per *account*, for the accounts that have a credential.
+#:
+#: **A token reads its own account's posts and nothing else.** Instagram's
+#: insights endpoint answers for media the token owns; TikTok's video query
+#: returns the authorised creator's videos. So a process-wide collector asked
+#: about a second account's post does not return a wrong number - it returns
+#: nothing, and the post silently stops being measured while the sweep reports
+#: success. That is worse than an error, because there is nothing to see.
+_account_metrics: dict[uuid.UUID, MetricsProvider] = {}
 
 
 def configure_metrics(*providers: MetricsProvider) -> None:
     """Declare which platforms can be measured without a human.
 
-    One provider per platform, last registration wins. Absent, a platform's
-    posts are simply not swept - which is the honest behaviour, because the
-    alternative is a sweep that logs a refusal per post per hour forever.
+    One provider per platform, last registration wins - the fallback for every
+    account that has not had its own credential wired.
     """
     for provider in providers:
         _metrics_providers[provider.platform] = provider
 
 
+def configure_account_metrics(account_id: uuid.UUID, provider: MetricsProvider) -> None:
+    """Register the collector holding *this account's* credential."""
+    _account_metrics[account_id] = provider
+
+
 def reset_metrics_providers() -> None:
     _metrics_providers.clear()
+    _account_metrics.clear()
+
+
+def _metrics_for(platform: str, account_id: uuid.UUID) -> MetricsProvider | None:
+    """The collector for this account, or the platform's fallback, or nothing."""
+    return _account_metrics.get(account_id) or _metrics_providers.get(platform)
 
 
 def collect_metrics(*, now: datetime | None = None) -> dict[str, Any]:
@@ -876,19 +899,24 @@ def collect_metrics(*, now: datetime | None = None) -> dict[str, Any]:
     observed = 0
     failed = 0
     per_platform: dict[str, int] = {}
-    for platform, posts in due.items():
-        provider = _metrics_providers.get(platform)
+    # Grouped by account as well as platform, because a token reads its own
+    # account's posts and nothing else. One collector asked about a second
+    # account's post returns nothing rather than a wrong number, and the post
+    # would drop out of measurement while the sweep went on reporting success.
+    for (platform, account_id), posts in due.items():
+        provider = _metrics_for(platform, account_id)
         if provider is None or not provider.supports_automatic_collection():
             continue
         try:
             snapshots = _snapshots_from(provider, posts)
         except CrosError as exc:
-            # One platform being unavailable must not lose the others. The
-            # posts stay due and the next sweep tries again.
+            # One account being unavailable must not lose the others. The posts
+            # stay due and the next sweep tries again.
             failed += len(posts)
             logger.warning(
-                "metrics.platform_failed",
+                "metrics.account_failed",
                 platform=platform,
+                account_id=str(account_id),
                 posts=len(posts),
                 error=str(exc),
             )
@@ -905,7 +933,7 @@ def collect_metrics(*, now: datetime | None = None) -> dict[str, Any]:
                     post_id=str(snapshot.post_id),
                     error=str(exc),
                 )
-        per_platform[platform] = len(snapshots)
+        per_platform[platform] = per_platform.get(platform, 0) + len(snapshots)
 
     logger.info(
         "metrics.sweep_done",
@@ -923,8 +951,13 @@ def collect_metrics(*, now: datetime | None = None) -> dict[str, Any]:
 
 def _due_posts(
     session: Session, *, at: datetime, offsets: tuple[int, ...]
-) -> dict[str, list[tuple[uuid.UUID, str]]]:
-    """Live posts whose next measurement moment has passed, by platform."""
+) -> dict[tuple[str, uuid.UUID], list[tuple[uuid.UUID, str]]]:
+    """Live posts whose next measurement moment has passed, by account.
+
+    Keyed by ``(platform, account_id)`` rather than by platform alone: the
+    platform picks the fallback collector and the account picks the credential,
+    and with more than one account linked those are different questions.
+    """
     rows = (
         session.execute(
             select(Post).where(Post.state == PostState.LIVE.value).order_by(Post.published_at)
@@ -933,7 +966,7 @@ def _due_posts(
         .all()
     )
 
-    due: dict[str, list[tuple[uuid.UUID, str]]] = {}
+    due: dict[tuple[str, uuid.UUID], list[tuple[uuid.UUID, str]]] = {}
     for post in rows:
         if not post.external_post_id or post.published_at is None:
             continue
@@ -948,7 +981,9 @@ def _due_posts(
             offsets_minutes=offsets,
         ):
             continue
-        due.setdefault(post.platform, []).append((post.id, post.external_post_id))
+        due.setdefault((post.platform, post.account_id), []).append(
+            (post.id, post.external_post_id)
+        )
     return due
 
 

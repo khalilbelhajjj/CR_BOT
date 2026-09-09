@@ -23,6 +23,8 @@ where starting up to fail later is worse than not starting.
 
 from __future__ import annotations
 
+import uuid
+from collections.abc import Callable
 from typing import Final
 
 from cros.core.config import Settings, get_settings
@@ -34,6 +36,7 @@ from cros.core.policies import load_render_policy
 from cros.core.ports.llm import LLMClient
 from cros.core.ports.publisher import Publisher
 from cros.core.risk.engine import RiskContext
+from cros.infrastructure.measurement.tiktok import PLATFORM as TIKTOK_PLATFORM
 from cros.infrastructure.media import HttpMediaFetcher
 from cros.infrastructure.providers.anthropic_llm import AnthropicLLMClient
 from cros.infrastructure.providers.grants import Grant
@@ -140,7 +143,12 @@ def configure_publishing_from_settings(settings: Settings | None = None) -> Publ
         )
 
     publish_tasks.configure_publishers(*publishers)
-    mode = max((p.capability() for p in publishers), key=_rung, default=PublishMode.ASSISTED)
+    per_account = _wire_account_publishers(resolved, storage)
+    mode = max(
+        (p.capability() for p in [*publishers, *per_account]),
+        key=_rung,
+        default=PublishMode.ASSISTED,
+    )
     pipeline.configure_publishing(RiskContext(publish_mode=mode))
 
     logger.info(
@@ -157,8 +165,81 @@ def configure_publishing_from_settings(settings: Settings | None = None) -> Publ
         # Worth a log line of its own: an operator who meant to go public and
         # left the default will otherwise learn it from an empty view count.
         youtube_privacy=(resolved.youtube_privacy_status if grant else None),
+        linked_accounts=len(per_account),
     )
     return mode
+
+
+def _wire_account_publishers(settings: Settings, storage: S3Storage) -> list[Publisher]:
+    """Build one publisher per *linked account*, from the credential store.
+
+    **What makes many accounts possible.** The environment holds one grant per
+    platform by construction, so it can only ever describe one Instagram and one
+    TikTok. A credential belongs to an account, and once two accounts exist on
+    one platform the question stops being "which token do we have" and becomes
+    "which token belongs to this account". Only the store answers that.
+
+    Registered *beside* the platform publishers rather than instead of them:
+    an account with no credential still publishes, assisted, exactly as before.
+    So linking a second account never changes what the first one does, and an
+    operator who links ten and credentials three gets three automatic and seven
+    assisted rather than an error.
+
+    Never raises. A machine with no database, no encryption key or no linked
+    accounts is a machine that publishes the way it published yesterday, and
+    turning that into a start-up failure would take down the assisted path -
+    which needs none of those things - to report the absence of a feature
+    nobody has configured.
+    """
+    from cros.infrastructure.workers import publish_tasks
+
+    built: list[Publisher] = []
+    try:
+        from cros.infrastructure.postgres.session import session_scope
+        from cros.infrastructure.providers.grants import (
+            INSTAGRAM_PROVIDER,
+            account_grants,
+        )
+
+        with session_scope() as session:
+            for entry in account_grants(session, INSTAGRAM_PLATFORM, INSTAGRAM_PROVIDER):
+                token = str(entry.payload.get("access_token") or "")
+                user_id = str(entry.payload.get("user_id") or "")
+                if not (token and user_id):
+                    logger.warning(
+                        "providers.account_credential_incomplete",
+                        platform=INSTAGRAM_PLATFORM,
+                        account_id=str(entry.account_id),
+                        have=sorted(k for k in ("access_token", "user_id") if entry.payload.get(k)),
+                        consequence="this account stays assisted",
+                    )
+                    continue
+                publisher = InstagramPublisher(
+                    storage=storage,
+                    access_token=token,
+                    user_id=user_id,
+                    api_base=str(entry.payload.get("api_base") or settings.instagram_api_base),
+                    api_version=str(
+                        entry.payload.get("api_version") or settings.instagram_api_version
+                    ),
+                    share_to_feed=settings.instagram_share_to_feed,
+                )
+                publish_tasks.configure_account_publisher(entry.account_id, publisher)
+                built.append(publisher)
+                logger.info(
+                    "providers.account_publisher_wired",
+                    platform=INSTAGRAM_PLATFORM,
+                    account_id=str(entry.account_id),
+                    handle=entry.handle,
+                )
+    except Exception as exc:
+        logger.info(
+            "providers.account_publishers_unavailable",
+            error=str(exc),
+            error_type=type(exc).__name__,
+            consequence="every account publishes assisted, as it did before",
+        )
+    return built
 
 
 #: Best-first ordering of the capability ladder, for picking what to declare.
@@ -333,7 +414,9 @@ def configure_metrics_from_settings(settings: Settings | None = None) -> tuple[s
         )
         wired.append("tiktok")
 
-    if not wired:
+    accounts = _wire_account_metrics(resolved)
+
+    if not wired and not accounts:
         logger.info(
             "metrics.no_automatic_source",
             reason="no YouTube, Instagram or TikTok grant on this machine",
@@ -341,8 +424,110 @@ def configure_metrics_from_settings(settings: Settings | None = None) -> tuple[s
         )
         return ()
 
-    logger.info("metrics.configured", platforms=wired)
+    logger.info("metrics.configured", platforms=wired, linked_accounts=accounts)
     return tuple(wired)
+
+
+def _wire_account_metrics(settings: Settings) -> int:
+    """Build one collector per linked account. Returns how many.
+
+    The counterpart to :func:`_wire_account_publishers`, and it matters for a
+    reason the publishing side does not have: a token does not merely *post* as
+    one account, it can only *read* that account's posts. Instagram's insights
+    answer for media the token owns and TikTok's query returns the authorised
+    creator's videos, so a process-wide collector asked about a second account's
+    post returns nothing at all - and the post quietly stops being measured
+    while the sweep goes on reporting success. An error would be better than
+    that; a per-account collector is better still.
+
+    Never raises, for the reason the publisher wiring does not: a machine
+    without a database still runs, and still measures by hand.
+    """
+    from cros.infrastructure.measurement.instagram import InstagramMetrics
+    from cros.infrastructure.measurement.tiktok import TikTokMetrics
+    from cros.infrastructure.workers import measurement_tasks
+
+    wired = 0
+    try:
+        from cros.infrastructure.postgres.session import session_scope
+        from cros.infrastructure.providers.grants import (
+            INSTAGRAM_PROVIDER,
+            TIKTOK_PROVIDER,
+            account_grants,
+        )
+
+        with session_scope() as session:
+            for entry in account_grants(session, INSTAGRAM_PLATFORM, INSTAGRAM_PROVIDER):
+                token = str(entry.payload.get("access_token") or "")
+                if not token:
+                    continue
+                measurement_tasks.configure_account_metrics(
+                    entry.account_id,
+                    InstagramMetrics(
+                        access_token=token,
+                        api_base=str(entry.payload.get("api_base") or settings.instagram_api_base),
+                        api_version=str(
+                            entry.payload.get("api_version") or settings.instagram_api_version
+                        ),
+                    ),
+                )
+                wired += 1
+
+            for entry in account_grants(session, TIKTOK_PLATFORM, TIKTOK_PROVIDER):
+                key = str(entry.payload.get("client_key") or "")
+                secret = str(entry.payload.get("client_secret") or "")
+                refresh = str(entry.payload.get("refresh_token") or "")
+                if not (key and secret and refresh):
+                    logger.warning(
+                        "metrics.account_credential_incomplete",
+                        platform=TIKTOK_PLATFORM,
+                        account_id=str(entry.account_id),
+                        consequence="this account is measured by hand",
+                    )
+                    continue
+                measurement_tasks.configure_account_metrics(
+                    entry.account_id,
+                    TikTokMetrics(
+                        client_key=key,
+                        client_secret=secret,
+                        refresh_token=refresh,
+                        # TikTok hands back a new refresh token on every
+                        # refresh and the old one dies. Writing it back is the
+                        # difference between a grant that survives and one that
+                        # works until the next restart.
+                        on_rotate=_rotation_saver(entry.account_id, TIKTOK_PROVIDER),
+                    ),
+                )
+                wired += 1
+    except Exception as exc:
+        logger.info(
+            "metrics.account_collectors_unavailable",
+            error=str(exc),
+            error_type=type(exc).__name__,
+            consequence="linked accounts fall back to the platform collector, or to hand",
+        )
+    return wired
+
+
+def _rotation_saver(account_id: uuid.UUID, provider: str) -> Callable[[str], None]:
+    """A callback that writes a rotated refresh token back where it came from.
+
+    The reason TikTok's grant belongs in a row rather than in ``.env``: a token
+    that changes on every use cannot live in a file nobody rewrites. This is
+    what stops the grant dying quietly a few hours after it starts working.
+    """
+
+    def save(refresh_token: str) -> None:
+        from cros.infrastructure.postgres.credentials import credential_store
+        from cros.infrastructure.postgres.session import session_scope
+
+        with session_scope() as session:
+            existing = credential_store.get(session, account_id, provider)
+            payload = dict(existing.payload) if existing else {}
+            payload["refresh_token"] = refresh_token
+            credential_store.put(session, account_id, provider, payload)
+
+    return save
 
 
 def configure_content_from_settings(settings: Settings | None = None) -> None:
