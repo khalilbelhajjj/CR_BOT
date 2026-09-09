@@ -17,7 +17,7 @@ from decimal import Decimal
 from enum import StrEnum
 from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from cros.core.domain.enums import ContentType
 
@@ -94,6 +94,48 @@ class RightsGrant(BaseModel):
     notes: str | None = None
 
 
+class PlatformRate(BaseModel):
+    """What one campaign pays on one platform.
+
+    **The shape real clipping campaigns actually have, and the one CROS could
+    not hold.** A brief says TikTok $1.75 per thousand, Instagram $1.50,
+    YouTube $1.75, each with its own minimum - three numbers where
+    :class:`PayoutTerms` had one field. The parser did the only honest thing
+    available to it: it left ``rate`` empty and copied the three lines into
+    ``unparsed_clauses``, which made the payout unquantified, which parked the
+    campaign for a human. Every multi-platform campaign, every time, and they
+    are the normal kind.
+
+    So the terms were never wrong and the parser was never wrong. The schema
+    had no box, and the missing box read as a missing number.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    #: ``tiktok``, ``instagram``, ``youtube`` - the vocabulary in
+    #: ``accounts.platform``. Normalised on the way in, because a brief writes
+    #: "IG Reels" and an account row says "instagram".
+    platform: str = Field(min_length=1)
+    rate: Annotated[Decimal, Field(ge=0, description="Amount per payout unit on this platform.")]
+    minimum_payout: Decimal | None = None
+    per_creator_cap: Decimal | None = None
+    minimum_views: int | None = None
+
+    @field_validator("platform", mode="before")
+    @classmethod
+    def _canonical(cls, value: object) -> object:
+        """ "YouTube Shorts" and "youtube" are the same platform.
+
+        Done here rather than at each reader for the reason
+        :mod:`cros.core.domain.platforms` exists at all: comparing a brief's
+        surface form against an account's value with ``in`` produced two wrong
+        answers at once the first time a real brief reached a gate.
+        """
+        from cros.core.domain.platforms import canonical_platform
+
+        return canonical_platform(str(value)) if isinstance(value, str) else value
+
+
 class PayoutTerms(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -115,6 +157,67 @@ class PayoutTerms(BaseModel):
     #: Which reading of the ladder the brief states. See :class:`TierBasis` -
     #: there is deliberately no usable default.
     tier_basis: TierBasis = TierBasis.UNKNOWN
+    #: One entry per platform when the brief pays differently on each, which is
+    #: the normal shape of a clipping campaign. Empty when it states one rate.
+    platform_rates: tuple[PlatformRate, ...] = ()
+
+    @model_validator(mode="before")
+    @classmethod
+    def _rate_from_platforms(cls, data: object) -> object:
+        """Fill ``rate`` from the platform rates when the brief gave no single one.
+
+        **The lowest of them, deliberately.** A campaign that clears break-even
+        at its worst platform clears it everywhere, so the conservative reading
+        is the one that cannot flatter a campaign into being cut - the same rule
+        ``hardest_floor`` follows for view thresholds. Taking the highest would
+        price every multi-platform campaign off the platform CROS might not even
+        publish to.
+
+        Filling the field rather than teaching the economic engine about
+        platforms is the point of doing it here: every existing call site reads
+        ``payout.rate`` and keeps working unchanged, and the per-platform detail
+        stays on the spec for a card to show and for allocation to use later.
+        The minimums move together with the rate for the same reason - a
+        threshold from one platform beside a rate from another would be a
+        campaign nobody could reproduce from the brief.
+        """
+        if not isinstance(data, dict):
+            return data
+        rates = data.get("platform_rates")
+        if data.get("rate") is not None or not rates:
+            return data
+
+        try:
+            parsed = [r if isinstance(r, PlatformRate) else PlatformRate(**r) for r in rates]
+        except (TypeError, ValueError):
+            # Malformed entries are left for pydantic to refuse below with a
+            # message about the field the operator can actually see.
+            return data
+        if not parsed:
+            return data
+
+        worst = min(parsed, key=lambda r: r.rate)
+        filled = dict(data)
+        filled["rate"] = worst.rate
+        for name in ("minimum_payout", "per_creator_cap", "minimum_views"):
+            if filled.get(name) is None:
+                filled[name] = getattr(worst, name)
+        return filled
+
+    def rate_on(self, platform: str) -> Decimal | None:
+        """What this campaign pays on one platform, when it says.
+
+        Falls back to the flat ``rate``, which after the validator above is the
+        worst platform's - so a caller that asks about a platform the brief
+        never mentioned gets the conservative answer rather than nothing.
+        """
+        from cros.core.domain.platforms import canonical_platform
+
+        wanted = canonical_platform(platform)
+        for entry in self.platform_rates:
+            if entry.platform == wanted:
+                return entry.rate
+        return self.rate
 
     @model_validator(mode="after")
     def _check_tiers(self) -> PayoutTerms:

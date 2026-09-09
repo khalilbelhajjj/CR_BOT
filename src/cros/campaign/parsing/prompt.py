@@ -21,7 +21,7 @@ from cros.core.domain.rules_spec import RulesSpec
 #: keyed on (parser_version, content_hash), so a brief already read under
 #: the old prompt has to be read again rather than served a spec that
 #: could not have contained a ladder.
-PARSER_VERSION: Final[str] = "1.1"
+PARSER_VERSION: Final[str] = "1.2"
 
 
 def rules_schema() -> dict[str, Any]:
@@ -56,6 +56,13 @@ The single rule that matters: record only what the brief actually states.
   WHOLE_AMOUNT means the band reached sets the rate for every view. The same
   ladder pays very differently under the two, so unless the brief makes it
   explicit leave it UNKNOWN and copy the sentence into `unparsed_clauses`.
+- **A brief that pays differently per platform goes in
+  `payout.platform_rates`, one entry each, and NOT in `unparsed_clauses`.**
+  "TikTok $1.75/1k min $3.50, Instagram $1.50/1k min $4.50" is two entries with
+  their own rate and minimum. This is the normal shape of a clipping campaign,
+  and copying those lines into `unparsed_clauses` - which is what there was no
+  field for before - leaves the payout unquantified and parks a campaign whose
+  terms were perfectly clear. Leave `payout.rate` empty when you fill this.
 - `content.allowed_content_types` is only for types the brief explicitly
   permits. An empty list means the brief was silent, which downstream is read
   as "not permitted", so never populate it to be helpful.
