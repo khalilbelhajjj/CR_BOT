@@ -45,6 +45,7 @@ from cros.campaign.discovery.screenshot import ScreenshotReader
 from cros.campaign.eligibility import AccountKPI, EligibilityResult
 from cros.campaign.eligibility import check as check_accounts
 from cros.campaign.parsing import LLMBriefParser
+from cros.campaign.retirement import RETIREABLE_STATES, closed_window
 from cros.core.clock import Clock, SystemClock
 from cros.core.control import ControlAction, spec_for
 from cros.core.domain.enums import (
@@ -613,26 +614,34 @@ def submit_screenshot(
     call = reader.read(images, documents)
     reading = call.result
     text = reading.text
-
-    with session_scope() as session:
-        cost_store.record(
-            session,
-            call.usage,
-            fallback_identity={
-                "purpose": "screenshot_transcription",
-                "files": len(images) + len(documents),
-                "digest": hash_brief(text),
-            },
-        )
+    spent = str(call.usage.cost.amount)
 
     if not reading.is_campaign:
         # Not an error. Somebody sent a photo, and the useful answer is to say
         # so rather than to ingest a campaign nobody will recognise.
+        #
+        # **The spend cannot be booked, and that is the honest outcome rather
+        # than a hole.** ``costs`` refuses a row with nothing to attribute it
+        # to - a database CHECK, not a code preference - because an
+        # unattributable cost distorts profit per campaign for ever. There is
+        # genuinely no entity here: the picture became nothing. So it is logged
+        # with its amount and reported to the operator, which is more visible
+        # than a row they would never look at, and it stops the sequence that
+        # actually happened on the first real screenshot: the read succeeded,
+        # the booking raised, the whole update died, and the operator saw
+        # "Reading 1 screenshot(s)." and then silence for ever.
+        logger.warning(
+            "screenshot.unattributed_spend",
+            cost=spent,
+            files=len(images) + len(documents),
+            consequence="paid for a picture that was not a campaign page; not booked",
+        )
         return {
             "campaign_id": None,
             "created": False,
             "transcription": text,
             "is_campaign": False,
+            "cost": spent,
         }
 
     # Three sections, each labelled for what it is. ``also_text`` is a document
@@ -646,14 +655,33 @@ def submit_screenshot(
         sections.append(f"Operator's note: {note.strip()}")
     body = "\n\n".join(sections)
     result = submit_brief(body, actor=actor, source="screenshot", title=title, url=url)
-
-    # **Before the walk, not after.** Scoring reads the latest snapshot, and a
-    # reading recorded after the campaign has been priced is a reading that
-    # changes nothing until somebody asks for a re-score. Written here, the
-    # first score the operator ever sees already knows what the page said.
     campaign_id = result.get("campaign_id")
-    if reading.market is not None and campaign_id:
-        with session_scope() as session:
+
+    with session_scope() as session:
+        if campaign_id:
+            # **Booked after the campaign exists, because it has to be.**
+            # ``costs`` will not take a row with no entity on it, and at the
+            # moment the model is called there is no campaign yet - reading the
+            # picture is what produces one. Attributing it here is also the
+            # right answer rather than merely the possible one: this call is
+            # what that campaign cost to acquire.
+            cost_store.record(
+                session,
+                call.usage,
+                campaign_id=uuid.UUID(str(campaign_id)),
+                fallback_identity={
+                    "purpose": "screenshot_transcription",
+                    "campaign": campaign_id,
+                    "digest": hash_brief(text),
+                },
+            )
+
+        # **Before the walk, not after.** Scoring reads the latest snapshot, and
+        # a reading recorded after the campaign has been priced is a reading
+        # that changes nothing until somebody asks for a re-score. Written here,
+        # the first score the operator ever sees already knows what the page
+        # said.
+        if reading.market is not None and campaign_id:
             campaign_market_store.record(
                 session,
                 uuid.UUID(str(campaign_id)),
@@ -668,6 +696,7 @@ def submit_screenshot(
         "is_campaign": True,
         "market": reading.market,
         "model_id": reader.model_id,
+        "cost": spent,
     }
 
 
@@ -784,6 +813,73 @@ def read_drive_brief(link: str, *, actor: Actor, note: str = "") -> dict[str, An
         "read": names,
         "skipped": skipped,
     }
+
+
+def retire_campaigns(*, now: datetime | None = None, dry_run: bool = False) -> dict[str, Any]:
+    """Retire every campaign whose stated window has closed.
+
+    **The producer that never existed.** ``CampaignState.EXPIRED``,
+    ``EventType.CAMPAIGN_EXPIRED`` and the notification wording for a closed
+    window have all been in the codebase since M0 with nothing that fires them,
+    so a campaign recommended in August was still being offered as work in
+    September, every day, for ever. The operator noticed before the code did:
+    *"you keep repeating the same old opportunities"*.
+
+    Acts only on ``ends_at``, which is a date somebody wrote in a brief. It
+    never infers a closure from age - see :mod:`cros.campaign.retirement` for
+    why that distinction is load-bearing rather than fussy - so on a database
+    where no campaign has a deadline this correctly retires nothing and says
+    so. That is not the rule failing; it is the rule declining to invent the
+    only input it has.
+
+    ``dry_run`` answers "what would go" without moving anything, because a
+    command that retires a hundred campaigns should be one somebody has already
+    seen the output of.
+    """
+    at = now or datetime.now(UTC)
+    retired: list[dict[str, str]] = []
+
+    with session_scope() as session:
+        rows = (
+            session.execute(
+                select(Campaign).where(
+                    Campaign.ends_at.isnot(None),
+                    Campaign.ends_at < at,
+                    Campaign.state.in_(RETIREABLE_STATES),
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+        for campaign in rows:
+            outcome = closed_window(str(campaign.state), campaign.ends_at, now=at)
+            if outcome is None:
+                continue
+            retired.append(
+                {
+                    "campaign_id": str(campaign.id),
+                    "title": campaign.title,
+                    "from_state": str(campaign.state),
+                    "to_state": outcome.to_state,
+                }
+            )
+            if dry_run:
+                continue
+            transition_service.transition(
+                session,
+                entity_type="campaign",
+                entity_id=campaign.id,
+                to_state=outcome.to_state,
+                expected_from=str(campaign.state),
+                actor=_SYSTEM,
+                reason=outcome.reason,
+                event_type=EventType.CAMPAIGN_EXPIRED,
+                output={"ends_at": campaign.ends_at.isoformat() if campaign.ends_at else None},
+            )
+
+    logger.info("campaigns.retired", count=len(retired), dry_run=dry_run)
+    return {"retired": len(retired), "campaigns": retired, "dry_run": dry_run}
 
 
 def _first_line(text: str) -> str:

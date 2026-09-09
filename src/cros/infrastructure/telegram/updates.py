@@ -1203,14 +1203,43 @@ class TelegramUpdates:
         except CrosError as exc:
             control.send(refusal_line(exc))
             return
+        # **Broad, and it is the fix for a real silence.** The first real
+        # screenshot raised a ValueError deep in cost accounting - not a
+        # ``CrosError``, so it fell past the clause above, out to the poll
+        # loop, which logged it and moved on. The operator saw "Reading 1
+        # screenshot(s)." and then nothing, for ever, with no way to tell a
+        # crash from a slow model. Anything that reaches here has already cost
+        # money and the operator is already waiting; the one unacceptable
+        # outcome is saying nothing.
+        except Exception as exc:
+            logger.error(
+                "telegram.screenshot_failed",
+                error=str(exc),
+                error_type=type(exc).__name__,
+                images=len(images),
+            )
+            control.send(
+                "Something went wrong reading that, and it was not the picture: "
+                f"{type(exc).__name__}. Nothing was ingested.\n"
+                "The detail is in the control plane's log - this is a fault in CROS, "
+                "not something you can fix by sending it again."
+            )
+            return
 
         transcription = str(result.get("transcription") or "")
         if not result.get("is_campaign"):
-            control.send(
-                "That does not look like a campaign page, so I have not ingested it.\n"
+            spent = str(result.get("cost") or "")
+            lines = [
+                "That does not look like a campaign page, so I have not ingested it.",
                 "Nothing is in the queue. Send the page with its terms on it - what it "
-                "pays, for what, and by when."
-            )
+                "pays, for what, and by when.",
+            ]
+            if spent:
+                # Said out loud because it is the operator's money and because
+                # nothing else will say it: a read that produces no campaign
+                # has nothing to book the spend against.
+                lines.append(f"That read cost {spent} USD and bought nothing.")
+            control.send("\n".join(lines))
             return
 
         control.send(f"This is what I read, from {len(photos)} screenshot(s):\n\n{transcription}")

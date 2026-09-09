@@ -130,8 +130,18 @@ NOT_A_CAMPAIGN: Final[str] = "[not a campaign page]"
 #: The shape of the answer. Every measured field is nullable and none is
 #: required, because a page that does not publish its approval rate is the
 #: normal case rather than a bad answer.
+#:
+#: ``additionalProperties: false`` is mandatory and was missing on the first
+#: real call: the API answers *400 - for 'object' type, 'additionalProperties'
+#: must be explicitly set to false*, the adapter falls back to an unconstrained
+#: retry, and the model returns prose. Nothing looks broken - a transcription
+#: still comes back, because the reader reads ``response.text`` when there is
+#: no parsed object - and every number quietly arrives as ``None``. The M4/M6
+#: lesson for the fourth time: a fake client validates nothing, so the suite
+#: was green against a schema no server would accept.
 RESPONSE_SCHEMA: Final[dict[str, Any]] = {
     "type": "object",
+    "additionalProperties": False,
     "properties": {
         "transcription": {"type": "string"},
         "approval_rate_percent": {"type": ["number", "null"]},
