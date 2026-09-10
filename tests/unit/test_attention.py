@@ -228,3 +228,68 @@ class TestAttention:
         )
 
         assert first.fingerprint(NOW) == again.fingerprint(NOW)
+
+
+class TestDroppingTheQueues:
+    """Who filled the queue decides whether it is news.
+
+    The digest was written for a system that finds its own campaigns, where a
+    hundred waiting decisions is the machine working. Once the operator hands
+    the campaigns over, that same hundred is a backlog they already know
+    about, recited every time it grows by one.
+    """
+
+    def test_the_queues_are_dropped(self) -> None:
+        attention = Attention(
+            waiting=Waiting(
+                clips=Bucket(count=23, since=NOW), campaigns=Bucket(count=103, since=NOW)
+            ),
+            broken=Broken(posts=Bucket(count=1, since=NOW)),
+        )
+
+        assert attention.faults_only().waiting.is_quiet
+
+    def test_the_faults_are_kept(self) -> None:
+        broken = Broken(posts=Bucket(count=3, since=NOW))
+        attention = Attention(waiting=Waiting(clips=Bucket(count=9, since=NOW)), broken=broken)
+
+        assert attention.faults_only().broken == broken
+
+    def test_a_backlog_growing_by_one_is_no_longer_news(self) -> None:
+        """The half that matters: the fingerprint stops moving with the queue,
+        so nothing wakes the operator for a decision they are postponing."""
+        before = Attention(
+            waiting=Waiting(campaigns=Bucket(count=102, since=NOW)),
+            broken=Broken(posts=Bucket(count=1, since=NOW)),
+        )
+        after = Attention(
+            waiting=Waiting(campaigns=Bucket(count=103, since=NOW)),
+            broken=Broken(posts=Bucket(count=1, since=NOW)),
+        )
+
+        assert before.fingerprint(NOW) != after.fingerprint(NOW)
+        assert before.faults_only().fingerprint(NOW) == after.faults_only().fingerprint(NOW)
+
+    def test_a_new_fault_is_still_news(self) -> None:
+        quiet = Attention(
+            waiting=Waiting(campaigns=Bucket(count=103, since=NOW)),
+            broken=Broken(),
+        )
+        broke = Attention(
+            waiting=Waiting(campaigns=Bucket(count=103, since=NOW)),
+            broken=Broken(posts=Bucket(count=1, since=NOW)),
+        )
+
+        assert quiet.faults_only().fingerprint(NOW) != broke.faults_only().fingerprint(NOW)
+
+    def test_a_queue_alone_is_quiet(self) -> None:
+        """Nothing to interrupt anybody about."""
+        attention = Attention(waiting=Waiting(campaigns=Bucket(count=103, since=NOW)))
+
+        assert attention.faults_only().is_quiet
+
+    def test_running_out_of_money_survives(self) -> None:
+        """A queue never stops the machine. An empty provider does."""
+        attention = Attention(waiting=Waiting(campaigns=Bucket(count=103, since=NOW)))
+
+        assert attention.faults_only().runway == attention.runway

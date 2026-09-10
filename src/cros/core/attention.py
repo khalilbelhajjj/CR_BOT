@@ -221,6 +221,26 @@ class Attention:
         about to run out."""
         return self.waiting.is_quiet and self.broken.is_quiet and not self.top_ups
 
+    def faults_only(self) -> Attention:
+        """The same attention with the queues dropped.
+
+        **What a queue is depends on who filled it.** The digest was written
+        for a system that finds its own campaigns, where a hundred waiting
+        decisions is the machine working. Once the operator is the one handing
+        campaigns over, that same hundred is a backlog they already know about,
+        recited to them every time it grows by one - and a reminder that is
+        mostly noise is a reminder that gets muted, which is worse than none
+        because they believe they would have been told.
+
+        Faults and runway survive, because those are the two things that stop
+        the machine without anybody choosing to. A queue never stops anything;
+        it is a person choosing not to decide yet, which is theirs to do.
+
+        Dropping the queues from the *fingerprint* is the half that matters:
+        a backlog growing by one no longer counts as news.
+        """
+        return Attention(waiting=Waiting(), broken=self.broken, runway=self.runway)
+
     def fingerprint(self, now: datetime) -> str:
         joined = "|".join(
             (

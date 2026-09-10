@@ -877,7 +877,7 @@ def credits_card(runway: Runway) -> str:
     return "\n".join(["What the paid providers have left:", *lines])
 
 
-def attention_card(attention: Attention, now: datetime) -> str:
+def attention_card(attention: Attention, now: datetime, *, queues: bool = True) -> str:
     """The one message the nudge sends: decisions first, then faults.
 
     Decisions first because they are the ones the operator can finish from the
@@ -891,7 +891,14 @@ def attention_card(attention: Attention, now: datetime) -> str:
     that simply stopped mentioning failures would be indistinguishable from a
     card that had stopped checking.
     """
-    parts = [waiting_card(attention.waiting, now), broken_card(attention.broken, now)]
+    parts = []
+    if queues:
+        parts.append(waiting_card(attention.waiting, now))
+    # Omitted rather than rendered empty when the caller has dropped the
+    # queues. "Nothing is waiting for you" beside a hundred undecided
+    # campaigns would be false, and a card that lies once is a card nobody
+    # trusts twice - see `Attention.faults_only`.
+    parts.append(broken_card(attention.broken, now))
     money = runway_card(attention.runway)
     if money:
         # Last, and only when it has something to say. It is the least urgent

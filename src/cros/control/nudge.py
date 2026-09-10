@@ -73,12 +73,19 @@ class Nudge:
         recipients: Iterable[int],
         interval: timedelta,
         clock: Clock | None = None,
+        faults_only: bool = True,
     ) -> None:
         self._control_for = control_for
         self._recipients = tuple(sorted(set(recipients)))
         self._interval = interval
         self._clock = clock or SystemClock()
         self._last_checked: datetime | None = None
+        #: Whether the digest carries the queues. Default off, and that is the
+        #: operator's decision rather than a guess: they hand CROS its
+        #: campaigns, so a queue is a backlog they already know about. See
+        #: :meth:`Attention.faults_only`. ``/queue`` still answers in full -
+        #: what changed is what CROS *interrupts them* about.
+        self._faults_only = faults_only
 
     def tick(self) -> dict[str, Any]:
         """Look, if it is time to look, and send only if the answer is new.
@@ -100,10 +107,19 @@ class Nudge:
             return {"checked": True, "sent": 0, "reason": "no recipients"}
 
         attention = self._control_for(self._recipients[0]).attention()
+        if self._faults_only:
+            attention = attention.faults_only()
         fingerprint = attention.fingerprint(now)
         if fingerprint == self._last_sent():
             logger.debug("nudge.unchanged", total=attention.total)
             return {"checked": True, "sent": 0, "reason": "unchanged"}
+
+        if attention.is_quiet and self._faults_only:
+            # In faults-only mode a quiet digest has nothing in it at all:
+            # "nothing has failed" every time a fault clears is the noise this
+            # mode exists to remove. Remembered, so the next real fault is new.
+            self._remember(fingerprint, sent=False)
+            return {"checked": True, "sent": 0, "reason": "nothing is broken"}
 
         if attention.is_quiet and self._last_sent() is None:
             # The first thing CROS ever says to somebody should not be that it
@@ -112,7 +128,7 @@ class Nudge:
             self._remember(fingerprint, sent=False)
             return {"checked": True, "sent": 0, "reason": "quiet from the start"}
 
-        text = attention_card(attention, now)
+        text = attention_card(attention, now, queues=not self._faults_only)
         sent = 0
         for user_id in self._recipients:
             try:
