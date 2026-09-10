@@ -61,9 +61,13 @@ from cros.core.ports.usage import Money
 from cros.core.ports.video import RenderRequest, VideoRenderer
 from cros.core.render import (
     AssemblyPiece,
+    BurnCaptions,
     CaptionCue,
+    CaptionStyle,
     CueWord,
     FramePoint,
+    PlanFactor,
+    PlanImpact,
     PlanResult,
     SourceMedia,
     Span,
@@ -381,11 +385,17 @@ def generate_clip(clip_id: uuid.UUID) -> dict[str, Any]:
         return _refuse_over_budget(clip_id, result, verdict)
 
     output_key = f"{STORAGE_PREFIX}/{clip_id}/clip.mp4"
+    # Held separately from ``result``, which is rebound just below: the plan is
+    # what gets rendered and is already known not to be None, and the rebinding
+    # only adds a factor to the record beside it.
+    plan = result.plan
+    cues = inputs.captions if plan.has("burn_captions") else ()
+    result = _disclose_still_captions(result, cues)
     call = renderer.render(
         RenderRequest(
-            plan=result.plan,
+            plan=plan,
             output_key=output_key,
-            captions=inputs.captions if result.plan.has("burn_captions") else (),
+            captions=cues,
             metadata={"clip_id": str(clip_id), "asset_id": str(inputs.asset_id)},
         )
     )
@@ -397,7 +407,7 @@ def generate_clip(clip_id: uuid.UUID) -> dict[str, Any]:
             session,
             clip,
             plan_payload=result.payload(),
-            renderer_version=result.plan.renderer_version,
+            renderer_version=plan.renderer_version,
         )
         clip_store.record_rendered(
             session,
@@ -894,6 +904,53 @@ def _source_duration(asset: Asset) -> Decimal:
             remediation="transcribe or probe the asset first",
         )
     return Decimal(str(asset.duration_s))
+
+
+def _disclose_still_captions(result: PlanResult, cues: Sequence[CaptionCue]) -> PlanResult:
+    """Say when the moving caption asked for cannot be drawn.
+
+    **This is the failure that hides.** A template asks for the word being
+    spoken to light up - the one thing that makes a caption read as a voice
+    rather than a paragraph - and a transcript with no word timings gets a
+    still caption instead. The clip renders, QC passes on every check it has,
+    and the file is simply not what was asked for. The renderer already logs
+    it; a log line is not somewhere an operator watching on a phone will ever
+    look, and the difference is invisible on a single frame.
+
+    So it becomes a factor, which is what the card shows. The remedy is named,
+    because it is not a template change: the words have to come from the
+    decoder, and a transcript taken before word timings existed has none.
+    """
+    plan = result.plan
+    if plan is None:
+        return result
+    op = next((op for op in plan.ops if isinstance(op, BurnCaptions)), None)
+    if op is None or op.style is not CaptionStyle.WORD:
+        return result
+    if not cues or any(cue.words for cue in cues):
+        return result
+
+    return replace(
+        result,
+        factors=(
+            *result.factors,
+            PlanFactor(
+                code="captions_still_no_word_timings",
+                label="Captions do not follow the words; this transcript has none",
+                impact=PlanImpact.ADJUSTMENT,
+                detail=(
+                    "This template lights the word being spoken, which needs the "
+                    "transcript's own word boundaries. This transcript carries times "
+                    "for whole segments only, so the caption is drawn a page at a "
+                    "time instead - readable, and not the caption that was asked "
+                    "for. Nothing here splits the text on spaces to fake it: a "
+                    "highlight timed by division drifts a word behind by the middle "
+                    "of a sentence, which looks like a fault in a way a still "
+                    "caption does not. Re-transcribe the source to get word timings."
+                ),
+            ),
+        ),
+    )
 
 
 def _cues(session: Session, asset_id: uuid.UUID, span: Span | None) -> tuple[CaptionCue, ...]:

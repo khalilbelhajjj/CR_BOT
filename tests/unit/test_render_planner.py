@@ -686,6 +686,35 @@ def test_zooming_a_fill_trades_source_width_for_screen(policy: RenderPolicy) -> 
     assert "56% of the source width" in factor.detail
 
 
+def test_the_label_names_the_width_that_is_cut_off(policy: RenderPolicy) -> None:
+    """The half that can break a clip has to be legible at a glance.
+
+    A fill keeping 74% of the width cut the left edge off a slide - the title
+    read "AXIMUM OVERALL LOSS" - while the label said only that the picture
+    filled 43% of the frame, which sounds like a framing choice rather than a
+    word missing. The card shows labels; the detail is read by somebody who has
+    already decided to look.
+    """
+    result = _plan(policy, template=_template(fit=FitMode.BLUR, fill_zoom=Decimal("1.8")))
+
+    assert result.plan is not None
+    (factor,) = [f for f in result.factors if f.code == "fill_leaves_blur"]
+    assert "44% of its width is cut off" in factor.label
+
+
+def test_an_unzoomed_fill_says_the_rest_is_blur_and_claims_no_loss(
+    policy: RenderPolicy,
+) -> None:
+    """At zoom 1 nothing is discarded, and saying "0% is cut off" would read as
+    a warning about a trade that was not made."""
+    result = _plan(policy, template=_template(fit=FitMode.BLUR))
+
+    assert result.plan is not None
+    (factor,) = [f for f in result.factors if f.code == "fill_leaves_blur"]
+    assert "cut off" not in factor.label
+    assert "blurred copy" in factor.label
+
+
 def test_the_zoom_reaches_the_plan(policy: RenderPolicy) -> None:
     result = _plan(policy, template=_template(fit=FitMode.BLUR, fill_zoom=Decimal("1.8")))
 

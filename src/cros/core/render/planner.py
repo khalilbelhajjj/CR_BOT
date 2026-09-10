@@ -1305,13 +1305,24 @@ def _disclose_fill(
     filled = min(Decimal(1), drawn_height / Decimal(template.height)) * 100
     kept = min(Decimal(1), Decimal(template.width) / drawn_width) * 100
 
+    # **Both numbers in the label, not only in the detail.** The card shows
+    # labels; the detail is read by somebody who has already decided to look.
+    # A fill that keeps 74% of the width cut the left edge off a slide - the
+    # title read "AXIMUM OVERALL LOSS" - while the label said only that the
+    # picture filled 43% of the frame, which sounds like a framing choice
+    # rather than a word missing. The loss is the half that can break a clip,
+    # so it is the half that has to be legible at a glance.
+    lost_width = (Decimal(100) - kept).quantize(Decimal("1"))
+    label = f"The picture fills {filled.quantize(Decimal('1'))}% of the frame"
+    if lost_width > 0:
+        label += f", and {lost_width}% of its width is cut off"
+    else:
+        label += "; the rest is the blurred copy"
+
     factors.append(
         PlanFactor(
             code="fill_leaves_blur",
-            label=(
-                f"The picture fills {filled.quantize(Decimal('1'))}% of the frame; "
-                f"the rest is the blurred copy"
-            ),
+            label=label,
             impact=PlanImpact.DISCLOSURE,
             detail=(
                 f"{source.width}x{source.height} drawn at {template.fill_zoom}x into "
