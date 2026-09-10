@@ -190,10 +190,95 @@ def _photo_of(message: dict[str, Any]) -> _Photo | None:
     return None
 
 
-#: Hosts whose links CROS knows what to do with unaided.
+#: Hosts whose links CROS knows what to do with unaided. ``docs.google.com``
+#: carries Docs, Sheets and Slides alike, so all three arrive here already.
 _DRIVE_HOSTS: Final[tuple[str, ...]] = ("drive.google.com", "docs.google.com")
 
-_URL = re.compile(r"https?://\S+")
+#: How many words may sit beside a link before the message is a person talking
+#: rather than somebody handing something over.
+_MAX_CAPTION_WORDS: Final[int] = 6
+
+#: A URL, **with or without its scheme**.
+#:
+#: The scheme being optional is the whole point. Telegram linkifies
+#: ``docs.google.com/document/d/...`` exactly as it does the ``https://`` form:
+#: both render blue and underlined, and nothing on screen tells the operator
+#: which one they sent. A pattern that only matched the second turned half the
+#: pastes of a real brief into silence - the precise failure this path was
+#: added to end, arriving through a door the fix left open.
+#:
+#: Three alternatives, narrowing as the evidence gets weaker:
+#:
+#: 1. an explicit ``http(s)://`` - unambiguous, take the rest of the token;
+#: 2. a ``www.`` host - unambiguous by convention, path optional;
+#: 3. a bare ``host.tld`` **only where a port or path follows it**.
+#:
+#: The lookahead in (3) is what keeps ordinary prose out. ``ok.merci`` and
+#: ``clip.mp4`` are shaped like hosts and are not links, and a bot that
+#: answered them would be chatty in exactly the way the no-slash rule exists to
+#: prevent. Requiring the ``/`` costs a bare ``whop.com`` typed with no path -
+#: which CROS may not fetch anyway - and buys silence on every sentence.
+_URL = re.compile(
+    r"""(?<![\w@.-])(?:
+          https?://\S+
+        | www\.[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,24}\S*
+        | (?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,24}(?=[:/])\S*
+    )""",
+    re.IGNORECASE | re.VERBOSE,
+)
+
+#: What a sentence leaves stuck to the end of a URL. Stripped so that
+#: "regarde https://docs.google.com/document/d/abc/edit." is the same link as
+#: the one sent on its own - Meta and Google both 404 the trailing dot.
+_TRAILING: Final[str] = ".,;:!?'\"()[]{}<>«»…"
+
+_HAS_SCHEME = re.compile(r"^[a-z][a-z0-9+.-]*://", re.IGNORECASE)
+
+
+def _normalise_link(raw: str) -> str:
+    """One canonical form for a pasted URL: trimmed, and carrying a scheme.
+
+    Both halves matter downstream. :func:`urlsplit` reads a scheme-less string
+    as a *path* and reports no hostname at all, so ``docs.google.com/...``
+    would not be recognised as Drive without this - it would fall through to
+    the "I cannot read that page" refusal, which is a wrong answer given
+    confidently rather than a silence, and worse for it.
+    """
+    link = raw.strip()
+    while link and link[-1] in _TRAILING:
+        # A closing paren that has its opener belongs to the URL; one that does
+        # not was the sentence wrapping around it.
+        if link[-1] == ")" and link.count("(") >= link.count(")"):
+            break
+        link = link[:-1]
+    if link and not _HAS_SCHEME.match(link):
+        link = f"https://{link}"
+    return link
+
+
+def _links_in(text: str) -> tuple[list[str], str]:
+    """Every URL in the message, normalised and de-duplicated, and what is left.
+
+    The remainder is built by cutting the matched spans out rather than by
+    ``str.replace``: the normalised link is not always the text that was
+    matched (a scheme gets added, punctuation gets trimmed), and replacing a
+    string that is no longer there left the whole URL in the remainder, where
+    it counted as a word and pushed the message over the caption limit.
+    """
+    found: list[str] = []
+    kept: list[str] = []
+    cursor = 0
+    for match in _URL.finditer(text):
+        kept.append(text[cursor : match.start()])
+        cursor = match.end()
+        link = _normalise_link(match.group(0))
+        if link:
+            found.append(link)
+    kept.append(text[cursor:])
+    # Order-preserving, and case-folded only on the host: the same document
+    # pasted twice in one message is one instruction, not a reason for silence.
+    unique = list(dict.fromkeys(found))
+    return unique, "".join(kept).strip()
 
 
 def _lone_link(text: str) -> str | None:
@@ -204,12 +289,41 @@ def _lone_link(text: str) -> str | None:
     way the no-slash rule exists to prevent. A message that is a link, or a
     link with a few words of caption, is somebody handing something over.
     """
-    found = _URL.findall(text.strip())
-    if len(found) != 1:
+    links, remainder = _links_in(text.strip())
+    if len(links) != 1:
         return None
-    link = found[0]
-    remainder = text.replace(link, "").strip()
-    return link if len(remainder.split()) <= 6 else None
+    return links[0] if len(remainder.split()) <= _MAX_CAPTION_WORDS else None
+
+
+def _several_drive_links(text: str) -> tuple[str, ...]:
+    """Drive links in a message that is essentially just Drive links.
+
+    The single-link rule is right, and its silence was still wrong here: an
+    operator pasting two documents at once got nothing back and no way to tell
+    which of the two possible bots they had - the one that ignored them, or the
+    one that had stopped. They are answered rather than read, because reading N
+    documents off one message multiplies a spend by a number nobody typed.
+
+    Empty for anything else, which keeps a paragraph carrying two links exactly
+    as ignored as it is today.
+    """
+    links, remainder = _links_in(text.strip())
+    if len(links) < 2 or len(remainder.split()) > _MAX_CAPTION_WORDS:
+        return ()
+    if not all(_is_drive_link(link) for link in links):
+        return ()
+    return tuple(links)
+
+
+def _several_links_reply(links: tuple[str, ...]) -> str:
+    """Name what arrived and ask for one. Answering beats being silent."""
+    listed = "\n".join(f"  {link}" for link in links)
+    return (
+        f"That is {len(links)} Drive links in one message, and I take them"
+        f" one at a time:\n\n{listed}\n\n"
+        "Send whichever is the campaign on its own. Reading all of them would "
+        "spend on documents you did not choose."
+    )
 
 
 def _is_drive_link(link: str) -> bool:
@@ -753,14 +867,19 @@ class TelegramUpdates:
         # "broken". Recognised links are routed to the command they obviously
         # mean; anything else that is only a URL is answered rather than
         # dropped.
-        bare = _lone_link(text) if text and not text.startswith("/") and not answering else None
-        if bare is not None:
+        pasted = text and not text.startswith("/") and not answering
+        bare = _lone_link(text) if pasted else None
+        several = _several_drive_links(text) if pasted and bare is None else ()
+        if bare is not None or several:
             control = self._control_for(chat_id)
             try:
                 control.authorise(user_id)
             except UnauthorisedError:
                 return
-            self._receive_link(control, bare, text, user_id=user_id)
+            if bare is not None:
+                self._receive_link(control, bare, text, user_id=user_id)
+            else:
+                control.send(_several_links_reply(several))
             return
 
         if not text or (not text.startswith("/") and not answering):

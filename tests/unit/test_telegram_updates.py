@@ -1213,3 +1213,180 @@ class TestALinkOnItsOwn:
         _updates(api, control).poll_once()
 
         assert control.sent == []
+
+
+class TestALinkWithoutItsScheme:
+    """The shape of the paste that still produced silence.
+
+    Telegram linkifies `docs.google.com/...` exactly as it does the `https://`
+    form - same blue, same underline - so nothing on screen tells the operator
+    which one they sent. The first fix only matched the second, which left the
+    original failure reachable through a door it had not closed.
+    """
+
+    def test_a_scheme_less_drive_link_is_taken_as_drive(self) -> None:
+        control = StubControl()
+        api = StubApi([_link_message("docs.google.com/document/d/abc123/edit")])
+
+        _updates(api, control).poll_once()
+
+        assert control.drive_links == ["https://docs.google.com/document/d/abc123/edit"]
+
+    def test_a_www_drive_link_is_taken_as_drive(self) -> None:
+        control = StubControl()
+        api = StubApi([_link_message("www.drive.google.com/file/d/xyz/view")])
+
+        _updates(api, control).poll_once()
+
+        assert control.drive_links == ["https://www.drive.google.com/file/d/xyz/view"]
+
+    def test_the_host_is_read_case_insensitively(self) -> None:
+        control = StubControl()
+        api = StubApi([_link_message("HTTPS://DOCS.GOOGLE.COM/document/d/abc/edit")])
+
+        _updates(api, control).poll_once()
+
+        assert control.drive_links == ["HTTPS://DOCS.GOOGLE.COM/document/d/abc/edit"]
+
+    def test_a_sentence_full_stop_is_not_part_of_the_link(self) -> None:
+        """Google 404s the trailing dot, and the operator cannot see it."""
+        control = StubControl()
+        api = StubApi([_link_message("regarde ca https://docs.google.com/document/d/abc/edit.")])
+
+        _updates(api, control).poll_once()
+
+        assert control.drive_links == ["https://docs.google.com/document/d/abc/edit"]
+
+    def test_a_link_wrapped_in_brackets_is_unwrapped(self) -> None:
+        control = StubControl()
+        api = StubApi([_link_message("(https://docs.google.com/document/d/abc/edit)")])
+
+        _updates(api, control).poll_once()
+
+        assert control.drive_links == ["https://docs.google.com/document/d/abc/edit"]
+
+    def test_the_same_link_pasted_twice_is_one_instruction(self) -> None:
+        """It was two matches, so it was neither one link nor none, so it was
+        silence - for a message that could not be clearer about what it wants."""
+        control = StubControl()
+        link = "https://docs.google.com/document/d/abc/edit"
+        api = StubApi([_link_message(f"{link} {link}")])
+
+        _updates(api, control).poll_once()
+
+        assert control.drive_links == [link]
+
+
+class TestWhatIsStillNotALink:
+    """The cost of matching a scheme-less host is prose shaped like one.
+
+    Requiring a port or a path after a bare `host.tld` is what keeps these out,
+    and each of them is a message the bot would otherwise have answered.
+    """
+
+    def test_a_word_with_a_full_stop_is_not_a_host(self) -> None:
+        control = StubControl()
+        api = StubApi([_link_message("ok.merci")])
+
+        _updates(api, control).poll_once()
+
+        assert control.sent == []
+        assert control.drive_links == []
+
+    def test_a_filename_is_not_a_host(self) -> None:
+        control = StubControl()
+        api = StubApi([_link_message("clip.mp4")])
+
+        _updates(api, control).poll_once()
+
+        assert control.sent == []
+
+    def test_a_decimal_is_not_a_host(self) -> None:
+        control = StubControl()
+        api = StubApi([_link_message("le cpm est a 2.50 euros")])
+
+        _updates(api, control).poll_once()
+
+        assert control.sent == []
+
+    def test_an_email_address_is_not_a_link(self) -> None:
+        control = StubControl()
+        api = StubApi([_link_message("khalil@polytechnicien.tn")])
+
+        _updates(api, control).poll_once()
+
+        assert control.sent == []
+
+
+class TestSeveralDriveLinks:
+    """Two documents pasted at once used to get nothing back.
+
+    Answered rather than read: reading N documents off one message multiplies
+    a spend by a number nobody typed.
+    """
+
+    def test_two_drive_links_are_answered_not_dropped(self) -> None:
+        control = StubControl()
+        api = StubApi(
+            [
+                _link_message(
+                    "https://docs.google.com/document/d/one/edit "
+                    "https://docs.google.com/document/d/two/edit"
+                )
+            ]
+        )
+
+        _updates(api, control).poll_once()
+
+        assert control.drive_links == []
+        assert any("one at a time" in message for message in control.sent)
+
+    def test_both_links_are_named_back(self) -> None:
+        control = StubControl()
+        api = StubApi(
+            [
+                _link_message(
+                    "https://docs.google.com/document/d/one/edit "
+                    "https://drive.google.com/file/d/two/view"
+                )
+            ]
+        )
+
+        _updates(api, control).poll_once()
+
+        sent = "\n".join(control.sent)
+        assert "d/one/edit" in sent
+        assert "d/two/view" in sent
+
+    def test_a_paragraph_carrying_two_drive_links_is_still_ignored(self) -> None:
+        control = StubControl()
+        api = StubApi(
+            [
+                _link_message(
+                    "j ai trouve ces deux briefs hier soir "
+                    "https://docs.google.com/document/d/one/edit et aussi "
+                    "https://docs.google.com/document/d/two/edit regarde quand tu peux"
+                )
+            ]
+        )
+
+        _updates(api, control).poll_once()
+
+        assert control.sent == []
+
+    def test_a_stranger_pasting_two_links_gets_nothing(self) -> None:
+        control = StubControl()
+        api = StubApi(
+            [
+                _link_message(
+                    "https://docs.google.com/document/d/one/edit "
+                    "https://docs.google.com/document/d/two/edit",
+                    user_id=STRANGER,
+                )
+            ]
+        )
+
+        _updates(api, control).poll_once()
+
+        assert control.sent == []
+        assert control.drive_links == []
