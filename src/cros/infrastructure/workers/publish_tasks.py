@@ -61,6 +61,7 @@ from cros.infrastructure.postgres.posts import post_store
 from cros.infrastructure.postgres.session import session_scope
 from cros.infrastructure.postgres.transitions import transition_service
 from cros.infrastructure.workers import measurement_tasks
+from cros.infrastructure.workers.asset_tasks import reclaim_sources_for_clip
 from cros.infrastructure.workers.celery_app import celery_app
 from cros.infrastructure.workers.guards import critical_task
 
@@ -442,6 +443,9 @@ def publish_now(post_id: uuid.UUID, *, actor: Actor) -> dict[str, Any]:
         external_post_id=result.external_post_id,
         units=dict(call.usage.units),
     )
+    # The same housekeeping as the assisted path: once a clip is live, the
+    # gigabytes it was cut from are dead weight. Never raises.
+    reclaim_sources_for_clip(clip_id)
     return {
         "post_id": str(post_id),
         "clip_id": str(clip_id),
@@ -521,6 +525,10 @@ def confirm_published(
         clip_id = post.clip_id
 
     logger.info("publish.confirmed", post_id=str(post_id), clip_id=str(clip_id), url=url)
+    # Housekeeping, and deliberately after the return value is settled: source
+    # footage is the largest thing CROS stores and is dead weight once a clip
+    # cut from it is live. It never raises - see `reclaim_sources_for_clip`.
+    reclaim_sources_for_clip(clip_id)
     return {"post_id": str(post_id), "clip_id": str(clip_id), "state": PostState.LIVE.value}
 
 

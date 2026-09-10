@@ -35,6 +35,7 @@ from __future__ import annotations
 import hashlib
 import io
 import uuid
+from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, Final
 from urllib.parse import urlsplit
@@ -44,7 +45,7 @@ from sqlalchemy.orm import Session
 from cros.core.clock import Clock, SystemClock
 from cros.core.content import DetectionContext, DetectionResult
 from cros.core.content import detect as detect_spans
-from cros.core.domain.enums import AssetState
+from cros.core.domain.enums import AssetState, ClipState
 from cros.core.domain.events import Actor, EventType
 from cros.core.domain.rules_spec import ContentConstraints
 from cros.core.errors import CrosError, ProviderUnavailableError
@@ -800,6 +801,120 @@ def retry_asset(asset_id: uuid.UUID, *, by: str) -> dict[str, Any]:
         )
     logger.info("asset.retried", asset_id=str(asset_id), by=by)
     return {"asset_id": str(asset_id), "state": AssetState.STORED.value, "was": was}
+
+
+#: Clip states that mean the work is over, one way or another. Anything else
+#: is a clip that may still be rendered, re-rendered or re-cut, and every one
+#: of those reads the source video again.
+_CLIP_FINISHED: Final[frozenset[str]] = frozenset(
+    {
+        ClipState.PUBLISHED.value,
+        ClipState.QC_FAILED.value,
+        ClipState.HUMAN_REJECTED.value,
+        ClipState.PUBLISH_FAILED.value,
+        ClipState.KILLED.value,
+    }
+)
+
+
+def reclaim_refusal(clip_states: Sequence[str]) -> str | None:
+    """Why this asset's bytes must be kept, or ``None`` to let them go.
+
+    Split out from the deletion so the rule can be read and tested without a
+    database. It is the whole of the decision.
+    """
+    if ClipState.PUBLISHED.value not in clip_states:
+        # Not the same as "no clip is pending". An asset whose only clip was
+        # rejected is one the operator may still re-cut, and deleting its
+        # source would answer their next attempt with a missing object.
+        return "nothing has been published from it yet"
+    unfinished = sorted({state for state in clip_states if state not in _CLIP_FINISHED})
+    if unfinished:
+        return "a clip is still in flight: " + ", ".join(unfinished)
+    return None
+
+
+def reclaim_asset(asset_id: uuid.UUID, *, force: bool = False) -> dict[str, Any]:
+    """Delete a source video's bytes once it has produced a published clip.
+
+    **Source footage is the largest thing CROS stores and the shortest-lived
+    thing it needs.** A campaign hands out gigabytes, one or two clips are cut
+    from it, and after those are live the original is dead weight in the
+    bucket - but nothing deleted it, so the bucket only ever grew.
+
+    Two conditions, and the second is the one worth arguing about:
+
+    1. **Something was published from it.** Not merely "no clip is pending":
+       an asset whose only clip was rejected is an asset the operator may
+       still re-cut, and deleting its source would answer their next attempt
+       with a missing object rather than a video.
+    2. **Nothing is still in flight.** A clip that has not finished will read
+       these bytes again, at render or at a re-render after a QC failure.
+
+    **The row is kept, and that is not tidiness.** It holds the checksum, and
+    the checksum is what stops the same footage being downloaded, stored and
+    transcribed a second time - so deleting the row would make the reclaim pay
+    for itself again on the next ingest. ``PURGED`` already means exactly
+    this: the bytes are gone, the record is not.
+    """
+    from cros.infrastructure.postgres.clips import clip_store
+
+    with session_scope() as session:
+        asset = asset_store.get(session, asset_id)
+        key = asset.storage_key
+        freed = asset.size_bytes or 0
+        was = asset.state
+
+        if was == AssetState.PURGED.value:
+            return {"asset_id": str(asset_id), "reclaimed": False, "why": "already purged"}
+
+        states = [clip.state for clip in clip_store.for_asset(session, asset_id)]
+        refusal = None if force else reclaim_refusal(states)
+        if refusal is not None:
+            return {"asset_id": str(asset_id), "reclaimed": False, "why": refusal}
+
+        if key:
+            # Deleted before the transition, so a crash between the two leaves
+            # a row that still claims to hold bytes it has - never the reverse,
+            # which would be a row pointing at nothing.
+            _require_storage().delete(key)
+
+        transition_service.transition(
+            session,
+            entity_type="asset",
+            entity_id=asset_id,
+            to_state=AssetState.PURGED,
+            expected_from=was,
+            actor=_SYSTEM,
+            reason=(
+                "Source reclaimed: every clip cut from it has finished and one is live. "
+                "The checksum is kept so the same footage is never paid for twice."
+            ),
+        )
+
+    logger.info("asset.reclaimed", asset_id=str(asset_id), freed_bytes=freed, key=key)
+    return {"asset_id": str(asset_id), "reclaimed": True, "freed_bytes": freed}
+
+
+def reclaim_sources_for_clip(clip_id: uuid.UUID) -> dict[str, Any]:
+    """Try to reclaim the source behind one clip. Never raises.
+
+    Called after a publication succeeds, where it is a housekeeping step and
+    not the point: a bucket that failed to shrink must never turn a post that
+    went live into an error.
+    """
+    from cros.infrastructure.postgres.clips import clip_store
+
+    try:
+        with session_scope() as session:
+            clip = clip_store.get(session, clip_id)
+            asset_id = clip.asset_id
+        if asset_id is None:
+            return {"reclaimed": False, "why": "the clip has no source asset"}
+        return reclaim_asset(asset_id)
+    except Exception as exc:  # pragma: no cover - housekeeping never fails a publish
+        logger.info("asset.reclaim_failed", clip_id=str(clip_id), error=str(exc))
+        return {"reclaimed": False, "why": str(exc)}
 
 
 def discard_asset(asset_id: uuid.UUID, *, reason: str, by: str) -> dict[str, Any]:

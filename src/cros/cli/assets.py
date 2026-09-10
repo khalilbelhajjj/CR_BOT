@@ -72,6 +72,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _show(args.show)
         if args.preview:
             return _preview(args.preview)
+        if args.reclaim:
+            return _reclaim(args.reclaim)
         if args.subtitled:
             return _set_subtitled(args.subtitled, carries=True)
         if args.not_subtitled:
@@ -122,6 +124,17 @@ def _parser() -> argparse.ArgumentParser:
     )
     action.add_argument(
         "--preview", type=uuid.UUID, help="re-run the detector on one asset, writing nothing"
+    )
+    action.add_argument(
+        "--reclaim",
+        nargs="?",
+        const="ALL",
+        metavar="ASSET_ID",
+        help=(
+            "delete the source video of every asset whose clips have finished and "
+            "one of which is live; give an id to do just that one. The row and its "
+            "checksum are kept, so the same footage is never paid for twice"
+        ),
     )
     action.add_argument(
         "--subtitled",
@@ -298,6 +311,47 @@ def _preview(asset_id: uuid.UUID) -> int:
     result = preview_moments(asset_id)
     print("PREVIEW - nothing was written and the asset was not moved.\n")
     _render_detection(result)
+    return 0
+
+
+def _reclaim(target: str) -> int:
+    """Give the bucket back the footage nothing needs any more.
+
+    Run over everything by default. A backlog is exactly the shape this
+    arrives in: nobody deleted a source video before this existed, so the first
+    run has months of them and doing them one id at a time is not a workflow.
+    """
+    from cros.infrastructure.workers.asset_tasks import reclaim_asset
+
+    if target != "ALL":
+        outcome = reclaim_asset(uuid.UUID(target))
+        if outcome.get("reclaimed"):
+            print(f"Reclaimed {outcome['freed_bytes'] / (1024 * 1024):.1f} MB.")
+        else:
+            print(f"Kept: {outcome.get('why')}")
+        return 0
+
+    with session_scope() as session:
+        candidates = [
+            asset.id
+            for asset in asset_store.recent(session, limit=1000)
+            if asset.state in (AssetState.STORED, AssetState.TRANSCRIBED, AssetState.INDEXED)
+        ]
+
+    freed = 0
+    done = 0
+    for asset_id in candidates:
+        outcome = reclaim_asset(asset_id)
+        if outcome.get("reclaimed"):
+            done += 1
+            freed += int(outcome.get("freed_bytes") or 0)
+
+    print(f"Reclaimed {done} of {len(candidates)} source file(s).")
+    print(f"{freed / (1024 * 1024 * 1024):.2f} GB freed.")
+    if done < len(candidates):
+        print()
+        print("The rest are kept because something still needs them:")
+        print("  a clip mid-render, or nothing published from that footage yet.")
     return 0
 
 
