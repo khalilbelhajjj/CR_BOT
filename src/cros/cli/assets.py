@@ -323,6 +323,11 @@ def _reclaim(target: str) -> int:
     """
     from cros.infrastructure.workers.asset_tasks import reclaim_asset
 
+    # The bucket is the thing being written to, so it has to be wired. Reading
+    # the rows needs nothing; deleting the objects needs the storage provider,
+    # and its absence arrives as a refusal at the first delete rather than here.
+    configure_content_from_settings(get_settings())
+
     if target != "ALL":
         outcome = reclaim_asset(uuid.UUID(target))
         if outcome.get("reclaimed"):
