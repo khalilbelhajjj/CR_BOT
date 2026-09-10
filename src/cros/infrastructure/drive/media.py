@@ -107,6 +107,24 @@ class DriveMedia:
         return self.mime_type == GOOGLE_FOLDER
 
     @property
+    def is_native(self) -> bool:
+        """A file Google owns the format of: a Doc, a Sheet, a Slides deck.
+
+        **It has no bytes of its own.** Drive answers a download request for
+        one with a 403 whose message is about binary content, and that error
+        reaching an operator is worse than it sounds: it names the very file
+        whose text was read successfully a second earlier, through `export`,
+        as the campaign brief. The one visible symptom of pasting a link to a
+        Doc was therefore a permission error on a document that was in fact
+        read perfectly well.
+
+        Kept as a property on the media rather than a check at the call site
+        because two callers ask the same question for opposite reasons - one
+        exports these, the other must not download them.
+        """
+        return self.mime_type.startswith("application/vnd.google-apps.")
+
+    @property
     def is_brief(self) -> bool:
         """Whether this file could carry the campaign's terms.
 

@@ -221,7 +221,23 @@ def ingest_from_drive(
                 remediation="Check the link, or point CROS straight at the file.",
             )
 
-        for item in found:
+        # A Google Doc, Sheet or Slides deck has no bytes to download, and
+        # Drive says so with a 403 about binary content. Attempting it turned
+        # the ordinary case - the operator pastes a link to the campaign's
+        # rules - into a message that named a permission failure on the file
+        # whose text had just been read as the brief. Dropped here instead, so
+        # the answer is "there was no footage", which is what happened.
+        downloadable = [item for item in found if not item.is_native]
+        if not downloadable:
+            raise CrosError(
+                "There is no footage behind that link, only a Google document",
+                remediation=(
+                    "Its text is read as the brief - there is no file to store. "
+                    "Point CROS at the folder holding the footage."
+                ),
+            )
+
+        for item in downloadable:
             if max_bytes is not None and item.size is not None and item.size > max_bytes:
                 outcomes.append(
                     {"name": item.name, "error": f"{item.size // (1024 * 1024)} MB is over the cap"}
