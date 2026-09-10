@@ -939,7 +939,7 @@ class TestSourcesCard:
         assert "/campaigns" in card
 
     def test_a_withdrawn_grant_says_so_instead_of_disappearing(self) -> None:
-        """"Consent was withdrawn on the 31st" is the answer to "why is nothing
+        """ "Consent was withdrawn on the 31st" is the answer to "why is nothing
         arriving"; an empty card would say the opposite of the truth."""
         from datetime import UTC, datetime
 

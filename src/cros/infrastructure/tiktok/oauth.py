@@ -36,9 +36,7 @@ from cros.core.logging import get_logger
 
 logger = get_logger(__name__)
 
-TOKEN_URL: Final[str] = (
-    "https://open.tiktokapis.com/v2/oauth/token/"  # noqa: S105 - an endpoint, not a secret
-)
+TOKEN_URL: Final[str] = "https://open.tiktokapis.com/v2/oauth/token/"  # noqa: S105 - an endpoint, not a secret
 
 #: TikTok access tokens last 24 hours. Refreshed a minute early, like Google's,
 #: so a call started just before expiry does not race the clock.

@@ -82,9 +82,7 @@ class RunwayStore:
             actor=actor,
         )
 
-    def record_refusal(
-        self, session: Session, provider: str, *, detail: str | None = None
-    ) -> None:
+    def record_refusal(self, session: Session, provider: str, *, detail: str | None = None) -> None:
         """Write down that the provider refused a call for want of money.
 
         **The first refusal keeps its moment**, like an outage in

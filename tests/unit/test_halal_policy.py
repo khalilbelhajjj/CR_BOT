@@ -139,12 +139,12 @@ class TestTheProsFirmBugStaysFixed:
         """Verbatim from the briefs on file on 2026-09-07. Neither uses the
         words "prop firm" anywhere, which is why the vocabulary below is taken
         from what advertisers actually write."""
-        fundingpips = 'Get 20% on FundingPips funded accounts using Code AF527550'
+        fundingpips = "Get 20% on FundingPips funded accounts using Code AF527550"
         # The fullwidth colon is the advertiser's, not a typo: AiXFunded's
         # brief is authored for a Chinese-language audience too, and it is
         # exactly the kind of character that breaks a pattern written
         # against the ASCII a developer would have typed. Kept verbatim.
-        aixfunded = 'Get 20% off an AiXFunded Challenge using Code：07968189'  # noqa: RUF001
+        aixfunded = "Get 20% off an AiXFunded Challenge using Code：07968189"  # noqa: RUF001
 
         assert _verdict(fundingpips) is Verdict.REVIEW_REQUIRED
         assert _verdict(aixfunded) is Verdict.REVIEW_REQUIRED

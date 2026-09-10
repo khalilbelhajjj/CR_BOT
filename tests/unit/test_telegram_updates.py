@@ -75,6 +75,7 @@ class StubControl:
         self.media: list[tuple[bytes, str, uuid.UUID | None]] = []
         self.sweep_days: list[int] = []
         self.drive_links: list[str] = []
+        self.media_links: list[str] = []
         self._press_error = press_error
         self._answers = answers
         self._reply_error = reply_error
@@ -136,6 +137,15 @@ class StubControl:
             "created": self._brief_created,
             "transcription": "Pays $6 per 1,000 views. Minimum payout: 2,000 views.",
             "is_campaign": True,
+        }
+
+    def submit_url(self, link: str, *, by_user_id: int, campaign_id: Any = None) -> dict[str, Any]:
+        self.media_links.append(link)
+        return {
+            "asset_id": "3f1d0c8e-0000-4000-8000-000000000001",
+            "media_type": "video/mp4",
+            "state": self._asset_state,
+            "error": self._asset_error,
         }
 
     def open_drive(self, link: str, *, by_user_id: int, campaign_id: Any = None) -> dict[str, Any]:
@@ -1390,3 +1400,65 @@ class TestSeveralDriveLinks:
 
         assert control.sent == []
         assert control.drive_links == []
+
+
+class TestFootageThatIsNotInDrive:
+    """A campaign whose material lives anywhere else.
+
+    The one that prompted this keeps its footage on a review platform and
+    forbids using any other source, so "paste a Drive link" was not a workflow
+    the operator could follow - and the only answer CROS had for the link they
+    did have was that it could not read the page.
+    """
+
+    def test_a_pasted_video_url_is_fetched(self) -> None:
+        control = StubControl()
+        api = StubApi([_link_message("https://cdn.example.com/footage/raid.mp4")])
+
+        _updates(api, control).poll_once()
+
+        assert control.media_links == ["https://cdn.example.com/footage/raid.mp4"]
+
+    def test_a_scheme_less_video_url_is_fetched_too(self) -> None:
+        control = StubControl()
+        api = StubApi([_link_message("cdn.example.com/footage/raid.mov")])
+
+        _updates(api, control).poll_once()
+
+        assert control.media_links == ["https://cdn.example.com/footage/raid.mov"]
+
+    def test_a_query_string_does_not_hide_the_extension(self) -> None:
+        """A signed download link carries its signature in the query."""
+        control = StubControl()
+        api = StubApi([_link_message("https://cdn.example.com/a.mp4?sig=abc&expires=1")])
+
+        _updates(api, control).poll_once()
+
+        assert control.media_links == ["https://cdn.example.com/a.mp4?sig=abc&expires=1"]
+
+    def test_the_operator_is_told_what_is_left_to_do(self) -> None:
+        control = StubControl(asset_state="STORED")
+        api = StubApi([_link_message("https://cdn.example.com/raid.mp4")])
+
+        _updates(api, control).poll_once()
+
+        assert any("cli.assets --advance" in message for message in control.sent)
+
+    def test_a_page_is_still_refused_without_being_fetched(self) -> None:
+        """Reading a page needs the platform's written consent. Unchanged."""
+        control = StubControl()
+        api = StubApi([_link_message("https://app.mediasilo.com/review/6a88a6c1")])
+
+        _updates(api, control).poll_once()
+
+        assert control.media_links == []
+        assert any("screenshot" in message for message in control.sent)
+
+    def test_a_drive_link_still_goes_to_drive(self) -> None:
+        control = StubControl()
+        api = StubApi([_link_message("https://docs.google.com/document/d/abc/edit")])
+
+        _updates(api, control).poll_once()
+
+        assert control.media_links == []
+        assert control.drive_links == ["https://docs.google.com/document/d/abc/edit"]

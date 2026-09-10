@@ -222,9 +222,7 @@ class AttentionStore:
     def campaign_ids_awaiting_human(self, session: Session) -> list[uuid.UUID]:
         """Which campaigns are at a gate, for a caller that needs the rows."""
         return list(
-            session.execute(
-                select(Campaign.id).where(Campaign.state.in_(AWAITING_HUMAN))
-            ).scalars()
+            session.execute(select(Campaign.id).where(Campaign.state.in_(AWAITING_HUMAN))).scalars()
         )
 
 

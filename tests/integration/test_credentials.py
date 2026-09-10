@@ -97,9 +97,7 @@ class TestWhatReachesTheColumn:
         with pytest.raises(CrosError):
             store.put(db_session, account_id, GOOGLE_PROVIDER, {})
 
-    def test_storing_twice_replaces_rather_than_accumulates(
-        self, db_session: Session
-    ) -> None:
+    def test_storing_twice_replaces_rather_than_accumulates(self, db_session: Session) -> None:
         """An account has one live credential per provider. Keeping the old
         ciphertext beside the new one leaves a revoked token in the database
         with nothing marking which is which."""
@@ -122,24 +120,18 @@ class TestWhatReachesTheColumn:
 
 
 class TestKeyRotation:
-    def test_the_wrong_key_raises_rather_than_returning_nothing(
-        self, db_session: Session
-    ) -> None:
+    def test_the_wrong_key_raises_rather_than_returning_nothing(self, db_session: Session) -> None:
         """The distinction the fallback depends on. "No credential" means read
         the environment; "will not decrypt" must not, because publishing under
         whichever channel .env names while a row says another is the exact
         mismatch the upload guard exists to refuse."""
         account_id = _account(db_session)
-        CredentialStore(cipher=_cipher(KEY_A)).put(
-            db_session, account_id, GOOGLE_PROVIDER, GRANT
-        )
+        CredentialStore(cipher=_cipher(KEY_A)).put(db_session, account_id, GOOGLE_PROVIDER, GRANT)
 
         with pytest.raises(CrosError):
             CredentialStore(cipher=_cipher(KEY_B)).get(db_session, account_id, GOOGLE_PROVIDER)
 
-    def test_the_fingerprint_says_what_is_still_on_the_old_key(
-        self, db_session: Session
-    ) -> None:
+    def test_the_fingerprint_says_what_is_still_on_the_old_key(self, db_session: Session) -> None:
         """Why the column exists: after a key change this answers "how much is
         left" instead of the operator finding out one failure at a time."""
         store_a = CredentialStore(cipher=_cipher(KEY_A))
@@ -172,9 +164,7 @@ class TestMoreThanOneChannel:
         assert by_account[first] == "1//refresh-token-value"
         assert by_account[second] == "1//second"
 
-    def test_a_revoked_credential_is_kept_and_not_offered(
-        self, db_session: Session
-    ) -> None:
+    def test_a_revoked_credential_is_kept_and_not_offered(self, db_session: Session) -> None:
         """Kept, because whether the operator revoked it or the platform did is
         worth being able to answer later. Not offered, because it does not
         work."""

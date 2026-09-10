@@ -241,9 +241,7 @@ class FfmpegSalienceScanner:
             span_s=str(duration),
         )
         return ProviderCall(
-            result=MotionProfile(
-                rows=tuple(rows), cells=tuple(tuple(row) for row in cells)
-            ),
+            result=MotionProfile(rows=tuple(rows), cells=tuple(tuple(row) for row in cells)),
             usage=self._usage(duration, started),
         )
 

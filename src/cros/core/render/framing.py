@@ -109,11 +109,7 @@ def plan_path(
     # the first sample: one frame decides where the clip *starts*, and one frame
     # is exactly what a stray measurement is.
     opening = _median(
-        [
-            sample.centre_x
-            for sample in ordered
-            if sample.at_s <= ordered[0].at_s + rules.settle_s
-        ]
+        [sample.centre_x for sample in ordered if sample.at_s <= ordered[0].at_s + rules.settle_s]
         or [ordered[0].centre_x]
     )
 

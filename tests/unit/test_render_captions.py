@@ -70,7 +70,7 @@ def test_a_cue_running_past_the_join_is_cut_where_the_audio_is() -> None:
 def test_a_sliver_left_by_a_join_is_dropped() -> None:
     """There is one of these at every cut. On screen for a tenth of a second
     they read as a rendering fault rather than as words."""
-    kept, = retime(
+    (kept,) = retime(
         [
             (
                 [_cue("9.9", "12", "flash"), _cue("0", "5", "kept")],

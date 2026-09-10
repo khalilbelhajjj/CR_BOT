@@ -174,9 +174,7 @@ class CredentialStore:
 
     # --- Reading ------------------------------------------------------------
 
-    def get(
-        self, session: Session, account_id: uuid.UUID, provider: str
-    ) -> StoredGrant | None:
+    def get(self, session: Session, account_id: uuid.UUID, provider: str) -> StoredGrant | None:
         """One account's credential for a provider, decrypted.
 
         Returns ``None`` when there is no row. Raises when there is a row that

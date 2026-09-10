@@ -410,9 +410,7 @@ class TemplateSpec(BaseModel):
         # says, because the bottom of a stacked frame is a face - see the
         # planner. So the position they will *end up* at is what the card has to
         # avoid, not the one written here.
-        caption_position = (
-            Position.CENTER if self.fit is FitMode.STACK else self.captions.position
-        )
+        caption_position = Position.CENTER if self.fit is FitMode.STACK else self.captions.position
         if self.captions.enabled and caption_position is self.hook_card.position:
             clashes.append(
                 "the captions"
@@ -619,9 +617,7 @@ class Cut:
             raise ValueError(f"end_s ({self.end_s}) must be after start_s ({self.start_s})")
         for earlier, later in pairwise(self.crop_path):
             if later.at_s < earlier.at_s:
-                raise ValueError(
-                    f"a crop path runs forwards; {later.at_s} follows {earlier.at_s}"
-                )
+                raise ValueError(f"a crop path runs forwards; {later.at_s} follows {earlier.at_s}")
 
     @property
     def duration_s(self) -> Decimal:
@@ -697,9 +693,7 @@ class AssemblyPiece:
         if not self.spans:
             raise ValueError("an assembly piece with no spans is not a piece")
         if self.tile_bands and len(self.tile_bands) != len(self.spans):
-            raise ValueError(
-                f"{len(self.tile_bands)} tile band(s) for {len(self.spans)} span(s)"
-            )
+            raise ValueError(f"{len(self.tile_bands)} tile band(s) for {len(self.spans)} span(s)")
         if self.crop_paths and len(self.crop_paths) != len(self.spans):
             raise ValueError(
                 f"{len(self.crop_paths)} crop path(s) for {len(self.spans)} span(s); "

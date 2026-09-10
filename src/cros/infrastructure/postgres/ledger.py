@@ -124,9 +124,7 @@ class LedgerStore:
 
     # --- The five reads -----------------------------------------------------
 
-    def _spend(
-        self, session: Session, currency: str
-    ) -> tuple[dict[uuid.UUID, Spend], Spend]:
+    def _spend(self, session: Session, currency: str) -> tuple[dict[uuid.UUID, Spend], Spend]:
         """Actual and estimated spend per campaign, plus what belongs to none.
 
         ``amount_actual`` and ``amount_estimated`` are summed separately and
@@ -172,9 +170,7 @@ class LedgerStore:
         rows = session.execute(
             select(
                 Payout.campaign_id,
-                func.coalesce(
-                    func.sum(func.coalesce(Payout.expected_amount, Payout.amount)), 0
-                ),
+                func.coalesce(func.sum(func.coalesce(Payout.expected_amount, Payout.amount)), 0),
                 func.coalesce(
                     func.sum(Payout.amount).filter(Payout.state.in_(_RECEIVED_STATES)), 0
                 ),

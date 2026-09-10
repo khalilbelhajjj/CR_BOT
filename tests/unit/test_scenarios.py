@@ -124,9 +124,7 @@ def test_two_people_side_by_side_are_stacked(standard, policy) -> None:
     assert all(cut.tiles == TWO_SHOT for cut in result.plan.cuts)
 
 
-def test_a_cut_that_is_not_a_two_shot_falls_back_inside_a_stacked_clip(
-    standard, policy
-) -> None:
+def test_a_cut_that_is_not_a_two_shot_falls_back_inside_a_stacked_clip(standard, policy) -> None:
     """One recording cuts between a video call and a full-frame graphic several
     times a minute, so a clip legitimately holds both. Stacking the halves of a
     graphic gives two unreadable columns - silently, because it renders and QC
@@ -194,9 +192,7 @@ def test_geometry_nobody_measured_is_not_assumed_to_fit(standard, policy) -> Non
 # =============================================================================
 
 
-def test_footage_that_already_carries_its_words_does_not_get_ours(
-    standard, policy
-) -> None:
+def test_footage_that_already_carries_its_words_does_not_get_ours(standard, policy) -> None:
     """Two sets of words on one frame, and the second disagrees with the first -
     it comes from a transcript of the same speech rather than from the same
     person. Recorded on the asset by a human, because burned subtitles are
@@ -207,14 +203,10 @@ def test_footage_that_already_carries_its_words_does_not_get_ours(
     assert "source_carries_subtitles" in {factor.code for factor in result.factors}
 
 
-def test_a_montage_mixing_subtitled_and_clean_footage_keeps_captions(
-    standard, policy
-) -> None:
+def test_a_montage_mixing_subtitled_and_clean_footage_keeps_captions(standard, policy) -> None:
     """Or the clean half plays silent. The cue builder leaves the subtitled
     pieces out, so the words appear exactly where they are missing."""
-    clean = AssemblyPiece.whole(
-        source(1920, 982), Span(start_s=Decimal("0"), end_s=Decimal("8"))
-    )
+    clean = AssemblyPiece.whole(source(1920, 982), Span(start_s=Decimal("0"), end_s=Decimal("8")))
     subtitled = AssemblyPiece.whole(
         source(1920, 982, subtitled=True), Span(start_s=Decimal("20"), end_s=Decimal("28"))
     )
@@ -250,9 +242,7 @@ def test_the_standard_template_asks_for_no_narrowing(standard, policy) -> None:
     having been cut down to it."""
     result = plan(standard, policy, source(1920, 1080))
 
-    assert "caption_page_narrowed_for_word_style" not in {
-        factor.code for factor in result.factors
-    }
+    assert "caption_page_narrowed_for_word_style" not in {factor.code for factor in result.factors}
 
 
 def test_the_moving_crop_is_off_in_the_standard_template(standard) -> None:

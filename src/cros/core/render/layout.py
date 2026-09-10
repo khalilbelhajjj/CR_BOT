@@ -148,9 +148,7 @@ def detect_tiles(profile: MotionProfile) -> TileBand | None:
     if not MIN_BAND <= band <= MAX_BAND:
         return None
 
-    columns = [
-        sum(profile.cells[y][x] for y in range(top, bottom)) for x in range(profile.width)
-    ]
+    columns = [sum(profile.cells[y][x] for y in range(top, bottom)) for x in range(profile.width)]
     total = sum(columns)
     busiest = max(columns)
     if total == 0 or busiest == 0:

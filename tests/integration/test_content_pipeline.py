@@ -674,7 +674,9 @@ def test_a_transcription_that_failed_can_be_retried_on_the_stored_bytes(
     fetch the same video again - and for footage from a Drive folder somebody
     has since emptied, there was no way back at all."""
     asset_id = _register(cleanup)
-    asset_tasks.configure_content(transcriber=FakeTranscriptionClient(fail_with=ProviderError("boom")))
+    asset_tasks.configure_content(
+        transcriber=FakeTranscriptionClient(fail_with=ProviderError("boom"))
+    )
     pipeline.advance_asset(asset_id)
 
     session = factory()

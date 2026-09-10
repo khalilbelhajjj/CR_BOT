@@ -165,7 +165,7 @@ def test_an_expired_grant_stops_being_a_permission() -> None:
 
 
 def test_a_revoked_grant_says_so_rather_than_looking_absent() -> None:
-    """"Consent was withdrawn on the 3rd" is a far better answer for an operator
+    """ "Consent was withdrawn on the 3rd" is a far better answer for an operator
     than "nobody ever recorded consent for this host"."""
     grant = _grant(
         revoked_at=datetime(2026, 8, 31, 9, 0, tzinfo=UTC),

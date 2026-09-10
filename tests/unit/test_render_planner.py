@@ -678,9 +678,7 @@ def test_a_blurred_fill_says_how_little_of_the_frame_the_picture_is(
 
 
 def test_zooming_a_fill_trades_source_width_for_screen(policy: RenderPolicy) -> None:
-    result = _plan(
-        policy, template=_template(fit=FitMode.BLUR, fill_zoom=Decimal("1.8"))
-    )
+    result = _plan(policy, template=_template(fit=FitMode.BLUR, fill_zoom=Decimal("1.8")))
 
     assert result.plan is not None
     (factor,) = [f for f in result.factors if f.code == "fill_leaves_blur"]

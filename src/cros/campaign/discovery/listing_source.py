@@ -231,9 +231,7 @@ class ListingIngestSource:
                 # One platform refusing is not the others failing. A sweep that
                 # aborted on the first bad host would make discovery as fragile
                 # as its least reliable site.
-                logger.warning(
-                    "listing.plan_failed", listing_url=plan.listing_url, error=str(exc)
-                )
+                logger.warning("listing.plan_failed", listing_url=plan.listing_url, error=str(exc))
         return found
 
     # --- One listing --------------------------------------------------------

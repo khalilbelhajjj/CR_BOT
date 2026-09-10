@@ -165,6 +165,7 @@ def dashboard() -> HTMLResponse:
     ledger, attention = _read()
     return HTMLResponse(_page(ledger, attention))
 
+
 # =============================================================================
 # Rendering
 #
@@ -359,9 +360,7 @@ def _page(ledger: Ledger, attention: Attention) -> str:
     }[verdict]
 
     spend_note = (
-        "every figure billed"
-        if spend.is_measured
-        else f"{_money(spend.estimated)} of it estimated"
+        "every figure billed" if spend.is_measured else f"{_money(spend.estimated)} of it estimated"
     )
     # Seen first, credited second, and never added together. The publisher
     # says how many people watched; the campaign platform says how many of

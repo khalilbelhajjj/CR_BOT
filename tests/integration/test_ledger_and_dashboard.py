@@ -270,9 +270,7 @@ class TestPayoutsAreReadTheRightWayRound:
 
 
 class TestCreditedViews:
-    def test_the_newest_observation_that_carries_a_number_wins(
-        self, db_session: Session
-    ) -> None:
+    def test_the_newest_observation_that_carries_a_number_wins(self, db_session: Session) -> None:
         """A public view count read an hour ago carries no credited figure, and
         letting its silence overwrite yesterday's credited 1,200 would turn
         "they credited 1,200" back into "nobody has told us"."""
@@ -305,9 +303,7 @@ class TestCreditedViews:
 class TestViewsSeenOnThePlatform:
     """The count that exists first, and for weeks is the only one there is."""
 
-    def test_a_post_read_but_never_credited_still_has_views(
-        self, db_session: Session
-    ) -> None:
+    def test_a_post_read_but_never_credited_still_has_views(self, db_session: Session) -> None:
         """The defect this was written for. Three live posts had been polled
         every ten minutes for two days, 235 views on file between them, and the
         page said "nothing measured yet" - because it summed the column only a
@@ -321,9 +317,7 @@ class TestViewsSeenOnThePlatform:
         assert line.observed_views == 195
         assert line.views is None
 
-    def test_the_newest_reading_that_carries_a_view_count_wins(
-        self, db_session: Session
-    ) -> None:
+    def test_the_newest_reading_that_carries_a_view_count_wins(self, db_session: Session) -> None:
         """The mirror of the credited rule, and needed for the same reason: a
         human typing a credited figure in writes a row with no view count, and
         its silence must not erase what the platform said an hour earlier."""

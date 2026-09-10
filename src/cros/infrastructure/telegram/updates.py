@@ -326,6 +326,33 @@ def _several_links_reply(links: tuple[str, ...]) -> str:
     )
 
 
+def _is_media_link(link: str) -> bool:
+    """Whether the URL names a media file CROS can ingest.
+
+    By extension, and deliberately: asking the server what it holds would mean
+    a request to a page somebody pasted, which is the thing consent governs.
+    """
+    from cros.infrastructure.workers.asset_tasks import media_type_of_url
+
+    return media_type_of_url(link) is not None
+
+
+def _url_outcome(outcome: dict[str, Any]) -> str:
+    """What landed, and what is left to do with it."""
+    state = str(outcome.get("state") or "REGISTERED")
+    asset_id = str(outcome.get("asset_id") or "")
+    error = outcome.get("error")
+
+    lines = [f"stored   {outcome.get('media_type') or 'media'}  [{state}]"]
+    if error:
+        lines.append(f"         {error}")
+    if state != "INDEXED" and asset_id:
+        lines.append("")
+        lines.append("Not indexed yet - transcription runs on your machine, not in Docker:")
+        lines.append(f"  python -m cros.cli.assets --advance {asset_id}")
+    return "\n".join(lines)
+
+
 def _is_drive_link(link: str) -> bool:
     return (urlsplit(link).hostname or "").lower().removeprefix("www.") in _DRIVE_HOSTS
 
@@ -1274,6 +1301,18 @@ class TelegramUpdates:
             self._ingest_drive(control, link, user_id=user_id)
             return
 
+        # **Footage does not only live in Drive.** The campaign that prompted
+        # this keeps its material on a review platform and forbids using any
+        # other source, so "paste a Drive link" was not a workflow the operator
+        # could follow, and the only answer here was that the page could not be
+        # read. A link that *names a media file* is a file they handed over,
+        # and is fetched through the same guarded path `cli.assets --url` uses.
+        # A link that names a page is still refused: reading one needs the
+        # platform's written consent, and that has not changed.
+        if _is_media_link(link):
+            self._ingest_url(control, link, user_id=user_id)
+            return
+
         control.send(
             "I cannot read that page. CROS only reads a site that has given it "
             "written permission, and this one has not - so fetching it would be "
@@ -1282,6 +1321,16 @@ class TelegramUpdates:
             "- send a screenshot of the page, and I read the campaign off it\n"
             "- or paste the terms after /brief"
         )
+
+    def _ingest_url(self, control: ControlPlane, link: str, *, user_id: int) -> None:
+        """Fetch one media file the operator linked, and index what lands."""
+        control.send("Fetching that file - a large video takes a few minutes.")
+        try:
+            outcome = control.submit_url(link, by_user_id=user_id)
+        except CrosError as exc:
+            control.send(refusal_line(exc))
+            return
+        control.send(_url_outcome(outcome))
 
     def _receive_photo(
         self,

@@ -840,9 +840,7 @@ class FfmpegRenderer:
 # =============================================================================
 
 
-def _reframe_filter(
-    op: Reframe, path: Sequence[FramePoint] = (), eval_suffix: str = ""
-) -> str:
+def _reframe_filter(op: Reframe, path: Sequence[FramePoint] = (), eval_suffix: str = "") -> str:
     """Scale then crop, or scale then pad. Never scale alone: that distorts.
 
     Linear, so it composes inside any chain. :attr:`FitMode.BLUR` cannot be
@@ -972,9 +970,7 @@ def _crop_eval_suffix(ffmpeg_path: str) -> str:
     except (OSError, subprocess.TimeoutExpired):  # pragma: no cover - defensive
         logger.warning("ffmpeg.crop_eval_probe_failed", ffmpeg=ffmpeg_path)
         return ""
-    listed = any(
-        line.strip().startswith("eval ") for line in (completed.stdout or "").splitlines()
-    )
+    listed = any(line.strip().startswith("eval ") for line in (completed.stdout or "").splitlines())
     logger.info("ffmpeg.crop_eval_probed", ffmpeg=ffmpeg_path, supports_eval=listed)
     return ":eval=frame" if listed else ""
 
@@ -1004,9 +1000,7 @@ def _crop_placement(path: Sequence[FramePoint], eval_suffix: str = "") -> str:
     """
     if not path:
         return ""
-    return (
-        f":x='clip(({_path_expression(path)})*in_w-out_w/2,0,in_w-out_w)'{eval_suffix}"
-    )
+    return f":x='clip(({_path_expression(path)})*in_w-out_w/2,0,in_w-out_w)'{eval_suffix}"
 
 
 def _path_expression(path: Sequence[FramePoint]) -> str:
@@ -1169,8 +1163,7 @@ def _ass(
         ):
             text = "\\N".join(page)
             lines.append(
-                f"Dialogue: 0,{_ass_time(page_start)},{_ass_time(page_end)},"
-                f"Default,,0,0,0,,{text}"
+                f"Dialogue: 0,{_ass_time(page_start)},{_ass_time(page_end)},Default,,0,0,0,,{text}"
             )
     if op.style is CaptionStyle.WORD and still:
         # Said out loud, because this is the failure that hides. A clip whose

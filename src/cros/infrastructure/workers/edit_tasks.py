@@ -244,6 +244,7 @@ def _piece_payload(piece: EditPiece, asset_id: uuid.UUID) -> dict[str, Any]:
         "spans": [{"start_s": str(start), "end_s": str(end)} for start, end in piece.spans],
     }
 
+
 def _transcripts_of(
     session: Session, campaign_id: uuid.UUID
 ) -> tuple[tuple[SourceTranscript, ...], dict[int, uuid.UUID]]:

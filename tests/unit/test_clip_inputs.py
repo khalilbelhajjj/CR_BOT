@@ -197,9 +197,7 @@ def test_a_template_that_does_not_ask_for_it_is_not_scanned_at_all() -> None:
 def test_a_template_that_crops_nothing_sideways_is_not_scanned() -> None:
     scanner = FakeSalienceScanner(centre_x=Decimal("0.20"))
 
-    _crop_path_for(
-        SOURCE, span=SPAN, template=_template(fit="PAD"), scanner=scanner, policy=POLICY
-    )
+    _crop_path_for(SOURCE, span=SPAN, template=_template(fit="PAD"), scanner=scanner, policy=POLICY)
 
     assert scanner.requests == []
 

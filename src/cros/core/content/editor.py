@@ -339,17 +339,13 @@ def parse_decision(
             piece_words = [
                 word for segment in source.segments[first : last + 1] for word in segment.words
             ]
-            chosen = pacing_tighten(
-                start_s=start_s, end_s=end_s, words=piece_words, pacing=pacing
-            )
+            chosen = pacing_tighten(start_s=start_s, end_s=end_s, words=piece_words, pacing=pacing)
             start_s, end_s, trimmed = chosen.start_s, chosen.end_s, chosen.removed_s
             # The ends first, then the middle. Order matters: cutting the
             # pauses out of a span that still carries its leading silence would
             # find that silence as a gap before the first word and leave a beat
             # of it behind, when the whole of it should go.
-            spans = cut_pauses(
-                start_s=start_s, end_s=end_s, words=piece_words, pacing=pacing
-            )
+            spans = cut_pauses(start_s=start_s, end_s=end_s, words=piece_words, pacing=pacing)
             trimmed = quantize_time(
                 trimmed
                 + (end_s - start_s)

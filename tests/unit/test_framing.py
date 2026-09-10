@@ -102,20 +102,19 @@ def test_a_subject_already_centred_produces_no_path_at_all() -> None:
     """Not a path saying 0.5 - no path. An expression that evaluates to the
     centre is the same picture through a slower filter, and a different
     filtergraph string for a clip identical to one rendered last week."""
-    assert plan_path(
-        run("0.5", frm="0", to="10"), start_s=Decimal("0"), end_s=Decimal("10"), rules=RULES
-    ) == ()
+    assert (
+        plan_path(
+            run("0.5", frm="0", to="10"), start_s=Decimal("0"), end_s=Decimal("10"), rules=RULES
+        )
+        == ()
+    )
 
 
 def test_a_gesture_does_not_reframe_anything() -> None:
     """Somebody leaning across to reach something is outside the dead zone for
     half a second. Reframing for it is the swimming crop this whole module is
     built to avoid."""
-    scan = (
-        run("0.30", frm="0", to="5")
-        + samples(("5.0", "0.75"))
-        + run("0.30", frm="5.5", to="10")
-    )
+    scan = run("0.30", frm="0", to="5") + samples(("5.0", "0.75")) + run("0.30", frm="5.5", to="10")
 
     path = plan_path(scan, start_s=Decimal("0"), end_s=Decimal("10"), rules=RULES)
 
@@ -144,9 +143,9 @@ def test_a_scan_of_mostly_undecided_frames_gets_no_path() -> None:
     decided = run("0.20", frm="0", to="3")
     undecided = run("0.20", frm="3", to="10", share="0.01")
 
-    assert plan_path(
-        decided + undecided, start_s=Decimal("0"), end_s=Decimal("10"), rules=RULES
-    ) == ()
+    assert (
+        plan_path(decided + undecided, start_s=Decimal("0"), end_s=Decimal("10"), rules=RULES) == ()
+    )
 
 
 def test_a_scan_with_nothing_in_it_gets_no_path() -> None:

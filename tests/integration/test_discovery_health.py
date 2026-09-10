@@ -55,9 +55,7 @@ class TestRecording:
         assert "refresh token" in failing[0].error
         assert store.bucket(db_session).count == 1
 
-    def test_one_source_down_does_not_hide_the_other_being_up(
-        self, db_session: Session
-    ) -> None:
+    def test_one_source_down_does_not_hide_the_other_being_up(self, db_session: Session) -> None:
         store = _store()
         store.record(db_session, "drive", ok=False, error="boom")
         store.record(db_session, "mailbox", ok=True)
@@ -102,9 +100,7 @@ class TestTheAgeOfAnOutage:
         assert failing.failing_since is not None
         assert failing.failing_since.date() == NOW.date()
 
-    def test_a_breakage_after_a_recovery_starts_a_new_outage(
-        self, db_session: Session
-    ) -> None:
+    def test_a_breakage_after_a_recovery_starts_a_new_outage(self, db_session: Session) -> None:
         _store(NOW).record(db_session, "drive", ok=False, error="boom")
         _store(NOW + timedelta(days=1)).record(db_session, "drive", ok=True)
         _store(NOW + timedelta(days=2)).record(db_session, "drive", ok=False, error="boom again")
@@ -143,9 +139,7 @@ class TestForgetting:
 
         assert [health.source_id for health in store.all(db_session)] == []
 
-    def test_forgetting_one_source_leaves_the_others_standing(
-        self, db_session: Session
-    ) -> None:
+    def test_forgetting_one_source_leaves_the_others_standing(self, db_session: Session) -> None:
         store = _store()
         store.record(db_session, "drive", ok=False, error="boom")
         store.record(db_session, "listing", ok=False, error="consent lapsed")
@@ -154,9 +148,7 @@ class TestForgetting:
 
         assert [health.source_id for health in store.failing(db_session)] == ["drive"]
 
-    def test_forgetting_a_source_never_recorded_is_not_an_error(
-        self, db_session: Session
-    ) -> None:
+    def test_forgetting_a_source_never_recorded_is_not_an_error(self, db_session: Session) -> None:
         store = _store()
 
         store.forget(db_session, "listing")

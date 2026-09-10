@@ -242,8 +242,7 @@ class Attention:
         if not self.runway:
             return "runway:none"
         return ";".join(
-            f"{p.provider}:{p.days_left}:{int(p.is_exhausted)}"
-            for p in self.runway.needing_top_up
+            f"{p.provider}:{p.days_left}:{int(p.is_exhausted)}" for p in self.runway.needing_top_up
         )
 
 

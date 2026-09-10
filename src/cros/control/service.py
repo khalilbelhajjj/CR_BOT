@@ -161,6 +161,7 @@ from cros.infrastructure.postgres.runway import runway_store
 from cros.infrastructure.postgres.scores import score_store
 from cros.infrastructure.postgres.session import session_scope
 from cros.infrastructure.postgres.transitions import TransitionService, transition_service
+from cros.infrastructure.workers.asset_tasks import MEDIA_SUFFIXES, media_type_of_url
 from cros.infrastructure.workers.guards import ensure_operations_allowed
 from cros.infrastructure.workers.sweep_tasks import work_done
 
@@ -1059,6 +1060,56 @@ class ControlPlane:
             result["error"] = walk.error
         except Exception as exc:  # pragma: no cover - the walk carries its own errors
             logger.info("control.asset_walk_failed", asset_id=str(asset_id), error=str(exc))
+            result["error"] = str(exc)
+        return result
+
+    def submit_url(
+        self, link: str, *, by_user_id: int, campaign_id: uuid.UUID | None = None
+    ) -> dict[str, Any]:
+        """Take footage from a link that is not Drive, and index what lands.
+
+        **Not every campaign keeps its material in Drive.** The one that
+        prompted this puts the footage on a review platform and forbids using
+        any other source, so "paste a Drive link" was not a workflow the
+        operator could follow - and the only answer CROS had for the link they
+        did have was that it could not read the page.
+
+        Reading a *page* is what needs a platform's written consent, and that
+        is unchanged. This fetches a **file the operator named**, through the
+        same guarded fetcher `cli.assets --url` has always used: SSRF
+        validation, address pinning, per-hop redirect revalidation and a byte
+        ceiling. What the caller must not do is hand this a page and hope; the
+        media type is decided by the URL before anything is requested.
+        """
+        self.authorise(by_user_id)
+        from cros.infrastructure.workers.asset_tasks import register_asset
+        from cros.infrastructure.workers.pipeline import advance_asset
+
+        media_type = media_type_of_url(link)
+        if media_type is None:
+            raise CrosError(
+                "That link does not name a media file",
+                remediation=(
+                    "a URL ending in one of "
+                    + ", ".join(sorted(MEDIA_SUFFIXES))
+                    + " is fetched; a page is not, because reading one needs the "
+                    "platform's written consent"
+                ),
+            )
+
+        asset_id = register_asset(
+            media_type=media_type,
+            source_url=link,
+            campaign_id=campaign_id,
+            note=f"pasted link: {link}",
+        )
+        result: dict[str, Any] = {"asset_id": str(asset_id), "media_type": media_type}
+        try:
+            walk = advance_asset(asset_id)
+            result["state"] = walk.finished_in
+            result["error"] = walk.error
+        except Exception as exc:  # pragma: no cover - the walk carries its own
+            logger.info("control.url_walk_failed", asset_id=str(asset_id), error=str(exc))
             result["error"] = str(exc)
         return result
 

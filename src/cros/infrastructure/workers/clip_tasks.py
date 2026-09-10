@@ -780,7 +780,9 @@ def _gather(session: Session, clip: Clip) -> _Inputs:
         captions=(
             retime(piece_cues)
             if piece_cues
-            else () if asset.carries_subtitles else _cues(session, asset.id, span)
+            else ()
+            if asset.carries_subtitles
+            else _cues(session, asset.id, span)
         ),
         pieces=tuple(pieces),
         hook_card=clip.hook_card,

@@ -91,7 +91,7 @@ def _parser() -> argparse.ArgumentParser:
         "--scope",
         action="append",
         metavar="PREFIX",
-        help='a path prefix the consent covers; repeatable. A whole-site grant is --scope /',
+        help="a path prefix the consent covers; repeatable. A whole-site grant is --scope /",
     )
     grant.add_argument("--rate", type=int, help="requests per minute CROS undertook not to exceed")
     grant.add_argument("--user-agent", help="how the platform will identify this client")
@@ -296,8 +296,7 @@ def _check() -> int:
         links = listing_links(page, base_url=plan.listing_url)
         matched = [link for link in links if matcher.search(_path(link))]
         print(
-            f"    {len(links)} link(s) on the page, "
-            f"{len(matched)} matching {plan.matcher.pattern}"
+            f"    {len(links)} link(s) on the page, {len(matched)} matching {plan.matcher.pattern}"
         )
         for link in matched[: plan.max_campaigns]:
             print(f"      {link}")

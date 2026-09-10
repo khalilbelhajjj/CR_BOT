@@ -35,8 +35,9 @@ from __future__ import annotations
 import hashlib
 import io
 import uuid
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, Final
+from urllib.parse import urlsplit
 
 from sqlalchemy.orm import Session
 
@@ -85,6 +86,26 @@ MEDIA_TYPES: Final[dict[str, str]] = {
     ".wav": "audio/wav",
     ".flac": "audio/flac",
 }
+
+
+#: The suffixes a pasted link may carry for CROS to treat it as footage.
+#: Derived from :data:`MEDIA_TYPES` rather than listed again, so the two cannot
+#: drift: a container CROS can ingest from disk is one it can ingest from a URL.
+MEDIA_SUFFIXES: Final[frozenset[str]] = frozenset(MEDIA_TYPES)
+
+
+def media_type_of_url(url: str) -> str | None:
+    """The media type a URL *names*, by its extension, or ``None``.
+
+    Decided before anything is requested, and that ordering is the whole
+    point. Fetching first and asking the server what it sent would mean CROS
+    reaching out to a page somebody pasted, which is exactly what reading a
+    platform without its written consent looks like. A URL that ends in
+    ``.mp4`` is a file the operator named; a URL that ends in nothing is a
+    page, and is refused without a request being made.
+    """
+    suffix = PurePosixPath(urlsplit(url).path).suffix.lower()
+    return MEDIA_TYPES.get(suffix)
 
 
 def media_type_for(path: Path) -> str:

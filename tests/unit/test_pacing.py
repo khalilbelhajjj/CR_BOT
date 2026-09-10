@@ -99,9 +99,7 @@ def test_a_transcript_without_word_timings_changes_nothing() -> None:
     from the duration and a word count, which would move a real cut by a guessed
     amount.
     """
-    result = tighten(
-        start_s=Decimal("1.000"), end_s=Decimal("9.000"), words=[], pacing=PACING
-    )
+    result = tighten(start_s=Decimal("1.000"), end_s=Decimal("9.000"), words=[], pacing=PACING)
 
     assert (result.start_s, result.end_s) == (Decimal("1.000"), Decimal("9.000"))
     assert result.removed_s == Decimal("0")

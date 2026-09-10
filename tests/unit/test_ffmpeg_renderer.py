@@ -712,15 +712,11 @@ def test_the_screens_share_the_window_the_words_were_spoken_in(
                 text_colour="#FFFFFF",
             ),
         ),
-        captions=(
-            CaptionCue(Decimal("0"), Decimal("8.000"), "one two three four five " * 6),
-        ),
+        captions=(CaptionCue(Decimal("0"), Decimal("8.000"), "one two three four five " * 6),),
     )
 
     assert runner.captions is not None
-    dialogue = [
-        line for line in runner.captions.splitlines() if line.startswith("Dialogue:")
-    ]
+    dialogue = [line for line in runner.captions.splitlines() if line.startswith("Dialogue:")]
     assert len(dialogue) > 1
     assert dialogue[0].startswith("Dialogue: 0,0:00:00.00,")
     assert ",0:00:08.00," in dialogue[-1]
@@ -1039,9 +1035,7 @@ def _hook_plan(*extra: RenderOp) -> RenderPlan:
     )
 
 
-def test_the_card_is_its_own_subtitle_file(
-    storage: InMemoryStorage, policy: RenderPolicy
-) -> None:
+def test_the_card_is_its_own_subtitle_file(storage: InMemoryStorage, policy: RenderPolicy) -> None:
     """A second file rather than a second style in the caption script, because
     the two are independently present: footage that carries its own burned
     subtitles has the captions dropped from the plan and still gets a hook."""
@@ -1054,9 +1048,7 @@ def test_the_card_is_its_own_subtitle_file(
     assert HOOK in runner.hook
 
 
-def test_the_card_opens_the_clip_and_leaves(
-    storage: InMemoryStorage, policy: RenderPolicy
-) -> None:
+def test_the_card_opens_the_clip_and_leaves(storage: InMemoryStorage, policy: RenderPolicy) -> None:
     """From zero, because the plan's ``end_s`` is on the finished clip's clock -
     and to exactly where the plan says, because a card that never leaves is a
     watermark."""
@@ -1068,9 +1060,7 @@ def test_the_card_opens_the_clip_and_leaves(
     assert "Dialogue: 0,0:00:00.00,0:00:02.25," in runner.hook
 
 
-def test_the_cards_clock_is_not_the_trims(
-    storage: InMemoryStorage, policy: RenderPolicy
-) -> None:
+def test_the_cards_clock_is_not_the_trims(storage: InMemoryStorage, policy: RenderPolicy) -> None:
     """The one arithmetic slip available here. A trim's captions are rebased by
     its start; the card was never on a source's clock, so subtracting the same
     start would push it ten seconds into a clip it is supposed to open."""
