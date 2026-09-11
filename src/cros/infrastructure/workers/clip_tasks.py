@@ -58,6 +58,7 @@ from cros.core.policies import (
 )
 from cros.core.ports.loudness import LoudnessProbe
 from cros.core.ports.salience import SalienceRequest, SalienceScanner
+from cros.core.ports.textscan import TextScanner, TextScanRequest
 from cros.core.ports.transcription import TranscriptSegment, TranscriptWord
 from cros.core.ports.usage import Money
 from cros.core.ports.video import RenderRequest, VideoRenderer
@@ -83,6 +84,7 @@ from cros.core.render import (
 )
 from cros.core.render.dynamics import ZoomRules, plan_zoom
 from cros.core.render.framing import FramingRules, crop_window_ratio, plan_path
+from cros.core.render.textguard import TextRun
 from cros.infrastructure.postgres.assets import asset_store
 from cros.infrastructure.postgres.campaign_rules import campaign_rules_store
 from cros.infrastructure.postgres.clips import clip_store
@@ -111,6 +113,7 @@ STORAGE_PREFIX: Final[str] = "clips"
 _renderer: VideoRenderer | None = None
 _scanner: SalienceScanner | None = None
 _loudness: LoudnessProbe | None = None
+_text: TextScanner | None = None
 _clock: Clock = SystemClock()
 
 
@@ -119,12 +122,13 @@ def configure_clips(
     renderer: VideoRenderer | None = None,
     scanner: SalienceScanner | None = None,
     loudness: LoudnessProbe | None = None,
+    text: TextScanner | None = None,
     clock: Clock | None = None,
 ) -> None:
     """Inject the providers the clip pipeline runs against.
 
-    ``scanner`` and ``loudness`` are the two that may legitimately stay
-    unwired. Every other provider here is something without which no clip
+    ``scanner``, ``loudness`` and ``text`` are the three that may legitimately
+    stay unwired. Every other provider here is something without which no clip
     exists; these two measure the picture and the sound so the crop can be
     placed and the frame can push in, and a pipeline without either produces
     the centred, still clip it always did. So there is no ``_require_scanner``
@@ -132,23 +136,26 @@ def configure_clips(
     an oversight - it is what lets a deployment adopt either feature by wiring
     an adapter rather than by changing how clips are made.
     """
-    global _renderer, _scanner, _loudness, _clock
+    global _renderer, _scanner, _loudness, _text, _clock
     if renderer is not None:
         _renderer = renderer
     if scanner is not None:
         _scanner = scanner
     if loudness is not None:
         _loudness = loudness
+    if text is not None:
+        _text = text
     if clock is not None:
         _clock = clock
 
 
 def reset_clips() -> None:
     """Unwire everything, so the pipeline refuses to run. Tests and shutdown."""
-    global _renderer, _scanner, _loudness, _clock
+    global _renderer, _scanner, _loudness, _text, _clock
     _renderer = None
     _scanner = None
     _loudness = None
+    _text = None
     _clock = SystemClock()
 
 
@@ -412,6 +419,7 @@ def generate_clip(clip_id: uuid.UUID) -> dict[str, Any]:
     renderer = _require_renderer()
     scanner = _scanner
     loudness = _loudness
+    text = _text
     policy = load_render_policy()
 
     with session_scope() as session:
@@ -446,6 +454,17 @@ def generate_clip(clip_id: uuid.UUID) -> dict[str, Any]:
         )
         result = plan_assembly(
             pieces=measured,
+            # Pooled across every span of every piece, because one fill zoom is
+            # set for the whole plan and the thing that may lower it therefore
+            # has to be everything the clip will show.
+            text_runs=tuple(
+                run
+                for piece in measured
+                for span in piece.spans
+                for run in _text_runs_for(
+                    piece.source, span=span, template=inputs.spec, text=text, policy=policy
+                )
+            ),
             template=inputs.spec,
             template_name=inputs.template_name,
             template_version=inputs.template_version,
@@ -474,6 +493,17 @@ def generate_clip(clip_id: uuid.UUID) -> dict[str, Any]:
                     loudness=loudness,
                     policy=policy,
                     words=inputs.words,
+                )
+                if inputs.span is not None
+                else ()
+            ),
+            text_runs=(
+                _text_runs_for(
+                    source,
+                    span=inputs.span,
+                    template=inputs.spec,
+                    text=text,
+                    policy=policy,
                 )
                 if inputs.span is not None
                 else ()
@@ -1018,6 +1048,48 @@ def _zoom_path_for(
             min_cut_s=policy.zoom.min_cut_s,
         ),
     )
+
+
+def _text_runs_for(
+    source: SourceMedia,
+    *,
+    span: Span,
+    template: TemplateSpec,
+    text: TextScanner | None,
+    policy: RenderPolicy,
+) -> tuple[TextRun, ...]:
+    """Where this span has words burned into it, or nothing at all.
+
+    **Every failure here is "nothing at all"**, the third time that sentence
+    appears in this module and for the third identical reason: what the guard
+    does with a scan is an improvement on a clip that renders either way, and a
+    render that failed over a measurement is not.
+
+    Skipped entirely - not run and discarded - when the policy asks for no
+    frames or the template crops nothing sideways. A pad has no edge for a word
+    to fall across, and a decode nobody uses is budget spent on nothing.
+    """
+    if text is None or policy.text.frames < 2:
+        return ()
+    if crop_window_ratio(template, source) is None:
+        return ()
+    try:
+        scan = text.scan(
+            TextScanRequest(
+                storage_key=source.storage_key,
+                start_s=span.start_s,
+                end_s=span.end_s,
+                frames=policy.text.frames,
+            )
+        ).result
+    except CrosError as exc:
+        logger.warning(
+            "clip.text_scan_failed",
+            storage_key=source.storage_key,
+            error=str(exc),
+        )
+        return ()
+    return scan.runs
 
 
 def _crop_path_for(

@@ -52,6 +52,7 @@ from cros.infrastructure.storage.s3_storage import S3Storage
 from cros.infrastructure.video import SCANNER_ID, FfmpegRenderer, FfmpegSalienceScanner
 from cros.infrastructure.video.face_scanner import YuNetSalienceScanner
 from cros.infrastructure.video.loudness import PROBE_ID, FfmpegLoudnessProbe
+from cros.infrastructure.video.text_scanner import MorphologyTextScanner
 
 logger = get_logger(__name__)
 
@@ -113,6 +114,31 @@ def build_salience_scanner(
             SCANNER_ID,
         )
     return None, "none (crops stay centred)"
+
+
+def build_text_scanner(
+    storage: StorageProvider,
+    settings: Settings,
+) -> tuple[MorphologyTextScanner | None, str]:
+    """The scanner that finds burned-in words, and the name of what was chosen.
+
+    Unlike :func:`build_salience_scanner` there is nothing to choose between:
+    one adapter, no model file, and the only way it can be unavailable is
+    OpenCV not being installed - which is the same extra the face detector
+    needs and is already checked at start-up beside it.
+
+    ``None`` means the crop is placed exactly where it was placed before this
+    existed. That is a worse clip on footage with a headline burned across it
+    and an identical one everywhere else, which is the right shape for a
+    failure nobody chose.
+    """
+    scanner = MorphologyTextScanner(storage=storage, ffmpeg_path=settings.ffmpeg_path)
+    try:
+        scanner.preflight()
+    except CrosError as exc:
+        logger.warning("textscan.unavailable", error=str(exc), fallback="crops stay centred")
+        return None, "none (words may be cut)"
+    return scanner, scanner.detector_id
 
 
 def build_llm_client(settings: Settings | None = None) -> LLMClient:
@@ -641,6 +667,7 @@ def configure_content_from_settings(settings: Settings | None = None) -> None:
         loudness=FfmpegLoudnessProbe(storage=storage, ffmpeg_path=resolved.ffmpeg_path),
     )
     scanner, scanner_name = build_salience_scanner(storage, resolved)
+    text, text_name = build_text_scanner(storage, resolved)
     clip_tasks.configure_clips(
         renderer=FfmpegRenderer(
             storage=storage,
@@ -656,6 +683,7 @@ def configure_content_from_settings(settings: Settings | None = None) -> None:
         # renderer beside them uses, and nothing else.
         scanner=scanner,
         loudness=FfmpegLoudnessProbe(storage=storage, ffmpeg_path=resolved.ffmpeg_path),
+        text=text,
     )
     logger.info(
         "content.configured",
@@ -663,6 +691,7 @@ def configure_content_from_settings(settings: Settings | None = None) -> None:
         transcriber="faster-whisper",
         scanner=scanner_name,
         loudness=PROBE_ID,
+        textscan=text_name,
     )
 
 

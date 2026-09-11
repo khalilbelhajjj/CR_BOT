@@ -26,7 +26,7 @@ source material at all and gets its own path.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from decimal import Decimal
 
@@ -34,6 +34,7 @@ from cros.core.content.models import quantize_time
 from cros.core.domain.enums import ContentType
 from cros.core.domain.rules_spec import ContentConstraints, ModificationPolicy
 from cros.core.policies.render_loader import RenderPolicy
+from cros.core.render.framing import crop_window_ratio
 from cros.core.render.layout import TileBand
 from cros.core.render.models import (
     Assemble,
@@ -60,6 +61,8 @@ from cros.core.render.models import (
     Trim,
     ZoomPoint,
 )
+from cros.core.render.textguard import TextRun
+from cros.core.render.textguard import guard as guard_text
 
 
 def plan_clip(
@@ -76,6 +79,7 @@ def plan_clip(
     crop_path: Sequence[FramePoint] = (),
     zoom_path: Sequence[ZoomPoint] = (),
     tile_band: TileBand | None = None,
+    text_runs: Sequence[TextRun] = (),
 ) -> PlanResult:
     """Decide what to render, or refuse and say why.
 
@@ -102,6 +106,12 @@ def plan_clip(
     subject out of frame, so the only thing that has to be true for it to be
     safe is that it was asked for - and the policy's ``max_punches`` is where
     that is said, once, for every template.
+
+    ``text_runs`` is where the words already burned into the picture are,
+    measured by :mod:`cros.core.ports.textscan`. Unlike both paths it is not a
+    decision arriving from outside - it is a *fact*, and what to do about it is
+    decided here by :mod:`cros.core.render.textguard`, because the answer may
+    be to change the fill zoom and the fill zoom is this function's to set.
     """
     factors: list[PlanFactor] = []
 
@@ -146,6 +156,18 @@ def plan_clip(
     if any(factor.impact is PlanImpact.REFUSAL for factor in factors):
         return PlanResult(None, tuple(factors), policy.version_tag, now)
 
+    # Before the operations, because the guard may lower the fill zoom and the
+    # reframe is built out of it, and before the disclosure, because a fill
+    # that was capped and then described at the template's number is exactly
+    # the class of defect the disclosure exists to catch.
+    paths, fill_zoom = _guard_text(
+        template=template,
+        source=source,
+        paths=(_crop_path(template, crop_path, factors),),
+        runs=text_runs,
+        factors=factors,
+    )
+
     ops = _operations(
         start_s=start_s,
         end_s=end_s,
@@ -156,14 +178,15 @@ def plan_clip(
         hook_card=hook_card,
         clip_duration_s=duration,
         tile_band=tile_band,
+        fill_zoom=fill_zoom,
     )
     # Asked again, because the hook card is planned in there and can refuse: a
     # hook nobody can read in the seconds it is up is not fixed by rendering it.
     if any(factor.impact is PlanImpact.REFUSAL for factor in factors):
         return PlanResult(None, tuple(factors), policy.version_tag, now)
-    _disclose(source, template, constraints, factors)
+    _disclose(source, template, constraints, factors, fill_zoom=fill_zoom)
 
-    path = _crop_path(template, crop_path, factors)
+    path = paths[0]
     plan = RenderPlan(
         cuts=(
             Cut(
@@ -201,6 +224,7 @@ def plan_assembly(
     now: datetime,
     hook_card: str | None = None,
     tile_band: TileBand | None = None,
+    text_runs: Sequence[TextRun] = (),
 ) -> PlanResult:
     """Decide what to edit together, or refuse and say why.
 
@@ -234,6 +258,12 @@ def plan_assembly(
     does the re-timing, and the caller supplies cues already on the output
     clock; a template with captions on and no cues is refused by the renderer,
     where the cues are.
+
+    ``text_runs`` is every run of burned-in text found across *all* the pieces,
+    pooled rather than kept per cut. One fill zoom is set for the whole plan,
+    so the constraint that decides it has to be the whole plan's too; and the
+    slide each cut gets is computed against that one zoom, which is why the
+    pooling happens here rather than in the caller.
     """
     factors: list[PlanFactor] = []
 
@@ -388,6 +418,18 @@ def plan_assembly(
     if any(factor.impact is PlanImpact.REFUSAL for factor in factors):
         return PlanResult(None, tuple(factors), policy.version_tag, now)
 
+    # Against the first piece's geometry, as every other geometry decision in
+    # this function is: one reframe fits every cut, and it is built out of one
+    # source's shape whether or not the others share it.
+    guarded, fill_zoom = _guard_text(
+        template=template,
+        source=first_source,
+        paths=tuple(cut.crop_path for cut in cuts),
+        runs=text_runs,
+        factors=factors,
+    )
+    cuts = [replace(cut, crop_path=path) for cut, path in zip(cuts, guarded, strict=True)]
+
     # The trim the single-span path puts first is replaced by the assembly, and
     # everything after it - reframe, overlays, watermark, audio - is identical:
     # those operate on the finished frame, which does not care how many pieces
@@ -411,6 +453,7 @@ def plan_assembly(
         # The first cut's duration would be the wrong number to check a card
         # against: it is one piece of the clip the card opens.
         clip_duration_s=total,
+        fill_zoom=fill_zoom,
     )
     if any(factor.impact is PlanImpact.REFUSAL for factor in factors):
         return PlanResult(None, tuple(factors), policy.version_tag, now)
@@ -419,7 +462,7 @@ def plan_assembly(
         *(op for op in tail if not isinstance(op, Trim)),
     )
 
-    _disclose(first_source, template, constraints, factors)
+    _disclose(first_source, template, constraints, factors, fill_zoom=fill_zoom)
     factors.append(
         PlanFactor(
             code="assembled_from_pieces",
@@ -873,6 +916,149 @@ def _crop_path(
     return tuple(path)
 
 
+def _guard_text(
+    *,
+    template: TemplateSpec,
+    source: SourceMedia,
+    paths: Sequence[Sequence[FramePoint]],
+    runs: Sequence[TextRun],
+    factors: list[PlanFactor],
+) -> tuple[tuple[tuple[FramePoint, ...], ...], Decimal | None]:
+    """Keep the crop's edges out of the burned-in words, and say what it cost.
+
+    Returns each cut's path - possibly slid, possibly invented - and the fill
+    zoom the reframe should actually use. ``None`` for the second means the
+    template's own, which is the answer for nearly every clip.
+
+    **The path this produces is not gated on ``follow_picture``, and that is
+    deliberate.** The gate in :func:`_crop_path` exists because a crop that
+    *follows the picture* is a behaviour the template is entitled to turn off.
+    This is not that behaviour: it is the difference between publishing a word
+    and publishing most of one, it moves the crop by the smallest amount that
+    keeps it whole, and no template has ever asked for its words cut in half.
+
+    **Two passes, because the fix changes the question.** The window the guard
+    checks is the share of the width the crop keeps, which for a blurred fill
+    is set by the very zoom this may lower. So a cap found in the first pass is
+    applied and the slides are recomputed against the wider window - at which
+    point the text fits, and the crop is usually back in the middle where it
+    started.
+    """
+    kept = tuple(tuple(path) for path in paths)
+    window = crop_window_ratio(template, source)
+    if not runs or window is None:
+        # Nothing measured, or a template that crops nothing sideways - a pad,
+        # or a source no wider in proportion than the frame. There is no edge
+        # for a word to fall across.
+        return kept, None
+
+    first = tuple(_guard_path(path, runs, window) for path in kept)
+    caps = [cap for _path, cap in first if cap is not None]
+    if not caps:
+        return _slid(kept, tuple(path for path, _cap in first), factors), None
+
+    cap = min(caps)
+    if template.fit is not FitMode.BLUR or cap >= template.fill_zoom:
+        # **A crop that cannot be widened.** ``CROP`` keeps what the aspect
+        # ratios leave it and ignores ``fill_zoom`` entirely, so there is no
+        # zoom to lower and the text is wider than anything this template can
+        # hold. Said rather than silently half-fixed: the remedy is a template,
+        # and it is the operator's to choose.
+        factors.append(
+            PlanFactor(
+                code="text_wider_than_the_crop",
+                label="Words in the picture are wider than this frame can keep",
+                impact=PlanImpact.DISCLOSURE,
+                detail=(
+                    "The footage has text burned into it that is wider than the crop, "
+                    "so an edge of the frame falls inside it and a word is published "
+                    "cut in half. This template cannot widen - a crop keeps what the "
+                    "shapes of the two frames leave it. A template that fills with a "
+                    "blur can, and would keep the whole line."
+                ),
+            )
+        )
+        return _slid(kept, tuple(path for path, _cap in first), factors), None
+
+    widened = Decimal("1") / cap
+    second = tuple(_guard_path(path, runs, widened) for path in kept)
+    lost = (Decimal(100) * (Decimal("1") - Decimal("1") / template.fill_zoom)).quantize(
+        Decimal("1")
+    )
+    factors.append(
+        PlanFactor(
+            code="fill_capped_to_keep_text",
+            label=f"Filled at {cap}x instead of {template.fill_zoom}x, to keep the words whole",
+            impact=PlanImpact.ADJUSTMENT,
+            detail=(
+                f"This template fills the frame by drawing the source {template.fill_zoom}x "
+                f"wide and cropping the sides, which discards {lost}% of the width. The "
+                "footage has text burned across more than what is left, so no position "
+                "for the crop keeps it whole - the clip would publish a word with its "
+                f"first or last letters missing. Drawn at {cap}x instead: more of the "
+                "frame is the blurred copy, and the line is readable."
+            ),
+        )
+    )
+    return _slid(kept, tuple(path for path, _cap in second), factors), cap
+
+
+def _slid(
+    before: Sequence[Sequence[FramePoint]],
+    after: tuple[tuple[FramePoint, ...], ...],
+    factors: list[PlanFactor],
+) -> tuple[tuple[FramePoint, ...], ...]:
+    """The guarded paths, with a disclosure if any of them actually moved.
+
+    Disclosed for the reason the crop path itself is: the move is visible in
+    the output and invisible everywhere else, and "why is this clip off-centre"
+    is a question somebody will ask about a frame nobody can explain.
+    """
+    if all(tuple(one) == other for one, other in zip(before, after, strict=True)):
+        return after
+    factors.append(
+        PlanFactor(
+            code="crop_slid_off_text",
+            label="The crop was nudged sideways to avoid cutting a word in half",
+            impact=PlanImpact.ADJUSTMENT,
+            detail=(
+                "The footage has text burned into it, and an edge of the frame fell "
+                "inside it - which publishes a word with letters missing rather than a "
+                "word. The crop moved by the smallest amount that puts both edges in "
+                "the gaps. Nothing else about the framing changed."
+            ),
+        )
+    )
+    return after
+
+
+def _guard_path(
+    path: Sequence[FramePoint],
+    runs: Sequence[TextRun],
+    window: Decimal,
+) -> tuple[tuple[FramePoint, ...], Decimal | None]:
+    """One cut's path through the guard, and the cap it would need.
+
+    An empty path is guarded as the centred crop it describes, and comes back
+    as a one-point path only if the centre actually moved. That asymmetry is
+    the point: a clip whose words are already clear renders the filtergraph it
+    has always rendered, byte for byte.
+    """
+    points = path or (FramePoint(at_s=Decimal("0"), centre_x=Decimal("0.5")),)
+    guarded = [guard_text(point.centre_x, runs, window_ratio=window) for point in points]
+    cap = min((result.zoom_cap for result in guarded if result.zoom_cap is not None), default=None)
+    pairs = zip(guarded, points, strict=True)
+    if all(result.centre_x == point.centre_x for result, point in pairs):
+        return tuple(path), cap
+    return (
+        tuple(
+            replace(point, centre_x=result.centre_x)
+            for point, result in zip(points, guarded, strict=True)
+        ),
+        cap,
+    )
+
+
 def _check_captions(
     template: TemplateSpec,
     policy: RenderPolicy,
@@ -971,6 +1157,11 @@ def _operations(
     clip_duration_s: Decimal | None = None,
     tile_band: TileBand | None = None,
     any_tiles: bool = False,
+    #: What the fill actually zooms by, which is the template's number unless
+    #: the text guard lowered it to keep a word whole. Defaulted so that every
+    #: caller which has no opinion gets the template's, as they all did before
+    #: the guard existed.
+    fill_zoom: Decimal | None = None,
 ) -> tuple[RenderOp, ...]:
     """The steps, in the order the renderer must apply them.
 
@@ -1037,7 +1228,7 @@ def _operations(
             height=template.height,
             fit=fit,
             background=template.background,
-            zoom=template.fill_zoom,
+            zoom=template.fill_zoom if fill_zoom is None else fill_zoom,
             tiles=tiles if fit is FitMode.STACK else None,
         )
     )
@@ -1221,6 +1412,8 @@ def _disclose(
     template: TemplateSpec,
     constraints: ContentConstraints | None,
     factors: list[PlanFactor],
+    *,
+    fill_zoom: Decimal | None = None,
 ) -> None:
     """Everything true and worth saying that changed nothing."""
     if _brief_modification_policy(constraints) is ModificationPolicy.UNKNOWN:
@@ -1253,7 +1446,7 @@ def _disclose(
     elif template.fit is FitMode.CROP:
         _disclose_crop(source, template, factors)
     elif template.fit is FitMode.BLUR:
-        _disclose_fill(source, template, factors)
+        _disclose_fill(source, template, factors, fill_zoom=fill_zoom)
 
 
 def _check_brief_requirements(
@@ -1297,6 +1490,8 @@ def _disclose_fill(
     source: SourceMedia,
     template: TemplateSpec,
     factors: list[PlanFactor],
+    *,
+    fill_zoom: Decimal | None = None,
 ) -> None:
     """Say how much of the frame the picture actually occupies, and what it cost.
 
@@ -1312,7 +1507,11 @@ def _disclose_fill(
     than in this function.
     """
     assert source.width is not None and source.height is not None  # geometry_known
-    drawn_width = Decimal(template.width) * template.fill_zoom
+    # The zoom that will be *rendered*, which is the template's unless the text
+    # guard lowered it. Describing the template's number after capping it would
+    # put a figure in the record that no frame of the output has.
+    zoom = template.fill_zoom if fill_zoom is None else fill_zoom
+    drawn_width = Decimal(template.width) * zoom
     drawn_height = drawn_width * Decimal(source.height) / Decimal(source.width)
     filled = min(Decimal(1), drawn_height / Decimal(template.height)) * 100
     kept = min(Decimal(1), Decimal(template.width) / drawn_width) * 100
@@ -1337,7 +1536,7 @@ def _disclose_fill(
             label=label,
             impact=PlanImpact.DISCLOSURE,
             detail=(
-                f"{source.width}x{source.height} drawn at {template.fill_zoom}x into "
+                f"{source.width}x{source.height} drawn at {zoom}x into "
                 f"{template.width}x{template.height}, keeping "
                 f"{kept.quantize(Decimal('1'))}% of the source width. Filling more of "
                 "the screen means discarding more of the sides; nothing here decides "

@@ -220,6 +220,27 @@ zoom:
   min_cut_s: "4"
 
 # =============================================================================
+# Text already in the picture
+# =============================================================================
+#
+# **Not cutting a word in half.**
+#
+# A fill draws the source wider than the frame and crops the sides off - at
+# 1.35x it discards 26% of the width, always the same 26% - and a title burned
+# across the whole width loses its first and last letters. It shipped: a frame
+# reading MAXIMUM OVERALL LOSS was published as AXIMUM OVERALL LOS, and nothing
+# in the pipeline was wrong. The crop was the size that was planned.
+#
+# The remedy is in cros.core.render.textguard: slide the crop into the gaps if
+# any position is clear, and only if none is, fill less hard so the whole line
+# survives. Both are cheap; the second is visible and is disclosed on the card.
+text:
+  # How many frames of a cut are measured and intersected to decide what stood
+  # still. Set to 0 to turn the guard off entirely - no decode, and the crop
+  # every clip had before this existed.
+  frames: 5
+
+# =============================================================================
 # Pacing
 # =============================================================================
 #

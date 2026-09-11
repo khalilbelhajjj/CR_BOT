@@ -203,6 +203,36 @@ class ZoomBounds(BaseModel):
             raise ValueError(f"a punch has to take some time, got {self.attack_s}")
 
 
+class TextBounds(BaseModel):
+    """How hard to look for words already burned into the picture.
+
+    One knob, and it is the number of frames, because everything else about
+    this measurement is a fact about letters rather than a preference: how tall
+    a line of type is and how far apart two words sit do not vary by
+    deployment, and pretending they did would put six numbers in this file that
+    nobody could ever have a reason to change.
+
+    ``frames`` at 0 turns the whole guard off - no decode, no scan, and the
+    centred crop every clip had before it existed.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    #: How many frames across a cut are measured and agreed on. Two is the
+    #: floor at which "it did not move" means anything at all; past about eight
+    #: the intersection starts rejecting captions that legitimately change
+    #: halfway through a long cut, which is the wrong answer - half a cut of
+    #: text is still text the crop must not bisect.
+    frames: Annotated[int, Field(ge=0, le=8)]
+
+    def model_post_init(self, _context: object) -> None:
+        if self.frames == 1:
+            raise ValueError(
+                "one frame cannot show that anything stood still; use 0 to turn the "
+                "text guard off, or 2 and up to measure it"
+            )
+
+
 class PacingBounds(BaseModel):
     """How much room a cut keeps around the speech inside it.
 
@@ -374,6 +404,7 @@ class RenderPolicy(BaseModel):
     encode: EncodeSettings
     framing: FramingBounds
     zoom: ZoomBounds
+    text: TextBounds
     pacing: PacingBounds
     captions: CaptionBounds
     hook_card: HookCardBounds
