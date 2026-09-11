@@ -37,6 +37,7 @@ from cros.core.render.models import (
     TemplateSpec,
     Trim,
     WatermarkSpec,
+    ZoomPoint,
     plan_from_payload,
 )
 from cros.core.render.planner import plan_assembly, plan_clip
@@ -76,6 +77,7 @@ __all__ = [
     "TemplateSpec",
     "Trim",
     "WatermarkSpec",
+    "ZoomPoint",
     "check_clip",
     "plan_assembly",
     "plan_clip",

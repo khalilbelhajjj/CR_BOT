@@ -58,6 +58,7 @@ from cros.core.render.models import (
     Span,
     TemplateSpec,
     Trim,
+    ZoomPoint,
 )
 
 
@@ -73,6 +74,7 @@ def plan_clip(
     now: datetime,
     hook_card: str | None = None,
     crop_path: Sequence[FramePoint] = (),
+    zoom_path: Sequence[ZoomPoint] = (),
     tile_band: TileBand | None = None,
 ) -> PlanResult:
     """Decide what to render, or refuse and say why.
@@ -92,6 +94,14 @@ def plan_clip(
     means the centred crop every clip has always had. The template still
     decides: a path handed to a template with ``follow_picture`` off is dropped
     here, because the template is the thing an operator edits and reads.
+
+    ``zoom_path`` is how tight the frame is over the cut, decided against the
+    audio by :mod:`cros.core.render.dynamics`. Empty is the ordinary answer and
+    means a frame that never pushes in. Unlike the crop path it is *not* gated
+    on a template flag: it removes nothing from the picture and cannot put the
+    subject out of frame, so the only thing that has to be true for it to be
+    safe is that it was asked for - and the policy's ``max_punches`` is where
+    that is said, once, for every template.
     """
     factors: list[PlanFactor] = []
 
@@ -161,6 +171,7 @@ def plan_clip(
                 start_s=start_s,
                 end_s=end_s,
                 crop_path=path,
+                zoom_path=tuple(zoom_path),
                 tiles=tile_band if template.fit is FitMode.STACK else None,
             ),
         ),
@@ -271,6 +282,7 @@ def plan_assembly(
                     start_s=start_s,
                     end_s=end_s,
                     crop_path=_crop_path(template, piece.path_for(position), factors),
+                    zoom_path=piece.zoom_for(position),
                     tiles=piece.tiles_for(position) if template.fit is FitMode.STACK else None,
                 )
             )

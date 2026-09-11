@@ -105,6 +105,13 @@ class Settings(BaseSettings):
     #: The family libass looks for in burned captions. It falls back to whatever
     #: the system has, which is one of the things the human review is for.
     caption_font: str = "Arial"
+    #: The YuNet weights, for placing a crop on whoever is speaking. Unset, no
+    #: crop is placed and every clip is centred exactly as it always was - the
+    #: same rule the transcription and LLM extras follow, and the reason this
+    #: is a path rather than a download: a render worker that fetches a model on
+    #: first use is a worker that fails the first clip after every deploy, and
+    #: fails it differently behind a proxy.
+    yunet_model_path: str = ""
 
     # --- Language model (open question 5) -----------------------------------
     #: The parser and the ethical gate both run through this. Unset, the
@@ -393,6 +400,21 @@ class Settings(BaseSettings):
     #: on the best-ranked work available, so lowering this does not slow the
     #: pipeline evenly - it narrows it to the campaigns worth the most.
     sweeper_batch_size: Annotated[int, Field(ge=1, le=500)] = 25
+    #: Which machines the sweeper is allowed to walk, comma-separated:
+    #: ``campaign``, ``asset``, ``clip``. Empty means all three.
+    #:
+    #: **It exists because "run by itself" and "spend by itself" are different
+    #: questions and there was only one switch for both.** The campaign walker
+    #: goes through the parser and the ethical gate, and both call a model that
+    #: bills; the asset and clip walkers transcribe, detect, cut and render,
+    #: all of it local compute on hardware already paid for. Turning the
+    #: sweeper on to get clips made automatically also resumed automatic
+    #: spending on campaign gates - which is exactly what was switched off on
+    #: 2026-09-08 after a timer burned 1.80 USD in an hour.
+    #:
+    #: The default is the free half. A campaign still reaches a human, and
+    #: everything after that human says yes happens without one.
+    sweeper_kinds: str = "asset,clip"
     #: Minutes between ticks.
     sweeper_interval_minutes: Annotated[int, Field(ge=1, le=1440)] = 10
 

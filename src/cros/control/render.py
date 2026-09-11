@@ -28,6 +28,7 @@ from cros.control.views import (
     AccountView,
     CampaignView,
     ChannelChoice,
+    ClipPage,
     ClipView,
     MarketReadingView,
     PostView,
@@ -381,17 +382,46 @@ def clip_card(view: ClipView) -> str:
     return "\n".join(lines)
 
 
-def clip_queue_summary(views: list[ClipView]) -> str:
-    """What is waiting to be watched, before the cards arrive."""
-    if not views:
+def clip_queue_summary(page: ClipPage) -> str:
+    """What is waiting to be watched, before the cards arrive.
+
+    **It counts the queue, not the page.** The cards are capped because each
+    one carries a video, and for as long as this counted what it had just sent,
+    an operator with ninety-nine clips waiting was told there were five.
+    Nothing anywhere else contradicted it, so the backlog was invisible from
+    the phone - which is the only place decisions are made.
+
+    A capped queue is stated as "Clips 1-5 of 99" and the next page is named as
+    the command that fetches it. Without that line an operator who cannot see
+    how to move forward re-runs the one command they know and is handed the
+    same five clips again, for ever.
+    """
+    if not page.views:
+        if page.total and page.offset:
+            # Past the end, which happens when clips were decided between two
+            # pages. "No clips are waiting" here would be a lie about the queue
+            # rather than a fact about the page.
+            return (
+                f"Nothing on this page - the queue has shrunk to {page.total} clip(s).\n"
+                "Start again with /clips."
+            )
         return "No clips are waiting for a decision."
 
-    lines = [f"{len(views)} clip(s) waiting to be watched:"]
+    first = page.offset + 1
+    last = page.offset + len(page.views)
+    lines = [
+        f"Clips {first}-{last} of {page.total} waiting, oldest first:"
+        if page.total > len(page.views)
+        else f"{page.total} clip(s) waiting to be watched:"
+    ]
     lines.extend(
         f"- {_short(view.clip_id)}  {view.content_type}"
         f"{'' if view.campaign_title is None else '  ' + view.campaign_title}"
-        for view in views
+        for view in page.views
     )
+    if page.next_offset is not None:
+        lines.append("")
+        lines.append(f"{page.total - last} more.  Next: /clips {page.next_offset}")
     return "\n".join(lines)
 
 

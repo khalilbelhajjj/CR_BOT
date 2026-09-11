@@ -72,6 +72,7 @@ from cros.control.views import (
     AccountView,
     CampaignView,
     ChannelChoice,
+    ClipPage,
     ClipView,
     MarketReadingView,
     PostView,
@@ -160,6 +161,7 @@ from cros.infrastructure.postgres.posts import post_store
 from cros.infrastructure.postgres.runway import runway_store
 from cros.infrastructure.postgres.scores import score_store
 from cros.infrastructure.postgres.session import session_scope
+from cros.infrastructure.postgres.templates import template_store
 from cros.infrastructure.postgres.transitions import TransitionService, transition_service
 from cros.infrastructure.workers.asset_tasks import MEDIA_SUFFIXES, media_type_of_url
 from cros.infrastructure.workers.guards import ensure_operations_allowed
@@ -559,16 +561,81 @@ class ControlPlane:
         """
         return work_done(days=days, clock=self._clock)
 
-    def clip_queue(self, *, limit: int = 10) -> list[ClipView]:
-        """Clips waiting to be watched, oldest first.
+    def template_names(self) -> tuple[str, ...]:
+        """Every active template's name, for anything that has to match one."""
+        with session_scope() as session:
+            return tuple(
+                sorted({row.name for row in template_store.all(session, active_only=True)})
+            )
+
+    def choose_template(self, campaign_id: uuid.UUID, name: str, *, by_user_id: int) -> str:
+        """Record which template a campaign's clips are cut with, or list them.
+
+        Authorised like every other decision the phone makes. It is not a
+        transition and needs no token: it changes what the *next* cut will use
+        and moves nothing, so there is no state it could be stale against.
+
+        A name that matches no active template is refused with the list. The
+        alternative - storing it and failing at the cut, hours later, inside a
+        worker - is the shape of defect this codebase keeps finding.
+        """
+        self.authorise(by_user_id)
+        with session_scope() as session:
+            campaign = session.get(Campaign, campaign_id)
+            if campaign is None:
+                return f"No campaign {str(campaign_id)[:8]}."
+            available = sorted({row.name for row in template_store.all(session, active_only=True)})
+            current = (campaign.extra or {}).get("clip_template")
+
+            if not name:
+                lines = [f"Templates available ({len(available)}):"]
+                lines.extend(
+                    f"- {candidate}" + ("   <- this campaign's" if candidate == current else "")
+                    for candidate in available
+                )
+                lines.append("")
+                lines.append(f"Choose one with:  /template {campaign_id} <name>")
+                return "\n".join(lines)
+
+            if name not in available:
+                return f"No active template called {name!r}.\nThere is: " + ", ".join(available)
+
+            # ``extra`` is JSONB and SQLAlchemy does not see a mutation of the
+            # dict in place, so it is replaced rather than updated.
+            campaign.extra = {**(campaign.extra or {}), "clip_template": name}
+            logger.info(
+                "campaign.template_chosen",
+                campaign_id=str(campaign_id),
+                template=name,
+                actor=str(by_user_id),
+            )
+            return (
+                f"{str(campaign_id)[:8]} cuts with {name}.\n"
+                "Its footage becomes clips without anybody asking; they arrive in /clips."
+            )
+
+    def clip_queue(self, *, limit: int = 10, offset: int = 0) -> ClipPage:
+        """One page of the clips waiting to be watched, oldest first.
 
         Oldest first, unlike the campaign queue, which ranks by what is worth
         doing. Nothing ranks clips: they are all equally finished, and a clip
         that has been waiting since Tuesday is the one to look at.
+
+        The count and the page are read in **one** transaction, so the "5 of
+        99" an operator is shown describes one instant. Two transactions would
+        eventually show a page of five out of a total of four, which is the
+        kind of number that costs a reader their trust in every other number on
+        the card.
         """
         with session_scope() as session:
-            rows = clip_store.in_state(session, ClipState.VIDEO_REVIEW_REQUIRED, limit=limit)
-            return [self._clip_view(session, row) for row in rows]
+            rows = clip_store.in_state(
+                session, ClipState.VIDEO_REVIEW_REQUIRED, limit=limit, offset=offset
+            )
+            return ClipPage(
+                views=[self._clip_view(session, row) for row in rows],
+                total=clip_store.count_in_state(session, ClipState.VIDEO_REVIEW_REQUIRED),
+                offset=offset,
+            )
 
     def clip(self, clip_id: uuid.UUID) -> ClipView:
         with session_scope() as session:
@@ -840,8 +907,15 @@ class ControlPlane:
         """
         view = self.clip(clip_id)
         specs = actions_for("clip", view.state)
+        questions = prompts_for(CLIP_ENTITY, view.state)
 
         with session_scope() as session:
+            # Transitions first, questions after, which keeps the property the
+            # terminal flag used to keep on its own: "Approve" is under the
+            # thumb and every way of ending the clip is further away. The four
+            # rejections ask instead of moving now, so they are no longer
+            # ``ActionSpec``s and the renderer cannot sort them by ``terminal``
+            # - the order they are minted in is the order they appear in.
             buttons = tuple(
                 self._actions.issue(
                     session,
@@ -851,6 +925,15 @@ class ControlPlane:
                     ttl=self._ttl,
                 )
                 for spec in specs
+            ) + tuple(
+                self._actions.offer_prompt(
+                    session,
+                    spec=question,
+                    entity_id=clip_id,
+                    issued_to_user_id=to_user_id,
+                    ttl=self._ttl,
+                )
+                for question in questions
             )
 
         text = clip_card(view)
@@ -1064,7 +1147,12 @@ class ControlPlane:
         return result
 
     def submit_url(
-        self, link: str, *, by_user_id: int, campaign_id: uuid.UUID | None = None
+        self,
+        link: str,
+        *,
+        by_user_id: int,
+        campaign_id: uuid.UUID | None = None,
+        clip_template: str | None = None,
     ) -> dict[str, Any]:
         """Take footage from a link that is not Drive, and index what lands.
 
@@ -1102,6 +1190,7 @@ class ControlPlane:
             source_url=link,
             campaign_id=campaign_id,
             note=f"pasted link: {link}",
+            clip_template=clip_template,
         )
         result: dict[str, Any] = {"asset_id": str(asset_id), "media_type": media_type}
         try:
@@ -1538,6 +1627,13 @@ class ControlPlane:
             self._posts.observe(entity_id, views=int(value), actor=actor)
         elif spec.action is ControlAction.CLEAR_ETHICAL_FLAG:
             self._ethics.clear(entity_id, reason=str(value), actor=actor)
+        elif spec.entity_type == CLIP_ENTITY:
+            # Both halves, in one sentence. ``spec.reason`` is the category the
+            # button filed it under and ``value`` is what the operator actually
+            # saw; the rejection is terminal, so this string is the entire
+            # record of why a clip that cost money was thrown away, and either
+            # half alone has been tried and found wanting.
+            self._clips.reject(entity_id, reason=f"{spec.reason} {value}".strip(), actor=actor)
         else:  # pragma: no cover - a spec added without a route
             raise CrosError(
                 f"No route for answered action {spec.action.value}",

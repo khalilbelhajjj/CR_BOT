@@ -20,7 +20,7 @@ from cros.core.control import (
     prompt_for,
     spec_for,
 )
-from cros.core.control.prompts import _ENTITY_STATES, prompts_for
+from cros.core.control.prompts import _ENTITY_STATES, MAX_PLACEHOLDER, prompts_for
 from cros.core.domain.enums import CampaignState, ClipState, PostState, Remedy
 from cros.core.domain.state_machine import get_machine
 from cros.core.errors import CrosError
@@ -245,46 +245,56 @@ def test_action_values_are_stable_strings() -> None:
     }
 
 
-def test_a_clip_at_review_offers_one_approval_and_four_refusals() -> None:
-    """The four rejections exist because a button carries no free text.
+def test_a_clip_at_review_moves_one_way_and_asks_four() -> None:
+    """Approving is a transition; every rejection is a question.
 
-    ``reject_clip`` refuses an empty reason - the rejection is terminal and
-    nothing else records what was wrong - so the reason has to come from
-    *which* button was pressed rather than from prose nobody can type into a
-    keyboard that has none.
+    The rejections used to be transitions carrying a canned sentence, and the
+    operator's verdict on that was that the card blocked: pressing one ended
+    the clip against a reason CROS had written, with nowhere to say where the
+    problem actually was. They ask now, so a clip at review offers exactly one
+    button that moves it.
     """
     offered = actions_for(CLIP_ENTITY, ClipState.VIDEO_REVIEW_REQUIRED)
+    asked = prompts_for(CLIP_ENTITY, ClipState.VIDEO_REVIEW_REQUIRED)
 
-    assert [spec.action for spec in offered] == [
-        ControlAction.APPROVE_CLIP,
+    assert [spec.action for spec in offered] == [ControlAction.APPROVE_CLIP]
+    assert offered[0].terminal is False
+    assert [spec.action for spec in asked] == [
         ControlAction.REJECT_CLIP_CUT,
         ControlAction.REJECT_CLIP_MOMENT,
         ControlAction.REJECT_CLIP_CAPTION,
         ControlAction.REJECT_CLIP_QUALITY,
     ]
-    # Approval first, every terminal refusal after it - the same rule that
-    # keeps a campaign's Discard button away from the thumb.
-    assert offered[0].terminal is False
-    assert all(spec.terminal for spec in offered[1:])
+    assert all(spec.kind is ReplyKind.REASON for spec in asked)
 
 
-def test_every_clip_rejection_records_a_distinct_reason() -> None:
+def test_every_clip_rejection_records_a_distinct_category() -> None:
     """The whole point of having four of them.
 
-    Four buttons recording one sentence would be one button wearing four hats,
-    and the audit log would say nothing about what was wrong with the clip -
-    which is the only thing it is there to say, since the rejection is
-    terminal and the next attempt is a different clip.
+    Four buttons filing one category would be one button wearing four hats.
+    The category is only half the record now - the operator's own sentence is
+    stored with it - but it is the half that makes a hundred rejections
+    readable, so it still has to differ per button.
     """
-    reasons = [
-        spec.reason
-        for spec in actions_for(CLIP_ENTITY, ClipState.VIDEO_REVIEW_REQUIRED)
-        if spec.terminal
-    ]
+    reasons = [spec.reason for spec in prompts_for(CLIP_ENTITY, ClipState.VIDEO_REVIEW_REQUIRED)]
 
     assert len(reasons) == 4
     assert len(set(reasons)) == 4
     assert all(reason.strip() for reason in reasons)
+
+
+def test_every_clip_rejection_asks_where_the_problem_is() -> None:
+    """A category restated is not an answer.
+
+    "The captions are wrong" is what the button already said. What the next
+    edit can act on is where - so each question asks for a place or a time,
+    and each placeholder shows one. This is the whole reason the four moved
+    tables, and it is cheap enough to pin.
+    """
+    for spec in prompts_for(CLIP_ENTITY, ClipState.VIDEO_REVIEW_REQUIRED):
+        assert "Reply with" in spec.question
+        assert spec.placeholder.startswith("e.g. ")
+        assert len(spec.placeholder) <= MAX_PLACEHOLDER
 
 
 def test_no_clip_action_leads_anywhere_but_a_decision() -> None:

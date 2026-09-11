@@ -208,12 +208,19 @@ class TestEveryMachineIsWired:
         assert asset_tasks._fetcher is not None
         assert asset_tasks._transcriber is not None
         assert clip_tasks._renderer is not None
-        # The scanner is the one provider whose absence is survivable - a clip
-        # without it is centre-cropped, which is what CROS always did. That is
-        # exactly why it needs asserting here: nothing downstream would ever
-        # complain, so an unwired scanner is a feature that silently is not
-        # there, which is the shape of defect this whole test class exists for.
-        assert clip_tasks._scanner is not None
+        # The loudness probe is the one that must always be there. It needs no
+        # key and no model - FFmpeg and the bucket, like the renderer beside
+        # it - so an unwired one is the silent-absence defect this whole test
+        # class exists for: nothing downstream complains, and every clip just
+        # quietly holds one framing for its whole length.
+        assert clip_tasks._loudness is not None
+        # The scanner deliberately is NOT asserted, and that is the change.
+        # It needs weights on disk, and with none configured the wiring hands
+        # the pipeline nothing rather than falling back to the column-energy
+        # measurement that put crops on newspaper headlines - see
+        # ``build_salience_scanner``. A centred crop is never worse than a crop
+        # in the wrong place, so None here is the correct wiring, not a gap.
+        assert clip_tasks._scanner is None
 
     def test_the_asset_machine_no_longer_refuses_its_first_step(self) -> None:
         """The failure the live database showed, asserted as a refusal that is

@@ -479,7 +479,11 @@ Send a video - just send it, no command. It is stored and indexed, and
              floor), subs, views, pool, spent, note. The rate is in the
              brief; whether anybody is clearing the threshold is only ever
              on the page, and it decides more than the rate does
-/clips     - clips waiting to be watched, oldest first
+/template <campaign-id> <name> - which template this campaign's clips are cut
+             with; the one decision between an accepted campaign and clips
+             that appear by themselves. No name lists what there is
+/clips     - clips waiting to be watched, oldest first (a few at a time)
+/clips <n> - the same, skipping the first n; the summary names the next page
 /clip <id> - one clip in full, with its buttons
 /publish   - approved clips with no channel yet, and posts waiting to go up
 /publish <clip-id> - choose which channel one clip goes out as
@@ -979,8 +983,10 @@ class TelegramUpdates:
             self._send_campaign(control, argument, user_id=user_id)
         elif command == "/market":
             self._record_market(control, argument, user_id=user_id)
+        elif command == "/template":
+            self._choose_template(control, argument, user_id=user_id)
         elif command == "/clips":
-            self._send_clip_queue(control)
+            self._send_clip_queue(control, argument)
         elif command == "/clip":
             self._send_clip(control, argument, user_id=user_id)
         elif command == "/publish":
@@ -1047,16 +1053,37 @@ class TelegramUpdates:
         for view in views:
             control.present(view.campaign_id)
 
-    def _send_clip_queue(self, control: ControlPlane) -> None:
+    def _send_clip_queue(self, control: ControlPlane, argument: str) -> None:
         """The summary, then a card per clip - the campaign queue's shape.
 
         Capped by the same ``queue_limit``. A card carrying video is far
         heavier than a campaign card, so an uncapped clip queue is a way to
         send a hundred videos to a phone on a train.
+
+        ``argument`` is where to start, and it exists because the cap on its
+        own is a trap. With ninety-nine clips waiting, ``/clips`` sent the
+        oldest five and said "5 clip(s) waiting"; running it again sent the
+        same five. There was no way to reach the sixth from a phone and nothing
+        said one existed - the operator's words were that this is "pas normal",
+        and they were right.
+
+        A number rather than a stored cursor. The queue's whole purpose is to
+        shrink, so an offset means "skip this many of what is waiting *now*",
+        which is what somebody typing it expects; a remembered position would
+        drift every time a clip was decided and would have to be reset by a
+        command nobody would think to run.
         """
-        views = control.clip_queue(limit=self._queue_limit)
-        control.send(clip_queue_summary(views))
-        for view in views:
+        offset = 0
+        if argument:
+            try:
+                offset = max(0, int(argument.strip()))
+            except ValueError:
+                control.send("Usage: /clips, or /clips <n> to skip the first n.")
+                return
+
+        page = control.clip_queue(limit=self._queue_limit, offset=offset)
+        control.send(clip_queue_summary(page))
+        for view in page.views:
             control.present_clip(view.clip_id)
 
     def _send_publish_queue(self, control: ControlPlane, argument: str, *, user_id: int) -> None:
@@ -1310,7 +1337,7 @@ class TelegramUpdates:
         # A link that names a page is still refused: reading one needs the
         # platform's written consent, and that has not changed.
         if _is_media_link(link):
-            self._ingest_url(control, link, user_id=user_id)
+            self._ingest_url(control, link, text, user_id=user_id)
             return
 
         control.send(
@@ -1322,11 +1349,38 @@ class TelegramUpdates:
             "- or paste the terms after /brief"
         )
 
-    def _ingest_url(self, control: ControlPlane, link: str, *, user_id: int) -> None:
-        """Fetch one media file the operator linked, and index what lands."""
+    def _template_named(self, control: ControlPlane, link: str, text: str) -> str | None:
+        """An active template's name written beside the link, or ``None``.
+
+        Matched against what actually exists rather than parsed: the operator
+        types a word, and the only words that mean anything are the names of
+        templates this deployment has. Anything else is a note about the video.
+        """
+        words = {word.strip(" .,;:\"'").lower() for word in text.replace(link, " ").split()}
+        if not words:
+            return None
+        try:
+            available = control.template_names()
+        except CrosError:  # pragma: no cover - defensive; a card must not die for this
+            return None
+        return next((name for name in available if name.lower() in words), None)
+
+    def _ingest_url(self, control: ControlPlane, link: str, text: str, *, user_id: int) -> None:
+        """Fetch one media file the operator linked, and index what lands.
+
+        **A word beside the link is the template to cut it with.** Everything
+        after ingestion is automatic except that one choice, and requiring a
+        campaign id for it would mean holding a UUID in your head to hand over
+        a video. Pasting "<link> mw4" says the whole thing in one message.
+
+        An unrecognised word is ignored rather than refused: people write
+        things next to links, and a note that is not a template name is a note.
+        The clip step says what is missing if nothing named one.
+        """
+        template = self._template_named(control, link, text)
         control.send("Fetching that file - a large video takes a few minutes.")
         try:
-            outcome = control.submit_url(link, by_user_id=user_id)
+            outcome = control.submit_url(link, by_user_id=user_id, clip_template=template)
         except CrosError as exc:
             control.send(refusal_line(exc))
             return
@@ -1532,6 +1586,35 @@ class TelegramUpdates:
             control.send("Usage: /campaign <uuid>. The id is on the last line of each card.")
             return
         control.present(campaign_id, to_user_id=user_id)
+
+    def _choose_template(self, control: ControlPlane, argument: str, *, user_id: int) -> None:
+        """Say which template a campaign's clips are cut with.
+
+        **The one decision standing between an accepted campaign and clips that
+        appear by themselves.** Everything after it is automatic: the footage is
+        transcribed, the moments are ranked, the best of them are joined and
+        rendered, and the finished clip arrives in ``/clips``. But two templates
+        are two different products - one carries an advertiser's watermark and
+        the other does not - so cutting with either is a decision, and a machine
+        that picked one would eventually publish a clip that breaks a brief.
+
+        Named on the campaign rather than chosen per clip, because it is a fact
+        about the deal and not about any one video. Stored in the campaign's
+        ``extra`` rather than in a column of its own: it is a preference an
+        operator sets and changes, not something CROS derives.
+
+        With no template named it lists what there is, because "no template was
+        chosen" is only actionable next to the names to choose from.
+        """
+        head, _, name = argument.strip().partition(" ")
+        try:
+            campaign_id = uuid.UUID(head)
+        except ValueError:
+            control.send(
+                "Usage: /template <campaign-id> <name>\nRun it with no name to see what there is."
+            )
+            return
+        control.send(control.choose_template(campaign_id, name.strip(), by_user_id=user_id))
 
     def _record_market(self, control: ControlPlane, argument: str, *, user_id: int) -> None:
         """Take the campaign's page numbers from the phone and re-price it.

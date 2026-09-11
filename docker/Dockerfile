@@ -44,7 +44,11 @@ COPY src/ ./src/
 # setuptools is upgraded with pip: the version bundled with the base image has
 # known advisories, and it is build-stage code that runs over this project's
 # own source.
-RUN pip install --upgrade pip setuptools wheel && pip install ".[llm]"
+# ``[vision]`` joins it: opencv-python-headless plus numpy, about 35MB, and it
+# is what lets a crop follow the person speaking instead of sitting in the
+# middle of the frame. ``headless`` and not plain ``opencv-python``, which
+# pulls GTK and X11 into an image that will never open a window.
+RUN pip install --upgrade pip setuptools wheel && pip install ".[llm,vision]"
 
 
 # -----------------------------------------------------------------------------
@@ -80,6 +84,10 @@ COPY --chown=cros:cros pyproject.toml alembic.ini README.md ./
 COPY --chown=cros:cros src/ ./src/
 COPY --chown=cros:cros migrations/ ./migrations/
 COPY --chown=cros:cros scripts/ ./scripts/
+# The face-detection weights, baked in rather than downloaded. 232KB, and the
+# alternative is a worker that fetches a model on first use - which fails the
+# first clip after every deploy, and fails it differently behind a proxy.
+COPY --chown=cros:cros models/ ./models/
 COPY --chown=cros:cros docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 
 RUN chmod +x /usr/local/bin/entrypoint.sh /app/scripts/*.sh \

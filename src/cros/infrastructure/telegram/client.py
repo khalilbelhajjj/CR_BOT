@@ -39,6 +39,23 @@ DEFAULT_BASE_URL: Final[str] = "https://api.telegram.org"
 #: long-poll window and the client must outlast it.
 DEFAULT_TIMEOUT: Final[float] = 60.0
 
+#: What an *upload* gets instead, and it is a different kind of wait.
+#:
+#: A JSON call that has not answered in a minute is a control plane hanging on
+#: a socket, which is the thing :data:`DEFAULT_TIMEOUT` exists to prevent. A
+#: video upload is not waiting on Telegram at all - it is pushing thirty-odd
+#: megabytes up a domestic connection, and how long that takes is a fact about
+#: the uplink rather than a symptom of anything.
+#:
+#: Sharing the sixty seconds is what produced ``WriteTimeout`` on ``sendVideo``
+#: for a 38MB clip: the request body had not finished leaving the machine. The
+#: operator saw "Refused: Telegram upload failed" and a clip they could not
+#: watch, with nothing to say the file was fine and the pipe was slow.
+#:
+#: Ten minutes covers Telegram's own 50MB ceiling for bots at about 700kbit/s
+#: up, which is slower than anything this is likely to run on.
+UPLOAD_TIMEOUT: Final[float] = 600.0
+
 
 class BotApi:
     """One bot's connection to Telegram."""
@@ -49,6 +66,7 @@ class BotApi:
         *,
         base_url: str = DEFAULT_BASE_URL,
         timeout: float = DEFAULT_TIMEOUT,
+        upload_timeout: float = UPLOAD_TIMEOUT,
         client: httpx.Client | None = None,
     ) -> None:
         if not token:
@@ -57,6 +75,8 @@ class BotApi:
         self._base_url = base_url.rstrip("/")
         # Injectable so the contract tests can drive a MockTransport. Nothing
         # in the tests is allowed to reach the network.
+        self._timeout = timeout
+        self._upload_timeout = upload_timeout
         self._client = client or httpx.Client(timeout=timeout)
 
     def call(self, method: str, payload: dict[str, Any] | None = None) -> Any:
@@ -104,7 +124,16 @@ class BotApi:
         """
         url = f"{self._base_url}/bot{self._token}/{method}"
         try:
-            response = self._client.post(url, data=data, files=files)
+            # Its own timeout, not the client's. See ``UPLOAD_TIMEOUT``: the
+            # connect budget stays short because a Telegram that will not
+            # accept a connection is still a fault, and only the reading and
+            # writing of the body get the long window.
+            response = self._client.post(
+                url,
+                data=data,
+                files=files,
+                timeout=httpx.Timeout(self._upload_timeout, connect=min(self._timeout, 30.0)),
+            )
         except httpx.HTTPError as exc:
             raise ProviderUnavailableError(
                 "Telegram upload failed",

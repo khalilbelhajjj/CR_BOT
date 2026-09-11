@@ -45,16 +45,26 @@
   "background": "#000000",
 
   "_follow_picture": [
-    "Off, and it was on until a real clip was watched. It places the crop where",
-    "the picture is busiest, which is the speaker on plain talking-head footage",
-    "and is a newspaper headline, a pot plant or a moving arm on footage that was",
-    "already edited. The failure is silent - the clip renders and QC passes with",
-    "the subject out of frame - so it is asked for rather than assumed.",
+    "On, and it was off, and the difference is not this flag - it is what is",
+    "doing the measuring behind it.",
     "",
-    "Turn it on for a template cutting one fixed camera on one person, and leave",
-    "it off here."
+    "It was off because the only scanner CROS had answered 'where is the picture",
+    "busiest', which is the speaker on plain talking-head footage and is a",
+    "newspaper headline, a pot plant or a moving arm on footage that was already",
+    "edited. The failure was silent: the clip rendered, QC passed, and the",
+    "subject was out of frame.",
+    "",
+    "The scanner wired now finds faces and picks the one whose mouth is moving,",
+    "and when it finds nothing it says so - the crop stays centred, exactly as it",
+    "did for the whole life of this template. That is what makes the flag safe to",
+    "turn on rather than merely tempting.",
+    "",
+    "It is also safe when the model is missing: with no weights configured the",
+    "wiring hands the pipeline no scanner at all rather than falling back to the",
+    "measurement that caused the original defect, so this flag does nothing until",
+    "CROS_YUNET_MODEL_PATH points at a file."
   ],
-  "follow_picture": false,
+  "follow_picture": true,
 
   "_captions": [
     "A short is watched with the sound off, so the words are the audio track.",

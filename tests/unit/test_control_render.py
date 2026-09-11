@@ -36,7 +36,7 @@ from cros.control.render import (
     unparsed_clause_messages,
     waiting_card,
 )
-from cros.control.views import CampaignView, ClipView, PostView, StatusView
+from cros.control.views import CampaignView, ClipPage, ClipView, PostView, StatusView
 from cros.core.attention import (
     NOTHING_BROKEN,
     NOTHING_WAITING,
@@ -618,13 +618,60 @@ def test_the_full_clip_id_is_on_the_card() -> None:
 
 
 def test_an_empty_clip_queue_says_so() -> None:
-    assert clip_queue_summary([]) == "No clips are waiting for a decision."
+    assert (
+        clip_queue_summary(ClipPage(views=[], total=0, offset=0))
+        == "No clips are waiting for a decision."
+    )
 
 
 def test_the_clip_queue_counts_what_is_waiting() -> None:
-    summary = clip_queue_summary([_clip_view(), _clip_view()])
+    page = ClipPage(views=[_clip_view(), _clip_view()], total=2, offset=0)
 
-    assert summary.startswith("2 clip(s) waiting")
+    assert clip_queue_summary(page).startswith("2 clip(s) waiting")
+
+
+def test_a_capped_queue_counts_the_backlog_and_not_the_page() -> None:
+    """The defect the operator hit, pinned where it was invisible.
+
+    The cards are capped because each one carries a video, and the summary used
+    to count the clips it had just sent. With ninety-nine waiting it said "5
+    clip(s) waiting to be watched" - not a rounding error but the backlog made
+    invisible from the one place decisions are made.
+    """
+    page = ClipPage(views=[_clip_view() for _ in range(5)], total=99, offset=0)
+
+    summary = clip_queue_summary(page)
+
+    assert "of 99 waiting" in summary
+    assert "5 clip(s) waiting" not in summary
+
+
+def test_a_capped_queue_names_the_command_that_moves_forward() -> None:
+    """Without this line the operator re-runs the only command they know and is
+    handed the same five clips, for ever - which is exactly what happened."""
+    page = ClipPage(views=[_clip_view() for _ in range(5)], total=99, offset=0)
+
+    assert "/clips 5" in clip_queue_summary(page)
+
+
+def test_the_last_page_offers_no_next() -> None:
+    """A "next" pointing past the end is a command that returns nothing, and an
+    operator who runs it has no way to tell that from a queue that emptied."""
+    page = ClipPage(views=[_clip_view() for _ in range(4)], total=99, offset=95)
+
+    summary = clip_queue_summary(page)
+
+    assert "Clips 96-99 of 99" in summary
+    assert "/clips" not in summary.split("oldest first:")[1]
+
+
+def test_a_page_past_the_end_says_the_queue_shrank_rather_than_emptied() -> None:
+    """Clips decided between two pages. "No clips are waiting" here would be a
+    lie about the queue rather than a fact about the page."""
+    summary = clip_queue_summary(ClipPage(views=[], total=7, offset=50))
+
+    assert "shrunk to 7" in summary
+    assert "No clips are waiting" not in summary
 
 
 def test_a_clip_refusal_names_the_clip_and_the_clip_command() -> None:

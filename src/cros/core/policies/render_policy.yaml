@@ -180,6 +180,46 @@ framing:
   min_coverage: "0.50"
 
 # =============================================================================
+# Zoom
+# =============================================================================
+#
+# **When the frame pushes in.**
+#
+# A cut that holds one framing for forty seconds reads as a recording; the same
+# cut with the frame tightening on the line that matters reads as an edit. The
+# move is small and it is the *change* that holds attention, not the size.
+#
+# The whole risk here is doing it too often. A zoom on every sentence is a zoom
+# nobody sees and, worse, the seasick effect that reads as a fault in the file -
+# so a punch has to earn itself twice: the audio has to rise, and it has to have
+# been a while. See cros.core.render.dynamics, where both rules are written out
+# beside the reasoning.
+zoom:
+  # How much louder than the cut's own median a window has to be, in dB, before
+  # a phrase boundary counts as a place to push in. Relative to the cut and not
+  # to an absolute level: a quietly recorded interview and a shouted podcast
+  # have the same shape and different floors.
+  rise_db: "6"
+
+  # How tight it goes. 1.12 is what an editor reaches for; past about 1.25 a
+  # 1080-wide source starts to look soft on a phone.
+  scale: "1.12"
+  # And how long the tightening takes. Fast enough to register as a cut in
+  # energy, slow enough not to read as a dropped frame.
+  attack_s: "0.25"
+
+  # The floor between two punches, and the ceiling across one cut whatever its
+  # length. Both absolute rather than proportional: attention does not scale
+  # with duration, and a ten-second cut with four zooms is the same mistake as
+  # a sixty-second cut with twenty-four.
+  min_gap_s: "4"
+  max_punches: 3
+  # A cut shorter than this gets none at all - there is nowhere to put the ramp
+  # and nothing after it to hold. Set max_punches to 0 to turn the feature off
+  # entirely without editing anything else.
+  min_cut_s: "4"
+
+# =============================================================================
 # Pacing
 # =============================================================================
 #

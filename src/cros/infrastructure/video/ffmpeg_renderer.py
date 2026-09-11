@@ -77,6 +77,7 @@ from cros.core.render.models import (
     Reframe,
     RenderPlan,
     Trim,
+    ZoomPoint,
 )
 
 logger = get_logger(__name__)
@@ -415,17 +416,21 @@ class FfmpegRenderer:
                 output_key=request.output_key,
                 remediation="the planner adds a Reframe for every type but D_NO_MODIFICATION",
             )
-        if _first_overlay(plan) is not None:
-            # An image overlay is a second input, and mixing that with N source
-            # inputs means index arithmetic nobody would get right twice. It is
-            # not needed by anything today, so it is refused rather than
-            # half-implemented.
-            raise ProviderError(
-                "An assembled clip cannot also carry an image watermark yet",
-                renderer=RENDERER_ID,
-                output_key=request.output_key,
-                remediation="use a text overlay, or render this one as a single cut",
-            )
+        # **The watermark, which this path refused until an advertiser required
+        # one.** The refusal read "an image overlay is a second input, and
+        # mixing that with N source inputs means index arithmetic nobody would
+        # get right twice", and it was the correct call while nothing needed
+        # it. What made it needed was a Call of Duty brief whose
+        # ``watermark_required`` is true and whose footage is a montage - so
+        # every clip for it takes this path, and the alternative was a campaign
+        # CROS could cut and could not legally publish.
+        #
+        # The arithmetic the comment feared is one number in one place: the
+        # cuts occupy inputs ``0..count-1`` because they are appended in order
+        # above, so the mark is ``count``. It is composited *after* the join,
+        # which is also the only correct place for it - a mark burned per piece
+        # would be five marks fading in and out of one clip.
+        watermark = _first_overlay(plan)
 
         rate = plan.fps
         if rate is None:
@@ -449,6 +454,10 @@ class FfmpegRenderer:
                 "-i",
                 str(staged[cut.source_storage_key]),
             ]
+        if watermark is not None:
+            # Last, so its index is exactly the number of cuts. Adding it here
+            # rather than beside the cuts is what keeps that true.
+            argv += ["-i", str(self._stage(watermark.storage_key, work / "watermark"))]
 
         with_audio = plan.expects_audio
         segments: list[str] = []
@@ -480,7 +489,19 @@ class FfmpegRenderer:
                     tiles=plan.cuts[position].tiles,
                 )
             )
-            segments.append(f"[r{position}]format=yuv420p,setsar=1[v{position}]")
+            # The punch-in, between the reframe and the join. Per cut and on
+            # the cut's own clock, like the crop path beside it - and before
+            # the concat, so the captions burned over the finished clip are
+            # never inside a frame that is moving under them.
+            zoom = _zoom_filter(
+                plan.cuts[position].zoom_path,
+                rate,
+                width=reframe.width,
+                height=reframe.height,
+            )
+            segments.append(
+                f"[r{position}]{zoom + ',' if zoom else ''}format=yuv420p,setsar=1[v{position}]"
+            )
             labels.append(f"[v{position}]")
             if with_audio:
                 segments.append(f"[{position}:a]asetpts=PTS-STARTPTS[a{position}]")
@@ -512,6 +533,19 @@ class FfmpegRenderer:
             video_label = "[out]"
         else:
             video_label = "[vcat]"
+
+        if watermark is not None:
+            # After the text, not before it: the mark is the last thing over
+            # the picture, so a template whose overlay and watermark share a
+            # corner shows the mark rather than half of each.
+            segments.append(
+                f"[{count}:v]scale=iw*{watermark.scale_ratio}:-1,"
+                "format=rgba,"
+                f"colorchannelmixer=aa={watermark.opacity}[mark]"
+            )
+            x, y = _OVERLAY_XY[watermark.position]
+            segments.append(f"{video_label}[mark]overlay={x}:{y}[marked]")
+            video_label = "[marked]"
 
         argv += ["-filter_complex", ";".join(segments), "-map", video_label]
         if with_audio:
@@ -572,9 +606,24 @@ class FfmpegRenderer:
             if isinstance(op, Trim | Overlay | NormaliseAudio):
                 continue  # handled outside the -vf chain
             if isinstance(op, Reframe):
+                # The zoom goes where the reframe is, whether or not the
+                # reframe itself is in this chain: a blurred fill is built as a
+                # graph and hands its result back here, and the punch belongs
+                # immediately after it either way - after the frame is its
+                # final size, before anything is burned onto it.
+                zoom = _zoom_filter(
+                    _single_zoom(request.plan),
+                    request.plan.fps,
+                    width=op.width,
+                    height=op.height,
+                )
                 if op.fit is FitMode.BLUR:
+                    if zoom:
+                        filters.append(zoom)
                     continue
                 filters.append(_reframe_filter(op, _single_path(request.plan), self._crop_eval))
+                if zoom:
+                    filters.append(zoom)
             elif isinstance(op, BurnCaptions):
                 filters.append(self._captions_filter(op, request, work=work))
             elif isinstance(op, BurnHookCard):
@@ -1001,6 +1050,79 @@ def _crop_placement(path: Sequence[FramePoint], eval_suffix: str = "") -> str:
     if not path:
         return ""
     return f":x='clip(({_path_expression(path)})*in_w-out_w/2,0,in_w-out_w)'{eval_suffix}"
+
+
+def _zoom_filter(path: Sequence[ZoomPoint], fps: int | None, *, width: int, height: int) -> str:
+    """``zoompan`` for a zoom path, or nothing at all.
+
+    **Nothing at all is the important half**, exactly as with
+    :func:`_crop_placement`: a path that never leaves 1 is the picture it
+    already was through a filter that resamples it, and an empty path has to
+    produce an empty string so a clip rendered today is byte-for-byte the one
+    rendered last week.
+
+    Three things about this filter are traps, and all three are load-bearing:
+
+    * **``d=1``.** The default is 90, which makes ``zoompan`` emit ninety
+      frames per input frame. Left alone it does not fail; it produces a clip
+      running at a thirtieth speed with the audio still at the right length.
+    * **``fps``.** The default is 25. On a 30fps output that silently retimes
+      the video against its own audio, and the drift grows with the clip - the
+      kind of defect that passes QC because every frame in it is correct.
+      ``None`` here is *not* a rate to guess at: a plan that does not state one
+      keeps whatever the source runs at, which is not knowable at this point,
+      so no zoom is emitted at all.
+    * **``s``.** ``zoompan`` scales *from the size it is given* and pads to
+      ``s`` if they disagree. Every reframe in this module ends at the output
+      frame, so ``s`` is that frame and the geometry closes.
+
+    **It runs after the reframe and before the captions**, which is where the
+    two constraints meet. After the reframe, because that is the only point
+    where the stream's size is known rather than an expression in ``iw`` - the
+    fill chain crops with ``min(iw, W)`` and its output height depends on the
+    source. Before the captions, because a punch-in that zoomed the burned
+    words as well would be a caption that drifts off its own safe area.
+
+    The cost of that placement is honest and small: the punch upscales a frame
+    that is already at output resolution, so a 1.12 push is a 12% enlargement.
+    At the sizes short-form runs at, that is the same softness a hardware
+    punch-in has, and it buys geometry that is correct on every fit mode.
+    """
+    if fps is None or not path or all(point.scale == 1 for point in path):
+        return ""
+    return (
+        f"zoompan=z='{_zoom_expression(path, fps)}'"
+        # Centred on the frame it was handed, so the punch tightens on whatever
+        # the crop path already chose rather than pulling away from it.
+        ":x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+        f":d=1:s={width}x{height}:fps={fps}"
+    )
+
+
+def _zoom_expression(path: Sequence[ZoomPoint], fps: int) -> str:
+    """The zoom as a scale factor, in ``zoompan``'s own clock.
+
+    Built from the end backwards, like :func:`_path_expression`, so each ``if``
+    wraps the rest and the nesting terminates in the final point's value.
+
+    ``on/fps`` and not ``t``: ``zoompan`` counts *output frames* and the time
+    variables it exposes have changed across the versions this project runs -
+    the container is on FFmpeg 5.1 and the host on 9.0, which is the same gap
+    that produced the ``crop:eval`` trap. The frame counter is on both.
+    """
+    clock = f"(on/{fps})"
+    expression = str(path[-1].scale)
+    for earlier, later in reversed(list(pairwise(path))):
+        span = later.at_s - earlier.at_s
+        if span <= 0:
+            # Two points at one instant is a step rather than a ramp, and
+            # dividing by the gap between them would divide by zero.
+            segment = str(later.scale)
+        else:
+            rise = later.scale - earlier.scale
+            segment = f"{earlier.scale}+({rise})*({clock}-{earlier.at_s})/{span}"
+        expression = f"if(lt({clock},{later.at_s}),{segment},{expression})"
+    return f"if(lt({clock},{path[0].at_s}),{path[0].scale},{expression})"
 
 
 def _path_expression(path: Sequence[FramePoint]) -> str:
@@ -1680,6 +1802,11 @@ def _single_path(plan: RenderPlan) -> tuple[FramePoint, ...]:
     two places needing it cannot disagree about which cut "the" cut is.
     """
     return plan.cuts[0].crop_path if plan.cuts else ()
+
+
+def _single_zoom(plan: RenderPlan) -> tuple[ZoomPoint, ...]:
+    """The zoom path of a one-cut plan, for the reason :func:`_single_path` exists."""
+    return plan.cuts[0].zoom_path if plan.cuts else ()
 
 
 def _first_overlay(plan: RenderPlan) -> Overlay | None:

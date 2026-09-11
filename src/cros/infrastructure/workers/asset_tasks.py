@@ -36,6 +36,7 @@ import hashlib
 import io
 import uuid
 from collections.abc import Sequence
+from decimal import Decimal
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, Final
 from urllib.parse import urlsplit
@@ -45,15 +46,22 @@ from sqlalchemy.orm import Session
 from cros.core.clock import Clock, SystemClock
 from cros.core.content import DetectionContext, DetectionResult
 from cros.core.content import detect as detect_spans
+from cros.core.content.action import ActionContext, detect_action, suits
 from cros.core.domain.enums import AssetState, ClipState
 from cros.core.domain.events import Actor, EventType
 from cros.core.domain.rules_spec import ContentConstraints
 from cros.core.errors import CrosError, ProviderUnavailableError
 from cros.core.logging import get_logger
 from cros.core.policies import load_content_policy
+from cros.core.policies.content_loader import ContentPolicy
+from cros.core.ports.loudness import LoudnessProbe
 from cros.core.ports.media_fetch import FetchRequest, MediaFetcher
 from cros.core.ports.storage import StorageProvider
-from cros.core.ports.transcription import TranscriptionClient, TranscriptionRequest
+from cros.core.ports.transcription import (
+    Transcript,
+    TranscriptionClient,
+    TranscriptionRequest,
+)
 from cros.infrastructure.postgres.assets import asset_store
 from cros.infrastructure.postgres.campaign_rules import campaign_rules_store
 from cros.infrastructure.postgres.costs import cost_store
@@ -129,6 +137,7 @@ def media_type_for(path: Path) -> str:
 _storage: StorageProvider | None = None
 _fetcher: MediaFetcher | None = None
 _transcriber: TranscriptionClient | None = None
+_loudness: LoudnessProbe | None = None
 _clock: Clock = SystemClock()
 
 
@@ -137,6 +146,7 @@ def configure_content(
     storage: StorageProvider | None = None,
     fetcher: MediaFetcher | None = None,
     transcriber: TranscriptionClient | None = None,
+    loudness: LoudnessProbe | None = None,
     clock: Clock | None = None,
 ) -> None:
     """Inject the providers the content pipeline runs against.
@@ -146,21 +156,23 @@ def configure_content(
     with no transcriber configured, and the refusal arrives at the step that
     needs one rather than at start-up.
     """
-    global _storage, _fetcher, _transcriber, _clock
+    global _storage, _fetcher, _transcriber, _loudness, _clock
     if storage is not None:
         _storage = storage
     if fetcher is not None:
         _fetcher = fetcher
     if transcriber is not None:
         _transcriber = transcriber
+    if loudness is not None:
+        _loudness = loudness
     if clock is not None:
         _clock = clock
 
 
 def reset_content() -> None:
     """Unwire everything, so the pipeline refuses to run. Tests and shutdown."""
-    global _storage, _fetcher, _transcriber, _clock
-    _storage = _fetcher = _transcriber = None
+    global _storage, _fetcher, _transcriber, _loudness, _clock
+    _storage = _fetcher = _transcriber = _loudness = None
     _clock = SystemClock()
 
 
@@ -339,6 +351,7 @@ def register_asset(
     source_url: str | None = None,
     campaign_id: uuid.UUID | None = None,
     note: str | None = None,
+    clip_template: str | None = None,
 ) -> uuid.UUID:
     """Create an asset row in ``REGISTERED`` and return its id.
 
@@ -350,6 +363,12 @@ def register_asset(
     extra: dict[str, Any] = {}
     if note:
         extra["note"] = note
+    if clip_template:
+        # Which template this footage is cut with, when it was named where the
+        # footage was handed over. A campaign can say the same thing for all of
+        # its assets; this is for the operator who pastes a link and a word and
+        # does not want to hold a campaign id in their head to do it.
+        extra["clip_template"] = clip_template
     with session_scope() as session:
         asset = asset_store.register(
             session,
@@ -651,10 +670,7 @@ def detect_moments(asset_id: uuid.UUID) -> dict[str, Any]:
         transcript = transcript_store.transcript_of(row)
         constraints = _constraints_for(session, asset)
 
-        result = detect_spans(
-            transcript,
-            DetectionContext(now=_clock.now(), policy=policy, constraints=constraints),
-        )
+        result = _detect(asset, transcript, policy=policy, constraints=constraints)
         moment_store.record(session, asset_id=asset_id, transcript_id=row.id, result=result)
 
         transition_service.transition(
@@ -685,23 +701,88 @@ def detect_moments(asset_id: uuid.UUID) -> dict[str, Any]:
         }
 
 
+def _detect(
+    asset: Asset,
+    transcript: Transcript,
+    *,
+    policy: ContentPolicy,
+    constraints: ContentConstraints | None,
+) -> DetectionResult:
+    """Run whichever detector suits this footage.
+
+    **Two detectors, chosen rather than chained.** The transcript one enumerates
+    candidates at sentence boundaries; ninety seconds of Call of Duty
+    multiplayer transcribes to one segment - "Reloading!" - so it correctly
+    finds nothing, the asset indexes empty, and no clip is ever made. Nothing
+    is broken anywhere in that, which is exactly why it went unnoticed until
+    somebody asked why the bot had not made the video.
+
+    The choice is on *words per second of runtime* and not on silence: footage
+    can be deafening and have nobody talking over it, and that is the whole
+    case this exists for. It is recorded as a factor on the result either way,
+    so a bad cut can be traced to the detector that chose it.
+
+    Falling back to the sound when the probe is unwired would be wrong in the
+    other direction, so it does not: an asset that cannot be measured keeps the
+    transcript detector's honest empty answer rather than getting a worse one.
+    """
+    # Words, not seconds of segment. See ``suits``: a decoder that merges a
+    # long sparse stretch into one span makes a duration-based count report a
+    # third of a gameplay reel as speech, and the figure looks measured.
+    words = sum(len(segment.text.split()) for segment in transcript.segments)
+    media_s = Decimal(str(transcript.duration_s))
+    # ``storage_key`` is nullable on the row and cannot be null at this point -
+    # an asset reaches TRANSCRIBED only after its bytes are stored - but the
+    # type says otherwise and a guess here would be a crash inside a worker.
+    if _loudness is not None and media_s > 0 and asset.storage_key:
+        try:
+            envelope = _loudness.envelope(
+                asset.storage_key, start_s=Decimal("0"), end_s=media_s
+            ).result
+        except CrosError as exc:
+            logger.warning("asset.loudness_probe_failed", asset_id=str(asset.id), error=str(exc))
+        else:
+            if suits(envelope, words=words, media_s=media_s):
+                logger.info(
+                    "asset.detecting_on_sound",
+                    asset_id=str(asset.id),
+                    words=words,
+                    media_s=str(media_s),
+                )
+                return detect_action(
+                    envelope,
+                    ActionContext(now=_clock.now(), policy=policy, constraints=constraints),
+                )
+
+    return detect_spans(
+        transcript,
+        DetectionContext(now=_clock.now(), policy=policy, constraints=constraints),
+    )
+
+
 def preview_moments(asset_id: uuid.UUID) -> DetectionResult:
     """Run the detector and write nothing.
 
-    A genuine preview, not an approximation of one: the detector is pure, so
-    the same transcript and the same policy produce exactly the moments a real
-    run would store. It is what ``--dry-run`` uses to check a policy change
-    against real assets before letting anything transition.
+    A genuine preview, not an approximation of one: both detectors are pure, so
+    the same inputs and the same policy produce exactly the moments a real run
+    would store. It is what ``--dry-run`` uses to check a policy change against
+    real assets before letting anything transition.
+
+    **Through the same choice ``detect_moments`` makes**, which it briefly was
+    not: when the action detector was added this still called the transcript
+    one directly, so a preview of gameplay showed spans a real run would never
+    produce. A preview that previews something else is worse than none - it is
+    the thing an operator checks a policy change against.
     """
     policy = load_content_policy()
     with session_scope() as session:
         asset = asset_store.get(session, asset_id)
         row = transcript_store.require(session, asset_id)
-        return detect_spans(
+        return _detect(
+            asset,
             transcript_store.transcript_of(row),
-            DetectionContext(
-                now=_clock.now(), policy=policy, constraints=_constraints_for(session, asset)
-            ),
+            policy=policy,
+            constraints=_constraints_for(session, asset),
         )
 
 

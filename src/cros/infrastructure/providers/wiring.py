@@ -35,6 +35,8 @@ from cros.core.logging import get_logger
 from cros.core.policies import load_render_policy
 from cros.core.ports.llm import LLMClient
 from cros.core.ports.publisher import Publisher
+from cros.core.ports.salience import SalienceScanner
+from cros.core.ports.storage import StorageProvider
 from cros.core.risk.engine import RiskContext
 from cros.infrastructure.measurement.tiktok import PLATFORM as TIKTOK_PLATFORM
 from cros.infrastructure.media import HttpMediaFetcher
@@ -48,8 +50,69 @@ from cros.infrastructure.publishing.youtube import PLATFORM as YOUTUBE_PLATFORM
 from cros.infrastructure.publishing.youtube import YouTubePublisher
 from cros.infrastructure.storage.s3_storage import S3Storage
 from cros.infrastructure.video import SCANNER_ID, FfmpegRenderer, FfmpegSalienceScanner
+from cros.infrastructure.video.face_scanner import YuNetSalienceScanner
+from cros.infrastructure.video.loudness import PROBE_ID, FfmpegLoudnessProbe
 
 logger = get_logger(__name__)
+
+
+def build_salience_scanner(
+    storage: StorageProvider,
+    settings: Settings,
+    *,
+    allow_energy_fallback: bool = False,
+) -> tuple[SalienceScanner | None, str]:
+    """The scanner that places crops, and the name of what was chosen.
+
+    **Preferring the face detector is the easy half.** The hard half is what to
+    do when it is unavailable, and the default here is deliberately *nothing*
+    rather than the column-energy scanner.
+
+    The reason is written out in ``TemplateSpec.follow_picture``: on the
+    operator's own footage - a produced interview with screen-shared articles,
+    b-roll and cutaways - column energy had a confident opinion on almost every
+    frame and it was the wrong one. It found the newspaper headline, the pot
+    plant, the moving arm; the crop landed on a blank wall while the centred
+    crop of the same instant held a face. That is the failure ``follow_picture``
+    ships off to avoid, and silently falling back to the measurement that
+    caused it - on a template that has since been *turned on* - would reproduce
+    it exactly, with nothing in any record to say why.
+
+    So the fallback is one argument away and it is not the default. ``None``
+    means every crop is centred, which is what CROS did for its whole life
+    before this feature and is never worse than a crop in the wrong place.
+
+    The column scanner remains wired for nothing here, and that is correct: its
+    other measurement, ``profile()``, is called by no production path today.
+    """
+    model_path = settings.yunet_model_path or ""
+    if model_path:
+        scanner = YuNetSalienceScanner(
+            storage=storage,
+            ffmpeg_path=settings.ffmpeg_path,
+            model_path=model_path,
+        )
+        try:
+            # Built now rather than on the first cut of the first clip. A model
+            # that will not load is a configuration mistake, and finding it at
+            # start-up costs a log line where finding it mid-render costs a
+            # warning buried in a worker log and a clip nobody can explain.
+            scanner.preflight()
+        except CrosError as exc:
+            logger.warning(
+                "salience.face_scanner_unavailable",
+                error=str(exc),
+                fallback="column-energy" if allow_energy_fallback else "centred",
+            )
+        else:
+            return scanner, scanner.detector_id
+
+    if allow_energy_fallback:
+        return (
+            FfmpegSalienceScanner(storage=storage, ffmpeg_path=settings.ffmpeg_path),
+            SCANNER_ID,
+        )
+    return None, "none (crops stay centred)"
 
 
 def build_llm_client(settings: Settings | None = None) -> LLMClient:
@@ -570,7 +633,14 @@ def configure_content_from_settings(settings: Settings | None = None) -> None:
             compute_type=resolved.whisper_compute_type,
             language=resolved.whisper_language or None,
         ),
+        # The same probe the renderer uses for punch-ins, wired here as well
+        # because it is what decides *which detector* an asset gets: footage
+        # nobody speaks over is cut on its soundtrack instead of its
+        # transcript. Unwired, every such asset indexes empty and makes no
+        # clips - silently, which is how this went unnoticed.
+        loudness=FfmpegLoudnessProbe(storage=storage, ffmpeg_path=resolved.ffmpeg_path),
     )
+    scanner, scanner_name = build_salience_scanner(storage, resolved)
     clip_tasks.configure_clips(
         renderer=FfmpegRenderer(
             storage=storage,
@@ -582,15 +652,17 @@ def configure_content_from_settings(settings: Settings | None = None) -> None:
         ),
         # Wired here and not left optional in practice, because an adapter
         # nobody wires is an adapter that does not exist - this codebase has
-        # met that six times. It needs the same FFmpeg and the same bucket the
-        # renderer beside it uses, and nothing else.
-        scanner=FfmpegSalienceScanner(storage=storage, ffmpeg_path=resolved.ffmpeg_path),
+        # met that six times. Both need the same FFmpeg and the same bucket the
+        # renderer beside them uses, and nothing else.
+        scanner=scanner,
+        loudness=FfmpegLoudnessProbe(storage=storage, ffmpeg_path=resolved.ffmpeg_path),
     )
     logger.info(
         "content.configured",
         storage="s3",
         transcriber="faster-whisper",
-        scanner=SCANNER_ID,
+        scanner=scanner_name,
+        loudness=PROBE_ID,
     )
 
 

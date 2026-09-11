@@ -26,7 +26,7 @@ import uuid
 from collections.abc import Sequence
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from cros.core.domain.enums import ClipState, ContentType
@@ -161,13 +161,41 @@ class ClipStore:
 
     # --- Query surfaces -----------------------------------------------------
 
-    def in_state(self, session: Session, state: ClipState, *, limit: int = 50) -> list[Clip]:
+    def in_state(
+        self, session: Session, state: ClipState, *, limit: int = 50, offset: int = 0
+    ) -> list[Clip]:
+        """One page of the clips in a state, oldest first.
+
+        ``offset`` is a position in *this* ordering at *this* instant, not a
+        cursor. Deciding a clip removes it from the state, so page two after
+        four approvals is not the page two somebody saw before them. That is
+        the correct behaviour for a queue whose whole point is to shrink - the
+        alternative, a stable cursor, would keep showing gaps where decided
+        clips used to be.
+        """
         return list(
             session.execute(
-                select(Clip).where(Clip.state == state.value).order_by(Clip.created_at).limit(limit)
+                select(Clip)
+                .where(Clip.state == state.value)
+                .order_by(Clip.created_at)
+                .offset(offset)
+                .limit(limit)
             )
             .scalars()
             .all()
+        )
+
+    def count_in_state(self, session: Session, state: ClipState) -> int:
+        """How many clips are in a state, whatever a page of them shows.
+
+        Separate from :meth:`in_state` because the page is capped and the
+        answer is not, and conflating them is what let a queue of ninety-nine
+        report itself as five.
+        """
+        return int(
+            session.execute(
+                select(func.count()).select_from(Clip).where(Clip.state == state.value)
+            ).scalar_one()
         )
 
     def for_campaign(self, session: Session, campaign_id: uuid.UUID) -> list[Clip]:

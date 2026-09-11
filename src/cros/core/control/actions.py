@@ -176,45 +176,23 @@ CAMPAIGN_ENTITY: Final[str] = "campaign"
 CLIP_ENTITY: Final[str] = "clip"
 POST_ENTITY: Final[str] = "post"
 
-#: The reason recorded when a clip is rejected from a card.
+#: **The four clip rejections are questions, not transitions, and they live in**
+#: :mod:`cros.core.control.prompts`.
 #:
-#: ``reject_clip`` refuses an empty reason, and it is right to: the rejection is
-#: terminal, making another attempt means creating a *new* clip, and this
-#: sentence is the only record of what was wrong with the one being replaced.
-#: A button carries no free text, so a single "Reject" would have to invent a
-#: reason - and "rejected from the card" is the empty record the CLI refuses.
+#: They were ordinary actions here until an operator said what the card
+#: actually costs them: pressing "Bad cut" ends the clip against a sentence
+#: CROS wrote, and there is nowhere to say *where* the cut was bad. The reason
+#: is the only record of what was wrong with a clip whose next attempt is a
+#: different clip, and a category is not a reason - "the cut is wrong" does not
+#: tell the next edit where to start.
 #:
-#: So the reason is chosen by *which* button is pressed. Each is an ordinary
-#: action with a fixed reason, which is how the campaign vocabulary has always
-#: worked; nothing new is needed to make it safe, and the closed-vocabulary
-#: tests cover these the moment they exist.
+#: The category was never the problem; being *only* the category was. So each
+#: button now asks, the operator's own sentence is recorded under the category
+#: it was filed as, and nothing about the transition changed: same enum member,
+#: same terminal ``HUMAN_REJECTED``, same refusal of an empty reason.
 #:
-#: Four, and not more: they are the categories a person watching a clip
-#: actually sorts it into, and a list long enough to need reading is a list
-#: nobody reads at 2am. A rejection that fits none of them is one to make from
-#: `cros.cli.clips --reject`, where prose is possible.
-_CLIP_REJECTIONS: Final[tuple[tuple[ControlAction, str, str], ...]] = (
-    (
-        ControlAction.REJECT_CLIP_CUT,
-        "✗ Bad cut",
-        "Rejected after watching: the cut is wrong - it starts or ends in the wrong place.",
-    ),
-    (
-        ControlAction.REJECT_CLIP_MOMENT,
-        "✗ Wrong moment",
-        "Rejected after watching: the wrong moment was chosen - this is not the interesting part.",
-    ),
-    (
-        ControlAction.REJECT_CLIP_CAPTION,
-        "✗ Caption",
-        "Rejected after watching: the captions are wrong - mistimed, misspelled or unreadable.",
-    ),
-    (
-        ControlAction.REJECT_CLIP_QUALITY,
-        "✗ Quality",
-        "Rejected after watching: the picture or the sound is not good enough to publish.",
-    ),
-)
+#: Left here as a signpost because this is the table a reader looks in first,
+#: and an absence with no explanation reads as an omission.
 
 
 ACTION_SPECS: Final[Mapping[ControlAction, ActionSpec]] = {
@@ -348,22 +326,6 @@ ACTION_SPECS: Final[Mapping[ControlAction, ActionSpec]] = {
             # now it has an assisted publisher, and the step still cannot be
             # automatic - preparing a publication needs the account to post as,
             # which is a choice this card was never asked to make.
-        ),
-        *(
-            ActionSpec(
-                action=action,
-                entity_type=CLIP_ENTITY,
-                expected_state=ClipState.VIDEO_REVIEW_REQUIRED,
-                target_state=ClipState.HUMAN_REJECTED,
-                event_type=EventType.VIDEO_REJECTED,
-                label=label,
-                reason=reason,
-                # Structurally terminal (SPEC 25): HUMAN_REJECTED has no
-                # outgoing transitions, so no retry or race walks this clip
-                # into PUBLISHED. Another attempt is a new clip, with --parent.
-                terminal=True,
-            )
-            for action, label, reason in _CLIP_REJECTIONS
         ),
         ActionSpec(
             action=ControlAction.PREPARE_PUBLICATION,

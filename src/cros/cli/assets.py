@@ -308,6 +308,20 @@ def _guidance(*, moments: int, segments: int) -> str | None:
 
 
 def _preview(asset_id: uuid.UUID) -> int:
+    """Re-detect one asset and write nothing.
+
+    **The providers are wired, and until the action detector existed they did
+    not have to be.** A preview used to need nothing but the stored transcript;
+    it now also needs the bucket, because which detector an asset gets is
+    decided by measuring its sound, and measuring its sound means reading the
+    file. Unwired, the probe is absent, the choice silently falls to the
+    transcript detector, and the preview shows spans a real run would never
+    produce - on gameplay, the one case the whole mechanism exists for.
+
+    That is the ninth time in this codebase that an adapter nobody wired
+    behaved exactly like an adapter that does not exist.
+    """
+    configure_content_from_settings(get_settings())
     result = preview_moments(asset_id)
     print("PREVIEW - nothing was written and the asset was not moved.\n")
     _render_detection(result)

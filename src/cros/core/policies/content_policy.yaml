@@ -38,7 +38,15 @@ policy_version: "1.0"
 # Recorded on every moment row (moments.detector_version, VARCHAR(32)). Change
 # it whenever the output changes, including when a weight below changes: two
 # runs that disagree must not claim to be the same detector.
-detector_version: "transcript-1.0"
+#
+# 1.1 drops the "transcript-" prefix because it stopped being true: there are
+# two detectors now, and which one ran is recorded as a factor on the result
+# rather than in this string. That is a compromise and worth naming - a reader
+# of a moment row alone cannot tell which detector produced it without also
+# reading the asset's transition. The alternative, a per-detector version,
+# would have broken the idempotency check in ``detect_moments``, which asks
+# whether *this* version already ran before it detects again.
+detector_version: "1.1"
 
 # =============================================================================
 # Clip window
@@ -162,3 +170,15 @@ weights:
   speech_density: "0.10"
   asr_confidence: "0.10"
   keyword_coverage: "0.20"
+
+  # The two the action detector computes, for footage nobody speaks over -
+  # gameplay, mostly. Only ever weighed against each other and duration_fit,
+  # never against the six above: an asset gets one detector or the other, and
+  # signals_available records which, so two scores are only ever compared
+  # inside one run.
+  #
+  # Onset carries more than intensity on purpose. Everything in a firefight is
+  # loud, so intensity alone picks the middle of the longest one; what makes a
+  # clip open well is that the shooting *starts* as it begins.
+  action_intensity: "0.40"
+  action_onset: "0.60"

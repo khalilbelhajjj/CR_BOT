@@ -68,6 +68,20 @@ class SignalCode(StrEnum):
     #: Available only when the brief requires something.
     KEYWORD_COVERAGE = "keyword_coverage"
 
+    # --- Footage nobody speaks over -----------------------------------------
+    #
+    # Computed by :mod:`cros.core.content.action` from the loudness envelope
+    # rather than from a transcript, because gameplay has no transcript to
+    # compute anything from. They are as derivable and as checkable as the six
+    # above - a person with the file and a level meter can reproduce both - and
+    # the rule that forbids a signal for excitement or virality still stands:
+    # neither of these claims the play was good, only that the sound got loud.
+
+    #: How far the span's mean level sits above the asset's own median.
+    ACTION_INTENSITY = "action_intensity"
+    #: How much louder the span opens than the second before it.
+    ACTION_ONSET = "action_onset"
+
 
 class DetectionImpact(StrEnum):
     """What a factor does to the detection.

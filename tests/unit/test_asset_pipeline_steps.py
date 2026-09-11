@@ -53,11 +53,15 @@ def test_the_states_with_no_step_are_the_ones_that_should_stop() -> None:
         # A crash between ingestion's two transitions. Re-driving it would
         # download again on top of a partial upload, so a human looks.
         AssetState.DOWNLOADING.value,
-        # M4's work: the asset is a queue of spans and nothing here cuts.
-        AssetState.INDEXED.value,
         AssetState.FAILED.value,
         AssetState.PURGED.value,
     }
+    # INDEXED used to be here, with the note "M4's work: the asset is a queue
+    # of spans and nothing here cuts". Nothing cutting was the defect: the clip
+    # pipeline began at MOMENT_DETECTED, a state only a typed command could
+    # produce, so every automatic step after it was unreachable and the bot
+    # made no videos on its own.
+    assert AssetState.INDEXED.value in ASSET_STEPS
 
 
 #: What one call to ``advance_asset`` walks, in order.
@@ -88,6 +92,10 @@ def test_every_state_on_the_happy_path_advances_except_its_ends() -> None:
         AssetState.REGISTERED.value,
         AssetState.STORED.value,
         AssetState.TRANSCRIBED.value,
+        # Cuts a clip, and is the one step in this table that does *not* move
+        # the asset: there is no state for "indexed and cut", so it guards
+        # against cutting twice by refusing when a clip already exists.
+        AssetState.INDEXED.value,
     }
 
 

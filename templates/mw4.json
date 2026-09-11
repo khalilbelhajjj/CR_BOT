@@ -1,0 +1,111 @@
+{
+  "_": [
+    "Call of Duty MW4 beta gameplay, for the Clipping Culture campaign.",
+    "",
+    "Install or revise it with:",
+    "    python -m cros.cli.clips --add-template mw4 --spec templates/mw4.json",
+    "",
+    "It exists because vertical.json cannot satisfy this brief. Two of the",
+    "brief's rules are about pixels rather than about editing, and both are",
+    "refusals rather than preferences: the MW4 logo must be on screen, and the",
+    "words 'MW4 Open Beta' and 'This Weekend' must be readable in the frame.",
+    "A clip without either is one the advertiser rejects, and the planner",
+    "refuses to render it rather than producing one that looks fine."
+  ],
+
+  "content_type": "B_CREATIVE_CLIP",
+
+  "width": 1080,
+  "height": 1920,
+  "fps": 30,
+
+  "_fit": [
+    "BLUR rather than STACK. There is nobody in this footage to stack - it is",
+    "a first-person camera, not a video call - so the fill is what the frame",
+    "actually needs, and setting STACK would fall back to exactly this anyway",
+    "while claiming to be something else.",
+    "",
+    "fill_zoom 2.2 and not the 1.8 the talking-head template uses. At 1.8 the",
+    "picture is 57% of a phone screen with blurred bands above and below; at",
+    "2.2 it is most of it. The cost is real and was checked on a frame: 45% of",
+    "the source width survives instead of 56%, so the killfeed on the right and",
+    "the minimap on the left are cropped away. On a first-person shooter the",
+    "thing worth watching is under the crosshair, which is the middle."
+  ],
+  "fit": "BLUR",
+  "fill_zoom": "2.2",
+  "background": "#000000",
+
+  "_follow_picture": [
+    "Off, and this is the one template where that is not a hedge. The face",
+    "detector places a crop on whoever is speaking; there are no faces in",
+    "gameplay, so it would find none, report no opinion and leave the crop",
+    "centred on every frame. Asking for it would buy a decode per cut and",
+    "change nothing."
+  ],
+  "follow_picture": false,
+
+  "_captions": [
+    "Off. Captions come from the transcript, and this footage transcribes to a",
+    "game callout every ten seconds - 'Reloading!' - so burning them would put",
+    "one stray word on screen and nothing else. The mandatory text is an",
+    "overlay below, which is a different thing: fixed words the brief dictates,",
+    "not a transcript of what is said."
+  ],
+  "captions": { "enabled": false },
+
+  "_overlays": [
+    "Mandatory, verbatim from the brief: the on-screen text must contain",
+    "'MW4 Open Beta' and 'This Weekend'. The brief allows a close variation and",
+    "this is not one - there is no reason to spend the allowance.",
+    "",
+    "TOP because the watermark is at the bottom, and because the bottom third",
+    "of a vertical frame is where every platform draws its own furniture."
+  ],
+  "overlays": [
+    {
+      "text": "MW4 Open Beta - This Weekend",
+      "position": "TOP",
+      "font_size_ratio": "0.048",
+      "text_colour": "#FFFFFF"
+    }
+  ],
+
+  "_watermark": [
+    "Also mandatory: 'Watermark your clips with the official Modern Warfare 4",
+    "logo. It must be visible on the screen.' The planner refuses to render",
+    "this content type without one, which is the correct behaviour - publishing",
+    "without it breaches the brief, and a logo CROS was not given is not",
+    "something it can invent.",
+    "",
+    "The NEG artwork, which is the light-ink version: white MW, yellow 4. It is",
+    "the one that reads on gameplay, which is dark far more often than not.",
+    "Checked on two real frames - a dim interior and a street in daylight.",
+    "",
+    "storage_key is where the file sits in the bucket. Put it there with:",
+    "    python -m cros.cli.assets --file <logo.png>",
+    "or upload it to the bucket under this key by hand."
+  ],
+  "watermark": {
+    "storage_key": "branding/mw4/icon-neg.png",
+    "position": "BOTTOM",
+    "scale_ratio": "0.300",
+    "opacity": "0.950"
+  },
+
+  "_normalise_audio": [
+    "On. The brief forbids added background music and allows only the original",
+    "audio, which normalising does not change - it sets the level, not the",
+    "content. Five cuts spliced from different points of a stringout arrive at",
+    "different levels, and a montage that jumps in volume is the 'low-quality",
+    "or lazy upload' the brief lists as grounds for rejection."
+  ],
+  "normalise_audio": true,
+
+  "_max_duration_s": [
+    "The brief states a 10s floor and no ceiling. 60 is the platform ceiling",
+    "for a short and the content policy's own default; stating it here means a",
+    "clip never has to report having been narrowed by something it did not name."
+  ],
+  "max_duration_s": 60
+}

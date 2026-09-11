@@ -1,16 +1,24 @@
 """Questions a card may ask, and what an answer is allowed to be (SPEC 4).
 
-Every other decision in CROS has moved to the phone by being a button, and two
-have not: confirming a publication needs the URL the post lives at, and
-recording an observation needs a view count. **A button carries no free text.**
-The four canned clip rejections worked because a rejection has categories; a
-link and a number have none, so no keyboard can be drawn for them.
+Every other decision in CROS has moved to the phone by being a button, and some
+cannot: confirming a publication needs the URL the post lives at, and recording
+an observation needs a view count. **A button carries no free text**, and a
+link and a number have no categories, so no keyboard can be drawn for them.
 
-A third has joined them since, and it is the reason a question can now be
-asked about a *campaign*: releasing a deterministic ethical finding. The
-canned-button trick that worked for clip rejections cannot work here - the
-reason is the substance of the decision, not a category of it, and a release
-recorded as "released from the card" is a release nobody can check later.
+Releasing a deterministic ethical finding joined them next, and for a different
+reason: there the sentence *is* the substance of the decision rather than a
+category of it, and a release recorded as "released from the card" is a release
+nobody can check later.
+
+**The four clip rejections were the counter-example, and then they were not.**
+They shipped as canned buttons on the argument that a rejection has categories,
+which is true and turned out not to be enough. Rejecting a clip is terminal:
+the sentence is the only record of what was wrong with something that cost
+money, and the only brief the next attempt has. An operator pressing "Bad cut"
+found the clip ended against a sentence CROS had written and nowhere to say
+where the cut was actually bad - the card, in their words, blocked. So they ask
+now, and the category they were already good at is kept as well: the button
+files it, the reply says where.
 
 This module is the other half of the control vocabulary: an action that, when
 pressed, *asks* instead of transitioning. Telegram's ``force_reply`` turns the
@@ -128,6 +136,60 @@ _GROUPED = re.compile(r"^\d{1,3}(?:([.,])\d{3})*$")
 _ROUNDED = re.compile(r"^\d+([.,]\d+)?\s*(k|m|b|mio|mrd|tn?)$", re.IGNORECASE)
 
 
+#: The four ways a watched clip is wrong, and what each one asks for.
+#:
+#: **The category is the button; the sentence is the answer.** These were four
+#: plain transitions until an operator pressed one and found the clip ended
+#: against a reason CROS had written for them. Both halves are needed and they
+#: are different facts: the category is what sorts a rejection in a list of a
+#: hundred, and the sentence is the only thing that tells the next attempt what
+#: to do differently. Recording one without the other is what made the card
+#: feel like a wall.
+#:
+#: **Every question asks *where*.** "The captions are wrong" is a category
+#: restated; "the word at 0:07 lands a beat late" is something the next edit
+#: can act on. Asking for the timestamp in the question - rather than hoping
+#: for it - is the difference, and it costs the operator four characters.
+#:
+#: Four, and not more: they are the categories a person watching a clip
+#: actually sorts it into, and a list long enough to need reading is a list
+#: nobody reads at 2am.
+CLIP_REJECTIONS: Final[tuple[tuple[ControlAction, str, str, str, str], ...]] = (
+    (
+        ControlAction.REJECT_CLIP_CUT,
+        "✗ Bad cut",
+        'Reply with where the cut goes wrong - a time helps, like "starts 2s late".\n'
+        "This clip ends here, so your sentence is what the next one is cut from.",
+        "e.g. starts 2s late",
+        "Rejected after watching: the cut is wrong - it starts or ends in the wrong place.",
+    ),
+    (
+        ControlAction.REJECT_CLIP_MOMENT,
+        "✗ Wrong moment",
+        "Reply with what should have been cut instead - a time or a phrase.\n"
+        "This clip ends here, so your sentence is what the next one looks for.",
+        "e.g. the part about pricing",
+        "Rejected after watching: the wrong moment was chosen - this is not the interesting part.",
+    ),
+    (
+        ControlAction.REJECT_CLIP_CAPTION,
+        "✗ Caption",
+        'Reply with which caption is wrong and when - like "0:07 spells it wrong".\n'
+        "This clip ends here, so your sentence is the only record of what to fix.",
+        "e.g. 0:07 spelt wrong",
+        "Rejected after watching: the captions are wrong - mistimed, misspelled or unreadable.",
+    ),
+    (
+        ControlAction.REJECT_CLIP_QUALITY,
+        "✗ Quality",
+        "Reply with what looks or sounds wrong, and where.\n"
+        "This clip ends here, so your sentence is the only record of what to fix.",
+        "e.g. face cut off throughout",
+        "Rejected after watching: the picture or the sound is not good enough to publish.",
+    ),
+)
+
+
 PROMPT_SPECS: Final[Mapping[ControlAction, PromptSpec]] = {
     spec.action: spec
     for spec in (
@@ -183,14 +245,36 @@ PROMPT_SPECS: Final[Mapping[ControlAction, PromptSpec]] = {
             placeholder="e.g. 12345",
             reason="Observed by the operator and typed in from the card.",
         ),
+        *(
+            PromptSpec(
+                action=action,
+                entity_type=CLIP_ENTITY,
+                expected_state=ClipState.VIDEO_REVIEW_REQUIRED,
+                kind=ReplyKind.REASON,
+                label=label,
+                question=question,
+                placeholder=placeholder,
+                # The category. The operator's sentence is recorded *with* it -
+                # see ``_apply_answer`` - rather than instead of it: which of
+                # the four it was is what makes a hundred rejections readable,
+                # and what they actually said is what makes one of them useful.
+                reason=reason,
+            )
+            for action, label, question, placeholder, reason in CLIP_REJECTIONS
+        ),
     )
 }
 
 
-#: Which prompt a card offers for a clip that is ready to be handed to a human.
-#: Empty today and kept as the place it would go: preparing a publication needs
-#: an *account*, which is a choice from a closed set already in the database
-#: and therefore a button, not a question.
+#: Which prompt a card offers for a clip that is *past* review.
+#:
+#: Still empty, and no longer for want of a clip question - the four rejections
+#: above are clip questions. Preparing a publication needs an *account*, which
+#: is a choice from a closed set already in the database and therefore a
+#: button; nothing asked of an approved clip is free text.
+#:
+#: Kept because :func:`prompts_for` unions it, and because the next thing a
+#: clip is asked will land here rather than needing this decided again.
 _CLIP_PROMPTS: Final[tuple[PromptSpec, ...]] = ()
 
 

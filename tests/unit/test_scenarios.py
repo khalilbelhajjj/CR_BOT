@@ -245,8 +245,18 @@ def test_the_standard_template_asks_for_no_narrowing(standard, policy) -> None:
     assert "caption_page_narrowed_for_word_style" not in {factor.code for factor in result.factors}
 
 
-def test_the_moving_crop_is_off_in_the_standard_template(standard) -> None:
-    """It places the crop where the picture is busiest, which is a newspaper
-    headline on footage that was already edited - and the clip renders and QC
-    passes with the subject out of frame."""
-    assert standard.follow_picture is False
+def test_the_moving_crop_is_on_in_the_standard_template(standard) -> None:
+    """On, and what changed is the measurement behind it rather than the flag.
+
+    It was off because the only scanner CROS had answered "where is the picture
+    busiest", which on already-edited footage is a newspaper headline, a pot
+    plant or a moving arm - and the clip rendered and QC passed with the subject
+    out of frame. The scanner wired now finds faces, picks the one whose mouth
+    is moving, and reports no opinion when it finds neither, which puts the crop
+    back in the middle.
+
+    Turning it on is only safe because of the other half, asserted in
+    ``test_provider_wiring``: a machine with no weights gets *no* scanner rather
+    than the old one, so this flag does nothing until a model is configured.
+    """
+    assert standard.follow_picture is True

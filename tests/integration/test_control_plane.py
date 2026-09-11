@@ -759,6 +759,12 @@ class TestClipCards:
         terminal and the audit event is the only record of what was wrong. A
         card that pressed all four through one generic sentence would satisfy
         the check and defeat it.
+
+        Both halves are asserted, because both are the point. The **category**
+        differs per button, which is what makes a list of rejections readable;
+        the operator's **sentence** is in there too, which is what makes any
+        one of them useful to the next attempt. Recording only the category is
+        what the card did before, and what the operator called blocking.
         """
         seen: set[str] = set()
         for index in (1, 2, 3, 4):
@@ -766,13 +772,47 @@ class TestClipCards:
             clip_control.present_clip(clip_id, to_user_id=OPERATOR)
 
             clip_control.press(_button_ids(notifier)[index], by_user_id=OPERATOR)
+            # Nothing has moved yet: the press asked, and a clip is only
+            # rejected by an answer.
+            assert _clip_state(factory, clip_id) == ClipState.VIDEO_REVIEW_REQUIRED.value
+
+            mine = f"the problem is at 0:0{index}"
+            clip_control.reply(
+                chat_id=notifier._chat_id,
+                message_id=_question_message(factory, clip_id),
+                text=mine,
+                by_user_id=OPERATOR,
+            )
 
             assert _clip_state(factory, clip_id) == ClipState.HUMAN_REJECTED.value
             reason = _clip_reason(factory, clip_id)
-            assert reason.strip()
+            assert mine in reason, "the operator's own words are not in the record"
             seen.add(reason)
 
         assert len(seen) == 4, "four buttons recorded fewer than four reasons"
+
+    def test_a_rejection_button_asks_before_it_ends_the_clip(
+        self,
+        clip_control: ControlPlane,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """The operator's complaint, pinned.
+
+        Pressing "Bad cut" used to end the clip against a sentence CROS wrote,
+        leaving nowhere to say where the cut was actually bad. It asks now, and
+        the question is a real one: it goes out with the keyboard aimed at it,
+        so the answer comes back attached and routable.
+        """
+        clip_id = _clip_row(factory, cleanup)
+        clip_control.present_clip(clip_id, to_user_id=OPERATOR)
+
+        clip_control.press(_button_ids(notifier)[1], by_user_id=OPERATOR)
+
+        assert _clip_state(factory, clip_id) == ClipState.VIDEO_REVIEW_REQUIRED.value
+        assert notifier.last.force_reply is True
+        assert notifier.last.input_placeholder
 
     def test_the_other_buttons_on_a_pressed_card_are_dead(
         self,
@@ -840,6 +880,11 @@ class TestClipCards:
         Approving advances a clip toward publication and is halted. Rejecting
         reduces what the system will do, and an operator who has just thrown
         the switch is the one person who should still be able to clear a queue.
+
+        Rejecting is two steps now - a question, then an answer - and the
+        switch has to stay out of the way of both. A card that asked and then
+        refused the reply would be worse than one that refused the press: the
+        operator has already typed.
         """
         approved_clip = _clip_row(factory, cleanup)
         clip_control.present_clip(approved_clip, to_user_id=OPERATOR)
@@ -856,6 +901,12 @@ class TestClipCards:
         assert _clip_state(factory, approved_clip) == ClipState.VIDEO_REVIEW_REQUIRED.value
 
         clip_control.press(reject, by_user_id=OPERATOR)
+        clip_control.reply(
+            chat_id=notifier._chat_id,
+            message_id=_question_message(factory, rejected_clip),
+            text="cuts into the next sentence at 0:11",
+            by_user_id=OPERATOR,
+        )
         assert _clip_state(factory, rejected_clip) == ClipState.HUMAN_REJECTED.value
 
     def test_a_plane_without_a_decider_refuses_rather_than_deciding(
@@ -887,11 +938,15 @@ class TestClipCards:
         waiting = _clip_row(factory, cleanup)
         published = _clip_row(factory, cleanup, state=ClipState.PUBLISHED)
 
-        queued = clip_control.clip_queue(limit=50)
+        page = clip_control.clip_queue(limit=50)
 
-        assert queued, "a clip is waiting and the queue is empty"
-        assert all(view.state == ClipState.VIDEO_REVIEW_REQUIRED.value for view in queued)
-        assert published not in [view.clip_id for view in queued]
+        assert page.views, "a clip is waiting and the queue is empty"
+        assert all(view.state == ClipState.VIDEO_REVIEW_REQUIRED.value for view in page.views)
+        assert published not in [view.clip_id for view in page.views]
+        # The count is of the queue, not of the page. It is what tells an
+        # operator with a backlog that one exists, and it used to be the length
+        # of whatever the cap had just sent.
+        assert page.total >= len(page.views)
         # Presence is asserted through the single-clip read rather than the
         # queue: ``in_state`` is oldest-first under a limit, so on a database
         # with a backlog the clip made a moment ago is legitimately past the
@@ -2466,6 +2521,13 @@ def test_every_action_is_offered_from_the_state_it_declares(
                 # is a finding to release before it draws the button.
                 entity_id = _campaign(factory, cleanup, state=prompt.expected_state)
                 clearance_control.present(entity_id, to_user_id=OPERATOR)
+            elif prompt.entity_type == CLIP_ENTITY:
+                # The four rejections. They are questions rather than
+                # transitions, so the clip card mints them alongside its one
+                # remaining button - and the same expected state has to reach
+                # the row either way.
+                entity_id = _clip_row(factory, cleanup, state=prompt.expected_state)
+                control.present_clip(entity_id, to_user_id=OPERATOR)
             else:
                 entity_id = (
                     _prepared_post(factory, cleanup)

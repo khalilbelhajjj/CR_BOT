@@ -82,6 +82,31 @@ logger = get_logger(__name__)
 _SWEEPER = Actor.system("sweeper")
 
 
+def kinds_from(settings: Settings) -> tuple[_Kind, ...]:
+    """The machines this deployment lets the sweeper walk.
+
+    An unknown name is logged and dropped rather than refused: a worker that
+    will not start because of a typo in a comma-separated list is worse than
+    one that sweeps less than intended.
+
+    **A list that names nothing known sweeps nothing**, which is the direction
+    that matters. Falling back to all three would mean a typo silently
+    resuming the campaign walker - the one that calls a billed model - which is
+    the opposite of what anybody typing this setting is trying to do. Only an
+    *empty* setting means "all", because that is somebody declining to choose
+    rather than choosing wrongly.
+    """
+    wanted = {part.strip().lower() for part in settings.sweeper_kinds.split(",") if part.strip()}
+    if not wanted:
+        return KINDS
+    unknown = wanted - {kind.name for kind in KINDS}
+    if unknown:
+        logger.warning(
+            "sweeper.unknown_kinds", named=sorted(unknown), known=[kind.name for kind in KINDS]
+        )
+    return tuple(kind for kind in KINDS if kind.name in wanted)
+
+
 @dataclass(frozen=True, slots=True)
 class _Kind:
     """One entity type the sweeper knows how to pick up and re-drive."""
@@ -160,9 +185,13 @@ def sweep(
     )
     window = timedelta(hours=settings.sweeper_attempt_window_hours)
 
+    # An explicit argument wins - a caller asking for one kind means it - and
+    # otherwise the setting decides. See ``Settings.sweeper_kinds``: walking
+    # campaigns spends money and walking assets and clips does not, and until
+    # this existed one switch governed both.
     per_kind: dict[str, dict[str, int]] = {}
     totals = SweepReport()
-    for kind in kinds or KINDS:
+    for kind in kinds or kinds_from(settings):
         report = _sweep_kind(kind, policy=policy, window=window, clock=clock)
         per_kind[kind.name] = report.as_dict()
         totals = totals.plus(report)

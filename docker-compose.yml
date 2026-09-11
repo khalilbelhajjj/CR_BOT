@@ -30,6 +30,11 @@ x-app-base: &app-base
     # this file; see docker/Dockerfile.
     CROS_FFMPEG_FONT_PATH: /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf
     CROS_CAPTION_FONT: DejaVu Sans
+    # Same story as the font above, and the same silent failure if it is wrong:
+    # `.env` names a Windows path that is right for the CLIs on the host and
+    # meaningless in here. Unset or wrong, no crop follows anybody and every
+    # clip is centred - which is not an error anywhere, just a worse clip.
+    CROS_YUNET_MODEL_PATH: /app/models/face_detection_yunet_2023mar.onnx
   depends_on:
     postgres: {condition: service_healthy}
     redis: {condition: service_healthy}
@@ -140,6 +145,7 @@ services:
       # and the worker is the process that renders.
       CROS_FFMPEG_FONT_PATH: /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf
       CROS_CAPTION_FONT: DejaVu Sans
+      CROS_YUNET_MODEL_PATH: /app/models/face_detection_yunet_2023mar.onnx
     depends_on:
       postgres: {condition: service_healthy}
       redis: {condition: service_healthy}

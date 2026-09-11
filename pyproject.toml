@@ -41,6 +41,12 @@ transcription = ["faster-whisper>=1.0,<2.0"]
 # transcription - an install without it starts, and refuses at the two steps
 # that need a model rather than failing at import.
 llm = ["anthropic>=0.116,<1.0"]
+# Face detection and active-speaker framing. Optional in the same sense as the
+# other two: an install without it starts, wires the column-energy scanner it
+# has always used, and renders exactly the clips it rendered before.
+# ``headless`` and not plain ``opencv-python``: the GUI build pulls GTK and X11
+# into an image that will never open a window.
+vision = ["opencv-python-headless>=4.9,<5.0", "numpy>=1.26,<3.0"]
 dev = [
     "pytest>=8.0,<9.0",
     "pytest-cov>=4.1,<6.0",
@@ -107,7 +113,7 @@ warn_unreachable = true
 disallow_any_generics = true
 
 [[tool.mypy.overrides]]
-module = ["celery.*", "boto3.*", "botocore.*", "faster_whisper.*"]
+module = ["celery.*", "boto3.*", "botocore.*", "faster_whisper.*", "cv2.*", "numpy.*"]
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]

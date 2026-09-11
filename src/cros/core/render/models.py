@@ -576,6 +576,42 @@ class FramePoint:
 
 
 @dataclass(frozen=True, slots=True)
+class ZoomPoint:
+    """How tight the frame is at one instant, on the **cut's** clock.
+
+    The same shape as :class:`FramePoint` and for the same reasons: a keyframe
+    rather than a span, because two points at one scale express a hold exactly;
+    everything between two points is linear; and it lives in the plan because
+    "why does this clip push in at seven seconds" is a question somebody will
+    ask months later.
+
+    Beside the crop path rather than folded into it, because they answer
+    different questions - *where* the frame is and *how much of it* there is -
+    and a clip routinely does one without the other. Which policy decides each
+    is different too: see :mod:`cros.core.render.framing` and
+    :mod:`cros.core.render.dynamics`.
+    """
+
+    at_s: Decimal
+    #: 1 is the frame as it would otherwise be. Never below: a punch-in shows
+    #: less, and showing *more* is a different operation with a different name.
+    scale: Decimal
+
+    def __post_init__(self) -> None:
+        if self.at_s < 0:
+            raise ValueError(f"a zoom point is on the cut's clock, got {self.at_s}")
+        if self.scale < 1:
+            raise ValueError(f"a zoom scale never shows less than the frame, got {self.scale}")
+
+    def payload(self) -> dict[str, str]:
+        return {"at_s": str(self.at_s), "scale": str(self.scale)}
+
+    @classmethod
+    def from_payload(cls, payload: dict[str, Any]) -> ZoomPoint:
+        return cls(at_s=Decimal(str(payload["at_s"])), scale=Decimal(str(payload["scale"])))
+
+
+@dataclass(frozen=True, slots=True)
 class Cut:
     """One piece of one file, and the unit an assembled clip is built from.
 
@@ -602,6 +638,11 @@ class Cut:
     #: an edit's pieces come from different files with the subject in different
     #: places, and one path across all of them would be a path for none of them.
     crop_path: tuple[FramePoint, ...] = ()
+    #: How tight the frame is over this cut's own timeline. Empty is a frame
+    #: that never pushes in, which is what every clip did before this existed
+    #: and what most cuts still get - see :mod:`cros.core.render.dynamics`,
+    #: which declines unless the audio rises on a phrase boundary.
+    zoom_path: tuple[ZoomPoint, ...] = ()
     #: The two tiles in *this* cut, when it is a two-shot. Per cut and not per
     #: plan for the reason the crop path is: one recording cuts between a video
     #: call and a full-frame graphic several times a minute, and a band measured
@@ -618,6 +659,9 @@ class Cut:
         for earlier, later in pairwise(self.crop_path):
             if later.at_s < earlier.at_s:
                 raise ValueError(f"a crop path runs forwards; {later.at_s} follows {earlier.at_s}")
+        for before, after in pairwise(self.zoom_path):
+            if after.at_s < before.at_s:
+                raise ValueError(f"a zoom path runs forwards; {after.at_s} follows {before.at_s}")
 
     @property
     def duration_s(self) -> Decimal:
@@ -634,6 +678,8 @@ class Cut:
         # describe the same crop.
         if self.crop_path:
             payload["crop_path"] = [point.payload() for point in self.crop_path]
+        if self.zoom_path:
+            payload["zoom_path"] = [point.payload() for point in self.zoom_path]
         if self.tiles:
             payload["tiles"] = self.tiles.payload()
         return payload
@@ -641,11 +687,15 @@ class Cut:
     @classmethod
     def from_payload(cls, payload: dict[str, Any]) -> Cut:
         raw = payload.get("crop_path") or ()
+        # Absent on every plan written before the zoom path existed, and an
+        # empty path is exactly what those plans meant: a frame that holds.
+        zooms = payload.get("zoom_path") or ()
         return cls(
             source_storage_key=str(payload["source_storage_key"]),
             start_s=Decimal(str(payload["start_s"])),
             end_s=Decimal(str(payload["end_s"])),
             crop_path=tuple(FramePoint.from_payload(point) for point in raw),
+            zoom_path=tuple(ZoomPoint.from_payload(point) for point in zooms),
             tiles=TileBand.from_payload(payload["tiles"]) if payload.get("tiles") else None,
         )
 
@@ -685,6 +735,11 @@ class AssemblyPiece:
     #: construction, where it is a typo instead of a clip cropped to the wrong
     #: part of the wrong piece.
     crop_paths: tuple[tuple[FramePoint, ...], ...] = ()
+    #: One zoom path per span, or none. Same alignment invariant as
+    #: :attr:`crop_paths` and the same reason: a span is a cut, and a punch-in
+    #: planned against the audio of one span is a punch into the middle of a
+    #: sentence in another.
+    zoom_paths: tuple[tuple[ZoomPoint, ...], ...] = ()
     #: One tile band per span, or none. Same alignment invariant as
     #: :attr:`crop_paths`, and the same reason: a span is a cut.
     tile_bands: tuple[TileBand | None, ...] = ()
@@ -694,6 +749,11 @@ class AssemblyPiece:
             raise ValueError("an assembly piece with no spans is not a piece")
         if self.tile_bands and len(self.tile_bands) != len(self.spans):
             raise ValueError(f"{len(self.tile_bands)} tile band(s) for {len(self.spans)} span(s)")
+        if self.zoom_paths and len(self.zoom_paths) != len(self.spans):
+            raise ValueError(
+                f"{len(self.zoom_paths)} zoom path(s) for {len(self.spans)} span(s); "
+                "each span is a cut and each cut has its own timeline"
+            )
         if self.crop_paths and len(self.crop_paths) != len(self.spans):
             raise ValueError(
                 f"{len(self.crop_paths)} crop path(s) for {len(self.spans)} span(s); "
@@ -703,6 +763,10 @@ class AssemblyPiece:
     def path_for(self, index: int) -> tuple[FramePoint, ...]:
         """The path for one span, and nothing when the crop does not move."""
         return self.crop_paths[index] if self.crop_paths else ()
+
+    def zoom_for(self, index: int) -> tuple[ZoomPoint, ...]:
+        """The zoom for one span, and nothing when the frame does not move."""
+        return self.zoom_paths[index] if self.zoom_paths else ()
 
     def tiles_for(self, index: int) -> TileBand | None:
         """The tile band for one span, and ``None`` when it is not a two-shot."""

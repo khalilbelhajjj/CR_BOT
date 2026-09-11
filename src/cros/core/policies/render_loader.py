@@ -169,6 +169,40 @@ class FramingBounds(BaseModel):
         return _decimal(value, field="a framing rule")
 
 
+class ZoomBounds(BaseModel):
+    """When the frame may push in, how far, and how often.
+
+    Beside :class:`FramingBounds` and not inside it, because they are decided
+    by different measurements and refuse for different reasons: framing acts on
+    where the picture is and zoom acts on what the audio did. A deployment that
+    wants a moving crop and no punch-ins, or the reverse, says so by editing one
+    of these and leaving the other alone.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    rise_db: Decimal
+    scale: Decimal
+    attack_s: Decimal
+    min_gap_s: Decimal
+    max_punches: Annotated[int, Field(ge=0, le=12)]
+    min_cut_s: Decimal
+
+    @field_validator("rise_db", "scale", "attack_s", "min_gap_s", "min_cut_s", mode="before")
+    @classmethod
+    def _as_decimal(cls, value: object) -> Decimal:
+        return _decimal(value, field="a zoom rule")
+
+    def model_post_init(self, _context: object) -> None:
+        # A punch below 1 shows *more* than the frame, which is a different
+        # operation; above 1.5 a 1080-wide source is being enlarged by half and
+        # looks it. Neither is a number anybody means.
+        if not (Decimal("1") <= self.scale <= Decimal("1.5")):
+            raise ValueError(f"scale must be between 1 and 1.5, got {self.scale}")
+        if self.attack_s <= 0:
+            raise ValueError(f"a punch has to take some time, got {self.attack_s}")
+
+
 class PacingBounds(BaseModel):
     """How much room a cut keeps around the speech inside it.
 
@@ -339,6 +373,7 @@ class RenderPolicy(BaseModel):
     output: OutputBounds
     encode: EncodeSettings
     framing: FramingBounds
+    zoom: ZoomBounds
     pacing: PacingBounds
     captions: CaptionBounds
     hook_card: HookCardBounds

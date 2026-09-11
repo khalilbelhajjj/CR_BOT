@@ -65,6 +65,7 @@ from cros.infrastructure.workers.campaign_tasks import (
 )
 from cros.infrastructure.workers.celery_app import celery_app
 from cros.infrastructure.workers.clip_tasks import (
+    cut_asset_guarded,
     generate_clip_guarded,
     qc_clip_guarded,
 )
@@ -293,10 +294,22 @@ ASSET_STEPS: Final[Mapping[str, Callable[[uuid.UUID], dict[str, Any]]]] = {
     AssetState.REGISTERED: ingest_asset_guarded,
     AssetState.STORED: transcribe_asset_guarded,
     AssetState.TRANSCRIBED: detect_moments_guarded,
+    # **The step that was missing, and its absence is why nothing made clips.**
+    # The three pipelines never touched: a campaign stopped at RECOMMENDED for
+    # a human, an asset stopped here, and the clip pipeline began at
+    # MOMENT_DETECTED - a state only a typed command could produce. So every
+    # automatic step after it was unreachable.
+    #
+    # Unlike the three above it, this one leaves the asset where it is: there
+    # is no state for "indexed and cut", so it guards against cutting twice by
+    # refusing when a clip already exists rather than by moving on. A sweeper
+    # therefore calls it again on later ticks and is answered "already cut",
+    # which its own attempt budget stops after a few.
+    AssetState.INDEXED: cut_asset_guarded,
 }
 
-#: The asset pipeline is three steps. Anything past this is a cycle.
-MAX_ASSET_STEPS: Final[int] = 6
+#: The asset pipeline is four steps. Anything past this is a cycle.
+MAX_ASSET_STEPS: Final[int] = 8
 
 
 # =============================================================================

@@ -76,6 +76,9 @@ class StubControl:
         self.sweep_days: list[int] = []
         self.drive_links: list[str] = []
         self.media_links: list[str] = []
+        #: The template named beside each pasted link, or None.
+        self.link_templates: list[str | None] = []
+        self.templates: tuple[str, ...] = ("mw4", "vertical")
         self._press_error = press_error
         self._answers = answers
         self._reply_error = reply_error
@@ -139,8 +142,19 @@ class StubControl:
             "is_campaign": True,
         }
 
-    def submit_url(self, link: str, *, by_user_id: int, campaign_id: Any = None) -> dict[str, Any]:
+    def template_names(self) -> tuple[str, ...]:
+        return self.templates
+
+    def submit_url(
+        self,
+        link: str,
+        *,
+        by_user_id: int,
+        campaign_id: Any = None,
+        clip_template: str | None = None,
+    ) -> dict[str, Any]:
         self.media_links.append(link)
+        self.link_templates.append(clip_template)
         return {
             "asset_id": "3f1d0c8e-0000-4000-8000-000000000001",
             "media_type": "video/mp4",
@@ -1418,6 +1432,31 @@ class TestFootageThatIsNotInDrive:
         _updates(api, control).poll_once()
 
         assert control.media_links == ["https://cdn.example.com/footage/raid.mp4"]
+
+    def test_a_word_beside_the_link_is_the_template_to_cut_it_with(self) -> None:
+        """The one decision between handing over footage and getting clips.
+
+        Requiring a campaign id for it would mean holding a UUID in your head
+        to paste a video, which nobody does from a phone.
+        """
+        control = StubControl()
+        api = StubApi([_link_message("https://cdn.example.com/footage/raid.mp4 mw4")])
+
+        _updates(api, control).poll_once()
+
+        assert control.media_links == ["https://cdn.example.com/footage/raid.mp4"]
+        assert control.link_templates == ["mw4"]
+
+    def test_a_word_that_names_no_template_is_a_note(self) -> None:
+        """People write things next to links. Losing an upload over a caption
+        would be a worse trade than cutting it with nothing chosen."""
+        control = StubControl()
+        api = StubApi([_link_message("https://cdn.example.com/footage/raid.mp4 best round yet")])
+
+        _updates(api, control).poll_once()
+
+        assert control.media_links == ["https://cdn.example.com/footage/raid.mp4"]
+        assert control.link_templates == [None]
 
     def test_a_scheme_less_video_url_is_fetched_too(self) -> None:
         control = StubControl()

@@ -66,6 +66,32 @@ class CampaignView:
 
 
 @dataclass(frozen=True, slots=True)
+class ClipPage:
+    """One screenful of the clip queue, and how much of it there is.
+
+    **The total is the whole reason this is not a list.** The queue is capped -
+    a card carries a video, and an uncapped one is a way to send ninety-nine
+    files to a phone on a train - and until this existed the summary counted
+    the clips it had just sent. With ninety-nine waiting it said "5 clip(s)
+    waiting to be watched", which is not a rounding error: it is the operator
+    being told the backlog is a fifth of a day's work when it is two days of
+    it, by a number that looks measured.
+    """
+
+    views: list[ClipView]
+    #: Every clip in the state, not the ones on this page.
+    total: int
+    #: How many were skipped to reach this page.
+    offset: int
+
+    @property
+    def next_offset(self) -> int | None:
+        """Where the following page starts, or ``None`` at the end of the queue."""
+        seen = self.offset + len(self.views)
+        return seen if seen < self.total else None
+
+
+@dataclass(frozen=True, slots=True)
 class ClipView:
     """One clip, as much of it as an operator needs to approve or reject.
 

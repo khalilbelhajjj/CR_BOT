@@ -42,8 +42,9 @@ from typing import Any, Final
 from sqlalchemy.orm import Session
 
 from cros.core.clock import Clock, SystemClock
+from cros.core.content.cutting import DEFAULT_PIECES, plan_cut
 from cros.core.content.models import quantize_time
-from cros.core.domain.enums import ClipState, ContentType
+from cros.core.domain.enums import AssetState, ClipState, ContentType
 from cros.core.domain.events import Actor, EventType
 from cros.core.domain.rules_spec import ContentConstraints
 from cros.core.economics.budget import BudgetVerdict, check_render_budget
@@ -55,8 +56,9 @@ from cros.core.policies import (
     load_economic_policy,
     load_render_policy,
 )
+from cros.core.ports.loudness import LoudnessProbe
 from cros.core.ports.salience import SalienceRequest, SalienceScanner
-from cros.core.ports.transcription import TranscriptSegment
+from cros.core.ports.transcription import TranscriptSegment, TranscriptWord
 from cros.core.ports.usage import Money
 from cros.core.ports.video import RenderRequest, VideoRenderer
 from cros.core.render import (
@@ -72,18 +74,21 @@ from cros.core.render import (
     SourceMedia,
     Span,
     TemplateSpec,
+    ZoomPoint,
     check_clip,
     plan_assembly,
     plan_clip,
     plan_from_payload,
     retime,
 )
+from cros.core.render.dynamics import ZoomRules, plan_zoom
 from cros.core.render.framing import FramingRules, crop_window_ratio, plan_path
 from cros.infrastructure.postgres.assets import asset_store
 from cros.infrastructure.postgres.campaign_rules import campaign_rules_store
 from cros.infrastructure.postgres.clips import clip_store
 from cros.infrastructure.postgres.costs import cost_store
-from cros.infrastructure.postgres.models import Asset, Clip, Moment
+from cros.infrastructure.postgres.models import Asset, Campaign, Clip, Moment
+from cros.infrastructure.postgres.moments import moment_store
 from cros.infrastructure.postgres.session import session_scope
 from cros.infrastructure.postgres.templates import template_store
 from cros.infrastructure.postgres.transcripts import transcript_store
@@ -105,6 +110,7 @@ STORAGE_PREFIX: Final[str] = "clips"
 
 _renderer: VideoRenderer | None = None
 _scanner: SalienceScanner | None = None
+_loudness: LoudnessProbe | None = None
 _clock: Clock = SystemClock()
 
 
@@ -112,32 +118,37 @@ def configure_clips(
     *,
     renderer: VideoRenderer | None = None,
     scanner: SalienceScanner | None = None,
+    loudness: LoudnessProbe | None = None,
     clock: Clock | None = None,
 ) -> None:
     """Inject the providers the clip pipeline runs against.
 
-    ``scanner`` is the one that may legitimately stay unwired. Every other
-    provider here is something without which no clip exists; this one measures
-    where the picture is so the crop can be placed there, and a pipeline without
-    it produces the centred crop it always did. So there is no
-    ``_require_scanner``, and that asymmetry is deliberate rather than an
-    oversight - it is what lets a deployment adopt the feature by wiring an
-    adapter rather than by changing how clips are made.
+    ``scanner`` and ``loudness`` are the two that may legitimately stay
+    unwired. Every other provider here is something without which no clip
+    exists; these two measure the picture and the sound so the crop can be
+    placed and the frame can push in, and a pipeline without either produces
+    the centred, still clip it always did. So there is no ``_require_scanner``
+    and no ``_require_loudness``, and that asymmetry is deliberate rather than
+    an oversight - it is what lets a deployment adopt either feature by wiring
+    an adapter rather than by changing how clips are made.
     """
-    global _renderer, _scanner, _clock
+    global _renderer, _scanner, _loudness, _clock
     if renderer is not None:
         _renderer = renderer
     if scanner is not None:
         _scanner = scanner
+    if loudness is not None:
+        _loudness = loudness
     if clock is not None:
         _clock = clock
 
 
 def reset_clips() -> None:
     """Unwire everything, so the pipeline refuses to run. Tests and shutdown."""
-    global _renderer, _scanner, _clock
+    global _renderer, _scanner, _loudness, _clock
     _renderer = None
     _scanner = None
+    _loudness = None
     _clock = SystemClock()
 
 
@@ -302,6 +313,89 @@ def create_assembly(
         return clip.id
 
 
+def cut_asset(asset_id: uuid.UUID) -> dict[str, Any]:
+    """INDEXED asset -> one clip, chosen without asking anybody.
+
+    The step that was missing between the asset pipeline and the clip one. An
+    asset reached ``INDEXED`` and stopped; ``MOMENT_DETECTED`` was a state only
+    a typed command could produce, so every automatic step after it was
+    unreachable and the bot made no videos on its own.
+
+    **It refuses far more often than it cuts, and says why in a sentence.** No
+    template chosen for the campaign, an asset already cut, too few moments -
+    each returns a refusal the sweeper records and the operator reads, rather
+    than a clip nobody asked for. The judgement is in
+    :mod:`cros.core.content.cutting`, which is pure; this reads the rows and
+    writes the clip.
+
+    **The asset is not moved.** ``INDEXED`` is where an asset lives once it has
+    been indexed, and there is no state for "indexed and cut" - so the guard
+    against cutting it twice is that this refuses when a clip already exists,
+    not that the asset went somewhere else.
+    """
+    with session_scope() as session:
+        asset = asset_store.get(session, asset_id)
+        if asset.state != AssetState.INDEXED.value:
+            raise CrosError(
+                "an asset is cut once it is indexed, and this one is not",
+                entity_type="asset",
+                entity_id=str(asset_id),
+                expected=AssetState.INDEXED.value,
+                actual=asset.state,
+            )
+        moments = moment_store.for_asset(session, asset_id, limit=DEFAULT_PIECES)
+        existing = clip_store.for_asset(session, asset_id)
+
+        # The campaign's own choice, kept in ``extra`` rather than in a column
+        # of its own: it is a preference an operator sets and changes, not a
+        # fact the machine derives, and it belongs to the campaign rather than
+        # to any of its assets.
+        # The asset's own answer first: it is the more specific of the two, and
+        # it is how somebody who pasted a link and a word said what they meant.
+        # The campaign's is the standing answer for everything under it.
+        chosen_template: str | None = (asset.extra or {}).get("clip_template")
+        if chosen_template is None and asset.campaign_id is not None:
+            campaign = session.get(Campaign, asset.campaign_id)
+            if campaign is not None and campaign.extra:
+                chosen_template = campaign.extra.get("clip_template")
+        # Every active template, not the ones matching a content type: an asset
+        # row carries no content type, and the template is what decides one.
+        available = tuple(
+            dict.fromkeys(row.name for row in template_store.all(session, active_only=True))
+        )
+
+        plan = plan_cut(
+            ranked_moment_ids=tuple(str(moment.id) for moment in moments),
+            ranked_starts=tuple(Decimal(str(moment.start_s)) for moment in moments),
+            campaign_template=chosen_template,
+            available_templates=available,
+            already_cut=len(existing),
+        )
+
+    if not plan.can_cut:
+        logger.info("clip.not_cut", asset_id=str(asset_id), why=plan.refusal)
+        return {"asset_id": str(asset_id), "cut": False, "why": plan.refusal}
+
+    clip_id = create_assembly(
+        [uuid.UUID(moment_id) for moment_id in plan.moment_ids],
+        template_name=plan.template_name,
+    )
+    logger.info(
+        "clip.cut_automatically",
+        asset_id=str(asset_id),
+        clip_id=str(clip_id),
+        template=plan.template_name,
+        pieces=len(plan.moment_ids),
+    )
+    return {
+        "asset_id": str(asset_id),
+        "cut": True,
+        "clip_id": str(clip_id),
+        "template": plan.template_name,
+        "pieces": len(plan.moment_ids),
+    }
+
+
 # =============================================================================
 # 2. Generate
 # =============================================================================
@@ -317,6 +411,7 @@ def generate_clip(clip_id: uuid.UUID) -> dict[str, Any]:
     """
     renderer = _require_renderer()
     scanner = _scanner
+    loudness = _loudness
     policy = load_render_policy()
 
     with session_scope() as session:
@@ -335,9 +430,19 @@ def generate_clip(clip_id: uuid.UUID) -> dict[str, Any]:
                 replace(piece, source=_measure_source(renderer, piece.source)),
                 template=inputs.spec,
                 scanner=scanner,
+                loudness=loudness,
                 policy=policy,
+                # This piece's own file's words. Zipped rather than indexed off
+                # the piece, because a piece does not know which asset it came
+                # from - only which file - and two pieces of an edit routinely
+                # share neither.
+                words=piece_words,
             )
-            for piece in inputs.pieces
+            for piece, piece_words in zip(
+                inputs.pieces,
+                inputs.piece_words or ((),) * len(inputs.pieces),
+                strict=True,
+            )
         )
         result = plan_assembly(
             pieces=measured,
@@ -358,6 +463,17 @@ def generate_clip(clip_id: uuid.UUID) -> dict[str, Any]:
                     template=inputs.spec,
                     scanner=scanner,
                     policy=policy,
+                )
+                if inputs.span is not None
+                else ()
+            ),
+            zoom_path=(
+                _zoom_path_for(
+                    source,
+                    span=inputs.span,
+                    loudness=loudness,
+                    policy=policy,
+                    words=inputs.words,
                 )
                 if inputs.span is not None
                 else ()
@@ -678,6 +794,13 @@ class _Inputs:
     template_version: int
     constraints: ContentConstraints | None
     captions: tuple[CaptionCue, ...]
+    #: Every word of the source's transcript, on the source's clock. Read here
+    #: rather than in the planner because this is the one place with a session
+    #: open, and carried separately from ``captions`` because those are re-timed
+    #: onto the clip and a punch-in is placed against the *source*.
+    words: tuple[TranscriptWord, ...] = ()
+    #: The same, per piece and in the same order as ``pieces``.
+    piece_words: tuple[tuple[TranscriptWord, ...], ...] = ()
     #: The pieces of an edited clip, in playing order, when there are several.
     #: Empty for an ordinary trim, which ``source`` and ``span`` describe.
     pieces: tuple[AssemblyPiece, ...] = ()
@@ -730,6 +853,9 @@ def _gather(session: Session, clip: Clip) -> _Inputs:
     #: Each piece's cues, on its *own* source's clock, paired with the span
     #: being taken. ``retime`` turns the list into one timeline below.
     piece_cues: list[tuple[tuple[CaptionCue, ...], Span]] = []
+    #: Per piece, not per span: the words are the whole transcript of that
+    #: piece's file, and each span picks out its own from them.
+    piece_words: list[tuple[TranscriptWord, ...]] = []
     for entry in clip.assembled_from or ():
         # Two shapes, one meaning. A piece chosen from a detected moment names
         # the moment; a piece chosen by the editor names the asset directly,
@@ -755,6 +881,7 @@ def _gather(session: Session, clip: Clip) -> _Inputs:
             carries_subtitles=piece_asset.carries_subtitles,
         )
         pieces.append(AssemblyPiece(source=piece_source, spans=_spans_of(entry)))
+        piece_words.append(_words(session, piece_asset.id))
         # **Per span, not per piece.** A piece whose pauses were removed plays
         # as several spans with material missing between them, and the cues have
         # to be re-timed against what plays rather than against the passage the
@@ -794,6 +921,8 @@ def _gather(session: Session, clip: Clip) -> _Inputs:
             if asset.carries_subtitles
             else _cues(session, asset.id, span)
         ),
+        words=_words(session, asset.id),
+        piece_words=tuple(piece_words),
         pieces=tuple(pieces),
         hook_card=clip.hook_card,
     )
@@ -805,13 +934,90 @@ def _followed(
     template: TemplateSpec,
     scanner: SalienceScanner | None,
     policy: RenderPolicy,
+    # Defaulted, unlike ``scanner``: a caller that has not adopted the punch-in
+    # gets the still frame every clip had before it existed, and does not have
+    # to say so. ``scanner`` stays required because it was already.
+    loudness: LoudnessProbe | None = None,
+    words: tuple[TranscriptWord, ...] = (),
 ) -> AssemblyPiece:
-    """The piece with a crop path per span, or exactly the piece it was given."""
+    """The piece with a crop path and a zoom path per span, or the piece itself.
+
+    Two independent measurements, and either can come back empty without
+    affecting the other: a talking head that never moves gets a punch-in and no
+    crop path, a silent screen recording gets a crop path and no punch-in, and
+    most cuts get neither. ``replace`` is only called when something was
+    actually found, so the common case returns the identical object.
+    """
     paths = tuple(
         _crop_path_for(piece.source, span=span, template=template, scanner=scanner, policy=policy)
         for span in piece.spans
     )
-    return piece if not any(paths) else replace(piece, crop_paths=paths)
+    zooms = tuple(
+        _zoom_path_for(piece.source, span=span, loudness=loudness, policy=policy, words=words)
+        for span in piece.spans
+    )
+    if not any(paths) and not any(zooms):
+        return piece
+    return replace(
+        piece,
+        crop_paths=paths if any(paths) else (),
+        zoom_paths=zooms if any(zooms) else (),
+    )
+
+
+def _zoom_path_for(
+    source: SourceMedia,
+    *,
+    span: Span,
+    loudness: LoudnessProbe | None,
+    policy: RenderPolicy,
+    words: tuple[TranscriptWord, ...],
+) -> tuple[ZoomPoint, ...]:
+    """How the frame tightens across one span, or nothing at all.
+
+    **Every failure here is "nothing at all"**, which is the same design the
+    crop path follows and for the same reason: a still frame is what CROS has
+    always produced, and a clip that did not render is not. A missing probe, a
+    file with no audio, a transcript nobody made, a decoder that will not start
+    and a policy with ``max_punches`` at zero all arrive at the same answer.
+
+    The measurement is skipped entirely - not run and discarded - when the
+    policy asks for no punches or the span is too short to hold one. It costs a
+    decode of the audio, and a decode nobody uses is the render budget spent on
+    a frame that will not move.
+    """
+    if loudness is None or not words or policy.zoom.max_punches <= 0:
+        return ()
+    if span.end_s - span.start_s < policy.zoom.min_cut_s:
+        return ()
+    try:
+        envelope = loudness.envelope(
+            source.storage_key, start_s=span.start_s, end_s=span.end_s
+        ).result
+    except CrosError as exc:
+        # Warned rather than raised, exactly as a failed salience scan is: the
+        # clip is fine and its frame will hold, and what is not fine is a
+        # render failing over a measurement it does not need.
+        logger.warning(
+            "clip.loudness_probe_failed",
+            storage_key=source.storage_key,
+            error=str(exc),
+        )
+        return ()
+    return plan_zoom(
+        words,
+        envelope,
+        start_s=span.start_s,
+        end_s=span.end_s,
+        rules=ZoomRules(
+            rise_db=policy.zoom.rise_db,
+            scale=policy.zoom.scale,
+            attack_s=policy.zoom.attack_s,
+            min_gap_s=policy.zoom.min_gap_s,
+            max_punches=policy.zoom.max_punches,
+            min_cut_s=policy.zoom.min_cut_s,
+        ),
+    )
 
 
 def _crop_path_for(
@@ -981,6 +1187,24 @@ def _cues(session: Session, asset_id: uuid.UUID, span: Span | None) -> tuple[Cap
         if Decimal(str(segment.end_s)) > span.start_s
         and Decimal(str(segment.start_s)) < span.end_s
         and segment.text.strip()
+    )
+
+
+def _words(session: Session, asset_id: uuid.UUID) -> tuple[TranscriptWord, ...]:
+    """Every timed word of an asset's current transcript, in time order.
+
+    On the source's clock and unclipped, because the caller cuts several
+    different spans out of one file and each one selects its own. Empty for an
+    asset nobody has transcribed and for footage that carries its own
+    subtitles - both of which mean the same thing here, which is that no
+    punch-in can be placed and the frame holds.
+    """
+    row = transcript_store.current(session, asset_id)
+    if row is None:
+        return ()
+    transcript = transcript_store.transcript_of(row)
+    return tuple(
+        word for segment in transcript.segments for word in segment.words if word.text.strip()
     )
 
 
@@ -1169,6 +1393,7 @@ def _require_clip_state(clip: Clip, expected: ClipState) -> None:
 # =============================================================================
 
 generate_clip_guarded = critical_task("generate_clip")(generate_clip)
+cut_asset_guarded = critical_task("cut_asset")(cut_asset)
 qc_clip_guarded = critical_task("qc_clip")(qc_clip)
 
 #: Approving is guarded; rejecting is not, and the asymmetry is the same one

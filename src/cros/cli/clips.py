@@ -44,7 +44,7 @@ import sys
 import uuid
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 from cros.core.config import get_settings
 from cros.core.domain.enums import ClipState
@@ -53,6 +53,7 @@ from cros.core.errors import CrosError
 from cros.core.render import TemplateSpec
 from cros.infrastructure.postgres.clips import clip_store
 from cros.infrastructure.postgres.models import Clip
+from cros.infrastructure.postgres.moments import moment_store
 from cros.infrastructure.postgres.session import session_scope
 from cros.infrastructure.postgres.templates import template_store
 from cros.infrastructure.providers.wiring import (
@@ -101,6 +102,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _batch(args.edit, args.template, args.seconds, args.batch)
         if args.edit:
             return _edit(args.edit, args.template, args.seconds, args.angle, args.complete)
+        if args.montage:
+            return _montage(args.montage, args.template, args.seconds, args.parent)
         if args.from_moments:
             return _from_moments(args.from_moments, args.template, args.parent, args.piece_seconds)
         return _from_moment(args.from_moment, args.template, args.parent)
@@ -123,6 +126,12 @@ def _parser() -> argparse.ArgumentParser:
         type=uuid.UUID,
         metavar="CAMPAIGN",
         help="read every transcript this campaign has and let the model choose the cuts",
+    )
+    action.add_argument(
+        "--montage",
+        type=uuid.UUID,
+        metavar="ASSET",
+        help="cut one short from an asset's best moments, highest scoring first",
     )
     action.add_argument(
         "--from-moments",
@@ -348,6 +357,61 @@ def _edit(
 
 def _clip_text(text: str, limit: int = 160) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+#: How many moments a montage joins. Five six-second cuts make the thirty
+#: seconds the content policy targets, and a short with more cuts than that
+#: reads as a trailer rather than as footage.
+_MONTAGE_PIECES: Final[int] = 5
+
+
+def _montage(
+    asset_id: uuid.UUID,
+    template: str | None,
+    piece_seconds: int | None,
+    parent: uuid.UUID | None,
+) -> int:
+    """One short cut from an asset's best moments, without asking a model.
+
+    **The counterpart to ``--edit`` for footage nobody speaks over.** ``--edit``
+    hands every transcript to a model and asks which passages make a short;
+    that is the right instrument for somebody talking and no instrument at all
+    for gameplay, where the transcript is one line reading "Reloading!". Here
+    the moments are already ranked - by
+    :mod:`cros.core.content.action`, on how far above the asset's own median
+    each passage sits and how sharply it opens - so choosing is taking the top
+    of a list rather than a judgement, and no model is called or paid for.
+
+    **Ordered by time, not by score.** The ranking decides *which* moments are
+    in the short; playing them in the order they happened is what keeps a
+    montage feeling like footage rather than a highlight reel run backwards.
+    """
+    if not template:
+        print("error: --montage needs --template NAME", file=sys.stderr)
+        return 1
+
+    with session_scope() as session:
+        moments = moment_store.for_asset(session, asset_id, limit=_MONTAGE_PIECES)
+    if len(moments) < 2:
+        print(
+            f"error: {asset_id} has {len(moments)} moment(s); an edit needs at least two.\n"
+            "       Has it been indexed? python -m cros.cli.assets --show <asset-id>",
+            file=sys.stderr,
+        )
+        return 1
+
+    chosen = sorted(moments, key=lambda moment: moment.start_s)
+    clip_id = create_assembly(
+        [moment.id for moment in chosen],
+        template_name=template,
+        piece_seconds=piece_seconds,
+        parent_clip_id=parent,
+    )
+    print(f"{clip_id}  edited from {len(chosen)} moment(s) of {asset_id}")
+    for moment in chosen:
+        print(f"  {float(moment.start_s):7.1f}-{float(moment.end_s):7.1f}s  score {moment.score}")
+    print(f"Render it with:  python -m cros.cli.clips --advance {clip_id}")
+    return 0
 
 
 def _from_moments(
