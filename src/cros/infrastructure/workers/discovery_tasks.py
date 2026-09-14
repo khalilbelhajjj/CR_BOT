@@ -41,6 +41,8 @@ from datetime import datetime
 from typing import Any
 
 from cros.campaign.discovery import CrawlPlan, FetchGrant, ListingIngestSource, PageReader
+from cros.campaign.discovery.listing_source import SOURCE_PREFIX as LISTING_SOURCE_ID
+from cros.core.config import Settings
 from cros.core.errors import CrosError
 from cros.core.logging import get_logger
 from cros.core.ports.campaign_source import CampaignSource
@@ -224,6 +226,41 @@ def _forget_health(source_id: str) -> None:
             discovery_health_store.forget(session, source_id)
     except Exception as exc:  # pragma: no cover - defensive
         logger.warning("poll_source.health_unrecorded", source=source_id, error=str(exc))
+
+
+def watched_sources(settings: Settings | None = None) -> frozenset[str]:
+    """Which ingresses a timer will actually poll, by ``source_id``.
+
+    **An ingress nobody polls cannot be broken.** A health row is only ever
+    written by the two poll tasks, so switching a poll off freezes whatever its
+    last run said and leaves it saying that forever - and what the digest then
+    reports every morning, with a day count that climbs on its own, is a fault
+    in a thing that is not running. That happened: discovery polling was turned
+    off on 2026-09-08 with the Drive row sitting at "Google refused the refresh
+    token", and four days later the phone was still being told a way in had
+    stopped working, after the token had been reissued and the folder read.
+
+    The switch is read here rather than the beat schedule, and the configured
+    sources are read rather than the settings that would build them, because
+    both are what decides whether anything polls: a switch that is on and a
+    source that failed to wire is still nothing being watched.
+
+    Not a judgement about whether an ingress *works* - that is the health row,
+    and this does not touch it. A source polled by hand from a CLI still writes
+    one, and ``/sources`` still shows it. This decides only what may be counted
+    as an unattended fault.
+    """
+    from cros.core.config import get_settings
+
+    resolved = settings or get_settings()
+    watched: set[str] = set()
+    if resolved.discovery_poll_enabled:
+        watched.update(
+            source.source_id for source in configured_sources() if source.supports_polling()
+        )
+    if resolved.listing_discovery_enabled:
+        watched.add(LISTING_SOURCE_ID)
+    return frozenset(watched)
 
 
 def _listing_source(

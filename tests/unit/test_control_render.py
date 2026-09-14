@@ -961,14 +961,25 @@ class TestSourcesCard:
         return FetchGrant(**defaults)
 
     @staticmethod
-    def _view(*grants, listings=(), today=None):
+    def _view(*grants, listings=(), today=None, ingresses=()):
         from datetime import date
 
         from cros.control.views import SourcesView
 
         return SourcesView(
-            grants=tuple(grants), listings=tuple(listings), today=today or date(2026, 9, 1)
+            grants=tuple(grants),
+            listings=tuple(listings),
+            today=today or date(2026, 9, 1),
+            ingresses=tuple(ingresses),
         )
+
+    @staticmethod
+    def _ingress(source_id="drive", **overrides):
+        from cros.control.views import IngressStanding
+
+        defaults = {"source_id": source_id, "watched": True, "ok": True}
+        defaults.update(overrides)
+        return IngressStanding(**defaults)
 
     def test_no_consent_explains_itself_rather_than_looking_broken(self) -> None:
         """The state this system ships in, and the operator opening this card is
@@ -1015,6 +1026,100 @@ class TestSourcesCard:
         card = sources_card(self._view(self._grant()))
 
         assert "nothing is swept" in card
+
+    def test_the_ways_in_are_shown_even_with_no_consent_on_file(self) -> None:
+        """The hole this closes. /broken names a way in that has stopped
+        working and sends the operator here; until 2026-09-12 this card showed
+        written consents - which are about reading other people's pages - and
+        said nothing at all about the folder and the mailbox that carry almost
+        every brief. With no grants on file it did not get as far as trying."""
+        from datetime import UTC, datetime
+
+        card = sources_card(
+            self._view(
+                ingresses=(
+                    self._ingress(
+                        "drive",
+                        watched=False,
+                        ok=False,
+                        failing_since=datetime(2026, 9, 7, 18, 3, tzinfo=UTC),
+                        error="Google refused the Drive refresh token",
+                    ),
+                )
+            )
+        )
+
+        assert "drive" in card
+        assert "Google refused the Drive refresh token" in card
+        # and the consent explanation is still there, not replaced
+        assert "written consent" in card
+
+    def test_a_failure_on_a_source_nobody_polls_says_nothing_has_polled_since(self) -> None:
+        """The difference between a fault and a leftover. Four days of digests
+        said a way in had stopped working; what was true was that the last
+        attempt before the timers were switched off had failed."""
+        from datetime import UTC, datetime
+
+        card = sources_card(
+            self._view(
+                ingresses=(
+                    self._ingress(
+                        "drive",
+                        watched=False,
+                        ok=False,
+                        failing_since=datetime(2026, 9, 7, 18, 3, tzinfo=UTC),
+                        error="Google refused the Drive refresh token",
+                    ),
+                )
+            )
+        )
+
+        assert "no timer" in card
+        assert "nothing has polled since" in card
+        assert "2026-09-07" in card
+
+    def test_a_source_that_has_never_worked_says_so_rather_than_showing_nothing(self) -> None:
+        """ "Has this ever worked?" is the question that decides whether to
+        re-authorise or to go and look at the folder."""
+        card = sources_card(self._view(ingresses=(self._ingress("drive", ok=False, last_ok=None),)))
+
+        assert "never succeeded" in card
+
+    def test_a_working_source_shows_when_it_last_read(self) -> None:
+        from datetime import UTC, datetime
+
+        card = sources_card(
+            self._view(
+                ingresses=(
+                    self._ingress("email", last_ok=datetime(2026, 9, 8, 22, 40, tzinfo=UTC)),
+                )
+            )
+        )
+
+        assert "email" in card
+        assert "last read 2026-09-08 22:40" in card
+
+    def test_a_failure_on_a_watched_source_is_not_softened(self) -> None:
+        """The original fault must still read as one while a timer is on it."""
+        from datetime import UTC, datetime
+
+        card = sources_card(
+            self._view(
+                ingresses=(
+                    self._ingress(
+                        "drive",
+                        watched=True,
+                        ok=False,
+                        failing_since=datetime(2026, 9, 7, 18, 3, tzinfo=UTC),
+                        error="Google refused the Drive refresh token",
+                    ),
+                )
+            )
+        )
+
+        assert "on a timer" in card
+        assert "last attempt failed 2026-09-07" in card
+        assert "nothing has polled since" not in card
 
 
 class TestBrokenCard:

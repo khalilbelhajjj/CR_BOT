@@ -174,3 +174,53 @@ class TestItReachesTheDigest:
         broken = AttentionStore(clock=FrozenClock(NOW)).broken(db_session)
 
         assert broken.sources.count == 0
+
+
+class TestAFaultNobodyIsWatching:
+    """A failure on an ingress no timer polls is history, not an alarm.
+
+    Found on 2026-09-12: the Drive row had said "Google refused the refresh
+    token" since the 7th, discovery polling was switched off on the 8th, and
+    the digest was still counting it as a way in that had stopped working -
+    with an age that grew by a day every morning, after the token had been
+    reissued and the folder read by hand.
+    """
+
+    def test_an_unwatched_failure_is_not_counted(self, db_session: Session) -> None:
+        store = _store()
+        store.record(db_session, "drive", ok=False, error="Google refused the refresh token")
+
+        assert store.bucket(db_session, watched=frozenset()).count == 0
+
+    def test_the_row_is_kept_so_the_card_can_still_show_it(self, db_session: Session) -> None:
+        """Not counted is not deleted. "The last attempt failed and nothing has
+        attempted since" is the answer to the operator's next question."""
+        store = _store()
+        store.record(db_session, "drive", ok=False, error="Google refused the refresh token")
+
+        store.bucket(db_session, watched=frozenset())
+
+        assert [health.source_id for health in store.failing(db_session)] == ["drive"]
+
+    def test_a_watched_failure_is_still_counted(self, db_session: Session) -> None:
+        store = _store()
+        store.record(db_session, "drive", ok=False, error="Google refused the refresh token")
+
+        assert store.bucket(db_session, watched=frozenset({"drive"})).count == 1
+
+    def test_one_source_off_a_timer_does_not_hide_another_on_one(self, db_session: Session) -> None:
+        store = _store()
+        store.record(db_session, "drive", ok=False, error="stale")
+        store.record(db_session, "email", ok=False, error="mailbox refused the password")
+
+        bucket = store.bucket(db_session, watched=frozenset({"email"}))
+
+        assert bucket.count == 1
+
+    def test_unset_counts_everything(self, db_session: Session) -> None:
+        """A caller that does not know what is scheduled over-reports, which is
+        the safe direction for a monitor to fail in."""
+        store = _store()
+        store.record(db_session, "drive", ok=False, error="boom")
+
+        assert store.bucket(db_session).count == 1

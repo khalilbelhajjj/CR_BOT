@@ -30,6 +30,7 @@ table somebody has to prune.
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Final
@@ -140,14 +141,30 @@ class DiscoveryHealthStore:
     def failing(self, session: Session) -> tuple[SourceHealth, ...]:
         return tuple(health for health in self.all(session) if not health.ok)
 
-    def bucket(self, session: Session) -> Bucket:
+    def bucket(self, session: Session, *, watched: Collection[str] | None = None) -> Bucket:
         """The failing sources as a bucket, for the digest and the dashboard.
 
         ``since`` is the oldest outage rather than the newest, matching every
         other bucket: what the operator is owed is how long this has been
         wrong.
+
+        ``watched`` is which ingresses something still polls, and a failure
+        outside it is not counted. A row is only written by a poll, so an
+        ingress whose poll was switched off keeps whatever its last run said,
+        forever - and a digest that goes on reporting it, with a day count that
+        climbs by itself, is reporting a fault in a thing that is not running.
+        The row is still kept and still shown by ``/sources``: "the last attempt
+        failed, and nothing has attempted since" is true and worth reading, and
+        deleting it would answer the operator's next question - *has this ever
+        worked?* - with silence. What it stops being is an unattended alarm.
+
+        ``None`` counts everything, which is what a caller that does not know
+        what is scheduled should get: over-reporting a fault is the safe
+        direction for a monitor to fail in.
         """
         failing = self.failing(session)
+        if watched is not None:
+            failing = tuple(health for health in failing if health.source_id in watched)
         if not failing:
             return Bucket()
         moments = [health.failing_since for health in failing if health.failing_since]

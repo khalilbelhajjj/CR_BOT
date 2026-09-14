@@ -74,6 +74,7 @@ from cros.control.views import (
     ChannelChoice,
     ClipPage,
     ClipView,
+    IngressStanding,
     MarketReadingView,
     PostView,
     SourcesView,
@@ -147,6 +148,7 @@ from cros.infrastructure.postgres.campaign_market import campaign_market_store
 from cros.infrastructure.postgres.campaign_rules import campaign_rules_store
 from cros.infrastructure.postgres.clips import clip_store
 from cros.infrastructure.postgres.consent import consent_store
+from cros.infrastructure.postgres.discovery_health import discovery_health_store
 from cros.infrastructure.postgres.kill_switch import PostgresKillSwitch
 from cros.infrastructure.postgres.metrics import metric_store
 from cros.infrastructure.postgres.models import (
@@ -164,6 +166,7 @@ from cros.infrastructure.postgres.session import session_scope
 from cros.infrastructure.postgres.templates import template_store
 from cros.infrastructure.postgres.transitions import TransitionService, transition_service
 from cros.infrastructure.workers.asset_tasks import MEDIA_SUFFIXES, media_type_of_url
+from cros.infrastructure.workers.discovery_tasks import watched_sources
 from cros.infrastructure.workers.guards import ensure_operations_allowed
 from cros.infrastructure.workers.sweep_tasks import work_done
 
@@ -387,7 +390,7 @@ class ControlPlane:
         marked a failure as seen would turn a fault into a chore.
         """
         with session_scope() as session:
-            return attention_store.broken(session)
+            return attention_store.broken(session, watched=watched_sources())
 
     def attention(self) -> Attention:
         """Everything at once: gates, faults, and what is about to run out.
@@ -397,7 +400,7 @@ class ControlPlane:
         would stop trusting all of them.
         """
         with session_scope() as session:
-            return attention_store.attention(session)
+            return attention_store.attention(session, watched=watched_sources())
 
     def runway(self) -> Runway:
         """What each paid provider has left, and how long that lasts."""
@@ -709,11 +712,31 @@ class ControlPlane:
         question this card answers is "why is nothing arriving", and "consent
         for that host ran out on the 30th" is the answer, where an empty list
         would say the opposite of the truth.
+
+        **The ways in come with it, for the same question.** Consent is about
+        reading somebody else's pages; the folder and the mailbox need nobody's
+        permission and carry almost every brief, and their standing was on file
+        and shown nowhere. An operator sent here by ``/broken`` saw a list of
+        grants that had nothing to do with the source that had failed.
         """
+        watched = watched_sources()
         with session_scope() as session:
             grants = consent_store.grants(session)
             listings = tuple(plan.listing_url for plan in consent_store.plans(session))
-        return SourcesView(grants=grants, listings=listings, today=self.now().date())
+            ingresses = tuple(
+                IngressStanding(
+                    source_id=health.source_id,
+                    watched=health.source_id in watched,
+                    ok=health.ok,
+                    last_ok=health.last_ok,
+                    failing_since=health.failing_since,
+                    error=health.error,
+                )
+                for health in discovery_health_store.all(session)
+            )
+        return SourcesView(
+            grants=grants, listings=listings, today=self.now().date(), ingresses=ingresses
+        )
 
     def stop_reading(self, *, domain: str, reason: str, by_user_id: int) -> str:
         """Withdraw consent for one host, from a phone.

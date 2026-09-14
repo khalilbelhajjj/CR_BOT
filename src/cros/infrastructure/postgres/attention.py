@@ -20,6 +20,7 @@ store that opened its own connection would take that decision away.
 from __future__ import annotations
 
 import uuid
+from collections.abc import Collection
 from typing import Any
 
 from sqlalchemy import func, select
@@ -91,7 +92,7 @@ class AttentionStore:
 
     # --- Faults -------------------------------------------------------------
 
-    def broken(self, session: Session) -> Broken:
+    def broken(self, session: Session, *, watched: Collection[str] | None = None) -> Broken:
         """Everything that stopped without reaching a gate, at one moment.
 
         The mirror of :meth:`waiting`, and the half that was missing until
@@ -101,12 +102,21 @@ class AttentionStore:
         money the campaign owes and did not send. Both were things the operator
         could only find by going and looking, which is the opposite of the
         arrangement the control plane exists to provide.
+
+        ``watched`` names the ingresses something still polls, and is passed in
+        rather than worked out here: what is on a timer is a composition
+        decision, and a store that reached for the settings and the worker's
+        source registry to answer it would be a query layer that knows what is
+        scheduled. Unset, every failing source counts - the safe direction.
         """
         return Broken(
             # Not a query over rows, unlike everything below it: a source that
             # has stopped working produces no rows, which is the whole reason
-            # it needed its own record.
-            sources=discovery_health_store.bucket(session),
+            # it needed its own record. Counted only where something still
+            # polls: a health row outlives the timer that wrote it, and one
+            # left behind by a poll nobody switched back on is a fault report
+            # about a thing that is not running.
+            sources=discovery_health_store.bucket(session, watched=watched),
             assets=self.bucket(session, Asset, Asset.state == AssetState.FAILED.value),
             # Two states, one bucket: from the operator's side a clip that
             # failed its own checks and a clip the platform refused are the
@@ -136,11 +146,11 @@ class AttentionStore:
             ),
         )
 
-    def attention(self, session: Session) -> Attention:
+    def attention(self, session: Session, *, watched: Collection[str] | None = None) -> Attention:
         """Everything at once, in one transaction: gates, faults, and runway."""
         return Attention(
             waiting=self.waiting(session),
-            broken=self.broken(session),
+            broken=self.broken(session, watched=watched),
             runway=runway_store.runway(session),
         )
 

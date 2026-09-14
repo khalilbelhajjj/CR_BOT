@@ -73,8 +73,13 @@ _GATE_LABELS: tuple[tuple[str, str, str], ...] = (
 
 def _read() -> tuple[Ledger, Attention]:
     """One transaction for both halves, so the page describes one instant."""
+    from cros.infrastructure.workers.discovery_tasks import watched_sources
+
     with session_scope() as session:
-        return ledger_store.ledger(session), attention_store.attention(session)
+        return (
+            ledger_store.ledger(session),
+            attention_store.attention(session, watched=watched_sources()),
+        )
 
 
 @router.get("/dashboard.json")

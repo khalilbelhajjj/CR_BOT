@@ -338,3 +338,52 @@ class TestTheListingSweepReportsItself:
 
         assert result["ingested"] == []
         assert _health == [("forget", "listing", None, None)]
+
+
+class TestWhatATimerActuallyWatches:
+    """Which ingresses may be counted as broken without anybody being asked.
+
+    A health row is written only by a poll, so switching a poll off freezes
+    whatever its last run said. On 2026-09-08 discovery polling was turned off
+    with the Drive row sitting at "Google refused the refresh token", and four
+    days later the digest was still reporting a way in that had stopped
+    working - about a timer that was not running, with a day count climbing on
+    its own.
+    """
+
+    @staticmethod
+    def _settings(**overrides: Any) -> Any:
+        defaults = {"discovery_poll_enabled": True, "listing_discovery_enabled": True}
+        defaults.update(overrides)
+        return SimpleNamespace(**defaults)
+
+    def test_a_configured_source_on_a_timer_is_watched(self) -> None:
+        discovery_tasks.configure_discovery(StubSource(source_id="drive"))
+
+        assert "drive" in discovery_tasks.watched_sources(self._settings())
+
+    def test_the_switch_being_off_means_nothing_is_watched(self) -> None:
+        """The state CROS has been in since the timers were stopped: the source
+        is wired - a CLI can still poll it by hand - and nothing fires."""
+        discovery_tasks.configure_discovery(StubSource(source_id="drive"))
+
+        watched = discovery_tasks.watched_sources(self._settings(discovery_poll_enabled=False))
+
+        assert "drive" not in watched
+
+    def test_a_source_that_cannot_poll_is_not_watched(self) -> None:
+        """Wired and unpollable is the manual ingress. Nothing will ever write
+        a health row for it, so nothing may report one."""
+        discovery_tasks.configure_discovery(StubSource(source_id="manual", polls=False))
+
+        assert "manual" not in discovery_tasks.watched_sources(self._settings())
+
+    def test_a_source_that_failed_to_wire_is_not_watched(self) -> None:
+        """A switch that is on and a Drive grant that would not build is still
+        nothing being polled, and the last failure must not read as live."""
+        assert discovery_tasks.watched_sources(self._settings()) == frozenset({"listing"})
+
+    def test_the_listing_sweep_has_its_own_switch(self) -> None:
+        watched = discovery_tasks.watched_sources(self._settings(listing_discovery_enabled=False))
+
+        assert "listing" not in watched

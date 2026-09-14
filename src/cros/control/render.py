@@ -30,6 +30,7 @@ from cros.control.views import (
     ChannelChoice,
     ClipPage,
     ClipView,
+    IngressStanding,
     MarketReadingView,
     PostView,
     SourcesView,
@@ -425,6 +426,39 @@ def clip_queue_summary(page: ClipPage) -> str:
     return "\n".join(lines)
 
 
+def _ingress_lines(standing: IngressStanding) -> list[str]:
+    """One way in, in the order an operator asks about it.
+
+    *Is anything watching it*, then *did the last look work*, then *why not*.
+    The middle line carries a date rather than an age because the digest has
+    already said how many days; a second arithmetic here would eventually
+    disagree with the first.
+
+    A source nobody polls is marked as such and not dressed up. What this
+    replaces was a failure with no such mark, which reads as something broken
+    this morning rather than as the last thing that happened before the timer
+    was switched off.
+    """
+    timer = "on a timer" if standing.watched else "no timer - polled by hand"
+    lines = [f"{standing.source_id}  [{timer}]"]
+
+    if standing.ok:
+        when = standing.last_ok.strftime("%Y-%m-%d %H:%M") if standing.last_ok else "unknown"
+        lines.append(f"  last read {when}")
+        return lines
+
+    since = f" {standing.failing_since.date()}" if standing.failing_since else ""
+    failed = f"  last attempt failed{since}"
+    lines.append(failed if standing.watched else f"{failed}, and nothing has polled since")
+    if standing.error:
+        lines.append(f"  {standing.error}")
+    if standing.last_ok is None:
+        lines.append("  it has never succeeded")
+    else:
+        lines.append(f"  last worked {standing.last_ok.strftime('%Y-%m-%d %H:%M')}")
+    return lines
+
+
 def sources_card(view: SourcesView) -> str:
     """What CROS is permitted to read automatically, and what it reads.
 
@@ -435,8 +469,16 @@ def sources_card(view: SourcesView) -> str:
     justification, and the moment it is needed is the moment somebody is
     holding a phone.
     """
+    lines: list[str] = []
+    if view.ingresses:
+        lines.append(f"{len(view.ingresses)} way(s) in:")
+        for standing in view.ingresses:
+            lines.append("")
+            lines.extend(_ingress_lines(standing))
+        lines.append("")
+
     if not view.grants:
-        return (
+        lines.append(
             "Nothing is read automatically.\n"
             "\n"
             "The platforms that list clipping campaigns prohibit automated reading "
@@ -447,8 +489,9 @@ def sources_card(view: SourcesView) -> str:
             "When a reply arrives, record it at a keyboard:\n"
             "  python -m cros.cli.discover --grant DOMAIN --by ... --evidence ..."
         )
+        return "\n".join(lines)
 
-    lines: list[str] = [f"{len(view.grants)} platform(s) on file:"]
+    lines.append(f"{len(view.grants)} platform(s) on file:")
     for grant in view.grants:
         status = "live"
         if grant.revoked_at is not None:

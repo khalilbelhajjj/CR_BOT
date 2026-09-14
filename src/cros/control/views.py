@@ -295,6 +295,29 @@ class StatusView:
 
 
 @dataclass(frozen=True, slots=True)
+class IngressStanding:
+    """One way in: whether anything polls it, and how its last poll went.
+
+    A presentation shape rather than the stored one, because the two answer
+    different questions. The stored row says how the last poll went. What an
+    operator opening this card needs is that *and* whether anything is going to
+    poll it again - "the last attempt failed" and "nothing has attempted since,
+    because nothing is scheduled to" are one sentence on a phone and two
+    different places in the system.
+    """
+
+    source_id: str
+    #: Something on a timer polls this. False is not a fault: manual-only
+    #: ingestion is a state the operator chooses, and the card says so plainly
+    #: rather than leaving an old failure looking live.
+    watched: bool
+    ok: bool
+    last_ok: datetime | None = None
+    failing_since: datetime | None = None
+    error: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class SourcesView:
     """What CROS may read automatically, as of one moment.
 
@@ -310,6 +333,13 @@ class SourcesView:
     #: file and is not read, and a card that showed it would suggest otherwise.
     listings: tuple[str, ...]
     today: date
+    #: How each way in is doing. **This card is where /broken sends an operator
+    #: whose ingress has failed**, and until 2026-09-12 it could not answer:
+    #: it showed the written consents, which are about reading *other people's*
+    #: pages, and said nothing about the folder and the mailbox that carry
+    #: almost every brief. The digest named a fault and the card it pointed at
+    #: did not mention it.
+    ingresses: tuple[IngressStanding, ...] = ()
 
 
 # =============================================================================
