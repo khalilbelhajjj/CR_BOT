@@ -28,6 +28,25 @@ pytestmark = pytest.mark.unit
 
 
 @pytest.fixture(autouse=True)
+def _no_database(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A unit test has no database, and must learn that at once.
+
+    The wiring reads grants and linked accounts through ``session_scope`` and
+    falls back to the environment when that fails - which is the path these
+    tests assert. Left alone it dialled the default ``localhost`` URL, waited
+    ten seconds for IPv6 to time out and another for the password to be
+    refused, on every call: about twenty seconds each, long enough on
+    2026-09-15 for the full suite to look hung at 76%.
+    """
+    from cros.infrastructure.postgres import session as session_module
+
+    def refuse() -> None:
+        raise RuntimeError("no database in a unit test")
+
+    monkeypatch.setattr(session_module, "session_scope", refuse)
+
+
+@pytest.fixture(autouse=True)
 def _clean() -> Iterator[None]:
     publish_tasks.reset_publishers()
     pipeline.reset_publishing()

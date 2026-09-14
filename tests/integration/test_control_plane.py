@@ -2712,7 +2712,17 @@ class TestBeingTold:
         clock: FrozenClock,
         *,
         interval: timedelta = timedelta(minutes=30),
+        faults_only: bool = False,
     ) -> Nudge:
+        """Queues on, unlike production's default.
+
+        Every test here asserts about what is *waiting*, and since the digest
+        stopped reciting the backlog by default (f2f116b) a nudge built with
+        the default never mentions a queue at all - so these tests were reading
+        the faults half, and passed only while the test database held no failed
+        clip for that half to report.
+        """
+
         def control_for(_user_id: int) -> ControlPlane:
             return ControlPlane(
                 notifier,
@@ -2724,7 +2734,13 @@ class TestBeingTold:
                 dispatcher=NullDispatcher(),
             )
 
-        return Nudge(control_for, recipients=[OPERATOR], interval=interval, clock=clock)
+        return Nudge(
+            control_for,
+            recipients=[OPERATOR],
+            interval=interval,
+            clock=clock,
+            faults_only=faults_only,
+        )
 
     def test_it_says_what_is_waiting(
         self,
