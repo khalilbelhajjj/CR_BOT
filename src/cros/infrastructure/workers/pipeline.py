@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import Any, Final
 
@@ -48,6 +49,7 @@ from cros.infrastructure.postgres.accounts import account_store
 from cros.infrastructure.postgres.campaign_rules import campaign_rules_store
 from cros.infrastructure.postgres.models import Asset, Campaign, Clip
 from cros.infrastructure.postgres.session import session_scope
+from cros.infrastructure.postgres.walk_lock import claim_walk
 from cros.infrastructure.workers.asset_tasks import (
     detect_moments_guarded,
     ingest_asset_guarded,
@@ -218,6 +220,7 @@ def _walk(
     read_state: Callable[[uuid.UUID], str],
     entity_type: str,
     max_steps: int,
+    claim: Callable[[str, uuid.UUID], AbstractContextManager[bool]] | None = None,
 ) -> Walk:
     """The walk itself, shared by the campaign and the asset pipelines.
 
@@ -226,7 +229,43 @@ def _walk(
     revisit a state. Two copies of that rule would drift, and the interesting
     behaviour - a refused step leaving the entity where the failure put it - is
     exactly the behaviour nobody would remember to copy correctly.
+
+    **Claimed before the first step, not checked after it.** Two walks of one
+    campaign both read ``DEDUPED``, both paid for the parse, and the second was
+    refused only when it tried to write - see :mod:`walk_lock`. A walk that
+    finds another one already running stops where it is and says so; the other
+    walk is doing the same work and will report its own result.
     """
+    with (claim or claim_walk)(entity_type, entity_id) as owned:
+        if not owned:
+            state = read_state(entity_id)
+            logger.info(
+                "pipeline.walk_already_running", entity_type=entity_type, entity_id=str(entity_id)
+            )
+            return Walk(
+                entity_id,
+                state,
+                state,
+                (state,),
+                f"another worker is already advancing this {entity_type}; nothing was run twice",
+            )
+        return _walk_owned(
+            entity_id,
+            steps=steps,
+            read_state=read_state,
+            entity_type=entity_type,
+            max_steps=max_steps,
+        )
+
+
+def _walk_owned(
+    entity_id: uuid.UUID,
+    *,
+    steps: Mapping[str, Callable[[uuid.UUID], dict[str, Any]]],
+    read_state: Callable[[uuid.UUID], str],
+    entity_type: str,
+    max_steps: int,
+) -> Walk:
     started = read_state(entity_id)
     state = started
     visited: list[str] = [started]
