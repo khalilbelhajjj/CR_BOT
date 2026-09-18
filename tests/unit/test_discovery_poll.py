@@ -353,7 +353,20 @@ class TestWhatATimerActuallyWatches:
 
     @staticmethod
     def _settings(**overrides: Any) -> Any:
-        defaults = {"discovery_poll_enabled": True, "listing_discovery_enabled": True}
+        """A stand-in for ``Settings`` carrying every switch the function reads.
+
+        Every one of them, deliberately: a namespace missing a switch raises
+        ``AttributeError`` rather than returning a wrong answer, and that is the
+        behaviour worth keeping. A stub that defaulted the unknown ones to False
+        would let a new ingress be added to ``watched_sources`` and silently go
+        untested here - which is the class of gap this whole test class exists
+        to close.
+        """
+        defaults = {
+            "discovery_poll_enabled": True,
+            "listing_discovery_enabled": True,
+            "site_scrape_enabled": True,
+        }
         defaults.update(overrides)
         return SimpleNamespace(**defaults)
 
@@ -381,9 +394,21 @@ class TestWhatATimerActuallyWatches:
     def test_a_source_that_failed_to_wire_is_not_watched(self) -> None:
         """A switch that is on and a Drive grant that would not build is still
         nothing being polled, and the last failure must not read as live."""
-        assert discovery_tasks.watched_sources(self._settings()) == frozenset({"listing"})
+        assert discovery_tasks.watched_sources(self._settings()) == frozenset({"listing", "site"})
 
     def test_the_listing_sweep_has_its_own_switch(self) -> None:
         watched = discovery_tasks.watched_sources(self._settings(listing_discovery_enabled=False))
 
         assert "listing" not in watched
+
+    def test_the_site_sweep_has_its_own_switch(self) -> None:
+        """A third switch, for the same reason the second one exists.
+
+        The aggregator reads a registry that grows in a source file, so an
+        operator who has not turned it on must not have a site they added
+        yesterday reported as a broken way in today.
+        """
+        watched = discovery_tasks.watched_sources(self._settings(site_scrape_enabled=False))
+
+        assert "site" not in watched
+        assert "listing" in watched

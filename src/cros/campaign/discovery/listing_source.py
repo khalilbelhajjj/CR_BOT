@@ -53,10 +53,9 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Final
-from urllib.parse import urlsplit
 
-from cros.campaign.discovery.consent import FetchGrant, may_fetch
-from cros.campaign.discovery.robots import RobotsCache
+from cros.campaign.discovery.consent import FetchGrant
+from cros.campaign.discovery.guarded_read import GuardedReader, PageReader, host_of, path_of
 from cros.campaign.discovery.trust import TrustLevel, truncate
 from cros.campaign.discovery.web_text import (
     is_sitemap,
@@ -79,27 +78,6 @@ SOURCE_PREFIX: Final[str] = "listing"
 #: one would otherwise become a campaign, be parsed at a real price, and reach a
 #: human as a decision to take about nothing.
 MIN_PAGE_CHARS: Final[int] = 200
-
-
-class PageReader:
-    """Reads one page as text, through whatever guarded client the caller has.
-
-    A class rather than a function because the robots checker needs the same
-    reading with a different answer for "not found" - ``None`` there, a raised
-    error here - and having both come from one object is how they stay the same
-    request with the same protections.
-    """
-
-    def __init__(self, fetch: Callable[[str, str], str | None]) -> None:
-        #: ``(url, user_agent) -> text``, and ``None`` for "there is no such
-        #: page". The distinction matters exactly once, in ``robots.py``: a
-        #: 404 is a site saying it publishes no restrictions, where a timeout
-        #: is a site saying nothing at all, and those cannot both be ``None``
-        #: or the second reads as permission.
-        self._fetch = fetch
-
-    def read(self, url: str, *, user_agent: str) -> str | None:
-        return self._fetch(url, user_agent)
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,30 +115,6 @@ class CrawlPlan:
         return re.compile(self.campaign_path_pattern)
 
 
-@dataclass
-class _Budget:
-    """One host's promised rate, spent in real time.
-
-    ``time.sleep`` is injectable because a test that honoured a real rate limit
-    would take a minute per request, and because the thing worth asserting is
-    that the wait *was asked for* rather than that it elapsed.
-    """
-
-    requests_per_minute: int
-    sleep: Callable[[float], None]
-    _last: float | None = None
-    _clock: Callable[[], float] = time.monotonic
-
-    def wait(self) -> None:
-        gap = 60.0 / self.requests_per_minute
-        now = self._clock()
-        if self._last is not None:
-            remaining = gap - (now - self._last)
-            if remaining > 0:
-                self.sleep(remaining)
-        self._last = self._clock()
-
-
 class ListingIngestSource:
     """A :class:`~cros.core.ports.campaign_source.CampaignSource` over listings."""
 
@@ -173,16 +127,12 @@ class ListingIngestSource:
         clock: Clock | None = None,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
-        self._grants = {grant.domain: grant for grant in grants}
         self._plans = tuple(plans)
-        self._reader = reader
         self._clock = clock or SystemClock()
-        self._sleep = sleep
-        self._robots = RobotsCache(reader=_RobotsThrough(reader, self._grants))
-        #: One per host, and per instance: a rate promised to one platform is
-        #: not spent by a sweep of another, and two sources running in one
-        #: process do not share a clock they never agreed to share.
-        self._budgets: dict[str, _Budget] = {}
+        #: Consent, robots and the promised rate, in one object shared with
+        #: every other reader in this package. See ``guarded_read.py`` for why
+        #: this is not four checks written out here any more.
+        self._guard = GuardedReader(grants=grants, reader=reader, clock=self._clock, sleep=sleep)
 
     @property
     def source_id(self) -> str:
@@ -196,11 +146,7 @@ class ListingIngestSource:
         what changed is that there is now a fact that can make it true, and the
         fact is a written permission on file rather than a decision taken here.
         """
-        now = self._clock.now()
-        return any(
-            grant.live and (grant.expires_on is None or now.date() <= grant.expires_on)
-            for grant in self._grants.values()
-        )
+        return self._guard.any_live_grant()
 
     def fetch(self, since: datetime | None = None) -> list[RawCampaign]:
         """Every campaign the granted listings point at, as raw briefs.
@@ -245,7 +191,7 @@ class ListingIngestSource:
         # A sitemap and a page are both listings and neither is a special case:
         # the document says which it is, and the same pattern filters both.
         found = listing_links(listing, base_url=plan.listing_url)
-        candidates = [link for link in found if matcher.search(_path_of(link))]
+        candidates = [link for link in found if matcher.search(path_of(link))]
         logger.info(
             "listing.read",
             listing_url=plan.listing_url,
@@ -273,7 +219,7 @@ class ListingIngestSource:
         body = truncate(text)
         digest = content_hash(body)
         return RawCampaign(
-            source=f"{SOURCE_PREFIX}:{_host_of(url)}",
+            source=f"{SOURCE_PREFIX}:{host_of(url)}",
             # The URL *and* the content, for the reason the Drive ingress
             # settled: a listing entry that has been edited is a different brief
             # and becomes a second campaign, which is the only way a changed rate
@@ -291,7 +237,7 @@ class ListingIngestSource:
                 # A mailbox can be spoofed and a Drive folder can be shared with
                 # a stranger; an origin cannot be either.
                 "trust_reason": (
-                    f"Read from {_host_of(url)} itself, under recorded written consent."
+                    f"Read from {host_of(url)} itself, under recorded written consent."
                 ),
                 "listing_url": listing_url,
                 "content_sha256": digest,
@@ -299,70 +245,8 @@ class ListingIngestSource:
         )
 
     def _read(self, url: str) -> str | None:
-        """One page, if consent, robots and the rate limit all allow it."""
-        decision = may_fetch(url, grants=self._grants, now=self._clock.now())
-        if not decision.allowed:
-            # Info rather than warning: a link off the granted scope is the
-            # ordinary shape of a listing page, not a fault.
-            logger.info(
-                "listing.not_permitted",
-                url=url,
-                verdict=decision.verdict.value,
-                reason=decision.reason,
-            )
-            return None
-        # ALLOWED always carries the grant it was allowed by; see may_fetch.
-        grant = decision.grant
-        if grant is None:  # pragma: no cover - unreachable by construction
-            return None
-
-        if not grant.overrides_robots:
-            verdict = self._robots.allows(url, user_agent=grant.user_agent)
-            if not verdict.allowed:
-                logger.info("listing.robots_disallowed", url=url, reason=verdict.reason)
-                return None
-
-        self._budget_for(grant).wait()
-        try:
-            return self._reader.read(url, user_agent=grant.user_agent)
-        except CrosError as exc:
-            logger.warning("listing.unreadable", url=url, error=str(exc))
-            return None
-
-    def _budget_for(self, grant: FetchGrant) -> _Budget:
-        budget = self._budgets.get(grant.domain)
-        if budget is None:
-            budget = _Budget(requests_per_minute=grant.requests_per_minute, sleep=self._sleep)
-            self._budgets[grant.domain] = budget
-        return budget
-
-
-@dataclass
-class _RobotsThrough:
-    """Reads ``robots.txt`` with the user-agent the host's own grant named.
-
-    The file is fetched before consent is checked for the page it governs, which
-    sounds backwards and is not: ``robots.txt`` is the one document every site
-    publishes *for* automated readers, and reading it is what the site asked a
-    machine to do first. The grant still supplies the identity, because a
-    request that will not say who it is should not be made at all.
-    """
-
-    reader: PageReader
-    grants: dict[str, FetchGrant]
-
-    def read(self, robots_url: str) -> str | None:
-        grant = self.grants.get(_host_of(robots_url))
-        agent = grant.user_agent if grant is not None else "CROS"
-        return self.reader.read(robots_url, user_agent=agent)
-
-
-def _host_of(url: str) -> str:
-    return (urlsplit(url).hostname or "").lower()
-
-
-def _path_of(url: str) -> str:
-    return urlsplit(url).path or "/"
+        """One page, through the shared gate. See ``guarded_read.py``."""
+        return self._guard.read(url, log_prefix="listing")
 
 
 __all__ = [

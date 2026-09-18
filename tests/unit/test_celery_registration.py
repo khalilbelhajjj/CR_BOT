@@ -122,13 +122,31 @@ class TestTheBeatSchedule:
         celery_app.loader.import_default_modules()
         declared = _declared()
 
+        # **Every switch, not a representative few.** An entry is absent from
+        # the schedule unless its own switch is on, so a subset of switches
+        # tests a subset of entries - and the ones left out are exactly the
+        # ones nobody has run yet, which is the population this guard exists
+        # for. Two were unguarded this way: the listing sweep and the site
+        # sweep, both added after this test.
         schedule = _schedule(
             sweeper_enabled=True,
             discovery_poll_enabled=True,
             drive_folder_id="FOLDER123",
+            measurement_enabled=True,
+            listing_discovery_enabled=True,
+            site_scrape_enabled=True,
         )
 
         assert schedule, "the guard is worthless if nothing was scheduled"
+        # Named, so adding a switch above without adding its entry here is a
+        # failure rather than a silent narrowing of what is checked.
+        assert {
+            "sweep",
+            "collect_metrics",
+            "poll_briefs",
+            "poll_listings",
+            "scrape_sites",
+        } <= set(schedule)
         for entry, config in schedule.items():
             assert config["task"] in declared, (
                 f"beat entry {entry!r} names {config['task']!r}, which no task declares"

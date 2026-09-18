@@ -29,6 +29,17 @@ dependencies = [
     # async framework inside a synchronous worker is a second event loop
     # nobody asked for.
     "httpx>=0.27,<1.0",
+    # CSS selectors over a fetched listing page, for the site aggregator
+    # (campaign/discovery/sites.py). A hard dependency rather than an extra
+    # because discovery is not optional: the package imports the site
+    # catalogue, so an install without this would fail at import rather than
+    # refuse at a step, which is the bargain the other extras make.
+    #
+    # Deliberately NOT used to turn a page into brief text - that stays the
+    # hand-written strip in discovery/web_text.py, whose output is stored and
+    # must not change under briefs already on file. Selectors here, regex
+    # there, and each file says why.
+    "beautifulsoup4>=4.12,<5.0",
 ]
 
 [project.optional-dependencies]

@@ -1,0 +1,249 @@
+"""Every registered clipping site, swept in turn, under each one's own consent.
+
+The aggregator. ``listing_source.py`` reads listings a person configured one at
+a time in the database; this reads the ones *declared in code* by
+``sites.py``, which is the difference between "the operator pointed CROS at a
+page" and "CROS knows about this market". Both end in the same place - a
+``RawCampaign`` at ``DISCOVERED``, parsed by the same parser, scored by the same
+engine, decided by the same human.
+
+    registered sites -> each listing -> its candidates -> each campaign page
+    -> a RawCampaign
+
+**Consent is not relaxed because the site list moved into code.** A declaration
+in ``sites.py`` says *how* to read a site; it says nothing about whether we
+may, and that answer is still a :class:`~cros.campaign.discovery.consent.FetchGrant`
+somebody recorded against the host. A site with no live grant is skipped, with
+the reason logged, and the sweep says how many were skipped that way - so
+"CROS found nothing on eleven sites" and "nobody has asked those eleven sites
+yet" cannot be confused for each other.
+
+**One bad site never costs the others their sweep.** Every failure mode a site
+has - moved markup, a 500, a consent that lapsed overnight, a selector that
+matches the footer - is caught per site and counted. This is the property the
+whole module is for: an aggregator that stops at its least reliable source is
+worth less than the one site that still works.
+
+**It costs nothing to run.** Nothing here calls a model. Ingestion stops at
+``DISCOVERED`` and the walk that parses a brief - the step that spends money -
+is a separate, explicit dispatch. That is deliberate and it is the operator's
+standing rule: nothing on a timer may spend money.
+"""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable, Sequence
+from datetime import datetime
+from typing import Final
+
+from cros.campaign.discovery.consent import FetchGrant
+from cros.campaign.discovery.guarded_read import GuardedReader, PageReader, host_of
+from cros.campaign.discovery.sites import ClippingSiteScraper, SiteEntry, registered_sites
+from cros.campaign.discovery.trust import TrustLevel, truncate
+from cros.campaign.discovery.web_text import page_title, strip_html
+from cros.core.clock import Clock, SystemClock
+from cros.core.errors import UnsupportedCapabilityError
+from cros.core.logging import get_logger
+from cros.core.ports.campaign_source import RawCampaign
+from cros.core.services.idempotency import content_hash
+
+logger = get_logger(__name__)
+
+SOURCE_PREFIX: Final[str] = "site"
+
+#: A brief shorter than this is not a brief. The same floor the listing ingress
+#: uses and for the same reason: sites serve interstitials, consent walls and
+#: "this campaign has ended" stubs with status 200, and each one would
+#: otherwise become a campaign, be parsed at a real price, and reach a human as
+#: a decision to take about nothing.
+MIN_BRIEF_CHARS: Final[int] = 200
+
+
+class SiteScrapeSource:
+    """A :class:`~cros.core.ports.campaign_source.CampaignSource` over the registry."""
+
+    def __init__(
+        self,
+        *,
+        grants: Sequence[FetchGrant],
+        reader: PageReader,
+        scrapers: Sequence[ClippingSiteScraper] | None = None,
+        clock: Clock | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        #: ``None`` means "whatever is registered", which is what production
+        #: wants and what a test never does. Passed explicitly, a test declares
+        #: two sites and sweeps exactly those.
+        self._scrapers = tuple(scrapers) if scrapers is not None else registered_sites()
+        self._clock = clock or SystemClock()
+        self._guard = GuardedReader(grants=grants, reader=reader, clock=self._clock, sleep=sleep)
+
+    @property
+    def source_id(self) -> str:
+        return SOURCE_PREFIX
+
+    def supports_polling(self) -> bool:
+        """True only while some grant is live.
+
+        Same answer as the listing ingress, for the same reason: the port's
+        docstring says this flag keeps "we are reading somebody's site" visible
+        in code review rather than buried in an adapter, and the fact that can
+        make it true is a written permission on file.
+        """
+        return self._guard.any_live_grant()
+
+    def sites(self) -> tuple[ClippingSiteScraper, ...]:
+        """What would be swept, for anything that has to say so out loud."""
+        return self._scrapers
+
+    def permitted_sites(self) -> tuple[ClippingSiteScraper, ...]:
+        """The subset a live grant actually covers."""
+        return tuple(s for s in self._scrapers if self._guard.refusal(s.listing_url) is None)
+
+    def read_listing(self, scraper: ClippingSiteScraper) -> str | None:
+        """One site's listing page, through this source's own gate.
+
+        Public for the ``--check`` command, which previews what a sweep would
+        find. It goes through the same guard deliberately: a preview that read
+        the page more freely than the sweep it previews - skipping robots, or
+        the promised rate - would be worse than no preview, because it would
+        report campaigns the sweep is never allowed to fetch.
+        """
+        return self._guard.read(scraper.listing_url, log_prefix="site")
+
+    def fetch(self, since: datetime | None = None) -> list[RawCampaign]:
+        """Every campaign the permitted sites are advertising.
+
+        ``since`` is accepted and not used, exactly as in the listing ingress:
+        a listing page carries no per-entry timestamp CROS can trust, so
+        filtering by one would mean inventing it. De-duplication happens where
+        it already does - on the content hash, at ingestion.
+        """
+        if not self._scrapers:
+            return []
+        if not self.supports_polling():
+            raise UnsupportedCapabilityError(
+                "No live written consent covers any registered clipping site",
+                sites=", ".join(s.site_id for s in self._scrapers),
+                remediation=(
+                    "record a platform's written permission with `python -m "
+                    "cros.cli.discover --grant`, or leave discovery manual - which is "
+                    "a legitimate answer and the one this system shipped with"
+                ),
+            )
+
+        found: list[RawCampaign] = []
+        skipped: list[str] = []
+        failed: list[str] = []
+        for scraper in self._scrapers:
+            refusal = self._guard.refusal(scraper.listing_url)
+            if refusal is not None:
+                skipped.append(scraper.site_id)
+                logger.info("site.skipped", site=scraper.site_id, reason=refusal)
+                continue
+            try:
+                found.extend(self._sweep(scraper))
+            except Exception as exc:
+                # **Broad, and that is the whole design.** A site can fail in
+                # ways nothing here predicts - malformed markup that trips the
+                # parser, a selector that matches a script tag, an encoding no
+                # library likes. Whatever it is, the other ten sites are still
+                # worth reading, and the failure is counted rather than raised.
+                failed.append(scraper.site_id)
+                logger.warning(
+                    "site.sweep_failed",
+                    site=scraper.site_id,
+                    listing_url=scraper.listing_url,
+                    error=str(exc),
+                    error_type=type(exc).__name__,
+                )
+
+        logger.info(
+            "site.sweep_done",
+            sites=len(self._scrapers),
+            campaigns=len(found),
+            skipped_for_consent=len(skipped),
+            failed=len(failed),
+        )
+        return found
+
+    # --- One site -----------------------------------------------------------
+
+    def _sweep(self, scraper: ClippingSiteScraper) -> list[RawCampaign]:
+        listing = self.read_listing(scraper)
+        if listing is None:
+            return []
+
+        campaigns: list[RawCampaign] = []
+        for entry in scraper.entries(listing, base_url=scraper.listing_url):
+            campaign = self._campaign_from(entry, scraper)
+            if campaign is not None:
+                campaigns.append(campaign)
+        return campaigns
+
+    def _campaign_from(self, entry: SiteEntry, scraper: ClippingSiteScraper) -> RawCampaign | None:
+        """One candidate, as a brief - from its own page where there is one."""
+        html: str | None = None
+        if scraper.reads_detail_pages:
+            html = self._guard.read(entry.url, log_prefix="site")
+
+        if html is not None:
+            text = strip_html(html)
+            title = entry.title or page_title(html) or entry.url
+        elif scraper.reads_detail_pages:
+            # The page was refused, timed out or is off the granted scope. The
+            # blurb is not promoted to a brief in that case: a site declared as
+            # having detail pages says its terms are *on* those pages, and
+            # parsing a one-line teaser as if it were the offer is how a rate
+            # gets invented. Nothing is stored and the operator is not asked to
+            # decide about a campaign nobody could read.
+            logger.info("site.detail_unreadable", site=scraper.site_id, url=entry.url)
+            return None
+        else:
+            # A site whose listing *is* the brief. The title is part of the
+            # text handed to the parser, because on these sites it routinely
+            # carries the rate and the platform.
+            text = f"{entry.title}\n\n{entry.description}".strip()
+            title = entry.title
+
+        if len(text) < MIN_BRIEF_CHARS:
+            logger.info(
+                "site.brief_too_thin",
+                site=scraper.site_id,
+                url=entry.url,
+                chars=len(text),
+            )
+            return None
+
+        body = truncate(text)
+        digest = content_hash(body)
+        return RawCampaign(
+            source=f"{SOURCE_PREFIX}:{scraper.site_id}",
+            # The URL *and* the content hash, for the reason the Drive and
+            # listing ingresses both settled on: an entry that has been edited
+            # is a different brief and becomes a second campaign, which is the
+            # only way a changed rate ever reaches a human. The URL alone would
+            # silently keep the first one for ever.
+            external_id=f"{entry.url}#{digest[:12]}",
+            url=entry.url,
+            title=title,
+            raw_brief=body,
+            discovered_at=self._clock.now(),
+            metadata={
+                "trust": TrustLevel.VERIFIED,
+                "trust_reason": (
+                    f"Read from {host_of(entry.url)} itself, under recorded written consent."
+                ),
+                # Read by the Telegram alert, which names the site a campaign
+                # came from. A display name rather than the id, because the
+                # operator reads it and "Whop" is not "whop".
+                "site": scraper.site_id,
+                "site_name": scraper.name,
+                "listing_url": scraper.listing_url,
+                "content_sha256": digest,
+            },
+        )
+
+
+__all__ = ["MIN_BRIEF_CHARS", "SOURCE_PREFIX", "SiteScrapeSource"]

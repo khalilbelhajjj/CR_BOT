@@ -1,0 +1,355 @@
+"""The aggregator: many clipping sites, declared in code, read under consent.
+
+Three properties are worth a test here and the rest is the listing ingress's
+suite, already written, still passing - which is the point of the extraction in
+``guarded_read.py``.
+
+* **A declaration is not a permission.** A site in the registry with no live
+  grant is skipped, every sweep, and the sweep says so rather than returning an
+  empty list that reads like a quiet market.
+* **One bad site does not cost the others their sweep.** This is the whole
+  reason an aggregator is worth building rather than eleven configurations.
+* **Selectors find candidates; they never state terms.** What the parser gets is
+  the campaign's own page, so a moved layout can only cost campaigns - it can
+  never invent a rate.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, date, datetime
+
+import pytest
+
+from cros.campaign.discovery.consent import FetchGrant
+from cros.campaign.discovery.guarded_read import PageReader
+from cros.campaign.discovery.site_source import MIN_BRIEF_CHARS, SiteScrapeSource
+from cros.campaign.discovery.sites import (
+    ClippingSiteScraper,
+    SiteEntry,
+    SiteSelectors,
+    isolated_registry,
+    register_site,
+    registered_sites,
+)
+from cros.campaign.discovery.trust import TrustLevel
+from cros.core.clock import FrozenClock
+from cros.core.errors import CrosError, UnsupportedCapabilityError
+
+pytestmark = pytest.mark.unit
+
+NOW = datetime(2026, 9, 18, 12, 0, tzinfo=UTC)
+
+LISTING = """
+<html><body>
+  <div class="card"><h3>Gaming clips</h3><a href="/c/gaming">go</a>
+    <p class="blurb">2 USD / 1k views</p></div>
+  <div class="card"><h3>Gaming clips again</h3><a href="/c/gaming">image link</a>
+    <p class="blurb">the same campaign, a second anchor</p></div>
+  <div class="card"><h3>No link at all</h3><p class="blurb">unusable</p></div>
+  <div class="card"><h3>Mail us</h3><a href="mailto:a@b.c">mail</a></div>
+  <div class="card"><h3>Podcast clips</h3><a href="/c/podcast#terms">go</a>
+    <p class="blurb">1 USD / 1k views</p></div>
+  <div class="footer"><a href="/login">login</a></div>
+</body></html>
+"""
+
+DETAIL = (
+    "<html><title>From the page</title><body>"
+    + ("Pays per thousand views. " * 20)
+    + "</body></html>"
+)
+
+
+class _Site(ClippingSiteScraper):
+    site_id = "example"
+    display_name = "Example Clips"
+    listing_url = "https://example.com/campaigns/"
+    selectors = SiteSelectors(
+        container="div.card", title="h3", link="a[href]", description="p.blurb"
+    )
+
+
+class _Ungranted(ClippingSiteScraper):
+    site_id = "ungranted"
+    display_name = "Nobody Asked Them"
+    listing_url = "https://ungranted.example/campaigns/"
+    selectors = SiteSelectors(container="div.card", title="h3", link="a[href]")
+
+
+class _Exploding(ClippingSiteScraper):
+    site_id = "exploding"
+    display_name = "Moved Its Markup"
+    listing_url = "https://exploding.example/campaigns/"
+    selectors = SiteSelectors(container="div.card", title="h3", link="a[href]")
+
+    def entries(self, html: str, *, base_url: str | None = None) -> tuple[SiteEntry, ...]:
+        raise RuntimeError("this is what a redesigned site feels like")
+
+
+class _ListingOnly(ClippingSiteScraper):
+    site_id = "board"
+    display_name = "A Board"
+    listing_url = "https://board.example/"
+    selectors = SiteSelectors(
+        container="div.card", title="h3", link="a[href]", description="p.blurb"
+    )
+    reads_detail_pages = False
+
+
+def _grant(domain: str, **overrides: object) -> FetchGrant:
+    defaults: dict[str, object] = {
+        "domain": domain,
+        "granted_by": "legal@example.com, 2026-09-01",
+        "granted_on": date(2026, 9, 1),
+        "evidence": "reply archived as message 1234",
+        "scope_prefixes": ("/",),
+        "requests_per_minute": 60,
+        "user_agent": "CROS/1.0 (+contact)",
+    }
+    defaults.update(overrides)
+    return FetchGrant(**defaults)  # type: ignore[arg-type]
+
+
+def _reader(pages: dict[str, str] | None = None) -> PageReader:
+    served = pages or {}
+
+    def fetch(url: str, user_agent: str) -> str | None:
+        if url.endswith("/robots.txt"):
+            return ""
+        if url in served:
+            return served[url]
+        if url.endswith("/campaigns/") or url.endswith("board.example/"):
+            return LISTING
+        return DETAIL
+
+    return PageReader(fetch)
+
+
+def _source(*scrapers: ClippingSiteScraper, grants: tuple[FetchGrant, ...]) -> SiteScrapeSource:
+    return SiteScrapeSource(
+        grants=grants,
+        reader=_reader(),
+        scrapers=scrapers,
+        clock=FrozenClock(NOW),
+        sleep=lambda _seconds: None,
+    )
+
+
+# --- The registry -----------------------------------------------------------
+
+
+def test_a_site_is_added_by_declaring_it_and_nothing_else() -> None:
+    """The extensibility claim, asserted rather than assumed."""
+    with isolated_registry():
+
+        @register_site
+        class _New(ClippingSiteScraper):
+            site_id = "brandnew"
+            display_name = "Brand New"
+            listing_url = "https://brandnew.example/jobs/"
+            selectors = SiteSelectors(container="li", title="h4", link="a")
+
+        assert [s.site_id for s in registered_sites()] == ["brandnew"]
+        assert registered_sites()[0].domain == "brandnew.example"
+
+
+def test_an_incomplete_declaration_is_refused_at_import_not_at_the_first_sweep() -> None:
+    with pytest.raises(ValueError, match="site_id"):
+
+        class _Nameless(ClippingSiteScraper):
+            listing_url = "https://x.example/"
+            selectors = SiteSelectors(container="li", title="h4", link="a")
+
+    with pytest.raises(ValueError, match="https"):
+
+        class _Insecure(ClippingSiteScraper):
+            site_id = "insecure"
+            listing_url = "http://x.example/"
+            selectors = SiteSelectors(container="li", title="h4", link="a")
+
+
+def test_two_sites_claiming_one_id_is_a_refusal_rather_than_a_silent_winner() -> None:
+    with isolated_registry():
+
+        @register_site
+        class _First(ClippingSiteScraper):
+            site_id = "clash"
+            listing_url = "https://a.example/"
+            selectors = SiteSelectors(container="li", title="h4", link="a")
+
+        with pytest.raises(CrosError, match="claim site_id"):
+
+            @register_site
+            class _Second(ClippingSiteScraper):
+                site_id = "clash"
+                listing_url = "https://b.example/"
+                selectors = SiteSelectors(container="li", title="h4", link="a")
+
+
+# --- Selectors --------------------------------------------------------------
+
+
+def test_selectors_find_candidates_and_drop_what_is_not_one() -> None:
+    entries = _Site().entries(LISTING)
+
+    assert [e.url for e in entries] == [
+        "https://example.com/c/gaming",
+        "https://example.com/c/podcast",
+    ]
+    # A card whose title and image both link to one campaign is one campaign;
+    # a card with no link is not one; mailto: is not a page; a fragment names a
+    # place on a page rather than a page.
+    assert entries[0].title == "Gaming clips"
+    assert entries[0].description == "2 USD / 1k views"
+
+
+def test_a_moved_layout_finds_nothing_rather_than_finding_something_wrong() -> None:
+    class _Moved(_Site):
+        site_id = "moved"
+        selectors = SiteSelectors(container="article.campaign", title="h1", link="a")
+
+    assert _Moved().entries(LISTING) == ()
+
+
+def test_a_site_may_drop_its_own_furniture() -> None:
+    class _Picky(_Site):
+        site_id = "picky"
+
+        def accepts(self, entry: SiteEntry) -> bool:
+            return "podcast" not in entry.url
+
+    assert [e.url for e in _Picky().entries(LISTING)] == ["https://example.com/c/gaming"]
+
+
+# --- The sweep --------------------------------------------------------------
+
+
+def test_a_declared_site_with_no_grant_is_skipped_and_the_others_are_read() -> None:
+    source = _source(_Site(), _Ungranted(), grants=(_grant("example.com"),))
+
+    assert [s.site_id for s in source.permitted_sites()] == ["example"]
+    found = source.fetch()
+    assert {c.source for c in found} == {"site:example"}
+
+
+def test_a_site_that_fails_does_not_cost_the_others_their_sweep() -> None:
+    source = _source(
+        _Exploding(),
+        _Site(),
+        grants=(_grant("exploding.example"), _grant("example.com")),
+    )
+
+    found = source.fetch()
+
+    # The exploding site is first in the sweep order on purpose: a sweep that
+    # aborted on its first bad host would return nothing at all here.
+    assert len(found) == 2
+    assert {c.title for c in found} == {"Gaming clips", "Podcast clips"}
+    assert {c.source for c in found} == {"site:example"}
+
+
+def test_the_brief_is_the_campaign_page_not_the_listing_blurb() -> None:
+    """The property that stops a layout change from inventing a rate.
+
+    The selectors choose which links to follow and what to call each campaign;
+    the *terms* come from the page the link leads to, read verbatim and handed
+    to the same brief parser every other ingress feeds. So a stale selector can
+    only ever cost campaigns - it cannot produce one whose rate came from a
+    blurb the layout moved.
+    """
+    found = _source(_Site(), grants=(_grant("example.com"),)).fetch()
+
+    assert all("Pays per thousand views" in c.raw_brief for c in found)
+    assert all("2 USD / 1k views" not in c.raw_brief for c in found)
+    # The title does come from the listing, which is deliberate and different:
+    # a card's heading is cleaner than a page <title> carrying site branding,
+    # and a title decides nothing.
+    assert {c.title for c in found} == {"Gaming clips", "Podcast clips"}
+
+
+def test_a_listing_only_site_hands_over_the_blurb_it_declared_it_has() -> None:
+    board = _ListingOnly()
+    long_blurb = "x" * (MIN_BRIEF_CHARS + 10)
+
+    entries = board.entries(
+        f'<div class="card"><h3>Row</h3><a href="/c/1">go</a>'
+        f'<p class="blurb">{long_blurb}</p></div>'
+    )
+    assert entries[0].has_brief
+
+    source = SiteScrapeSource(
+        grants=(_grant("board.example"),),
+        reader=PageReader(
+            lambda url, agent: (
+                ""
+                if url.endswith("robots.txt")
+                else f'<div class="card"><h3>Row</h3><a href="/c/1">go</a>'
+                f'<p class="blurb">{long_blurb}</p></div>'
+            )
+        ),
+        scrapers=(board,),
+        clock=FrozenClock(NOW),
+        sleep=lambda _s: None,
+    )
+    found = source.fetch()
+    assert len(found) == 1
+    assert long_blurb in found[0].raw_brief
+
+
+def test_a_campaign_read_from_the_platform_itself_is_verified() -> None:
+    found = _source(_Site(), grants=(_grant("example.com"),)).fetch()
+
+    assert found[0].metadata["trust"] == TrustLevel.VERIFIED
+    assert "example.com" in found[0].metadata["trust_reason"]
+    # Read by the Telegram alert, which names the site for a human.
+    assert found[0].metadata["site_name"] == "Example Clips"
+
+
+def test_the_external_id_carries_the_content_so_an_edited_brief_is_a_new_campaign() -> None:
+    first = _source(_Site(), grants=(_grant("example.com"),)).fetch()[0]
+
+    edited = SiteScrapeSource(
+        grants=(_grant("example.com"),),
+        reader=_reader({"https://example.com/c/gaming": DETAIL.replace("Pays", "Now pays")}),
+        scrapers=(_Site(),),
+        clock=FrozenClock(NOW),
+        sleep=lambda _s: None,
+    ).fetch()[0]
+
+    assert first.url == edited.url
+    assert first.external_id != edited.external_id
+
+
+def test_no_live_grant_anywhere_refuses_rather_than_returning_nothing() -> None:
+    source = _source(_Site(), grants=())
+
+    assert source.supports_polling() is False
+    with pytest.raises(UnsupportedCapabilityError, match="No live written consent"):
+        source.fetch()
+
+
+def test_a_revoked_grant_stops_a_site_being_read_at_the_next_sweep() -> None:
+    revoked = _grant(
+        "example.com",
+        revoked_at=datetime(2026, 9, 10, tzinfo=UTC),
+        revoked_reason="they asked us to stop",
+    )
+    source = _source(_Site(), grants=(revoked,))
+
+    assert source.permitted_sites() == ()
+
+
+def test_the_shipped_catalogue_is_registered_and_covers_no_host_by_default() -> None:
+    """Importing the package declares sites; it grants nothing.
+
+    Last in the file on purpose: it is also the check that the registry
+    isolation above put the real catalogue back.
+    """
+    declared = registered_sites()
+
+    assert {"whop", "clipradar"} <= {s.site_id for s in declared}
+    # Declared and unreadable, which is the state this ships in.
+    assert (
+        SiteScrapeSource(grants=(), reader=_reader(), clock=FrozenClock(NOW)).permitted_sites()
+        == ()
+    )

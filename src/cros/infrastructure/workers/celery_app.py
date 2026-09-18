@@ -165,6 +165,19 @@ def _beat_schedule(settings: Settings) -> dict[str, dict[str, Any]]:
             "schedule": timedelta(minutes=minutes),
             "options": {"expires": minutes * 60},
         }
+
+    # The aggregator sweep, on the same terms as the entry above: present when
+    # the operator turned it on, and reading nothing at run time unless a live
+    # grant covers a registered site. Gated on the switch alone and not on the
+    # registry, because a site declared in code after the worker booted should
+    # be swept by the next tick rather than at the next deploy.
+    if settings.site_scrape_enabled:
+        minutes = settings.site_scrape_interval_minutes
+        schedule["scrape_sites"] = {
+            "task": "cros.critical.scrape_sites",
+            "schedule": timedelta(minutes=minutes),
+            "options": {"expires": minutes * 60},
+        }
     return schedule
 
 

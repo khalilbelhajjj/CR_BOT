@@ -36,12 +36,14 @@ it badly.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime
 from typing import Any
 
 from cros.campaign.discovery import CrawlPlan, FetchGrant, ListingIngestSource, PageReader
 from cros.campaign.discovery.listing_source import SOURCE_PREFIX as LISTING_SOURCE_ID
+from cros.campaign.discovery.site_source import SOURCE_PREFIX as SITE_SOURCE_ID
+from cros.campaign.discovery.site_source import SiteScrapeSource
 from cros.core.config import Settings
 from cros.core.errors import CrosError
 from cros.core.logging import get_logger
@@ -50,7 +52,7 @@ from cros.infrastructure.media.http_fetcher import HttpMediaFetcher
 from cros.infrastructure.media.page_reader import HttpPageReader
 from cros.infrastructure.workers.celery_app import celery_app
 from cros.infrastructure.workers.guards import critical_task
-from cros.infrastructure.workers.tasks import ingest_campaign
+from cros.infrastructure.workers.tasks import ingest_campaign, ingest_campaign_guarded
 
 logger = get_logger(__name__)
 
@@ -193,6 +195,77 @@ def poll_listings(since: datetime | None = None) -> dict[str, Any]:
     return result
 
 
+def scrape_sites(since: datetime | None = None) -> dict[str, Any]:
+    """Sweep every clipping site declared in ``site_catalog.py``.
+
+    The aggregator tick. Built per run for the same reason ``poll_listings`` is:
+    what it may read is a written consent somebody records and can withdraw
+    between sweeps, and a source pinned at start-up would go on reading a
+    platform for as long as the worker lived after permission lapsed.
+
+    **It spends nothing.** Every campaign lands at ``DISCOVERED``; the walk that
+    parses a brief is a separate, explicit dispatch. That is the operator's
+    standing rule since 2026-09-08 - nothing on a timer may spend money - and
+    it is why this tick can safely run hourly against a dozen sites.
+
+    **Ingested one at a time, through the guarded call.** One malformed brief
+    must not cost the other thirty their ingestion, and each claim is on
+    ``(source, external_id)`` so a campaign seen on every sweep is stored once.
+    """
+    from cros.infrastructure.postgres.consent import consent_store
+    from cros.infrastructure.postgres.session import session_scope
+
+    with session_scope() as session:
+        grants = consent_store.grants(session)
+
+    source = _site_source(grants)
+    sites = source.sites()
+    permitted = source.permitted_sites()
+    if not sites or not permitted:
+        # Not a failure. A registry full of sites nobody has permission to read
+        # is the state this ships in, and the standing fault from an earlier
+        # sweep is retired rather than left alarming about a platform whose
+        # consent has since lapsed - the same reasoning as ``poll_listings``.
+        logger.info(
+            "scrape_sites.nothing_permitted",
+            sites=len(sites),
+            grants=len(grants),
+            remediation=(
+                "record a platform's written consent, then set CROS_SITE_SCRAPE_ENABLED=true"
+            ),
+        )
+        _forget_health(source.source_id)
+        return {
+            "source": source.source_id,
+            "sites": [s.site_id for s in sites],
+            "permitted": [],
+            "ingested": [],
+            "duplicates": 0,
+            "failures": 0,
+        }
+
+    logger.info(
+        "scrape_sites.starting",
+        permitted=[s.site_id for s in permitted],
+        skipped=[s.site_id for s in sites if s not in permitted],
+    )
+    try:
+        result = _ingest_all(source, since, ingest=ingest_campaign_guarded)
+    except (CrosError, OSError) as exc:
+        # Recorded as well as raised, exactly as the listing sweep is: this
+        # ingress runs with nobody's mailbox in it, so its failure is an absence
+        # of campaigns and nothing else. The row is what still says so an hour
+        # later, and what ``/broken`` and the dashboard read.
+        _record_health(source.source_id, ok=False, error=str(exc))
+        raise
+    _record_health(source.source_id, ok=True)
+    return {
+        **result,
+        "sites": [s.site_id for s in sites],
+        "permitted": [s.site_id for s in permitted],
+    }
+
+
 def _record_health(source_id: str, *, ok: bool, error: str | None = None) -> None:
     """Write down how this source's poll went, in its own transaction.
 
@@ -260,6 +333,8 @@ def watched_sources(settings: Settings | None = None) -> frozenset[str]:
         )
     if resolved.listing_discovery_enabled:
         watched.add(LISTING_SOURCE_ID)
+    if resolved.site_scrape_enabled:
+        watched.add(SITE_SOURCE_ID)
     return frozenset(watched)
 
 
@@ -273,13 +348,43 @@ def _listing_source(
     )
 
 
-def _ingest_all(source: CampaignSource, since: datetime | None) -> dict[str, Any]:
+def _site_source(grants: Sequence[FetchGrant]) -> SiteScrapeSource:
+    """The aggregator source, reading the registry and the grants on file now."""
+    return SiteScrapeSource(
+        grants=grants,
+        reader=PageReader(HttpPageReader(HttpMediaFetcher())),
+    )
+
+
+def _ingest_all(
+    source: CampaignSource,
+    since: datetime | None,
+    *,
+    ingest: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Persist everything one source returns, one campaign at a time.
+
+    ``ingest`` is injectable for one reason: the site sweep reads pages nobody
+    here owns and goes through ``ingest_campaign_guarded``, so a kill switch
+    thrown mid-sweep stops it at the next campaign rather than after the last.
+    The mailbox and Drive polls keep the unguarded call they have always used -
+    their own task is already guarded, and changing that is a separate decision
+    from adding a source.
+
+    **``None`` rather than a default argument naming the function.** A default
+    binds the object at definition time, which silently broke nine tests that
+    replace ``discovery_tasks.ingest_campaign``: the tests patched the module
+    attribute and this function went on calling the original. Resolved here, at
+    call time, the module attribute is what is read - which is also what any
+    reader of this line would assume.
+    """
+    ingest_one = ingest or ingest_campaign
     ingested: list[str] = []
     duplicates = 0
     failures = 0
     for campaign in source.fetch(since):
         try:
-            result = ingest_campaign(
+            result = ingest_one(
                 source=campaign.source,
                 external_id=campaign.external_id,
                 title=campaign.title,
@@ -319,6 +424,7 @@ def _ingest_all(source: CampaignSource, since: datetime | None) -> dict[str, Any
 
 poll_source_guarded = critical_task("poll_source")(poll_source)
 poll_listings_guarded = critical_task("poll_listings")(poll_listings)
+scrape_sites_guarded = critical_task("scrape_sites")(scrape_sites)
 
 
 @celery_app.task(name="cros.critical.poll_source")
@@ -329,3 +435,8 @@ def poll_source_task() -> dict[str, Any]:
 @celery_app.task(name="cros.critical.poll_listings")
 def poll_listings_task() -> dict[str, Any]:
     return poll_listings_guarded()
+
+
+@celery_app.task(name="cros.critical.scrape_sites")
+def scrape_sites_task() -> dict[str, Any]:
+    return scrape_sites_guarded()

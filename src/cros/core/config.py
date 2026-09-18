@@ -463,6 +463,25 @@ class Settings(BaseSettings):
     #: appear minute by minute.
     listing_discovery_interval_minutes: Annotated[int, Field(ge=5, le=1440)] = 60
 
+    #: **The aggregator sweep: every clipping site declared in code.**
+    #:
+    #: Its own switch rather than riding on ``listing_discovery_enabled``,
+    #: because the two read different things. That one reads listings a person
+    #: entered in the database one at a time; this one reads the whole registry
+    #: in ``campaign/discovery/site_catalog.py``, so turning it on widens what
+    #: CROS fetches by however many sites somebody has since declared. A switch
+    #: whose meaning changes when a source file changes is a switch that has to
+    #: be flipped deliberately.
+    #:
+    #: Off by default, like every other thing in CROS that reaches out on a
+    #: timer. It reads only hosts with live written consent whether it is on or
+    #: not - the switch decides whether anything reads *unasked*.
+    site_scrape_enabled: bool = False
+    #: Longer than the listing sweep's default, because this one is several
+    #: hosts per tick and each is spending a rate somebody promised. Campaigns
+    #: do not appear minute by minute.
+    site_scrape_interval_minutes: Annotated[int, Field(ge=15, le=1440)] = 120
+
     # --- Credential encryption ---------------------------------------------
     credential_encryption_key: SecretStr = SecretStr("")
 
