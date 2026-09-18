@@ -42,6 +42,7 @@ from cros.infrastructure.measurement.tiktok import PLATFORM as TIKTOK_PLATFORM
 from cros.infrastructure.media import HttpMediaFetcher
 from cros.infrastructure.providers.anthropic_llm import AnthropicLLMClient
 from cros.infrastructure.providers.grants import Grant
+from cros.infrastructure.providers.ollama_llm import OllamaLLMClient
 from cros.infrastructure.providers.whisper import WhisperTranscriber
 from cros.infrastructure.publishing import ASSISTED_PLATFORMS, AssistedPublisher
 from cros.infrastructure.publishing.instagram import PLATFORM as INSTAGRAM_PLATFORM
@@ -142,8 +143,32 @@ def build_text_scanner(
 
 
 def build_llm_client(settings: Settings | None = None) -> LLMClient:
-    """Construct the configured model client. Raises if none is configured."""
+    """Construct the configured model client. Raises if none is configured.
+
+    **The one place the choice of model is made**, and the only place in CROS
+    that knows there is a choice. Everything downstream - the brief parser, the
+    ethical gate, the tagger, the editor - holds an ``LLMClient`` and cannot
+    tell a hosted model from a local one, which is what makes switching them a
+    setting rather than a refactor (SPEC 23).
+
+    ``ollama`` needs no credential: a local model is authorised by being
+    installed. It can still refuse at construction - for an empty model tag -
+    and at the first call, for a model nobody pulled, and both are
+    ``ConfigurationError``, so the non-strict caller logs and carries on
+    exactly as it does with a missing API key.
+    """
     resolved = settings or get_settings()
+
+    if resolved.llm_provider == "ollama":
+        return OllamaLLMClient(
+            base_url=resolved.ollama_base_url,
+            model=resolved.ollama_model,
+            timeout_s=resolved.ollama_timeout_seconds,
+            keep_alive=resolved.ollama_keep_alive,
+            # ``0`` means "leave the model's own default" - see the setting.
+            num_ctx=resolved.ollama_num_ctx or None,
+        )
+
     return AnthropicLLMClient(
         resolved.require_llm(),
         model=resolved.llm_model,
@@ -729,7 +754,12 @@ def configure_providers_from_settings(
             raise
         logger.warning(
             "providers.llm_unconfigured",
-            remediation="set CROS_ANTHROPIC_API_KEY",
+            provider=resolved.llm_provider,
+            remediation=(
+                "run `ollama pull <tag>` and set CROS_OLLAMA_MODEL"
+                if resolved.llm_provider == "ollama"
+                else "set CROS_ANTHROPIC_API_KEY, or CROS_LLM_PROVIDER=ollama to run free"
+            ),
             consequence="briefs cannot be parsed or ethically reviewed",
         )
         return False
@@ -744,7 +774,15 @@ def configure_providers_from_settings(
     # reached by ``--edit``, so an unwired one refuses at the step.
     publish_tasks.configure_tagger(TagSuggester(client))
     edit_tasks.configure_editing(llm=client)
-    logger.info("providers.llm_configured", model=client.model_id, effort=resolved.llm_effort)
+    logger.info(
+        "providers.llm_configured",
+        provider=resolved.llm_provider,
+        model=client.model_id,
+        # Meaningless on the local path and logged anyway rather than omitted:
+        # a field that appears and disappears is worse to query than one that
+        # is sometimes not applicable.
+        effort=resolved.llm_effort if resolved.llm_provider == "anthropic" else "n/a",
+    )
     return True
 
 

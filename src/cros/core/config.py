@@ -31,6 +31,16 @@ class LogFormat(StrEnum):
     CONSOLE = "console"
 
 
+#: The language-model providers CROS has an adapter for.
+#:
+#: A closed set, checked at start-up, because the cost of an unrecognised value
+#: is not a crash - it is a silent fall back to the hosted provider, which
+#: means somebody who configured a free pipeline learns otherwise from an
+#: invoice. Adding a name here is adding an adapter under
+#: ``cros.infrastructure.providers``; see ``wiring.build_llm_client``.
+LLM_PROVIDERS: frozenset[str] = frozenset({"anthropic", "ollama"})
+
+
 class Settings(BaseSettings):
     """Runtime configuration.
 
@@ -118,6 +128,16 @@ class Settings(BaseSettings):
     #: pipeline refuses at ``PARSED`` rather than starting on a default nobody
     #: chose - the same rule every other provider in CROS follows.
     anthropic_api_key: SecretStr = SecretStr("")
+    #: **Which model answers.** ``anthropic`` is a hosted API and costs money
+    #: per brief; ``ollama`` is a model on this machine and costs nothing.
+    #:
+    #: A setting rather than two wirings, because the two are interchangeable
+    #: by construction: both implement the same ``LLMClient`` port, and every
+    #: caller - the brief parser, the ethical gate, the tagger, the editor - is
+    #: written against the port and cannot tell which one it is holding. What
+    #: changes with this value is the cost, the latency and how often a weak
+    #: model has to be refused; nothing in the pipeline's shape changes at all.
+    llm_provider: str = "anthropic"
     #: Both callers are gates, and a wrong verdict costs more than a call.
     llm_model: str = "claude-opus-5"
     #: Thinking depth. ``medium`` is the working default for schema-constrained
@@ -129,20 +149,70 @@ class Settings(BaseSettings):
     llm_timeout_seconds: Annotated[float, Field(gt=0, le=600)] = 120.0
     llm_max_retries: Annotated[int, Field(ge=0, le=10)] = 2
 
+    #: --- The local model, when ``llm_provider`` is ``ollama`` --------------
+    #:
+    #: From a container this must not be ``localhost``: a worker reaching
+    #: ``localhost`` finds its own container. On Docker Desktop the host is
+    #: ``http://host.docker.internal:11434``.
+    ollama_base_url: str = "http://localhost:11434"
+    #: The tag as ``ollama list`` shows it. The default is the smallest class
+    #: of model observed to hold the parser's JSON schema, and it matches the
+    #: one ``.env.example`` tells the operator to pull - a default contradicting
+    #: its own documentation is how somebody ends up running the weak model.
+    #: Too small does not fail cleanly: it answers something plausible, and a
+    #: plausible spec is worse than no spec.
+    ollama_model: str = "qwen2.5:14b"
+    #: Longer than the hosted timeout because a cold model pays to load several
+    #: gigabytes off disk before its first token. See ``providers.ollama_llm``.
+    ollama_timeout_seconds: Annotated[float, Field(gt=0, le=1800)] = 300.0
+    #: How long the server keeps the weights in memory after a call. The
+    #: alternative to a long value is paying the cold load on every campaign.
+    ollama_keep_alive: str = "30m"
+    #: Context window to ask for. ``0`` leaves the model's own default, which
+    #: is the honest choice until somebody has checked what this machine can
+    #: hold - a brief that overflows the window is truncated by the server, and
+    #: a number larger than the RAM is an OOM instead.
+    ollama_num_ctx: Annotated[int, Field(ge=0, le=1_000_000)] = 0
+
     def require_llm(self) -> str:
         """The API key, or refuse naming what to set.
 
         Called at composition time, not at import: a CLI that never parses a
         brief (``cli.clips``, ``cli.accounts``) must keep working on a machine
         with no key on it.
+
+        Only the hosted provider needs one. A local model is authorised by
+        being installed, so asking this on the Ollama path would refuse a
+        working configuration for want of a credential nothing uses.
         """
         key = self.anthropic_api_key.get_secret_value()
         if not key:
             raise ConfigurationError(
                 "No language model is configured, so briefs cannot be parsed or ethically reviewed",
-                remediation="set CROS_ANTHROPIC_API_KEY",
+                remediation=(
+                    "set CROS_ANTHROPIC_API_KEY, or run free on a local model with "
+                    "CROS_LLM_PROVIDER=ollama and CROS_OLLAMA_MODEL=<tag>"
+                ),
             )
         return key
+
+    @field_validator("llm_provider")
+    @classmethod
+    def _known_provider(cls, value: str) -> str:
+        """Refuse a typo at start-up, with the valid set.
+
+        Here rather than in the builder, because the failure this prevents is
+        specific: an unknown value silently falling back to the hosted provider
+        would mean an operator who asked for a free pipeline paying for one, and
+        finding out from an invoice.
+        """
+        provider = value.strip().lower()
+        if provider not in LLM_PROVIDERS:
+            raise ValueError(
+                f"{value!r} is not a language-model provider CROS has an adapter for; "
+                f"expected one of {', '.join(sorted(LLM_PROVIDERS))}"
+            )
+        return provider
 
     # --- Campaign discovery by email (M4+) ----------------------------------
     #: A dedicated mailbox, not a personal one: everything arriving there is

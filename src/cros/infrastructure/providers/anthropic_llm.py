@@ -62,6 +62,7 @@ from cros.core.errors import (
 from cros.core.logging import get_logger
 from cros.core.ports.llm import LLMRequest, LLMResponse
 from cros.core.ports.usage import Money, ProviderCall, Usage
+from cros.infrastructure.providers.json_answers import unfenced, with_schema
 
 logger = get_logger(__name__)
 
@@ -267,7 +268,7 @@ class AnthropicLLMClient:
         # shape - `rate_per_views`, `total_budget`, `model_type: "CPM"` - which
         # then fails RulesSpec validation and parks a good brief.
         if request.json_schema is not None:
-            unconstrained["system"] = _with_schema(payload.get("system", ""), request.json_schema)
+            unconstrained["system"] = with_schema(payload.get("system", ""), request.json_schema)
 
         try:
             return self._client.messages.create(**unconstrained)
@@ -392,7 +393,7 @@ class AnthropicLLMClient:
         parsed: dict[str, Any] | None = None
         if request.json_schema is not None and stop_reason != "max_tokens":
             try:
-                loaded = json.loads(_unfenced(text))
+                loaded = json.loads(unfenced(text))
             except json.JSONDecodeError as exc:
                 raise ProviderError(
                     "The model's answer was requested as JSON and did not parse",
@@ -562,26 +563,6 @@ def _refusal_category(message: Any) -> str:
     return str(category) if category else "unspecified"
 
 
-def _with_schema(system: str, schema: dict[str, Any]) -> str:
-    """The system prompt, with the schema spelled out in it.
-
-    Only used on the unconstrained path. The full schema goes in rather than a
-    summary: field *names* are the thing the model gets wrong without it, and
-    the difference between a summary and the schema is a few hundred tokens
-    against a campaign that would otherwise be parked for nothing.
-    """
-    instruction = (
-        "The JSON object you return must match this JSON Schema exactly. Use "
-        "these field names and no others; omit a field rather than renaming it."
-    )
-    rendered = json.dumps(schema, separators=(",", ":"))
-    return (
-        "\n\n".join([system, instruction, rendered])
-        if system
-        else ("\n\n".join([instruction, rendered]))
-    )
-
-
 def _is_schema_refusal(exc: Exception) -> bool:
     """Whether this 400 is about the schema rather than about the request.
 
@@ -594,25 +575,6 @@ def _is_schema_refusal(exc: Exception) -> bool:
     if "invalid_request_error" not in detail and "400" not in detail:
         return False
     return "schema" in detail or "compiled grammar" in detail
-
-
-def _unfenced(text: str) -> str:
-    """JSON out of a Markdown code fence, if it arrived in one.
-
-    Only needed on the unconstrained path: a model told to answer in JSON very
-    often answers ```json\n{...}\n```, and that is not a malformed answer, it
-    is a formatted one. Stripping it here rather than in each caller keeps
-    "the model did not answer in JSON" meaning what it says.
-    """
-    stripped = text.strip()
-    if not stripped.startswith("```"):
-        return stripped
-    # Drop the opening fence line, which may carry a language tag.
-    _, _, body = stripped.partition("\n")
-    body = body.rstrip()
-    if body.endswith("```"):
-        body = body[: -len("```")]
-    return body.strip()
 
 
 # =============================================================================
