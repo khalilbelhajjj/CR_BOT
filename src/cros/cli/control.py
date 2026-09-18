@@ -30,6 +30,7 @@ from datetime import timedelta
 from types import FrameType
 
 from cros.control import CeleryDispatcher, ControlPlane, Dispatcher, InlineDispatcher
+from cros.control.alert import CampaignAlerter
 from cros.control.announce import Announcer
 from cros.control.dispatch import (
     TaskBriefIntake,
@@ -172,6 +173,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             file=sys.stderr,
         )
 
+    alerter = (
+        CampaignAlerter(
+            control_for,
+            recipients=allowed,
+            interval=timedelta(minutes=settings.campaign_alert_interval_minutes),
+            per_pass=settings.campaign_alert_per_pass,
+        )
+        if settings.campaign_alert_enabled
+        else None
+    )
+    if alerter is None:
+        print(
+            "Campaign alerts are off: a new campaign will not announce itself.\n"
+            "Set CROS_CAMPAIGN_ALERT_ENABLED=true to get one message per campaign\n"
+            "with its summary, niche, rate and link. /queue always answers.",
+            file=sys.stderr,
+        )
+
     updates = TelegramUpdates(
         api,
         control_for=control_for,
@@ -179,6 +198,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         offsets=UpdateOffsetStore(),
         nudge=nudge,
         announcer=announcer,
+        alerter=alerter,
     )
 
     stopping = _StopFlag()

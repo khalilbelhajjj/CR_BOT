@@ -508,6 +508,23 @@ class Settings(BaseSettings):
     #: this one never repeats itself, so a short interval makes it prompt
     #: rather than noisy.
     announce_interval_minutes: Annotated[int, Field(ge=1, le=1440)] = 5
+
+    #: **Campaign alerts: one rich card per newly parsed campaign.**
+    #:
+    #: A third switch beside the two above, because it is a third appetite and
+    #: the noisiest of them by construction - one message per campaign, where
+    #: the digest sends one per batch. An operator who wants to judge every
+    #: campaign as it lands wants this; one who wants a morning summary does
+    #: not, and neither is wrong. See :mod:`cros.control.alert`.
+    campaign_alert_enabled: bool = False
+    #: Minutes between looks. Short by default because this channel cannot
+    #: repeat itself - every campaign is sent once - so frequency buys
+    #: promptness and costs nothing in noise.
+    campaign_alert_interval_minutes: Annotated[int, Field(ge=1, le=1440)] = 2
+    #: The most cards one pass sends. A sweep that finds forty campaigns
+    #: arrives as several quick batches instead of forty notifications at once;
+    #: the remainder is not dropped, it is the next pass's batch.
+    campaign_alert_per_pass: Annotated[int, Field(ge=1, le=25)] = 8
     # --- Control plane (M5; inert in M0) ------------------------------------
     telegram_bot_token: SecretStr = SecretStr("")
     #: ``NoDecode`` is load-bearing. A collection field is a "complex" type to

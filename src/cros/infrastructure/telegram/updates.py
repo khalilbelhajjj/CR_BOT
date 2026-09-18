@@ -37,6 +37,7 @@ from urllib.parse import urlsplit
 
 from cros.campaign.discovery.screenshot import MAX_IMAGES
 from cros.control import ControlPlane
+from cros.control.alert import CampaignAlerter
 from cros.control.announce import Announcer
 from cros.control.nudge import Nudge
 from cros.control.render import (
@@ -684,6 +685,7 @@ class TelegramUpdates:
         sleep: Callable[[float], None] = time.sleep,
         nudge: Nudge | None = None,
         announcer: Announcer | None = None,
+        alerter: CampaignAlerter | None = None,
     ) -> None:
         self._api = api
         self._control_for = control_for
@@ -699,6 +701,9 @@ class TelegramUpdates:
         #: The other half: what *happened*, rather than what is still true.
         #: See :mod:`cros.control.announce` for why both exist.
         self._announcer = announcer
+        #: And the third: one card per new campaign, carrying enough of it to
+        #: be judged. See :mod:`cros.control.alert`.
+        self._alerter = alerter
         #: Screenshots of one campaign, by Telegram's ``media_group_id``, held
         #: between the updates that carry them and the end of the poll batch.
         #: See :meth:`_receive_photo` - reading them one at a time would make
@@ -757,6 +762,7 @@ class TelegramUpdates:
 
             self._nudge_quietly()
             self._announce_quietly()
+            self._alert_quietly()
 
     def _nudge_quietly(self) -> None:
         """Offer the digest a chance to go out, between polls.
@@ -801,6 +807,25 @@ class TelegramUpdates:
         except Exception as exc:
             logger.error(
                 "telegram.announce_failed",
+                error=str(exc),
+                error_type=type(exc).__name__,
+            )
+
+    def _alert_quietly(self) -> None:
+        """Offer the campaign alerter a pass, between polls.
+
+        Beside the other two and for the same reasons: this is the process
+        holding the Telegram connection, and a failure here must never stop the
+        loop. Separate from them because the three answer different questions
+        and one being broken should not silence the others.
+        """
+        if self._alerter is None:
+            return
+        try:
+            self._alerter.tick()
+        except Exception as exc:
+            logger.error(
+                "telegram.alert_failed",
                 error=str(exc),
                 error_type=type(exc).__name__,
             )

@@ -27,8 +27,10 @@ times for one pipeline run teaches its owner to stop looking.
 
 from __future__ import annotations
 
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
+from decimal import Decimal
 from typing import Final
 
 from cros.core.domain.events import EventType
@@ -169,6 +171,54 @@ NOT_ANNOUNCED: Final[dict[EventType, str]] = {
 
 
 @dataclass(frozen=True, slots=True)
+class CampaignAlert:
+    """One newly parsed campaign, as much of it as a phone should carry.
+
+    **Why this is not an :class:`Announcement`.** The digest above counts
+    things: "3 new campaigns found" is one line for three events, and that is
+    the right shape for a channel that must survive a pipeline run writing a
+    dozen events. This is the opposite shape on purpose - one message per
+    campaign, carrying its summary, its niche, its rate and its link - because
+    the operator's loop is *find a campaign, judge it, cut it*, and the judging
+    happens on the strength of those four facts. A count cannot be judged.
+
+    Both exist and neither replaces the other. ``CAMPAIGN_PARSED`` is
+    deliberately in :data:`NOT_ANNOUNCED` - "an intermediate step; the verdict
+    is what matters" - and that stays true of the *digest*. This channel is
+    subscribed to the same event for a different purpose and keeps its own
+    cursor, so switching one off leaves the other exactly as it was.
+
+    Every field is what the brief said, or an absence. Nothing here is inferred
+    and nothing is defaulted to something plausible: a campaign whose rate
+    nobody could read says so, because "0.00" and "we could not tell" are
+    different facts and only one of them is a reason to skip a campaign.
+    """
+
+    campaign_id: uuid.UUID
+    title: str
+    #: What the source is called for a human - "Whop", not "site:whop". Falls
+    #: back to the raw source string when an ingress records no display name.
+    site_name: str
+    #: ``None`` when the parser produced no summary, which happens exactly when
+    #: it could not read the brief at all.
+    summary: str | None = None
+    niches: tuple[str, ...] = ()
+    #: Amount per payout unit, as the brief stated it. ``None`` means the brief
+    #: quantified nothing - the single most important thing this message can
+    #: say, and the reason it is nullable rather than zero.
+    rate: Decimal | None = None
+    currency: str = "USD"
+    #: Which reading the rate is under. ``CPM`` is the usual one and the only
+    #: one it is honest to label "CPM" on the card.
+    payout_model: str = "UNKNOWN"
+    url: str | None = None
+    #: True when the spec is too incomplete to act on automatically. Carried so
+    #: the alert can say "this one needs you to read it" rather than presenting
+    #: a half-parsed brief as a decided one.
+    needs_review: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class Batch:
     """Everything notable since the last message, ready to be one message."""
 
@@ -209,5 +259,6 @@ __all__ = [
     "NOT_ANNOUNCED",
     "Announcement",
     "Batch",
+    "CampaignAlert",
     "label",
 ]

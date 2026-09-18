@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Final
 
 from cros.control.views import (
@@ -50,8 +50,9 @@ from cros.core.errors import (
     CrosError,
     KillSwitchActiveError,
 )
-from cros.core.notify import Batch
+from cros.core.notify import Batch, CampaignAlert
 from cros.core.notify import label as announcement_label
+from cros.core.ports.usage import DISPLAY_QUANT
 from cros.core.services.sweep_report import SweepWorkReport
 
 #: Kept short: Telegram truncates a message at 4096 characters, and a card that
@@ -166,6 +167,101 @@ _REACHABILITY: Final[dict[Reachability, str]] = {
     Reachability.UNREACHABLE: "NO",
     Reachability.UNKNOWN: "--",
 }
+
+
+def campaign_alert_card(alert: CampaignAlert) -> str:
+    """One newly parsed campaign, as the operator asked to be told about it.
+
+    The one card in this module whose labels are French, because it is the one
+    the operator dictated word for word and it is their phone. Everything else
+    here answers a command they typed; this arrives unasked, and the format they
+    recognise at a glance is the format they wrote.
+
+    **Emoji and no markup, which is not a compromise.** This module's rule is
+    plain text with ``parse_mode`` unset, because every value interpolated here
+    is attacker-adjacent - a campaign title from a scraped page. Emoji are
+    characters, not markup: they survive an unescaped ``<`` in a title, where
+    bold would break the message or, worse, change what the operator reads.
+
+    **Three fields can be absent and each says so differently.** A missing rate
+    is the loud one: an unquantified payout is the single best reason to skip a
+    campaign, and printing "0.00" for it would invert that. A missing niche
+    means the brief named no audience, which is normal. A missing summary means
+    the parser could not read the brief at all, which is not.
+    """
+    site = alert.site_name or "source inconnue"
+    lines = [
+        f"🚀 Nouvelle Campagne ({site})",
+        f"Titre : {alert.title}",
+        f"📝 Résumé : {_summary_of(alert)}",
+        f"🎯 Niche : {_niches_of(alert)}",
+        f"💰 CPM : {_payout_of(alert)}",
+    ]
+    if alert.url:
+        lines.append(f"🔗 Lien : {alert.url}")
+
+    if alert.needs_review:
+        lines.append("")
+        lines.append(
+            "⚠ À lire à la main : le brief n'a pas été compris en entier, "
+            "donc rien ne part automatiquement."
+        )
+
+    lines.append("")
+    lines.append(f"id {alert.campaign_id}")
+    return "\n".join(lines)
+
+
+def _summary_of(alert: CampaignAlert) -> str:
+    if alert.summary:
+        return _clip(alert.summary)
+    return "le parseur n'a rien pu lire du brief"
+
+
+def _niches_of(alert: CampaignAlert) -> str:
+    if alert.niches:
+        return ", ".join(alert.niches)
+    return "aucune précisée dans le brief"
+
+
+#: What each payout model's rate is a rate *of*, in the words the operator
+#: uses. The CPM line on the alert card is only honest for the first one, and
+#: this table is why the others cannot quietly borrow its label: a flat fee per
+#: post printed as a CPM reads as an extraordinary campaign, and a ladder's
+#: entry rate printed as a CPM reads as a campaign that pays that for every
+#: view. Both are numbers somebody would act on.
+_PAYOUT_UNITS: Final[dict[PayoutModel, str]] = {
+    PayoutModel.PER_THOUSAND_VIEWS: "/ 1k vues",
+    PayoutModel.FLAT_PER_POST: "par post (forfait, pas un CPM)",
+    PayoutModel.PER_ACCEPTED_SUBMISSION: "par clip accepté (pas un CPM)",
+    PayoutModel.TIERED: "/ 1k vues au premier palier (paliers : voir le brief)",
+}
+
+
+def _payout_of(alert: CampaignAlert) -> str:
+    """The rate, with its unit and its caveat - never a bare number.
+
+    The module's standing rule, applied to the one line of this card the
+    operator decides on. ``CPM`` is the label they asked for and it is right
+    for the usual clipping campaign; for every other payout model the unit is
+    named instead. See :data:`_PAYOUT_UNITS`.
+    """
+    if alert.rate is None:
+        return "non chiffré dans le brief (à vérifier avant de couper)"
+
+    amount = alert.rate.quantize(DISPLAY_QUANT, ROUND_HALF_UP)
+    try:
+        model = PayoutModel(str(alert.payout_model))
+    except ValueError:  # pragma: no cover - a model added without a unit here
+        model = PayoutModel.UNKNOWN
+
+    unit = _PAYOUT_UNITS.get(model)
+    if unit is None:
+        # A rate whose model nobody read is a number with no unit. Said plainly
+        # rather than assumed to be a CPM, because that assumption is what turns
+        # a flat 50 USD campaign into an apparently excellent one.
+        return f"{amount} {alert.currency} (unité non lue dans le brief)"
+    return f"{amount} {alert.currency} {unit}"
 
 
 def campaign_card(view: CampaignView, now: datetime) -> str:
