@@ -516,8 +516,8 @@ def test_a_streamed_campaign_is_paired_with_its_own_id_never_the_neighbours() ->
     entries = site("contentrewards").entries(listing)
 
     assert [(e.title, e.url) for e in entries] == [
-        ("Gaming clips", f"https://www.contentrewards.com/discover/{first}"),
-        ("Podcast clips", f"https://www.contentrewards.com/discover/{second}"),
+        ("Gaming clips", f"https://contentrewards.com/discover/{first}"),
+        ("Podcast clips", f"https://contentrewards.com/discover/{second}"),
     ]
 
 

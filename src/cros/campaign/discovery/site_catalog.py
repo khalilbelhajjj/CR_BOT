@@ -135,7 +135,7 @@ class ContentRewards(ClippingSiteScraper):
 
     site_id = "contentrewards"
     display_name = "Content Rewards"
-    listing_url = "https://www.contentrewards.com/discover"
+    listing_url = "https://contentrewards.com/discover"
     #: Unused - :meth:`entries` is overridden below, because the campaigns are
     #: not in the markup for any selector to address. Declared because the base
     #: class requires it, and left describing what the cards look like in a
@@ -212,7 +212,14 @@ class ContentRewards(ClippingSiteScraper):
                     # Verified 2026-09-19: this is the campaign's public page.
                     # ``/c/<id>`` also answers 200 and is the signed-in app -
                     # 1.4MB of shell with the campaign nowhere in it.
-                    url=f"https://www.contentrewards.com/discover/{campaign_id}",
+                    #
+                    # **The apex, not ``www``.** ``consent.py`` matches a
+                    # grant by exact host, deliberately, and the recorded
+                    # grant is on ``contentrewards.com``. ``www`` would be
+                    # NO_GRANT at the first hop - and it is a redirect to the
+                    # apex anyway, so it would also spend two requests to
+                    # arrive where one does.
+                    url=f"https://contentrewards.com/discover/{campaign_id}",
                     title=title,
                 )
             )
