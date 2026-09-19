@@ -120,3 +120,37 @@ been: a notification email, or the operator pasting a link.
 **And the lesson that cost an afternoon, for the next platform added:** before
 concluding a site is unreadable, look in its scripts. `--check-file` says so on
 the screen now, and `flight_payload()` in `sites.py` is what looks.
+
+## Addendum, 2026-09-19 (later the same day): the renderer decision was taken, and it was no
+
+The open decision above - whether to put a headless browser in the image for
+whop.com - **is closed.** The operator's answer was "oublie whop", and the
+registry entry was removed the same day.
+
+**Whop's authorisation is not revoked and this file's 2026-09-18 supersession
+still stands.** Nothing about the grant turned out to be wrong; the reply from
+their Legal & Trust Team is unchanged and still on file at
+[2026-09-18-whop-authorisation.md](2026-09-18-whop-authorisation.md). What was
+decided is only that CROS will not carry a renderer to reach pages that need
+one. If a renderer is ever added for another reason, the entry comes back from
+git and the grant is waiting for it. Until then Whop reaches CROS the way it
+always has: a notification email, or the operator pasting a link.
+
+**So the registry is two sites**, and only one of them is fetched:
+
+| Host | State on 2026-09-19 |
+|---|---|
+| contentrewards.com | Swept. Fifty campaigns per sweep - the whole readable listing; page two is behind `/api/`, which its robots.txt disallows and no grant covers. |
+| vyro.com | Declared in the catalogue and **never fetched**, because no grant exists. |
+
+**And the vyro.com row above has a next step now.** Re-reading the Clipper
+Terms on 2026-09-19 turned up a word the row does not quote: the clause bars
+*"other **unauthorized** data collection"*, and §5.1(d) bars *"any commercial
+purpose not expressly approved by Vyro in writing"*. Both contemplate the
+authorized kind, which is the same shape as the Whop clause that one plain
+email resolved. The request is written and waiting to be sent:
+[2026-09-19-vyro-request-draft.md](2026-09-19-vyro-request-draft.md).
+
+The asymmetry noted in the row is unchanged and is the reason the letter goes
+first: **the operator must not open a Vyro account**, because the Clipper Terms
+bind whoever accepts them and registering settles this permanently as NO.
