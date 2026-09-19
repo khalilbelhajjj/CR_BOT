@@ -16,6 +16,7 @@ suite, already written, still passing - which is the point of the extraction in
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, date, datetime
 
 import pytest
@@ -27,10 +28,12 @@ from cros.campaign.discovery.sites import (
     ClippingSiteScraper,
     SiteEntry,
     SiteSelectors,
+    flight_payload,
     isolated_registry,
     looks_client_rendered,
     register_site,
     registered_sites,
+    site,
 )
 from cros.campaign.discovery.trust import TrustLevel
 from cros.core.clock import FrozenClock
@@ -444,6 +447,102 @@ def test_a_short_document_is_never_called_a_shell() -> None:
     assert looks_client_rendered("<html><body>Service unavailable</body></html>") is False
 
 
+# --- Campaigns that are in the document but not in the markup ---------------
+#
+# The correction to the section above, made the same day (2026-09-19).
+# contentrewards.com was declared unreadable on the evidence that its listing
+# has five anchors, all navigation. That evidence was real and the conclusion
+# was wrong: its fifty campaigns are in the document, streamed as React
+# server-component data inside script tags. "No anchors" is not "no campaigns",
+# and a check that looks only where a CSS selector can see cannot tell the two
+# apart.
+
+
+def _streamed(*objects: str) -> str:
+    """A page that streams its data the way a Next.js app does."""
+    chunks = "".join(
+        f"<script>self.__next_f.push([1,{json.dumps(obj)}])</script>" for obj in objects
+    )
+    return f"<html><head>{chunks}</head><body><div id=root></div></body></html>"
+
+
+def _campaign_json(campaign_id: str, title: str, *, rate: str = "$$2") -> str:
+    """One campaign as the real payload shapes it, rate and all."""
+    return (
+        f'{{"organizationId":"org-{campaign_id}","id":"{campaign_id}",'
+        f'"isVerified":true,"platforms":["tiktok"],"submissionCountRaw":17023,'
+        f'"title":{json.dumps(title)},"ratePer1kLabel":"{rate}","type":"cpm"}}'
+    )
+
+
+def test_a_page_that_streams_its_data_gives_it_up_and_one_that_does_not_gives_nothing() -> None:
+    payload = flight_payload(_streamed('{"hello":"world"}'))
+
+    assert payload == '{"hello":"world"}'
+    # An application shell streams nothing, and neither does a plain page.
+    assert flight_payload("<html><body><p>a page</p></body></html>") == ""
+
+
+def test_a_streamed_title_keeps_its_accents() -> None:
+    """The reason each chunk is decoded as JSON rather than by unicode_escape.
+
+    ``unicode_escape`` decodes byte-by-byte and turns every multi-byte
+    character into mojibake, which would corrupt exactly the campaigns whose
+    titles say where they are from - and corrupt them silently, into a title
+    that still looks like a title.
+    """
+    payload = flight_payload(_streamed('{"title":"FR Yomi Denzel Campagne Principale éà"}'))
+
+    assert "Campagne Principale éà" in payload
+
+
+def test_a_streamed_campaign_is_paired_with_its_own_id_never_the_neighbours() -> None:
+    """The failure worth a test: a campaign whose brief is somebody else's.
+
+    Every object in this payload carries an ``id``, and the campaigns' ids are
+    outnumbered by the organisation and asset ids around them. A title is the
+    one that follows its own id with no other id in between.
+    """
+    first = "11111111-1111-4111-8111-111111111111"
+    second = "22222222-2222-4222-8222-222222222222"
+    listing = _streamed(
+        "["
+        + _campaign_json(first, "Gaming clips")
+        + ","
+        + _campaign_json(second, "Podcast clips")
+        + "]"
+    )
+
+    entries = site("contentrewards").entries(listing)
+
+    assert [(e.title, e.url) for e in entries] == [
+        ("Gaming clips", f"https://www.contentrewards.com/discover/{first}"),
+        ("Podcast clips", f"https://www.contentrewards.com/discover/{second}"),
+    ]
+
+
+def test_a_streamed_rate_is_read_by_nothing() -> None:
+    """The line the whole registry is built around, on the one site that could cross it.
+
+    The rate is right there in the payload, beside the title, free. It stays
+    there: what a candidate carries is where the campaign is, and the terms
+    come from the campaign's own page through the same parser as every other
+    ingress.
+    """
+    listing = _streamed(
+        "[" + _campaign_json("33333333-3333-4333-8333-333333333333", "Ad", rate="$$9") + "]"
+    )
+
+    (entry,) = site("contentrewards").entries(listing)
+
+    assert "9" not in entry.description
+    assert entry.description == ""
+
+
+def test_a_listing_that_streams_nothing_is_not_reported_as_a_quiet_market() -> None:
+    assert site("contentrewards").entries("<html><body>maintenance</body></html>") == ()
+
+
 def test_the_shipped_catalogue_is_registered_and_covers_no_host_by_default() -> None:
     """Importing the package declares sites; it grants nothing.
 
@@ -452,7 +551,10 @@ def test_the_shipped_catalogue_is_registered_and_covers_no_host_by_default() -> 
     """
     declared = registered_sites()
 
-    assert {"whop"} <= {s.site_id for s in declared}
+    assert {"whop", "contentrewards"} <= {s.site_id for s in declared}
+    # Whop is unreadable by a fetch; contentrewards only looked that way.
+    assert site("whop").needs_javascript is True
+    assert site("contentrewards").needs_javascript is False
     # clipradar.io was removed 2026-09-19: the domain serves a parked GoDaddy
     # page, not a board. Asserted so it cannot come back without this line.
     assert "clipradar" not in {s.site_id for s in declared}

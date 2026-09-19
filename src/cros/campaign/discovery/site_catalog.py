@@ -29,13 +29,21 @@ consent subsystem exists to record. See ``consent.py``.
 
 from __future__ import annotations
 
+import json
+import re
+
 from bs4.element import Tag
 
 from cros.campaign.discovery.sites import (
     ClippingSiteScraper,
+    SiteEntry,
     SiteSelectors,
+    flight_payload,
     register_site,
 )
+from cros.core.logging import get_logger
+
+logger = get_logger(__name__)
 
 
 @register_site
@@ -94,51 +102,132 @@ class ContentRewards(ClippingSiteScraper):
 
     Its robots.txt is ``Allow: /`` with no AI-crawler refusal, neither its
     Creator ToS (2026-09-03) nor its AUP has an automated-access clause, and
-    its inventory is the kind CROS exists for - named brands at 1.75-2.00 USD
-    per thousand views, none of it in a category ``ethical_policy.yaml``
-    rejects.
+    its inventory is the kind CROS exists for - named brands, none of it in a
+    category ``ethical_policy.yaml`` rejects.
 
-    **Checked 2026-09-19, and it is the same wall as Whop.** ``/discover``
-    returned 665,701 characters containing five anchors: ``/``, ``/discover``
-    twice and ``/signup`` twice. The campaign cards are there - their thumbnail
-    URLs are preloaded in the head - but the cards themselves are drawn after
-    the document loads.
+    **It has no anchors and it is still readable, and the difference is the
+    whole point of this class.** ``/discover`` returned 665,701 characters on
+    2026-09-19 containing five ``<a>`` tags - ``/``, ``/discover`` twice and
+    ``/signup`` twice. It was written off as unreadable on that evidence, and
+    that was wrong: the campaigns are in the document, streamed as React
+    server-component data inside ``<script>`` tags. Fifty of them, with ids and
+    titles, in a page any fetch receives. No renderer is needed and the
+    ``needs_javascript`` this entry briefly carried is gone.
 
-    **Its sitemap does not rescue it either**, and that is worth recording
-    because ``page_reader.py`` proposes exactly this route for exactly this
-    case, and ``robots.txt`` names the file as if it were the answer:
-    ``/discover/sitemap/0.xml`` is 110 bytes - a well-formed, empty
-    ``<urlset>``. The campaigns are not published to crawlers anywhere.
+    The lesson is worth more than the site: **"no anchors" is not "no
+    campaigns"**, and the check that concluded otherwise looked only where a
+    CSS selector can see. See :func:`~cros.campaign.discovery.sites.flight_payload`.
 
-    Declared anyway, rather than left out, because a site nobody wrote down is
-    a site somebody surveys again in three months. The permission is real and
-    on file; when a renderer exists this is the first entry to point it at.
+    **Its sitemap really is empty**, which is what made the wrong conclusion
+    easy to believe: ``robots.txt`` names ``/discover/sitemap/0.xml`` and that
+    file is 110 bytes - a well-formed, empty ``<urlset>``. The campaigns are
+    published to a browser, not to a crawler.
+
+    **What is read from the payload, and what is deliberately left in it.**
+    Ids and titles. Nothing else. The payload beside them holds
+    ``ratePer1kLabel``, ``budget``, ``progressPercentage`` and the rest, and
+    none of it is touched here - the terms come from the campaign's own page
+    through the same parser as every other ingress, for the reason at the top
+    of ``sites.py``: a per-site rate works the day it is written and is *wrong*
+    the day the site renames a field, and a wrong rate does not fail, it gets
+    scored and recommended.
     """
 
     site_id = "contentrewards"
     display_name = "Content Rewards"
     listing_url = "https://www.contentrewards.com/discover"
-    #: See the docstring. Set before the selectors below were ever run against
-    #: a live page, because they cannot be: there is no markup to run them on.
-    needs_javascript = True
-    #: Unverifiable while the above holds, and honest about it. They describe
-    #: what the cards look like in a browser's inspector, which is the only
-    #: place they exist. Whoever turns the renderer on checks them first with
-    #: ``--check-file`` against a saved, rendered copy.
+    #: Unused - :meth:`entries` is overridden below, because the campaigns are
+    #: not in the markup for any selector to address. Declared because the base
+    #: class requires it, and left describing what the cards look like in a
+    #: browser so the day this site serves them as HTML it is one deletion.
     selectors = SiteSelectors(
-        container="a[href^='/c/']",
+        container="a[href^='/discover/']",
         title="h3, h2, [class*='title']",
         link="self",
         description="[class*='reward'], [class*='payout'], p",
     )
+    #: Fifty are on the listing. This is the ceiling on what one sweep takes,
+    #: and each one costs a detail request at the 6/min this project undertook,
+    #: so twenty-five is about four minutes and fifty is about eight. Raised
+    #: from the default only once a sweep has run at this rate without
+    #: complaint.
     max_campaigns = 25
 
-    def extract_link(self, block: Tag) -> str:
-        """The card is the anchor, as on Whop. See that class."""
-        href = block.get("href")
-        if isinstance(href, list):  # pragma: no cover - bs4 multi-valued attr
-            href = href[0] if href else ""
-        return str(href or "").strip()
+    #: Every campaign on this listing is a UUID. Anchored at both ends so the
+    #: organisation, experience and asset ids that share the payload - and
+    #: outnumber the campaign ids two to one - cannot be mistaken for one.
+    _CAMPAIGN_ID = re.compile(
+        r'"id":"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",'
+        r'(?:(?!"id":)[^}])*?"title":"((?:[^"\\]|\\.){1,200})"'
+    )
+
+    def entries(self, html: str, *, base_url: str | None = None) -> tuple[SiteEntry, ...]:
+        """Every campaign in the page's streamed data, as a candidate.
+
+        Overridden rather than expressed as a selector because there is nothing
+        to select: this is the case the base class's docstring means by "a site
+        genuinely does something no selector expresses".
+
+        The pairing is what the regex is for. A campaign's ``title`` is the
+        field that follows its own ``id`` before any other ``id`` intervenes -
+        so a title can never be paired with the neighbour's uuid, which is the
+        quiet, expensive failure ``SiteSelectors`` warns about: a campaign
+        whose brief is somebody else's.
+        """
+        payload = flight_payload(html)
+        if not payload:
+            # Not the same as "found nothing": this site streams its data, and
+            # a document that streams none is a redesign, an error page or a
+            # consent wall - never a quiet market.
+            logger.warning(
+                "site.no_streamed_payload",
+                site=self.site_id,
+                chars=len(html),
+                remediation=(
+                    "this page streamed no server-component data; check it is still "
+                    "the listing and not an interstitial"
+                ),
+            )
+            return ()
+
+        found: list[SiteEntry] = []
+        seen: set[str] = set()
+        for match in self._CAMPAIGN_ID.finditer(payload):
+            campaign_id, raw_title = match.group(1), match.group(2)
+            if campaign_id in seen:
+                # A campaign named twice in one payload - once in the grid and
+                # once in a "featured" rail - is one campaign.
+                continue
+            try:
+                title = json.loads(f'"{raw_title}"')
+            except ValueError:  # pragma: no cover - a title that will not decode
+                continue
+            title = " ".join(str(title).split())
+            if not title:
+                continue
+            seen.add(campaign_id)
+            found.append(
+                SiteEntry(
+                    site_id=self.site_id,
+                    # Verified 2026-09-19: this is the campaign's public page.
+                    # ``/c/<id>`` also answers 200 and is the signed-in app -
+                    # 1.4MB of shell with the campaign nowhere in it.
+                    url=f"https://www.contentrewards.com/discover/{campaign_id}",
+                    title=title,
+                )
+            )
+            if len(found) >= self.max_campaigns:
+                break
+
+        logger.info(
+            "site.listing_read",
+            site=self.site_id,
+            blocks=len(seen),
+            candidates=len(found),
+            unusable=0,
+            ceiling=self.max_campaigns,
+        )
+        return tuple(found)
 
 
 # =============================================================================

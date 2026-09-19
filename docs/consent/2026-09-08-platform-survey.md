@@ -45,13 +45,14 @@ after Whop's written authorisation arrived and turned its row from **NO** into
 a grant - the three sites CROS may now read were fetched and their selectors
 run for the first time.
 
-**All three are client-rendered. Not one campaign is in any document a fetch
-receives.**
+**Two of the three have no campaign in any document a fetch receives. The
+third does, and the first version of this addendum said otherwise - see the
+correction below.**
 
 | Host | Fetched | What came back |
 |---|---|---|
 | whop.com `/discover/content-rewards/` | 1,042,075 chars | Zero anchors to a campaign. Every `href` in the document is `/_web/` or `/_static/`. |
-| contentrewards.com `/discover` | 665,701 chars | Five anchors: `/`, `/discover` twice, `/signup` twice. The cards' thumbnails are preloaded in the head; the cards are not in the body. |
+| contentrewards.com `/discover` | 665,701 chars | Five anchors: `/`, `/discover` twice, `/signup` twice - **and fifty campaigns**, streamed as server-component data inside its scripts. Readable today. |
 | clipradar.io `/` | 89,859 chars | Not a board at all - a **parked GoDaddy website-builder page**. Eleven of its fourteen links are the builder's own logo. The registry entry was written from the name and has been removed. |
 
 **The sitemap route was tried and does not work here.** `page_reader.py` allows
@@ -64,26 +65,58 @@ was the obvious first answer:
 - `contentrewards.com/discover/sitemap/0.xml` is 110 bytes: a well-formed,
   completely empty `<urlset>`.
 
-Neither platform publishes its campaigns to crawlers in any form.
+Neither platform publishes its campaigns to crawlers in any form. On
+contentrewards.com that turned out not to matter - see below - and on whop.com
+it is the end of the road for a fetch.
+
+### The correction: "no anchors" is not "no campaigns"
+
+The paragraph above originally covered contentrewards.com too, on the strength
+of its five anchors and its empty sitemap. That was wrong, and the way it was
+wrong is worth more than the result: **the check looked only where a CSS
+selector can see.** Its fifty campaigns are in the page a plain `curl` receives,
+streamed as React server-component data inside `<script>` tags - ids, titles,
+descriptions, platforms, budgets, rates from $0.05 to $10 per thousand. The
+first two greps missed them because the payload is JSON-escaped, so `"title"`
+is written `\"title\"` in the document.
+
+What is read from it is ids and titles. **The rates sitting beside them are
+deliberately not read**, for the reason at the top of `sites.py`: a per-site
+rate extraction works the day it is written and is *wrong* the day the site
+renames a field, and a wrong rate does not fail - it gets scored and
+recommended. The terms come from each campaign's own page at
+`/discover/<uuid>`, which is ordinary HTML: 997 characters of brief through the
+existing `strip_html`, carrying the description, the per-platform rates, the
+min and max payout and the budget remaining.
+
+So **contentrewards.com is readable today, with no renderer**, under the grant
+this survey already recorded. Verified 2026-09-19 against the live site: 25
+candidates (the declared per-sweep ceiling of 50 available), and four of their
+URLs fetched back to confirm each title belongs to its own uuid.
 
 ### What this changes, and what it does not
 
 It does not change a single verdict above. Permission is still permission, the
 Whop authorisation is still the thing that lifts its ToS clause, and
-clipaffiliates.com is still a refusal. **The blocker moved.** For the eight
-months this survey has existed the answer to "why is discovery manual" was
-*nobody has said yes*. Since 2026-09-18 two platforms have, and the answer is
-now *the campaigns are drawn by JavaScript and CROS has no renderer* - one
-technical problem, shared by both, instead of six legal ones.
+clipaffiliates.com is still a refusal. **The blocker moved, and then most of it
+turned out not to be there.** For the eight months this survey has existed the
+answer to "why is discovery manual" was *nobody has said yes*. Since 2026-09-18
+two platforms have - and of those two, one can be swept today. What remains is
+whop.com alone, and one question: whether a renderer is worth building for a
+single site.
 
-Every site here is declared with `needs_javascript = True`, which is what stops
-the sweep spending a promised rate limit every night to re-learn this. See
+whop.com is declared with `needs_javascript = True`, which is what stops the
+sweep spending a promised rate limit every night to re-learn this. See
 `campaign/discovery/site_catalog.py`; the flag and the reasoning are in
 `sites.py`.
 
-**The open decision is whether to put a headless browser in the image.** It is
-not a small one - a renderer is a large dependency, it is slow, and it executes
-somebody else's JavaScript on the operator's machine - so it is recorded here
-as a decision rather than taken quietly. Until it is taken, discovery on these
-two platforms stays what it has always been: a notification email, or the
-operator pasting a link.
+**The open decision is whether to put a headless browser in the image, for
+whop.com.** It is not a small one - a renderer is a large dependency, it is
+slow, and it executes somebody else's JavaScript on the operator's machine - and
+it now buys one platform rather than two. Recorded here as a decision rather
+than taken quietly. Until it is taken, Whop discovery stays what it has always
+been: a notification email, or the operator pasting a link.
+
+**And the lesson that cost an afternoon, for the next platform added:** before
+concluding a site is unreadable, look in its scripts. `--check-file` says so on
+the screen now, and `flight_payload()` in `sites.py` is what looks.

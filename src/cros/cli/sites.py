@@ -36,7 +36,12 @@ from pathlib import Path
 from cros.campaign.discovery import registered_sites
 from cros.campaign.discovery.guarded_read import PageReader
 from cros.campaign.discovery.site_source import SiteScrapeSource
-from cros.campaign.discovery.sites import ClippingSiteScraper, looks_client_rendered, site
+from cros.campaign.discovery.sites import (
+    ClippingSiteScraper,
+    flight_payload,
+    looks_client_rendered,
+    site,
+)
 from cros.core.errors import CrosError
 from cros.core.logging import configure_logging
 from cros.infrastructure.media.http_fetcher import HttpMediaFetcher
@@ -182,6 +187,21 @@ def _report(scraper: ClippingSiteScraper, html: str) -> int:
     print()
 
     if not entries:
+        streamed = flight_payload(html)
+        if streamed:
+            # Checked before the shell verdict, because a page can be both -
+            # contentrewards.com is - and of the two answers this is the one
+            # that means the campaigns are reachable today.
+            print(f"Found no campaigns, but this page streams {len(streamed):,} characters of")
+            print("server-component data inside its scripts, and campaigns are often in it.")
+            print("A CSS selector cannot see in there. Look before concluding the site")
+            print("is unreadable - grep the payload for a title you can see in a browser:")
+            print()
+            print("  from cros.campaign.discovery.sites import flight_payload")
+            print()
+            print("If they are in there, override entries() on the declaration and read")
+            print("ids and titles from it - never a rate. See ContentRewards for the shape.")
+            return 1
         if looks_client_rendered(html):
             # The repair here is not a selector, so do not send anybody to an
             # inspector to look for markup that is not in the file.

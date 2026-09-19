@@ -49,6 +49,8 @@ exactly what a regex should never be asked to do.
 
 from __future__ import annotations
 
+import json
+import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -87,6 +89,49 @@ _SHELL_MIN_CHARS: Final[int] = 50_000
 #: A rendered listing links to its campaigns. This many content links is fewer
 #: than any listing has and more than a shell's header and footer manage.
 _SHELL_MAX_LINKS: Final[int] = 8
+
+
+#: How a Next.js app streams its own data to itself: a sequence of
+#: ``self.__next_f.push([1,"<a JS string literal>"])`` calls in the document.
+_FLIGHT_CHUNK = re.compile(r'self\.__next_f\.push\(\[1,\s*("(?:[^"\\]|\\.)*")\]\)', re.S)
+
+
+def flight_payload(html: str) -> str:
+    """The data a React server-components page streams inside its own scripts.
+
+    **Why a regex is right here and wrong twenty lines down.** The module
+    docstring says selectors pick elements and regex never touches markup, and
+    that still holds: this does not read markup. The body of a ``<script>`` is
+    not a document, it is a JavaScript string literal, and no CSS engine can
+    reach inside one. What comes back is unescaped *data*, handed to a site's
+    own :meth:`ClippingSiteScraper.entries` to read - it is never stored, never
+    shown, and never becomes a brief.
+
+    **And it does not widen what the selectors are allowed to say.** A payload
+    carries a campaign's rate, its budget and its remaining pool, and reading
+    any of them here would be the exact mistake the module exists to prevent -
+    a per-site extraction of terms that rots into a *wrong* rate the day the
+    site changes a field name. A site reading this takes what a listing is for:
+    which campaigns exist, and where each one lives. The terms still come from
+    the campaign's own page, through the same parser as every other ingress.
+
+    Each chunk is a JSON-compatible string literal, so it is decoded as one
+    rather than by ``unicode_escape`` - which mangles every non-ASCII title a
+    French or Japanese campaign has. A chunk that will not decode is dropped
+    instead of failing the page: a listing that streams ten chunks and garbles
+    one is still nine chunks of campaigns.
+
+    Returns an empty string for a document that streams nothing, which is every
+    page that is not this kind of app - including the application shells
+    :func:`looks_client_rendered` is about.
+    """
+    decoded: list[str] = []
+    for match in _FLIGHT_CHUNK.finditer(html):
+        try:
+            decoded.append(json.loads(match.group(1)))
+        except ValueError:  # pragma: no cover - a truncated or exotic chunk
+            continue
+    return "".join(decoded)
 
 
 def looks_client_rendered(html: str) -> bool:
@@ -443,6 +488,7 @@ __all__ = [
     "SiteEntry",
     "SiteSelectors",
     "clear_registry",
+    "flight_payload",
     "isolated_registry",
     "looks_client_rendered",
     "register_site",
