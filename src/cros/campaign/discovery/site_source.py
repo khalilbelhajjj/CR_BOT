@@ -239,12 +239,31 @@ class SiteScrapeSource:
         digest = content_hash(body)
         return RawCampaign(
             source=f"{SOURCE_PREFIX}:{scraper.site_id}",
-            # The URL *and* the content hash, for the reason the Drive and
-            # listing ingresses both settled on: an entry that has been edited
-            # is a different brief and becomes a second campaign, which is the
-            # only way a changed rate ever reaches a human. The URL alone would
-            # silently keep the first one for ever.
-            external_id=f"{entry.url}#{digest[:12]}",
+            # **The URL alone, and this ingress is the one where that is
+            # right.** It carried the content hash too, copied from the Drive
+            # and listing ingresses, whose reasoning is sound for what they
+            # read: an email or a pasted blurb is a fixed document, so a
+            # changed one is genuinely a new offer and has to reach a human.
+            #
+            # A campaign page fetched live is not a fixed document. Measured on
+            # contentrewards.com, 2026-09-19: two reads of one page twenty
+            # seconds apart differ in exactly two tokens - the budget spent and
+            # the budget remaining, 145,860 -> 145,863 and $9,640 -> $9,637.
+            # Nothing about the offer moved. Under the old key that was a new
+            # external_id, so a second sweep of twenty-five campaigns created
+            # eleven duplicates, and each duplicate is a brief somebody would
+            # be asked to decide about and pay to parse a second time. This is
+            # the defect that burned 1.80 USD in an hour on 2026-09-08.
+            #
+            # **What is given up, said plainly.** A campaign whose rate really
+            # does change no longer arrives as a second row on its own. The
+            # brief first stored stays the brief, and ``content_hash`` on the
+            # row is what a later comparison reads to notice it moved - the
+            # same column ``actions.py`` already compares a fresh parse
+            # against. That is a worse automatic property and a much better
+            # bill, and the trade is the operator's standing rule: a re-parse
+            # spends money, so it is a human's dispatch either way.
+            external_id=entry.url,
             url=entry.url,
             title=title,
             raw_brief=body,
@@ -261,6 +280,15 @@ class SiteScrapeSource:
                 "site_name": scraper.name,
                 "listing_url": scraper.listing_url,
                 "content_sha256": digest,
+                # **What the listing claimed, kept beside the brief.** Prefixed
+                # so nothing can confuse one of these with a figure CROS
+                # decided: every key here is the site's word, and the parser,
+                # the gates, the score and the payout all read the brief and
+                # the spec, never this. It exists so a person can look at
+                # twenty-five campaigns on a phone - rate, how much of the pool
+                # is left, which platforms - and choose which one is worth
+                # paying to parse. See ``SiteEntry.facts``.
+                **{f"listing.{label}": value for label, value in entry.facts.items()},
             },
         )
 

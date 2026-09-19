@@ -29,8 +29,8 @@ consent subsystem exists to record. See ``consent.py``.
 
 from __future__ import annotations
 
-import json
 import re
+from typing import ClassVar
 
 from bs4.element import Tag
 
@@ -39,11 +39,51 @@ from cros.campaign.discovery.sites import (
     SiteEntry,
     SiteSelectors,
     flight_payload,
+    json_objects_with,
     register_site,
 )
 from cros.core.logging import get_logger
 
 logger = get_logger(__name__)
+
+
+#: A campaign id on this platform. Anchored, because the organisation,
+#: experience and asset ids that share the payload outnumber them.
+_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+#: The board writes its money labels with the sign doubled - "$$1.75" - which
+#: is a templating artefact of theirs and not a currency. Undoubled for a
+#: reader; the value is otherwise passed through untouched, because correcting
+#: somebody else's figure is the first step towards inventing one.
+_DOUBLED_SIGN = re.compile(r"([$€£])\1")
+
+
+def _as_text(field_name: str, value: object) -> str:
+    """One payload field as the single line a person reads.
+
+    Formatting only. Nothing here converts, rounds into a different meaning, or
+    combines two fields into a third - a "profit per hour" computed from
+    scraped numbers would be exactly the invented figure this whole module
+    refuses. ``market.py`` is where arithmetic on a campaign's economics lives,
+    and it works on what a human confirmed.
+    """
+    if value is None or value == "":
+        return ""
+    if isinstance(value, bool):
+        # Only the true half is worth a line. "verified: no" and "application:
+        # no" on twenty-five cards is noise that hides the two that say yes.
+        return {"requiresApplication": "required", "isVerified": "yes"}[field_name] if value else ""
+    if isinstance(value, list):
+        return ", ".join(str(item) for item in value if item)
+    if field_name == "progressPercentage" and isinstance(value, int | float):
+        return f"{value:.0f}%"
+    if field_name == "availableBudgetRaw" and isinstance(value, int | float):
+        # Whole dollars. The payload carries this one to the cent as a float,
+        # and 9712.309999999998 on a card is a number nobody can read.
+        return f"${value:,.0f}"
+    if isinstance(value, int | float):
+        return f"{value:,}"
+    return _DOUBLED_SIGN.sub(r"\1", str(value)).strip()
 
 
 @register_site
@@ -153,12 +193,25 @@ class ContentRewards(ClippingSiteScraper):
     #: complaint.
     max_campaigns = 25
 
-    #: Every campaign on this listing is a UUID. Anchored at both ends so the
-    #: organisation, experience and asset ids that share the payload - and
-    #: outnumber the campaign ids two to one - cannot be mistaken for one.
-    _CAMPAIGN_ID = re.compile(
-        r'"id":"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",'
-        r'(?:(?!"id":)[^}])*?"title":"((?:[^"\\]|\\.){1,200})"'
+    #: What the board prints beside each campaign, in the payload's own field
+    #: names, mapped to the words the operator reads. **None of it decides
+    #: anything** - see :attr:`~cros.campaign.discovery.sites.SiteEntry.facts`.
+    #: The order is the order it is shown in, because a card is read top down
+    #: and the rate is what a person looks for first.
+    _FACTS: ClassVar[tuple[tuple[str, str], ...]] = (
+        ("brand", "brand"),
+        ("ratePer1kLabel", "rate per 1k"),
+        ("type", "pays"),
+        ("progressPercentage", "budget used"),
+        ("budgetTotalLabel", "budget"),
+        ("availableBudgetRaw", "left"),
+        ("platforms", "platforms"),
+        ("category", "category"),
+        ("submissionCountRaw", "clips in"),
+        ("creatorCountRaw", "clippers"),
+        ("requiresApplication", "application"),
+        ("isVerified", "verified"),
+        ("fundedAgo", "funded"),
     )
 
     def entries(self, html: str, *, base_url: str | None = None) -> tuple[SiteEntry, ...]:
@@ -168,11 +221,11 @@ class ContentRewards(ClippingSiteScraper):
         to select: this is the case the base class's docstring means by "a site
         genuinely does something no selector expresses".
 
-        The pairing is what the regex is for. A campaign's ``title`` is the
-        field that follows its own ``id`` before any other ``id`` intervenes -
-        so a title can never be paired with the neighbour's uuid, which is the
-        quiet, expensive failure ``SiteSelectors`` warns about: a campaign
-        whose brief is somebody else's.
+        Each campaign is decoded as JSON rather than matched by pattern, so a
+        title can never be paired with the neighbour's id - a brace inside a
+        description or an escaped quote in a brand name is enough to make a
+        regex span two campaigns, and the result is a campaign whose brief is
+        somebody else's.
         """
         payload = flight_payload(html)
         if not payload:
@@ -192,18 +245,23 @@ class ContentRewards(ClippingSiteScraper):
 
         found: list[SiteEntry] = []
         seen: set[str] = set()
-        for match in self._CAMPAIGN_ID.finditer(payload):
-            campaign_id, raw_title = match.group(1), match.group(2)
+        blocks = json_objects_with(payload, "ratePer1kLabel")
+        # Counted rather than derived from the ceiling: stopping at
+        # ``max_campaigns`` leaves blocks unexamined, and calling those
+        # "unusable" would report a healthy listing as half broken.
+        unusable = 0
+        for block in blocks:
+            campaign_id = block.get("id")
+            title = block.get("title")
+            if not isinstance(campaign_id, str) or not isinstance(title, str):
+                unusable += 1
+                continue
             if campaign_id in seen:
+                continue
+            if not _UUID.fullmatch(campaign_id):
+                unusable += 1
                 # A campaign named twice in one payload - once in the grid and
                 # once in a "featured" rail - is one campaign.
-                continue
-            try:
-                title = json.loads(f'"{raw_title}"')
-            except ValueError:  # pragma: no cover - a title that will not decode
-                continue
-            title = " ".join(str(title).split())
-            if not title:
                 continue
             seen.add(campaign_id)
             found.append(
@@ -213,14 +271,14 @@ class ContentRewards(ClippingSiteScraper):
                     # ``/c/<id>`` also answers 200 and is the signed-in app -
                     # 1.4MB of shell with the campaign nowhere in it.
                     #
-                    # **The apex, not ``www``.** ``consent.py`` matches a
-                    # grant by exact host, deliberately, and the recorded
-                    # grant is on ``contentrewards.com``. ``www`` would be
-                    # NO_GRANT at the first hop - and it is a redirect to the
-                    # apex anyway, so it would also spend two requests to
-                    # arrive where one does.
+                    # **The apex, not ``www``.** ``consent.py`` matches a grant
+                    # by exact host, deliberately, and the recorded grant is on
+                    # ``contentrewards.com``. ``www`` would be NO_GRANT at the
+                    # first hop - and it is a redirect to the apex anyway, so
+                    # it would spend two requests to arrive where one does.
                     url=f"https://contentrewards.com/discover/{campaign_id}",
-                    title=title,
+                    title=" ".join(title.split()),
+                    facts=self._facts_of(block),
                 )
             )
             if len(found) >= self.max_campaigns:
@@ -229,12 +287,21 @@ class ContentRewards(ClippingSiteScraper):
         logger.info(
             "site.listing_read",
             site=self.site_id,
-            blocks=len(seen),
+            blocks=len(blocks),
             candidates=len(found),
-            unusable=0,
+            unusable=unusable,
             ceiling=self.max_campaigns,
         )
         return tuple(found)
+
+    def _facts_of(self, block: dict[str, object]) -> dict[str, str]:
+        """The listing's own claims about one campaign, as strings to read."""
+        facts: dict[str, str] = {}
+        for field_name, label in self._FACTS:
+            shown = _as_text(field_name, block.get(field_name))
+            if shown:
+                facts[label] = shown
+        return facts
 
 
 # =============================================================================

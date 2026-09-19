@@ -51,9 +51,9 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import ClassVar, Final
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
@@ -132,6 +132,57 @@ def flight_payload(html: str) -> str:
         except ValueError:  # pragma: no cover - a truncated or exotic chunk
             continue
     return "".join(decoded)
+
+
+def json_objects_with(payload: str, key: str) -> tuple[dict[str, object], ...]:
+    """Every JSON object in ``payload`` that has ``key``, however deeply nested.
+
+    A streamed payload is not one JSON document. It is a run of values with
+    framing between them, and the objects worth having sit several levels down
+    inside whichever of them happens to hold the list. So this decodes what it
+    can and then walks what it decoded, rather than trying to describe the
+    shape - a shape that belongs to somebody else's framework and changes with
+    their next release.
+
+    **Decoded, not pattern-matched, and that is the point.** The alternative is
+    a regex over the payload, which is how a title ends up paired with the
+    neighbour's id: a brace inside a description, an escaped quote in a brand
+    name, and the match silently spans two campaigns. ``json.JSONDecoder``
+    knows where an object ends. Anything that will not decode is stepped over,
+    because a payload with one malformed value in it still has the rest.
+
+    ``key`` is the marker that says "this object is the kind I mean" - a field
+    only the objects of interest carry. Order is the payload's own, which is
+    the order the site chose to show them in.
+    """
+    decoder = json.JSONDecoder()
+    found: list[dict[str, object]] = []
+    index = 0
+    length = len(payload)
+    while index < length:
+        if payload[index] not in "{[":
+            index += 1
+            continue
+        try:
+            value, end = decoder.raw_decode(payload, index)
+        except ValueError:
+            index += 1
+            continue
+        _collect_objects_with(value, key, found)
+        index = max(end, index + 1)
+    return tuple(found)
+
+
+def _collect_objects_with(value: object, key: str, found: list[dict[str, object]]) -> None:
+    """Depth-first, parents before children, so a listing keeps its order."""
+    if isinstance(value, dict):
+        if key in value:
+            found.append(value)
+        for nested in value.values():
+            _collect_objects_with(nested, key, found)
+    elif isinstance(value, list):
+        for nested in value:
+            _collect_objects_with(nested, key, found)
 
 
 def looks_client_rendered(html: str) -> bool:
@@ -219,6 +270,21 @@ class SiteEntry:
     url: str
     title: str
     description: str = ""
+    #: **What the listing says, in its own words, decided upon by nothing.**
+    #:
+    #: A board prints the figures that decide whether a campaign is worth the
+    #: work - the rate, how much of the pool is gone, which platforms, whether
+    #: the brand is verified - and until now a sweep threw all of it away,
+    #: because the rule at the top of this module is that a selector must never
+    #: state a campaign's terms. That rule stands and this does not weaken it:
+    #: nothing here reaches a ``RulesSpec``, a score or a payout. It reaches a
+    #: human's eyes, labelled as the listing's claim, so twenty-five campaigns
+    #: can be triaged from a phone without paying to parse one of them.
+    #:
+    #: Strings, deliberately: the moment one of these is a Decimal somebody
+    #: will do arithmetic on it, and arithmetic on a scraped number is the
+    #: thing that gets a wrong rate scored and recommended.
+    facts: Mapping[str, str] = field(default_factory=dict)
 
     @property
     def has_brief(self) -> bool:
@@ -490,6 +556,7 @@ __all__ = [
     "clear_registry",
     "flight_payload",
     "isolated_registry",
+    "json_objects_with",
     "looks_client_rendered",
     "register_site",
     "registered_sites",

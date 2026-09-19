@@ -256,15 +256,52 @@ def _sweep() -> int:
             "\nNothing was read: no live written consent covers any declared site.\n"
             "That is the state this ships in, not a fault."
         )
-    for campaign_id in ingested:
-        print(f"  {campaign_id}")
+    _show(ingested)
     if ingested:
-        print(
-            "\nEach one is at DISCOVERED and has cost nothing. Parsing a brief spends\n"
-            "money, so it is a separate step you ask for:\n"
-            "  python -m cros.cli.score --campaign <id>"
-        )
+        print("Each one is at DISCOVERED and has cost nothing. Parsing a brief spends")
+        print("money, so it is a separate step you ask for:")
+        print("  python -m cros.cli.score --campaign <id>")
     return 0
+
+
+def _show(campaign_ids: Sequence[str]) -> None:
+    """The campaigns a sweep brought in, as something a person can choose from.
+
+    A list of uuids is a true and useless answer: it says a sweep worked and
+    nothing about whether any of it is worth the work. The figures below are
+    the listing's own - what it pays, how much of the pool is gone, where it
+    posts - and reading them costs nothing, which is the whole point. The
+    campaign that gets parsed should be one somebody picked.
+
+    **None of it has been decided upon.** These are the site's claims, carried
+    on the row as ``listing.*`` and printed as they were given. What CROS
+    thinks a campaign is worth comes from the parser and the score, after a
+    human asks for one.
+    """
+    import uuid as _uuid
+
+    from cros.infrastructure.postgres.models import Campaign
+    from cros.infrastructure.postgres.session import session_scope
+
+    if not campaign_ids:
+        return
+    with session_scope() as session:
+        for campaign_id in campaign_ids:
+            row = session.get(Campaign, _uuid.UUID(campaign_id))
+            if row is None:  # pragma: no cover - ingested and then deleted
+                continue
+            extra = dict(row.extra or {})
+            facts = {k[len("listing.") :]: v for k, v in extra.items() if k.startswith("listing.")}
+            print()
+            print(f"  {row.title}")
+            print(f"    {row.url}")
+            if facts:
+                # One line, because thirteen labelled lines per campaign is a
+                # wall nobody reads, and the rate has to be findable at a
+                # glance across twenty-five of them.
+                print("    " + "  ".join(f"{label} {value}" for label, value in facts.items()))
+            print(f"    {row.id}")
+    print()
 
 
 def _source(grants: Sequence[object]) -> SiteScrapeSource:

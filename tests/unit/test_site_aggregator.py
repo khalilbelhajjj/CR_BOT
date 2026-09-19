@@ -319,10 +319,28 @@ def test_a_campaign_read_from_the_platform_itself_is_verified() -> None:
     assert found[0].metadata["site_name"] == "Example Clips"
 
 
-def test_the_external_id_carries_the_content_so_an_edited_brief_is_a_new_campaign() -> None:
+def test_a_page_that_changed_since_the_last_sweep_is_the_same_campaign() -> None:
+    """The key is the URL, and on this ingress that is the right answer.
+
+    It used to be the URL plus a hash of the brief, copied from the Drive and
+    listing ingresses - where it is right, because an email is a fixed document
+    and a changed one is genuinely a new offer.
+
+    A campaign page fetched live is not a fixed document. Measured on
+    contentrewards.com on 2026-09-19, two reads of one page twenty seconds
+    apart differed in exactly two tokens: the budget spent and the budget
+    remaining. Under the old key that was a new external_id, so a second sweep
+    of twenty-five campaigns created eleven duplicates - eleven briefs somebody
+    would be asked to decide about and pay to parse again.
+
+    What is given up is stated in ``site_source.py`` and is real: a rate that
+    really does change no longer arrives as a second row on its own. The
+    content hash on the row is what notices that, and a re-parse is a human's
+    dispatch either way, because it spends money.
+    """
     first = _source(_Site(), grants=(_grant("example.com"),)).fetch()[0]
 
-    edited = SiteScrapeSource(
+    moved_on = SiteScrapeSource(
         grants=(_grant("example.com"),),
         reader=_reader({"https://example.com/c/gaming": DETAIL.replace("Pays", "Now pays")}),
         scrapers=(_Site(),),
@@ -330,8 +348,10 @@ def test_the_external_id_carries_the_content_so_an_edited_brief_is_a_new_campaig
         sleep=lambda _s: None,
     ).fetch()[0]
 
-    assert first.url == edited.url
-    assert first.external_id != edited.external_id
+    assert first.url == moved_on.url
+    assert first.external_id == moved_on.external_id == first.url
+    # Not lost, only demoted: the hash is on the row for whoever compares.
+    assert first.metadata["content_sha256"] != moved_on.metadata["content_sha256"]
 
 
 def test_no_live_grant_anywhere_refuses_rather_than_returning_nothing() -> None:
