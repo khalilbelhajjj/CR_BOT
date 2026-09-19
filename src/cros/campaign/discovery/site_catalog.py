@@ -7,7 +7,7 @@ one block per site, and nothing else in the codebase has to change.
 without the live markup in front of them, and a site's DOM is not something to
 take on faith from a source file. Check one before recording a grant for it:
 
-    python -m cros.cli.sites --check whop
+    python -m cros.cli.sites --check contentrewards
 
 which fetches the listing under the grant, runs the site's own selectors and
 prints how many campaigns it found and what the first few look like. A selector
@@ -31,8 +31,6 @@ from __future__ import annotations
 
 import re
 from typing import ClassVar
-
-from bs4.element import Tag
 
 from cros.campaign.discovery.sites import (
     ClippingSiteScraper,
@@ -86,54 +84,32 @@ def _as_text(field_name: str, value: object) -> str:
     return _DOUBLED_SIGN.sub(r"\1", str(value)).strip()
 
 
-@register_site
-class WhopContentRewards(ClippingSiteScraper):
-    """Whop's content-rewards discovery page.
+def _dig(block: dict[str, object], path: str) -> object:
+    """One value out of a nested payload, by dotted path. ``None`` if absent.
 
-    The platform CROS was written against, and the one whose terms produced the
-    consent module: reading these pages by machine is conditional on written
-    permission, which is a fact about the world rather than a setting.
+    A missing field is a field this board did not print for this campaign, not
+    a fault: a card shows what it has.
     """
+    value: object = block
+    for step in path.split("."):
+        if not isinstance(value, dict):
+            return None
+        value = value.get(step)
+    return value
 
-    site_id = "whop"
-    display_name = "Whop"
-    listing_url = "https://whop.com/discover/content-rewards/"
-    #: **Checked 2026-09-19: the listing is drawn client-side.** The fetch
-    #: returned 1,042,075 characters and not one anchor to a campaign - every
-    #: ``href`` in the document went to ``/_web/`` or ``/_static/``. The
-    #: selectors below are what the cards look like in a browser's inspector
-    #: and they match nothing a fetch can receive.
-    #:
-    #: The sitemap route ``page_reader.py`` suggests for exactly this case was
-    #: tried the same day and does not rescue this site: ``whop.com/sitemap.xml``
-    #: is 27 marketing URLs, and the ``newest_arrivals`` feed named in
-    #: ``robots.txt`` lists Whop *stores*, not content-rewards campaigns.
-    #:
-    #: So this is not a permission problem. The written authorisation of
-    #: 2026-09-18 (``docs/consent/2026-09-18-whop-authorisation.md``) says CROS
-    #: may read these pages; the pages simply are not there until JavaScript
-    #: runs. Reading them needs a renderer, which is a decision about a
-    #: headless browser in the image, not a selector to fix.
-    needs_javascript = True
-    selectors = SiteSelectors(
-        container="a[href*='/c/']",
-        title="h3, h2, [class*='title']",
-        link="self",
-        description="p, [class*='description'], [class*='reward']",
-    )
-    max_campaigns = 25
 
-    def extract_link(self, block: Tag) -> str:
-        """The container *is* the anchor on this listing.
-
-        Whop's cards are one big link with the title nested inside, so there is
-        no separate link element to select. ``link="self"`` above is a marker
-        for a human reading the block; this is what implements it.
-        """
-        href = block.get("href")
-        if isinstance(href, list):  # pragma: no cover - bs4 multi-valued attr
-            href = href[0] if href else ""
-        return str(href or "").strip()
+# ``whop`` removed 2026-09-19, at the operator's word: "oublie whop".
+#
+# Not a permission problem - Whop's Legal & Trust Team authorised automated
+# access in writing on 2026-09-18, and that authorisation stands and is still
+# on file at ``docs/consent/2026-09-18-whop-authorisation.md``. The problem is
+# that there is nothing to read: ``/discover/content-rewards/`` fetches as
+# 1,042,075 characters containing zero occurrences of the word "campaign", the
+# sitemap is 27 marketing URLs and the RSS feed lists stores. Reading it needs
+# a renderer CROS does not have, and a renderer now buys one site.
+#
+# The grant is not revoked, because nothing about it turned out to be wrong.
+# If a headless browser is ever added, this block comes back from git.
 
 
 @register_site
@@ -323,4 +299,4 @@ class ContentRewards(ClippingSiteScraper):
 # a silent deletion.
 
 
-__all__ = ["ContentRewards", "WhopContentRewards"]
+__all__ = ["ContentRewards"]

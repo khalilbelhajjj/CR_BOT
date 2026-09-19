@@ -571,13 +571,15 @@ def test_the_shipped_catalogue_is_registered_and_covers_no_host_by_default() -> 
     """
     declared = registered_sites()
 
-    assert {"whop", "contentrewards"} <= {s.site_id for s in declared}
-    # Whop is unreadable by a fetch; contentrewards only looked that way.
-    assert site("whop").needs_javascript is True
-    assert site("contentrewards").needs_javascript is False
-    # clipradar.io was removed 2026-09-19: the domain serves a parked GoDaddy
-    # page, not a board. Asserted so it cannot come back without this line.
-    assert "clipradar" not in {s.site_id for s in declared}
+    assert {"contentrewards"} <= {s.site_id for s in declared}
+    # Nothing declared here is a renderer problem any more.
+    assert {s.site_id for s in declared if s.needs_javascript} == set()
+    # Removed 2026-09-19 and asserted so neither comes back without this line:
+    # clipradar.io serves a parked GoDaddy page rather than a board, and whop's
+    # listing exists only after JavaScript runs - its written authorisation of
+    # 2026-09-18 is untouched and still on file, which is why the removal is
+    # recorded here as an absence and not as a revocation.
+    assert {"clipradar", "whop"}.isdisjoint({s.site_id for s in declared})
     # Declared and unreadable, which is the state this ships in.
     assert (
         SiteScrapeSource(grants=(), reader=_reader(), clock=FrozenClock(NOW)).permitted_sites()

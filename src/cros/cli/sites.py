@@ -1,8 +1,8 @@
 """Inspect and check the clipping-site registry (SPEC 16.1).
 
     python -m cros.cli.sites                   # what is declared, and may it be read
-    python -m cros.cli.sites --check whop      # run one site's selectors, live
-    python -m cros.cli.sites --check-file whop page.html   # ... against a saved page
+    python -m cros.cli.sites --check vyro      # run one site's selectors, live
+    python -m cros.cli.sites --check-file vyro page.html   # ... against a saved page
     python -m cros.cli.sites --sweep           # ingest from every permitted site
 
 **Why ``--check`` exists at all.** A site declaration is four CSS selectors
