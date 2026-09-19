@@ -517,16 +517,34 @@ def test_a_campaign_read_from_the_platform_itself_is_verified() -> None:
     assert campaigns[0].source == f"listing:{HOST}"
 
 
-def test_an_edited_listing_entry_becomes_a_second_campaign() -> None:
-    """The Drive ingress settled this: the URL alone as an identity would keep
-    the first version for ever, and a changed rate would never reach a human."""
-    first = _source(_site()).fetch()
-    edited = _site(**{f"https://{HOST}/c/spring": _CAMPAIGN_PAGE.replace("$1.20", "$0.80")})
+def test_a_listing_entry_that_changed_is_the_same_campaign() -> None:
+    """The identity is the URL, and this is the line that cost real money.
 
-    second = _source(edited).fetch()
+    It was the URL plus a hash of the fetched page, copied from the Drive
+    ingress - where it is right, because a file is a fixed document and an
+    edited one is genuinely a new brief.
+
+    A campaign page fetched live is not a fixed document. On 2026-09-08 an
+    hourly sweep of these listings spent 1.80 USD in one hour out of a 4.83 USD
+    balance, almost all of it re-parsing offers already on file: a page whose
+    remaining budget ticks gets a fresh digest every sweep, so the same
+    campaign is ingested and parsed again at about 0.05 USD a time. ForgeGUI
+    entered three times in six hours, same URL, same parsed rate. That is what
+    put discovery back behind a typed command.
+
+    What is given up is stated in the code and is real: a rate that really does
+    change no longer arrives as a second row on its own. ``content_sha256`` is
+    what notices, and a re-parse spends money, so it is a human's call anyway.
+    """
+    first = _source(_site()).fetch()
+    cheaper = _site(**{f"https://{HOST}/c/spring": _CAMPAIGN_PAGE.replace("$1.20", "$0.80")})
+
+    second = _source(cheaper).fetch()
 
     assert first[0].url == second[0].url
-    assert first[0].external_id != second[0].external_id
+    assert first[0].external_id == second[0].external_id == first[0].url
+    # Not lost, only demoted: the hash is on the row for whoever compares.
+    assert first[0].metadata["content_sha256"] != second[0].metadata["content_sha256"]
 
 
 def test_a_disallowed_path_is_skipped_even_under_a_grant() -> None:

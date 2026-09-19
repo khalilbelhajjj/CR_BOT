@@ -220,11 +220,33 @@ class ListingIngestSource:
         digest = content_hash(body)
         return RawCampaign(
             source=f"{SOURCE_PREFIX}:{host_of(url)}",
-            # The URL *and* the content, for the reason the Drive ingress
-            # settled: a listing entry that has been edited is a different brief
-            # and becomes a second campaign, which is the only way a changed rate
-            # ever reaches a human. The URL alone would silently keep the first.
-            external_id=f"{url}#{digest[:12]}",
+            # **The URL alone.** This line carried the content hash too, copied
+            # from the Drive ingress, whose reasoning is sound for what it
+            # reads: a file is a fixed document, so an edited one is genuinely
+            # a new brief and has to reach a human.
+            #
+            # A campaign page fetched live is not a fixed document, and this is
+            # the line that proved it. On 2026-09-08 an hourly sweep spent
+            # **1.80 USD in one hour** out of a 4.83 USD balance, almost all of
+            # it re-parsing offers already on file: a marketing page whose
+            # remaining budget ticks gets a new digest every sweep, so the same
+            # campaign is ingested and parsed again at about 0.05 USD a time.
+            # ForgeGUI entered three times in six hours - same URL, same parsed
+            # rate. That is what put discovery back on a manual trigger.
+            #
+            # Measured again on 2026-09-19 on contentrewards.com: two reads of
+            # one page twenty seconds apart differ in exactly two tokens, the
+            # budget spent and the budget remaining. Nothing about the offer
+            # moves.
+            #
+            # **What is given up, said plainly.** A campaign whose rate really
+            # does change no longer arrives as a second row on its own. The
+            # brief first stored stays the brief, and ``content_hash`` on the
+            # row is what a later comparison reads - the same column
+            # ``actions.py`` already compares a fresh parse against. A worse
+            # automatic property and a much better bill, and a re-parse is a
+            # human's dispatch either way, because it spends money.
+            external_id=url,
             url=url,
             title=page_title(html) or url,
             raw_brief=body,
