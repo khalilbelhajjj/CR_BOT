@@ -284,6 +284,129 @@ class ContentRewards(ClippingSiteScraper):
         return facts
 
 
+@register_site
+class Vyro(ClippingSiteScraper):
+    """The best inventory in the survey, and the one nobody may read yet.
+
+    MrBeast, Mark Rober, Unwell; 3.00 USD per thousand was the best flat rate
+    found anywhere. Technically it is also the *easiest* of the three: checked
+    2026-09-19, ``/campaigns`` renders server-side with ten real campaign
+    anchors in the markup, and the payload beside them is the cleanest of any
+    board here. It even publishes ``sitemap/campaigns.xml``, a crawler-ready
+    list of live campaigns, which neither of the others does.
+
+    **None of that is why it is not swept.** ``robots.txt`` names ``ClaudeBot``,
+    ``GPTBot``, ``CCBot`` and ``Google-Extended`` with ``Allow: /``. The Terms
+    at ``/terms``, re-read 2026-09-19 and unchanged from the 2026-09-08 survey,
+    forbid in the same breath: *"engage in data mining, scraping, AI/LLM-training
+    or other unauthorized data collection"*. One organisation saying both
+    things is what ``consent.py`` says a person resolves and writes down, never
+    something code infers - so no grant exists, and this entry is therefore
+    **declared and never fetched**. That is not a limitation to work around; it
+    is the module doing its job, and it is why writing this block first is safe.
+
+    **The asymmetry is the operator's opening, and it is worth understanding.**
+    Those Terms bind whoever accepts them. The operator has no Vyro account, so
+    they are not bound today - and **opening one accepts them and settles this
+    permanently as NO**. So the order matters: ask first, register never, or
+    ask and accept the answer.
+
+    **What to do about it is known and has worked once.** Whop's ToS carried a
+    clause of exactly this kind - "scraping our services without our written
+    consent" - and a written authorisation arrived on 2026-09-18 in reply to a
+    plain request. See ``docs/consent/2026-09-18-whop-authorisation.md``. The
+    same letter to Vyro is the whole remaining distance between this entry and
+    the best-paying campaigns CROS knows about.
+
+    The selectors below are unchecked and would very likely work, because this
+    site has real anchors. They are unused all the same: :meth:`entries` reads
+    the payload, which carries the brand, the model and the rate the board
+    prints beside each campaign.
+    """
+
+    site_id = "vyro"
+    display_name = "Vyro"
+    listing_url = "https://vyro.com/campaigns"
+    selectors = SiteSelectors(
+        container="a[href^='/campaigns/']",
+        title="h3, h2, [class*='title']",
+        link="self",
+        description="[class*='payout'], [class*='rate'], p",
+    )
+    max_campaigns = 25
+
+    #: As for Content Rewards: the board's own claims, read by a human and by
+    #: nothing else. ``payoutModel`` and ``budget`` are nested, hence the paths.
+    _FACTS: ClassVar[tuple[tuple[str, str], ...]] = (
+        ("workspace.name", "brand"),
+        ("payoutModel.payRate", "rate per 1k"),
+        ("payoutModel.model", "pays"),
+        ("budget.remaining", "left"),
+        ("budget.value", "budget"),
+        ("targeting.platforms", "platforms"),
+        ("goal", "goal"),
+        ("type", "type"),
+    )
+
+    def entries(self, html: str, *, base_url: str | None = None) -> tuple[SiteEntry, ...]:
+        """Every campaign the board streamed, as a candidate.
+
+        Identified by ``payoutModel`` - the field only a campaign carries. The
+        rate inside it is shown and never read into anything that decides, for
+        the reason at the top of ``sites.py``.
+        """
+        payload = flight_payload(html)
+        if not payload:
+            logger.warning(
+                "site.no_streamed_payload",
+                site=self.site_id,
+                chars=len(html),
+                remediation=(
+                    "this page streamed no server-component data; check it is still "
+                    "the listing and not an interstitial"
+                ),
+            )
+            return ()
+
+        found: list[SiteEntry] = []
+        seen: set[str] = set()
+        unusable = 0
+        blocks = json_objects_with(payload, "payoutModel")
+        for block in blocks:
+            slug = block.get("slug")
+            name = block.get("name")
+            if not isinstance(slug, str) or not isinstance(name, str) or not slug.strip():
+                unusable += 1
+                continue
+            if slug in seen:
+                continue
+            seen.add(slug)
+            found.append(
+                SiteEntry(
+                    site_id=self.site_id,
+                    url=f"https://vyro.com/campaigns/{slug}",
+                    title=" ".join(name.split()),
+                    facts={
+                        label: shown
+                        for path, label in self._FACTS
+                        if (shown := _as_text(path.rsplit(".", 1)[-1], _dig(block, path)))
+                    },
+                )
+            )
+            if len(found) >= self.max_campaigns:
+                break
+
+        logger.info(
+            "site.listing_read",
+            site=self.site_id,
+            blocks=len(blocks),
+            candidates=len(found),
+            unusable=unusable,
+            ceiling=self.max_campaigns,
+        )
+        return tuple(found)
+
+
 # =============================================================================
 # Removed, and why - so it is not added back
 # =============================================================================
@@ -303,4 +426,4 @@ class ContentRewards(ClippingSiteScraper):
 # a silent deletion.
 
 
-__all__ = ["ContentRewards"]
+__all__ = ["ContentRewards", "Vyro"]

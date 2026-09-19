@@ -563,6 +563,80 @@ def test_a_listing_that_streams_nothing_is_not_reported_as_a_quiet_market() -> N
     assert site("contentrewards").entries("<html><body>maintenance</body></html>") == ()
 
 
+def _vyro_json(slug: str, name: str, *, rate: float = 1.5, brand: str = "Unwell") -> str:
+    """One Vyro campaign, nested the way the real payload nests it.
+
+    Shaped from the listing saved on 2026-09-19: the rate and the budget each
+    live one level down, which is the only thing about this board that needs
+    more than a key lookup.
+    """
+    return json.dumps(
+        {
+            "id": "6aa43a7f316260ea7b860d7f",
+            "slug": slug,
+            "name": name,
+            "type": "clipping",
+            "goal": "views",
+            "workspace": {"name": brand, "image": "https://cdn.vyro.com/x.png"},
+            "targeting": {"languages": ["en"], "platforms": ["tiktok", "youtube"]},
+            "payoutModel": {"model": "CPM", "payRate": rate},
+            "budget": {"value": 15000, "spent": 573, "remaining": 14427},
+        }
+    )
+
+
+def test_a_vyro_campaign_carries_the_nested_facts_the_board_prints() -> None:
+    """The board's own claims, dug out of a payload that nests half of them."""
+    listing = _streamed("[" + _vyro_json("fx-adults-s2-lgHLBft0", "FX: Adults") + "]")
+
+    (entry,) = site("vyro").entries(listing)
+
+    assert entry.title == "FX: Adults"
+    assert entry.url == "https://vyro.com/campaigns/fx-adults-s2-lgHLBft0"
+    assert entry.facts["brand"] == "Unwell"
+    assert entry.facts["rate per 1k"] == "1.5"
+    assert entry.facts["pays"] == "CPM"
+    assert entry.facts["platforms"] == "tiktok, youtube"
+    assert entry.facts["budget"] == "15,000"
+
+
+def test_a_vyro_fact_the_board_did_not_print_is_absent_rather_than_empty() -> None:
+    """A card shows what it has; a missing branch of the payload is not a fault."""
+    listing = _streamed(
+        '[{"slug":"bare-abc","name":"Bare","payoutModel":{"model":"CPM","payRate":2}}]'
+    )
+
+    (entry,) = site("vyro").entries(listing)
+
+    assert entry.facts == {"rate per 1k": "2", "pays": "CPM"}
+    assert "brand" not in entry.facts
+
+
+def test_a_vyro_rate_is_read_by_nothing_either() -> None:
+    """Same line as Content Rewards, on the board with the best rates in the survey."""
+    listing = _streamed("[" + _vyro_json("rich-xyz", "Rich", rate=9.0) + "]")
+
+    (entry,) = site("vyro").entries(listing)
+
+    assert entry.description == ""
+
+
+def test_vyro_is_declared_and_never_fetched_because_nobody_asked_yet() -> None:
+    """The property the whole consent subsystem is for, on the site it costs most.
+
+    Vyro is the best inventory in the survey and its ``robots.txt`` allows
+    ``ClaudeBot`` outright - and its Terms forbid scraping in the same breath.
+    One organisation saying both things is a question for a person, so until a
+    grant exists this entry finds nothing, and the sweep says *why* it found
+    nothing rather than reporting a quiet market.
+    """
+    source = _source(site("vyro"), grants=())
+
+    assert source.permitted_sites() == ()
+    with pytest.raises(UnsupportedCapabilityError):
+        source.fetch()
+
+
 def test_the_shipped_catalogue_is_registered_and_covers_no_host_by_default() -> None:
     """Importing the package declares sites; it grants nothing.
 
@@ -571,8 +645,8 @@ def test_the_shipped_catalogue_is_registered_and_covers_no_host_by_default() -> 
     """
     declared = registered_sites()
 
-    assert {"contentrewards"} <= {s.site_id for s in declared}
-    # Nothing declared here is a renderer problem any more.
+    assert {"contentrewards", "vyro"} <= {s.site_id for s in declared}
+    # Both are readable by a plain fetch; neither is a renderer problem.
     assert {s.site_id for s in declared if s.needs_javascript} == set()
     # Removed 2026-09-19 and asserted so neither comes back without this line:
     # clipradar.io serves a parked GoDaddy page rather than a board, and whop's
