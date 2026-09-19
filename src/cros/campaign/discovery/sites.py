@@ -74,6 +74,60 @@ _PARSER: Final[str] = "html.parser"
 MAX_DESCRIPTION_CHARS: Final[int] = 2_000
 
 
+#: Path prefixes an application shell links to and a rendered page also does:
+#: bundles, chunks and static assets. Present in their hundreds on a document
+#: that has not run its JavaScript, and never a campaign.
+_ASSET_PREFIXES: Final[tuple[str, ...]] = ("/_", "/static/", "/assets/")
+
+#: Below this many characters a document is too small for the question to mean
+#: anything - a 404 stub, an error page, a redirect body. The shell of a real
+#: site is hundreds of kilobytes of script tags.
+_SHELL_MIN_CHARS: Final[int] = 50_000
+
+#: A rendered listing links to its campaigns. This many content links is fewer
+#: than any listing has and more than a shell's header and footer manage.
+_SHELL_MAX_LINKS: Final[int] = 8
+
+
+def looks_client_rendered(html: str) -> bool:
+    """Whether this document appears to be an application shell.
+
+    **What this is for, and what it must never be used for.** It words a
+    warning. When a site's container selector matches nothing, the repair is
+    "update the selectors" if the site was redesigned and "this cannot be read
+    by a fetch at all" if the site went client-side, and those are different
+    conversations - one with an inspector, one with the operator about whether
+    a renderer is worth having. Nothing *decides* on this answer: a site is
+    skipped only on the declared :attr:`ClippingSiteScraper.needs_javascript`,
+    which a person set after looking. A heuristic that could silence a site on
+    its own would eventually silence one that was merely having a bad day.
+
+    The signal is the one that is hard to fake in either direction: a large
+    document whose every link goes to a bundle. Whop's content-rewards listing
+    read 1,042,075 characters on 2026-09-19 with zero links that were not
+    ``/_web/`` or ``/_static/``; a listing that renders server-side cannot look
+    like that, because its campaigns *are* links.
+    """
+    if len(html) < _SHELL_MIN_CHARS:
+        return False
+    soup = BeautifulSoup(html, _PARSER)
+    content_links = 0
+    for tag in soup.find_all("a", href=True):
+        href = tag.get("href")
+        if isinstance(href, list):  # pragma: no cover - bs4 multi-valued attr
+            href = href[0] if href else ""
+        href = str(href or "").strip()
+        if not href or href.startswith(("#", "javascript:", "mailto:", "tel:")):
+            continue
+        path = urlsplit(href).path or "/"
+        if path.startswith(_ASSET_PREFIXES):
+            continue
+        content_links += 1
+        if content_links > _SHELL_MAX_LINKS:
+            return False
+    return True
+
+
 @dataclass(frozen=True, slots=True)
 class SiteSelectors:
     """Where the four facts live on one site's listing page.
@@ -147,6 +201,21 @@ class ClippingSiteScraper:
     #: The most candidates one sweep will take from this site. Per site rather
     #: than global, because the rate limit that bounds it is per host.
     max_campaigns: ClassVar[int] = 25
+    #: Whether a plain fetch can see this listing at all. ``True`` says the
+    #: campaigns are drawn by JavaScript after the document loads, so what a
+    #: fetch receives is the application shell and the selectors below describe
+    #: markup that only ever exists in a browser.
+    #:
+    #: **Declared, not inferred**, for the reason ``overrides_robots`` is: the
+    #: alternative is guessing from an empty result, and an empty result is
+    #: also what a redesign and a quiet market look like. Somebody looked at
+    #: the bytes and wrote down what they saw, with the date, in the catalogue.
+    #:
+    #: A site declared this way is skipped **before** its request is spent.
+    #: That is not tidiness: the request is drawn against a rate limit this
+    #: project promised a platform in writing, and spending one to arrive at an
+    #: empty shell is spending somebody else's goodwill on a known outcome.
+    needs_javascript: ClassVar[bool] = False
     #: Whether each campaign has a page of its own worth reading. ``True`` is
     #: the normal case and the better one - the page states the terms, and the
     #: parser reads terms better than a blurb. ``False`` is for the sites whose
@@ -197,11 +266,20 @@ class ClippingSiteScraper:
         soup = BeautifulSoup(html, _PARSER)
         blocks = soup.select(self.selectors.container)
         if not blocks:
+            shell = looks_client_rendered(html)
             logger.warning(
                 "site.container_selector_missed",
                 site=self.site_id,
                 selector=self.selectors.container,
-                remediation="the site has probably been redesigned; update its selectors",
+                chars=len(html),
+                looks_client_rendered=shell,
+                remediation=(
+                    "this listing appears to be drawn by JavaScript - a fetch can "
+                    "never read it; set needs_javascript on the declaration and say "
+                    "in the catalogue what was seen"
+                    if shell
+                    else "the site has probably been redesigned; update its selectors"
+                ),
             )
             return ()
 
@@ -366,6 +444,7 @@ __all__ = [
     "SiteSelectors",
     "clear_registry",
     "isolated_registry",
+    "looks_client_rendered",
     "register_site",
     "registered_sites",
     "site",

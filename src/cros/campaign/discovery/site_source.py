@@ -135,8 +135,26 @@ class SiteScrapeSource:
 
         found: list[RawCampaign] = []
         skipped: list[str] = []
+        unreadable: list[str] = []
         failed: list[str] = []
         for scraper in self._scrapers:
+            if scraper.needs_javascript:
+                # Before the guard, because this costs a promised request to
+                # learn nothing. The declaration says a person has already
+                # fetched this listing and found the application shell; the
+                # sweep repeating that every night is a rate limit spent
+                # against a platform's goodwill on a known answer.
+                unreadable.append(scraper.site_id)
+                logger.info(
+                    "site.needs_javascript",
+                    site=scraper.site_id,
+                    listing_url=scraper.listing_url,
+                    remediation=(
+                        "this listing exists only after JavaScript runs; reading it "
+                        "needs a renderer, which CROS does not have"
+                    ),
+                )
+                continue
             refusal = self._guard.refusal(scraper.listing_url)
             if refusal is not None:
                 skipped.append(scraper.site_id)
@@ -164,6 +182,7 @@ class SiteScrapeSource:
             sites=len(self._scrapers),
             campaigns=len(found),
             skipped_for_consent=len(skipped),
+            skipped_for_javascript=len(unreadable),
             failed=len(failed),
         )
         return found

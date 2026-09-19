@@ -36,3 +36,54 @@ It also does not say the two granted sites are safe to hammer. The rate in each
 grant is what CROS undertakes, and it is far under
 `consent.MAX_REQUESTS_PER_MINUTE`, deliberately: a permission published to
 everybody is not an invitation addressed to us.
+
+## Addendum, 2026-09-19: the first time anybody fetched these pages
+
+The survey above answered "may we read this", carefully, on six platforms. It
+did not ask whether there is anything to read, and on 2026-09-19 - the day
+after Whop's written authorisation arrived and turned its row from **NO** into
+a grant - the three sites CROS may now read were fetched and their selectors
+run for the first time.
+
+**All three are client-rendered. Not one campaign is in any document a fetch
+receives.**
+
+| Host | Fetched | What came back |
+|---|---|---|
+| whop.com `/discover/content-rewards/` | 1,042,075 chars | Zero anchors to a campaign. Every `href` in the document is `/_web/` or `/_static/`. |
+| contentrewards.com `/discover` | 665,701 chars | Five anchors: `/`, `/discover` twice, `/signup` twice. The cards' thumbnails are preloaded in the head; the cards are not in the body. |
+| clipradar.io `/` | 89,859 chars | Not a board at all - a **parked GoDaddy website-builder page**. Eleven of its fourteen links are the builder's own logo. The registry entry was written from the name and has been removed. |
+
+**The sitemap route was tried and does not work here.** `page_reader.py` allows
+XML for this exact case, and both hosts name a sitemap in `robots.txt`, so it
+was the obvious first answer:
+
+- `whop.com/sitemap.xml` is 27 marketing URLs - careers, pricing, blog. The
+  `newest_arrivals.rss` feed it also publishes lists Whop **stores**, not
+  content-rewards campaigns.
+- `contentrewards.com/discover/sitemap/0.xml` is 110 bytes: a well-formed,
+  completely empty `<urlset>`.
+
+Neither platform publishes its campaigns to crawlers in any form.
+
+### What this changes, and what it does not
+
+It does not change a single verdict above. Permission is still permission, the
+Whop authorisation is still the thing that lifts its ToS clause, and
+clipaffiliates.com is still a refusal. **The blocker moved.** For the eight
+months this survey has existed the answer to "why is discovery manual" was
+*nobody has said yes*. Since 2026-09-18 two platforms have, and the answer is
+now *the campaigns are drawn by JavaScript and CROS has no renderer* - one
+technical problem, shared by both, instead of six legal ones.
+
+Every site here is declared with `needs_javascript = True`, which is what stops
+the sweep spending a promised rate limit every night to re-learn this. See
+`campaign/discovery/site_catalog.py`; the flag and the reasoning are in
+`sites.py`.
+
+**The open decision is whether to put a headless browser in the image.** It is
+not a small one - a renderer is a large dependency, it is slow, and it executes
+somebody else's JavaScript on the operator's machine - so it is recorded here
+as a decision rather than taken quietly. Until it is taken, discovery on these
+two platforms stays what it has always been: a notification email, or the
+operator pasting a link.

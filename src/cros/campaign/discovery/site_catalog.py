@@ -33,7 +33,6 @@ from bs4.element import Tag
 
 from cros.campaign.discovery.sites import (
     ClippingSiteScraper,
-    SiteEntry,
     SiteSelectors,
     register_site,
 )
@@ -51,6 +50,23 @@ class WhopContentRewards(ClippingSiteScraper):
     site_id = "whop"
     display_name = "Whop"
     listing_url = "https://whop.com/discover/content-rewards/"
+    #: **Checked 2026-09-19: the listing is drawn client-side.** The fetch
+    #: returned 1,042,075 characters and not one anchor to a campaign - every
+    #: ``href`` in the document went to ``/_web/`` or ``/_static/``. The
+    #: selectors below are what the cards look like in a browser's inspector
+    #: and they match nothing a fetch can receive.
+    #:
+    #: The sitemap route ``page_reader.py`` suggests for exactly this case was
+    #: tried the same day and does not rescue this site: ``whop.com/sitemap.xml``
+    #: is 27 marketing URLs, and the ``newest_arrivals`` feed named in
+    #: ``robots.txt`` lists Whop *stores*, not content-rewards campaigns.
+    #:
+    #: So this is not a permission problem. The written authorisation of
+    #: 2026-09-18 (``docs/consent/2026-09-18-whop-authorisation.md``) says CROS
+    #: may read these pages; the pages simply are not there until JavaScript
+    #: runs. Reading them needs a renderer, which is a decision about a
+    #: headless browser in the image, not a selector to fix.
+    needs_javascript = True
     selectors = SiteSelectors(
         container="a[href*='/c/']",
         title="h3, h2, [class*='title']",
@@ -73,40 +89,75 @@ class WhopContentRewards(ClippingSiteScraper):
 
 
 @register_site
-class ClipRadarBoard(ClippingSiteScraper):
-    """A public aggregator board, read as one more listing.
+class ContentRewards(ClippingSiteScraper):
+    """The platform the 2026-09-08 survey rated the cleanest grant of the lot.
 
-    Worth having for the reason an aggregator is worth having: it lists
-    campaigns from platforms CROS has no grant for, which does not make them
-    fetchable - but it does make them *visible*, and a campaign the operator
-    can then go and join by hand is a campaign CROS found.
+    Its robots.txt is ``Allow: /`` with no AI-crawler refusal, neither its
+    Creator ToS (2026-09-03) nor its AUP has an automated-access clause, and
+    its inventory is the kind CROS exists for - named brands at 1.75-2.00 USD
+    per thousand views, none of it in a category ``ethical_policy.yaml``
+    rejects.
+
+    **Checked 2026-09-19, and it is the same wall as Whop.** ``/discover``
+    returned 665,701 characters containing five anchors: ``/``, ``/discover``
+    twice and ``/signup`` twice. The campaign cards are there - their thumbnail
+    URLs are preloaded in the head - but the cards themselves are drawn after
+    the document loads.
+
+    **Its sitemap does not rescue it either**, and that is worth recording
+    because ``page_reader.py`` proposes exactly this route for exactly this
+    case, and ``robots.txt`` names the file as if it were the answer:
+    ``/discover/sitemap/0.xml`` is 110 bytes - a well-formed, empty
+    ``<urlset>``. The campaigns are not published to crawlers anywhere.
+
+    Declared anyway, rather than left out, because a site nobody wrote down is
+    a site somebody surveys again in three months. The permission is real and
+    on file; when a renderer exists this is the first entry to point it at.
     """
 
-    site_id = "clipradar"
-    display_name = "ClipRadar"
-    listing_url = "https://clipradar.io/"
+    site_id = "contentrewards"
+    display_name = "Content Rewards"
+    listing_url = "https://www.contentrewards.com/discover"
+    #: See the docstring. Set before the selectors below were ever run against
+    #: a live page, because they cannot be: there is no markup to run them on.
+    needs_javascript = True
+    #: Unverifiable while the above holds, and honest about it. They describe
+    #: what the cards look like in a browser's inspector, which is the only
+    #: place they exist. Whoever turns the renderer on checks them first with
+    #: ``--check-file`` against a saved, rendered copy.
     selectors = SiteSelectors(
-        container="[class*='campaign'], [class*='card'], tr",
-        title="h3, h2, td:first-child, [class*='title']",
-        link="a[href]",
-        description="[class*='payout'], [class*='rate'], [class*='description'], p",
+        container="a[href^='/c/']",
+        title="h3, h2, [class*='title']",
+        link="self",
+        description="[class*='reward'], [class*='payout'], p",
     )
-    #: Its rows link out to the platform hosting each campaign, so the page
-    #: behind a row is somebody else's and needs that host's own grant. The
-    #: board's own text is what CROS reads.
-    reads_detail_pages = False
-    max_campaigns = 40
+    max_campaigns = 25
 
-    def accepts(self, entry: SiteEntry) -> bool:
-        """Drop the furniture a board links to alongside its campaigns.
-
-        A board's markup does not distinguish a campaign row from a link to its
-        own pricing page, and the cost of accepting one is a paid parse of a
-        marketing page plus a decision an operator has to take about nothing.
-        """
-        path = entry.url.lower()
-        junk = ("/login", "/signup", "/pricing", "/terms", "/privacy", "/about", "/blog")
-        return not any(fragment in path for fragment in junk)
+    def extract_link(self, block: Tag) -> str:
+        """The card is the anchor, as on Whop. See that class."""
+        href = block.get("href")
+        if isinstance(href, list):  # pragma: no cover - bs4 multi-valued attr
+            href = href[0] if href else ""
+        return str(href or "").strip()
 
 
-__all__ = ["ClipRadarBoard", "WhopContentRewards"]
+# =============================================================================
+# Removed, and why - so it is not added back
+# =============================================================================
+#
+# ``clipradar`` (https://clipradar.io/), removed 2026-09-19. It was declared as
+# a public aggregator board worth 40 campaigns a sweep. It is not one: the
+# domain serves a **parked GoDaddy website-builder page** - 89,859 characters,
+# fourteen links, of which eleven are the builder's own logo, and the rest are
+# Google's policy pages and a GoDaddy advert. There is no board and there never
+# was; the entry was written from the name.
+#
+# This is the failure the module docstring above promises is only ever costly
+# in one direction, and it was: an unchecked selector did no damage, it found
+# nothing. What it did cost is that "nothing" was indistinguishable from a
+# quiet market for as long as nobody fetched the page. Hence
+# ``needs_javascript`` on the entry above, and hence this note here rather than
+# a silent deletion.
+
+
+__all__ = ["ContentRewards", "WhopContentRewards"]

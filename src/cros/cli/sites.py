@@ -12,6 +12,13 @@ a way nothing else in this system can notice: the sweep finds no campaigns, and
 counts and the first few entries, and the difference between "the container
 selector matched 0 blocks" and "20 blocks, none with a link" is on the screen.
 
+**There is a third answer and it is not a selector.** A listing drawn by
+JavaScript arrives as an application shell - a large document whose every link
+is a bundle - and no selector written against it can ever match. That is named
+on the screen too, because the repair is a renderer or nothing, and sending
+somebody to an inspector to hunt for markup that is not in the file is the one
+way this command can waste an afternoon.
+
 **``--check-file`` needs no consent, and that is the point.** Save the listing
 from a browser, run the selectors against the file, and iterate until they are
 right *before* asking the platform for anything. Nothing is fetched, so nothing
@@ -29,7 +36,7 @@ from pathlib import Path
 from cros.campaign.discovery import registered_sites
 from cros.campaign.discovery.guarded_read import PageReader
 from cros.campaign.discovery.site_source import SiteScrapeSource
-from cros.campaign.discovery.sites import ClippingSiteScraper, site
+from cros.campaign.discovery.sites import ClippingSiteScraper, looks_client_rendered, site
 from cros.core.errors import CrosError
 from cros.core.logging import configure_logging
 from cros.infrastructure.media.http_fetcher import HttpMediaFetcher
@@ -73,12 +80,28 @@ def _list() -> int:
 
     print(f"{len(scrapers)} site(s) declared:\n")
     for scraper in scrapers:
-        mark = "READABLE" if scraper.site_id in permitted else "no consent"
+        if scraper.needs_javascript:
+            # Ahead of consent deliberately. A grant on a listing no fetch can
+            # see is still worth having and still not enough, and printing
+            # READABLE for it would be the one word this command must not get
+            # wrong.
+            mark = "needs JS"
+        elif scraper.site_id in permitted:
+            mark = "READABLE"
+        else:
+            mark = "no consent"
         detail = "detail pages" if scraper.reads_detail_pages else "listing only"
         print(f"  {scraper.site_id:<12} {mark:<11} {scraper.domain:<22} ({detail})")
         print(f"  {'':<12} {scraper.listing_url}")
 
-    unpermitted = [s for s in scrapers if s.site_id not in permitted]
+    rendered = [s for s in scrapers if s.needs_javascript]
+    if rendered:
+        print()
+        print(f"{len(rendered)} site(s) draw their listing with JavaScript and are never fetched.")
+        print("A grant does not help: the campaigns are not in the document. Reading")
+        print("them needs a renderer. See the note on each entry in site_catalog.py.")
+
+    unpermitted = [s for s in scrapers if s.site_id not in permitted and not s.needs_javascript]
     if unpermitted:
         print(
             f"\n{len(unpermitted)} site(s) have no live written consent and are never "
@@ -94,6 +117,24 @@ def _check_live(site_id: str) -> int:
     from cros.infrastructure.postgres.session import session_scope
 
     scraper = site(site_id)
+    if scraper.needs_javascript:
+        # Refused here rather than after the fetch, for the reason the sweep
+        # refuses: the request is drawn against a rate limit this project
+        # promised a platform, and this one would buy a known answer.
+        print(
+            f"Nothing was fetched: {scraper.site_id} is declared as drawing its listing",
+            file=sys.stderr,
+        )
+        print("with JavaScript, so the document a fetch receives has no campaigns", file=sys.stderr)
+        print("in it to find.", file=sys.stderr)
+        print(file=sys.stderr)
+        print(
+            "To re-check whether the site is still like that, save the page from", file=sys.stderr
+        )
+        print("a browser and run the selectors against the file:", file=sys.stderr)
+        print(f"  python -m cros.cli.sites --check-file {site_id} listing.html", file=sys.stderr)
+        return 2
+
     with session_scope() as session:
         grants = consent_store.grants(session)
 
@@ -141,6 +182,17 @@ def _report(scraper: ClippingSiteScraper, html: str) -> int:
     print()
 
     if not entries:
+        if looks_client_rendered(html):
+            # The repair here is not a selector, so do not send anybody to an
+            # inspector to look for markup that is not in the file.
+            print("Found no campaigns, and this document looks like an application shell:")
+            print("a large page whose every link goes to a bundle. The campaigns are drawn")
+            print("after it loads, so no selector can reach them and no grant helps.")
+            print()
+            print("If that is what this site is, declare it: needs_javascript = True on")
+            print(f"{type(scraper).__name__} in campaign/discovery/site_catalog.py, with a")
+            print("note saying what was seen and when.")
+            return 1
         print(
             "Found no campaigns. The log line above says whether the container\n"
             "selector matched nothing at all, or matched blocks that had no usable\n"

@@ -28,6 +28,7 @@ from cros.campaign.discovery.sites import (
     SiteEntry,
     SiteSelectors,
     isolated_registry,
+    looks_client_rendered,
     register_site,
     registered_sites,
 )
@@ -94,6 +95,16 @@ class _ListingOnly(ClippingSiteScraper):
         container="div.card", title="h3", link="a[href]", description="p.blurb"
     )
     reads_detail_pages = False
+
+
+class _Rendered(ClippingSiteScraper):
+    """A site whose campaigns are drawn after the document loads. Like Whop."""
+
+    site_id = "rendered"
+    display_name = "Drawn In A Browser"
+    listing_url = "https://rendered.example/campaigns/"
+    selectors = SiteSelectors(container="div.card", title="h3", link="a[href]")
+    needs_javascript = True
 
 
 def _grant(domain: str, **overrides: object) -> FetchGrant:
@@ -339,6 +350,100 @@ def test_a_revoked_grant_stops_a_site_being_read_at_the_next_sweep() -> None:
     assert source.permitted_sites() == ()
 
 
+# --- Listings that only exist in a browser ----------------------------------
+#
+# The fourth property, added 2026-09-19 after the shipped catalogue was checked
+# against the live sites for the first time: **"found nothing" and "cannot be
+# read at all" are different answers, and the registry has to be able to say
+# which.** Whop's content-rewards listing fetched as 1,042,075 characters with
+# no anchor to any campaign in it - the written consent of 2026-09-18 permits
+# reading a page whose campaigns are not in the document. A sweep that kept
+# fetching it every night would spend a promised rate limit to confirm that.
+
+
+def _recording_reader(pages: dict[str, str]) -> tuple[PageReader, list[str]]:
+    """A reader that remembers every URL it was asked for."""
+    asked: list[str] = []
+
+    def fetch(url: str, user_agent: str) -> str | None:
+        asked.append(url)
+        if url.endswith("/robots.txt"):
+            return ""
+        return pages.get(url, DETAIL)
+
+    return PageReader(fetch), asked
+
+
+def test_a_site_drawn_by_javascript_is_skipped_before_its_request_is_spent() -> None:
+    """Declared, granted, and still never fetched - which is the point.
+
+    The grant below is live. A sweep that read the listing anyway would be
+    obeying consent and wasting it: the campaigns are not in the document, and
+    the request comes off a rate limit somebody promised a platform in writing.
+    """
+    reader, asked = _recording_reader({})
+    source = SiteScrapeSource(
+        grants=(_grant("rendered.example"),),
+        reader=reader,
+        scrapers=(_Rendered(),),
+        clock=FrozenClock(NOW),
+        sleep=lambda _seconds: None,
+    )
+
+    assert source.fetch() == []
+    assert asked == []
+
+
+def test_a_site_drawn_by_javascript_does_not_cost_the_readable_ones_their_sweep() -> None:
+    reader, asked = _recording_reader({"https://example.com/campaigns/": LISTING})
+    source = SiteScrapeSource(
+        grants=(_grant("rendered.example"), _grant("example.com")),
+        reader=reader,
+        scrapers=(_Rendered(), _Site()),
+        clock=FrozenClock(NOW),
+        sleep=lambda _seconds: None,
+    )
+
+    campaigns = source.fetch()
+
+    assert [c.source for c in campaigns] == ["site:example", "site:example"]
+    assert not any("rendered.example" in url for url in asked)
+
+
+def test_an_application_shell_is_told_apart_from_a_page_that_moved_its_markup() -> None:
+    """The signal is a large document whose every link goes to a bundle.
+
+    A redesigned site still links to its campaigns; a shell links to its
+    JavaScript. The two need different repairs - an inspector, or a renderer -
+    so the warning has to name the right one.
+    """
+    shell = (
+        "<html><head>"
+        + "".join(f'<script src="/_next/static/chunk-{n}.js"></script>' for n in range(2000))
+        + '</head><body><div id="root"></div>'
+        + '<a href="/_next/asset.js">bundle</a><a href="#top">top</a>'
+        + "</body></html>"
+    )
+    assert len(shell) > 50_000
+    assert looks_client_rendered(shell) is True
+
+    redesigned = shell.replace(
+        '<div id="root"></div>',
+        "".join(f'<a href="/campaigns/{n}">Campaign {n}</a>' for n in range(20)),
+    )
+    assert looks_client_rendered(redesigned) is False
+
+
+def test_a_short_document_is_never_called_a_shell() -> None:
+    """An error page, a redirect body, a 404 stub - all small, none a shell.
+
+    Without this floor the detector would answer "client-rendered" for every
+    tiny response, and the remediation printed to the operator would send them
+    after a headless browser for a site that was merely down.
+    """
+    assert looks_client_rendered("<html><body>Service unavailable</body></html>") is False
+
+
 def test_the_shipped_catalogue_is_registered_and_covers_no_host_by_default() -> None:
     """Importing the package declares sites; it grants nothing.
 
@@ -347,7 +452,10 @@ def test_the_shipped_catalogue_is_registered_and_covers_no_host_by_default() -> 
     """
     declared = registered_sites()
 
-    assert {"whop", "clipradar"} <= {s.site_id for s in declared}
+    assert {"whop"} <= {s.site_id for s in declared}
+    # clipradar.io was removed 2026-09-19: the domain serves a parked GoDaddy
+    # page, not a board. Asserted so it cannot come back without this line.
+    assert "clipradar" not in {s.site_id for s in declared}
     # Declared and unreadable, which is the state this ships in.
     assert (
         SiteScrapeSource(grants=(), reader=_reader(), clock=FrozenClock(NOW)).permitted_sites()
