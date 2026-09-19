@@ -162,12 +162,16 @@ class ContentRewards(ClippingSiteScraper):
         link="self",
         description="[class*='reward'], [class*='payout'], p",
     )
-    #: Fifty are on the listing. This is the ceiling on what one sweep takes,
-    #: and each one costs a detail request at the 6/min this project undertook,
-    #: so twenty-five is about four minutes and fifty is about eight. Raised
-    #: from the default only once a sweep has run at this rate without
-    #: complaint.
-    max_campaigns = 25
+    #: **Fifty, because fifty is all a fetch can reach.** The payload carries a
+    #: ``nextCursor``, so there are more - but page two is fetched by the app
+    #: from ``/api/``, which this site's ``robots.txt`` disallows and no grant
+    #: covers. Passing the cursor as a query parameter was tried on 2026-09-19
+    #: and the server ignores it: the same fifty come back.
+    #:
+    #: Raised from twenty-five on 2026-09-19, after two sweeps had run at the
+    #: promised 6/min without complaint. Each candidate costs one detail
+    #: request, so a full sweep is about eight and a half minutes.
+    max_campaigns = 50
 
     #: What the board prints beside each campaign, in the payload's own field
     #: names, mapped to the words the operator reads. **None of it decides
