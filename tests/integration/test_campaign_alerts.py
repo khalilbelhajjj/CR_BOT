@@ -19,7 +19,7 @@ Four things are worth the round trip:
 from __future__ import annotations
 
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import pytest
@@ -45,6 +45,13 @@ from cros.infrastructure.postgres.models import Campaign
 
 pytestmark = pytest.mark.integration
 
+#: Only a floor. The moment a test's own events are written at is read back
+#: from the cursor - see :func:`_after_the_history` - because this database is
+#: shared and not empty: sibling suites commit ``CAMPAIGN_PARSED`` rows at the
+#: wall clock, so a constant here means the test's events land *behind* the
+#: cursor a first run just set and nothing is ever pending. The suite passed
+#: alone and failed after its own leftovers were on file, which is the whole
+#: bug in one sentence.
 NOW = datetime(2026, 9, 18, 12, 0, tzinfo=UTC)
 
 
@@ -83,9 +90,14 @@ def _parsed(
     campaign_id: uuid.UUID,
     *,
     spec: RulesSpec | None = None,
-    at: datetime = NOW,
+    at: datetime | None = None,
 ) -> None:
-    """The two writes ``parse_campaign`` makes: the spec, then the event."""
+    """The two writes ``parse_campaign`` makes: the spec, then the event.
+
+    ``at`` defaults to just past the cursor rather than to a constant, so the
+    event is news whatever else this database already holds.
+    """
+    at = at or _after_the_history(session)
     if spec is not None:
         campaign_rules_store.save(
             session,
@@ -109,10 +121,23 @@ def _parsed(
     session.flush()
 
 
-def _start_at_now(session: Session) -> None:
-    """Put the cursor past everything already on file, as a first run does."""
+def _start_at_now(session: Session) -> datetime:
+    """Put the cursor past everything already on file, as a first run does.
+
+    Returns the moment a test's own events must be written at to be read.
+    """
     CampaignAlertStore().start_from_now(session)
     session.flush()
+    return _after_the_history(session)
+
+
+def _after_the_history(session: Session) -> datetime:
+    """One second past wherever the cursor is, or ``NOW`` on an empty log."""
+    stored = flag_store.get(session, CURSOR_FLAG) or {}
+    raw = stored.get("occurred_at")
+    if not isinstance(raw, str):
+        return NOW
+    return datetime.fromisoformat(raw).astimezone(UTC) + timedelta(seconds=1)
 
 
 class TestWhatReachesThePhone:
@@ -223,9 +248,8 @@ class TestTheCursor:
         only a timestamp would either re-send them or skip them depending on
         which side of the comparison it fell.
         """
-        _start_at_now(db_session)
+        same_instant = _start_at_now(db_session)
         store = CampaignAlertStore()
-        same_instant = datetime(2026, 9, 18, 13, 0, tzinfo=UTC)
         first = _campaign(db_session, title="Twin A", source="site:whop")
         second = _campaign(db_session, title="Twin B", source="site:whop")
         _parsed(db_session, first, spec=_spec(), at=same_instant)
@@ -288,10 +312,14 @@ class TestTheCursor:
         self, db_session: Session
     ) -> None:
         """Otherwise one purged campaign stops every alert after it, for ever."""
-        _start_at_now(db_session)
+        after_the_history = _start_at_now(db_session)
         store = CampaignAlertStore()
         purged = _campaign(db_session, title="Deleted later", source="site:whop")
-        _parsed(db_session, purged, spec=_spec(), at=datetime(2026, 9, 18, 13, 0, tzinfo=UTC))
+        # Past the cursor, not at a constant - the last one left in this file,
+        # and it failed exactly as the note on NOW says it would: behind a
+        # cursor this database's own leftovers had already pushed forward, the
+        # event is not news and there is no ``last_event`` to advance to.
+        _parsed(db_session, purged, spec=_spec(), at=after_the_history)
         db_session.delete(db_session.get(Campaign, purged))
         db_session.flush()
 
