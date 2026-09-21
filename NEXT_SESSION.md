@@ -1,5 +1,151 @@
 # Resume here
 
+**2026-09-21, twentieth session: nothing had been able to move for days, and the
+reason the local model "could not parse a brief" was that it was being asked one
+question with forty answers.**
+
+Three failures, stacked, each hiding the one under it. All three are fixed, and
+every fix was verified against the live database and a real campaign page rather
+than against a plan.
+
+## 1. No walk could start at all
+
+`walk_lock.claim_walk` asks for `isolation_level="AUTOCOMMIT"`, and psycopg
+refused it every time: *can't change 'autocommit' now: connection in transaction
+status INTRANS*. The cause is in `session.py`, three lines older than the lock -
+the `connect` listener sets `statement_timeout`, `lock_timeout` and the time zone
+through a raw cursor, which **starts a transaction**, and a brand-new connection
+goes straight from that listener to its caller without the pool's reset ever
+running.
+
+The lock is claimed before any step runs, so this stopped **every** campaign,
+asset and clip walk in the process. It is why 59 campaigns sat at `DISCOVERED`.
+The listener now commits before handing the connection back.
+
+**The shape to remember:** the walk reported an error, but only to whoever ran a
+walk. Nothing runs walks on a timer here, so nothing said so for days.
+
+## 2. Ollama was answering 500 to everything, and the reason is not in the error
+
+`The local Ollama server failed` on every call. The log
+(`%LOCALAPPDATA%\Ollama\server.log`, never the HTTP response) says why:
+
+```
+ggml_vulkan: device Vulkan0 does not support 16-bit storage.
+llama-server process has terminated: exit status 0xe06d7363
+```
+
+**The GPU driver on this machine is 442.23, from early 2020** - far below what
+Ollama's `cuda_v12`/`cuda_v13` runners need. So Ollama never saw the card through
+CUDA at all, discovered it through **Vulkan**, and ggml-vulkan aborts on a Turing
+card whose Vulkan driver reports no 16-bit storage.
+
+`OLLAMA_VULKAN=0` and a restart. With no GPU backend it runs on CPU: ~12 tok/s on
+the i7-10750H, about 4-5 minutes per campaign across the five calls below, still
+free. Updating the driver would get the GPU back and is an overnight download on
+this link. It is not required.
+
+## 3. And a failed parse was being written down as a campaign with no terms
+
+`parse_campaign` recorded every `ProviderError` as "a spec that understood
+nothing". For an unusable *answer* that is the truth. For an unreachable server it
+is an outage wearing a verdict's clothes - and it does permanent damage, because
+the row is keyed on `(campaign, parser_version, content_hash)` and the cache hit
+at the top of the same function hands that empty spec back for ever. **One
+crashed model permanently cost a campaign its terms**, and on the phone the
+result is indistinguishable from a brief that states none.
+
+`ProviderUnavailableError` and `ProviderCreditError` now raise. The walk stops at
+`DEDUPED` with the outage as its error, exactly where a retry picks it up.
+`ProviderCreditError`'s own docstring has said this since 2026-09-08; this is the
+line that obeys it.
+
+---
+
+## The parse: the wall was the size of the question
+
+With the server up, `llama3.1:8b` handed the whole 12,000-character `RulesSpec`
+schema returned **every field null** and copied the page's own sentences into
+`unparsed_clauses` - which is what `config.py` warned about and why it documents
+`qwen2.5:14b` as the floor. The same model, same page, same temperature, asked
+*one narrow question per topic* returned every figure correctly.
+
+So the 14B-vs-6GB arithmetic decides nothing. `SectionedBriefParser` asks five
+questions - payout, content, publication, audience, what was left over - and
+assembles the answers. Two schema rules are load-bearing rather than stylistic:
+
+- **No `$ref`, no `pattern`, no nested `anyOf`.** Ollama compiles `format` into a
+  constrained-decoding grammar and rejects those shapes; `ollama_llm` recovers by
+  **dropping the grammar**, which is the worst case - an unconstrained small
+  model.
+- **Every property `required` and explicitly nullable.** With nothing required the
+  model answers `{}` and satisfies the grammar. It did exactly that.
+
+Routed, not switched: `CROS_LLM_PARSE_STRATEGY=auto` gives a local model the five
+questions and a hosted one the single call, which needs none of the help and would
+pay five times the input tokens for it.
+
+### The four inventions, and why each is refused structurally
+
+The pattern is the point: **an instruction telling a small model not to do
+something is not a defence.** The schema or the merge has to make it impossible.
+
+| What it invented | Refused by |
+| --- | --- |
+| Nine ladder bands at powers of ten, all at the flat rate, on a one-CPM page | tiers kept only under a `TIERED` payout - `PayoutTerms`' own invariant |
+| `@ren.y.c` answered as a required hashtag as well as a mention | a hashtag begins with `#`; a wrong-sigil entry is dropped, never repaired |
+| A chart axis reading "Sep 13 Sep 15" became `starts_at: 2023-09-13` | a date survives only if its year appears in the page |
+| `facebook $0.75` filed under `instagram` | `other` added to the enum; a foreign platform's rate is dropped **and named** |
+
+The last one is the one worth re-reading. The page prints four platforms and the
+enum offered three, so **the grammar left the model no way to say "facebook"** and
+it picked the nearest name. The spec then claimed Instagram pays both $1.00 and
+$0.75, and `PayoutTerms` took the lower as the campaign's rate.
+`domain.platforms` has said the rule since the first real brief - *a platform that
+is nearly the right one is the wrong one* - and a closed enum with no escape hatch
+forces exactly that mistake. A platform named twice now keeps the lower rate and
+says so.
+
+And one routing defect the tests found before production did: a section that fails
+leaves a whole topic unread, but `requires_human_review()` does not read
+`parser_warnings`, so such a spec went through the **automatic** pipeline. An
+unanswered question is now recorded in `unparsed_clauses` too, whose documented
+meaning is exactly that.
+
+### Verified, not asserted
+
+`DEDUPED -> PARSED -> REVIEW_REQUIRED` in 4m06s on CPU at no cost, with the rate,
+both payout bounds, the budget, three platforms, the required mention, the CTA and
+the audio instruction all correct and nothing invented. 2617 tests green.
+
+---
+
+## What is still open, and one of them is not a bug
+
+- **The 8B model defers on the ethical gate.** On a music clipping campaign it
+  wrote that the brief "may involve promoting speculative assets, such as
+  cryptocurrency". The gate correctly refused to read a deferral as a pass and
+  parked the campaign with a releasable `model_judgement` finding. The prompt says
+  *prefer REVIEW_REQUIRED whenever you are unsure*, and a weak model is unsure of
+  everything - so this happens on every campaign. `clear_ethical_flag` is already
+  a button on the phone, so the loop is closed at one tap each. Asking the gate
+  one closed question per policy category - the same fix that unblocked parsing -
+  would move it in the **permissive** direction, which is a policy decision a
+  person takes and writes down, not one to take on the way past.
+- **Vyro: the letter is sent** (2026-09-21, `team@vyro.com`, Gmail thread
+  `1a0c64e5a84b8f59`), and `docs/consent/2026-09-19-vyro-request-draft.md` now
+  holds the outgoing text marked SENT. Nothing reads vyro.com until a reply is
+  transcribed and a grant recorded. Whop's took three weeks.
+- **A batch is parsing the remaining 58 campaigns overnight**, one at a time, from
+  the host venv. Check the log first thing and read three specs by hand against
+  their pages before believing the set.
+- Only `postgres`, `redis` and `minio` are up; `api`, `worker`, `beat` and
+  `control` are down with stale images. Rebuild per service before believing
+  anything a container says about the catalogue.
+- `cros_test` still holds ~3.5k leftover clips. The Drive token is still dead.
+
+---
+
 **2026-09-04, nineteenth session: the clip now reads like one somebody edited -
 the caption follows the voice, the silence is gone, and the crop is where the
 picture is.**
