@@ -26,7 +26,6 @@ ENV PATH="/opt/venv/bin:$PATH"
 
 WORKDIR /build
 COPY pyproject.toml README.md ./
-COPY src/ ./src/
 
 # ``[llm]``, and it is not optional here even though it is optional in the
 # package. Without it the worker starts, wires publishing, and then refuses
@@ -48,7 +47,25 @@ COPY src/ ./src/
 # is what lets a crop follow the person speaking instead of sitting in the
 # middle of the frame. ``headless`` and not plain ``opencv-python``, which
 # pulls GTK and X11 into an image that will never open a window.
-RUN pip install --upgrade pip setuptools wheel && pip install ".[llm,vision]"
+#
+# **The dependencies are installed before the source is copied, and that is the
+# whole point of the empty package below.** This layer's cache key is
+# ``pyproject.toml``; the source arrives after it. Copying ``src/`` first meant
+# every one-line change to a card re-resolved and re-downloaded anthropic,
+# opencv and numpy before the image could be rebuilt - minutes, and a few
+# hundred megabytes of churn on a disk that is 97% full, to ship a changed
+# string. Now a code change rebuilds only the two cheap layers under it.
+RUN mkdir -p src/cros \
+    && touch src/cros/__init__.py \
+    && pip install --upgrade pip setuptools wheel \
+    && pip install ".[llm,vision]"
+
+# And now the real source, installed over the placeholder without touching the
+# dependency solve. ``--no-deps`` says exactly that: everything this package
+# needs is already in the venv above, and if it is not, this line must fail
+# rather than quietly reach for the network at build time.
+COPY src/ ./src/
+RUN pip install --no-deps --force-reinstall .
 
 
 # -----------------------------------------------------------------------------
