@@ -72,6 +72,20 @@ def _nullable(kind: str, description: str) -> dict[str, Any]:
     return {"type": [kind, "null"], "description": description}
 
 
+#: The platform names CROS publishes to - ``core.domain.platforms``' own
+#: vocabulary. ``other`` is in the schemas and never in a spec: it exists so the
+#: grammar can let the model say "not one of yours" instead of forcing it to
+#: pick the nearest name.
+_OUR_PLATFORMS: Final[frozenset[str]] = frozenset({"tiktok", "instagram", "youtube"})
+
+
+def _warn(spec: dict[str, Any], message: str) -> None:
+    """Add a parser warning from inside a merge, keeping the ones already there."""
+    existing = tuple(spec.get("parser_warnings") or ())
+    if message not in existing:
+        spec["parser_warnings"] = (*existing, message)
+
+
 def _tokens(values: object, *, prefix: str) -> list[str]:
     """The entries that are written the way this list's entries are written.
 
@@ -143,7 +157,12 @@ _PAYOUT_SCHEMA: dict[str, Any] = {
                 "properties": {
                     "platform": {
                         "type": "string",
-                        "enum": ["tiktok", "instagram", "youtube"],
+                        "enum": ["tiktok", "instagram", "youtube", "other"],
+                        "description": (
+                            "'other' for any platform not in this list - "
+                            "facebook, snapchat, x, a website. Never map one "
+                            "platform's figures onto another's name."
+                        ),
                     },
                     "rate": {"type": "number", "description": "Amount per 1000 views."},
                     "minimum_payout": _nullable("number", "Smallest amount paid out."),
@@ -211,6 +230,11 @@ platform_rates per platform, with rate=1.00, minimum_payout=1.00 and
 per_creator_cap=300.00 - not free text. Leave `rate` null when you fill
 platform_rates.
 
+One entry per platform, and each platform at most once. A page also paying on
+facebook, snapchat, X or a website gets an entry whose platform is "other" -
+never that platform's figures under one of the other three names, and never a
+second entry for a platform already listed.
+
 "Budget $9,713 / $287 remaining" means pool_total is 9713. The remaining figure
 is not asked for; do not put it anywhere.
 
@@ -230,6 +254,72 @@ reading applies, answer UNKNOWN.
 """
 
 
+def _platform_rates(spec: dict[str, Any], value: object) -> list[dict[str, Any]]:
+    """One entry per platform CROS publishes to, and nothing else.
+
+    **Two failures, both measured on 2026-09-21 against the same real page.**
+    The Yomi Denzel campaign prints four platforms - Instagram $1.00, TikTok
+    $1.00, YouTube $1.00 and **facebook $0.75**. The enum offered three, so the
+    grammar left llama3.1:8b no way to say "facebook", and it filed facebook's
+    $0.75 under ``instagram``. The spec then claimed Instagram pays both 1.00
+    and 0.75, and ``PayoutTerms`` took the lower as the campaign's rate.
+
+    So the grammar *caused* the wrong figure. ``domain.platforms`` has stated
+    the rule since the first real brief - "a platform that is nearly the right
+    one is the wrong one" - and a closed enum with no escape hatch forces
+    exactly that mistake. ``other`` is the escape hatch, and this is where it is
+    spent:
+
+    * a rate for a platform CROS does not publish to is **dropped and named**.
+      It is real money on a real page and it is not money CROS can earn, so
+      recording it as one of ours would overstate the campaign, and dropping it
+      silently would hide why the page's own figures do not add up.
+    * a platform named twice is a **contradiction**, not extra information. The
+      lowest rate is kept, because every other tie in this codebase is broken in
+      the direction that cannot overstate what a campaign pays, and the operator
+      is told the page was read two ways.
+    """
+    if not isinstance(value, list):
+        return []
+    entries = [rate for rate in value if isinstance(rate, dict)]
+    kept: dict[str, dict[str, Any]] = {}
+    dropped: set[str] = set()
+    for entry in entries:
+        platform = entry.get("platform")
+        if not isinstance(platform, str) or platform not in _OUR_PLATFORMS:
+            if isinstance(platform, str) and platform:
+                dropped.add(platform)
+            continue
+        cleaned = {k: v for k, v in entry.items() if v is not None}
+        seen = kept.get(platform)
+        if seen is None:
+            kept[platform] = cleaned
+            continue
+        _warn(
+            spec,
+            f"The page was read as stating two different rates for {platform}; "
+            "the lower one is recorded.",
+        )
+        if _as_float(cleaned.get("rate")) < _as_float(seen.get("rate")):
+            kept[platform] = cleaned
+    if dropped:
+        _warn(
+            spec,
+            "The page also pays on "
+            + ", ".join(sorted(dropped))
+            + ", which CROS does not publish to; those rates are not in this spec.",
+        )
+    return list(kept.values())
+
+
+def _as_float(value: object) -> float:
+    """The rate as a number, with anything unreadable sorting last."""
+    try:
+        return float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return float("inf")
+
+
 def _merge_payout(spec: dict[str, Any], answer: dict[str, Any], page: str) -> None:
     payout: dict[str, Any] = {}
     model_type = answer.get("payout_model")
@@ -238,11 +328,9 @@ def _merge_payout(spec: dict[str, Any], answer: dict[str, Any], page: str) -> No
     if isinstance(answer.get("currency"), str) and len(str(answer["currency"])) == 3:
         payout["currency"] = str(answer["currency"]).upper()
 
-    rates = [r for r in answer.get("platform_rates") or [] if isinstance(r, dict)]
+    rates = _platform_rates(spec, answer.get("platform_rates"))
     if rates:
-        payout["platform_rates"] = [
-            {k: v for k, v in rate.items() if v is not None} for rate in rates
-        ]
+        payout["platform_rates"] = rates
     elif answer.get("rate") is not None:
         payout["rate"] = answer["rate"]
 
@@ -380,7 +468,10 @@ _PUBLICATION_SCHEMA: dict[str, Any] = {
     "properties": {
         "allowed_platforms": {
             "type": "array",
-            "items": {"type": "string", "enum": ["tiktok", "instagram", "youtube"]},
+            "items": {
+                "type": "string",
+                "enum": ["tiktok", "instagram", "youtube", "other"],
+            },
             "description": "Platforms the page says clips may be posted on.",
         },
         "max_posts_per_account": _nullable("integer", "Cap on posts from one account."),
@@ -452,7 +543,11 @@ def _dated(value: object, page: str) -> str | None:
 
 def _merge_publication(spec: dict[str, Any], answer: dict[str, Any], page: str) -> None:
     publication: dict[str, Any] = {}
-    platforms = [p for p in answer.get("allowed_platforms") or [] if isinstance(p, str)]
+    platforms = [
+        p
+        for p in answer.get("allowed_platforms") or []
+        if isinstance(p, str) and p in _OUR_PLATFORMS
+    ]
     if platforms:
         publication["allowed_platforms"] = sorted(set(platforms))
     for key in ("starts_at", "ends_at", "submission_deadline"):

@@ -343,3 +343,78 @@ def test_the_parse_is_one_priced_operation_however_many_calls_it_took() -> None:
     assert call.usage.cost.amount == Decimal("0.0075")
     assert call.usage.units["input_tokens"] == 100 * len(SECTIONS)
     assert call.result.model_id == "fake-llm-v1"
+
+
+def test_a_platform_cros_does_not_publish_to_is_dropped_and_named() -> None:
+    """Measured: facebook's $0.75 filed under ``instagram``.
+
+    The page prints Instagram / TikTok / YouTube at $1.00 and facebook at $0.75.
+    With a three-name enum the grammar left the model no way to say "facebook",
+    so it picked the nearest name - and the spec claimed Instagram pays both.
+    """
+    rates = [
+        {
+            "platform": platform,
+            "rate": rate,
+            "minimum_payout": 28.0,
+            "per_creator_cap": 105.0,
+            "minimum_views": None,
+        }
+        for platform, rate in (
+            ("instagram", 1.0),
+            ("tiktok", 1.0),
+            ("youtube", 1.0),
+            ("other", 0.75),
+        )
+    ]
+    result = (
+        SectionedBriefParser(_client(payout=_payout_answer(platform_rates=rates)))
+        .parse(_campaign())
+        .result
+    )
+
+    payout = result.rules.payout
+    assert {rate.platform for rate in payout.platform_rates} == {
+        "instagram",
+        "tiktok",
+        "youtube",
+    }
+    assert all(rate.rate == Decimal("1.0") for rate in payout.platform_rates)
+    assert any("does not publish to" in warning for warning in result.rules.parser_warnings)
+
+
+def test_a_platform_named_twice_keeps_the_lower_rate_and_says_so() -> None:
+    rates = [
+        {
+            "platform": "instagram",
+            "rate": rate,
+            "minimum_payout": 28.0,
+            "per_creator_cap": 105.0,
+            "minimum_views": None,
+        }
+        for rate in (1.0, 0.75)
+    ]
+    result = (
+        SectionedBriefParser(_client(payout=_payout_answer(platform_rates=rates)))
+        .parse(_campaign())
+        .result
+    )
+
+    rates_out = result.rules.payout.platform_rates
+    assert len(rates_out) == 1
+    assert rates_out[0].rate == Decimal("0.75")
+    assert any("two different rates" in warning for warning in result.rules.parser_warnings)
+
+
+def test_other_never_reaches_the_allowed_platforms() -> None:
+    result = (
+        SectionedBriefParser(
+            _client(
+                publication=_publication_answer(allowed_platforms=["tiktok", "other", "instagram"])
+            )
+        )
+        .parse(_campaign())
+        .result
+    )
+
+    assert result.rules.publication.allowed_platforms == ("instagram", "tiktok")

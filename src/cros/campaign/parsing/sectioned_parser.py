@@ -134,7 +134,11 @@ class SectionedBriefParser:
             # declined to name the advertiser must not erase it.
             spec["advertiser"] = campaign.advertiser
         if warnings:
-            spec["parser_warnings"] = tuple(warnings)
+            # Appended, not assigned: a merge raises its own warnings - a rate
+            # for a platform CROS cannot publish to, a platform the page named
+            # twice - and overwriting them here would drop the more specific of
+            # the two kinds.
+            spec["parser_warnings"] = (*warnings, *(spec.get("parser_warnings") or ()))
         if unread:
             spec["unparsed_clauses"] = tuple(unread) + tuple(spec.get("unparsed_clauses") or ())
 
