@@ -27,12 +27,14 @@ import uuid
 from collections.abc import Callable
 from typing import Final
 
+from cros.campaign.parsing import LLMBriefParser, SectionedBriefParser
 from cros.core.config import Settings, get_settings
 from cros.core.content.tagger import TagSuggester
 from cros.core.domain.enums import PublishMode
 from cros.core.errors import ConfigurationError, CrosError
 from cros.core.logging import get_logger
 from cros.core.policies import load_render_policy
+from cros.core.ports.brief_parser import BriefParser
 from cros.core.ports.llm import LLMClient
 from cros.core.ports.publisher import Publisher
 from cros.core.ports.salience import SalienceScanner
@@ -720,6 +722,21 @@ def configure_content_from_settings(settings: Settings | None = None) -> None:
     )
 
 
+def _parser_for(settings: Settings, client: LLMClient) -> BriefParser:
+    """The brief parser this machine's model can actually answer.
+
+    Routed on ``settings.parse_strategy()`` rather than chosen once, for the
+    reason written out in ``Settings.llm_parse_strategy``: a local 8B model
+    handed the whole schema returns a spec with every field null, and the same
+    model asked one question per topic returns the figures correctly. A hosted
+    frontier model needs none of that and would pay five times the input tokens
+    for it.
+    """
+    if settings.parse_strategy() == "sectioned":
+        return SectionedBriefParser(client)
+    return LLMBriefParser(client)
+
+
 def configure_providers_from_settings(
     settings: Settings | None = None, *, strict: bool = False
 ) -> bool:
@@ -764,7 +781,7 @@ def configure_providers_from_settings(
         )
         return False
 
-    campaign_tasks.configure_providers(llm=client)
+    campaign_tasks.configure_providers(llm=client, parser=_parser_for(resolved, client))
     # The same client, two more jobs. Both are wired here, after the key has
     # proved to exist, rather than being two more things that can fail.
     #

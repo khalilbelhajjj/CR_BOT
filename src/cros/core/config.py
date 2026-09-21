@@ -39,6 +39,8 @@ class LogFormat(StrEnum):
 #: invoice. Adding a name here is adding an adapter under
 #: ``cros.infrastructure.providers``; see ``wiring.build_llm_client``.
 LLM_PROVIDERS: frozenset[str] = frozenset({"anthropic", "ollama"})
+#: How the brief is asked for. See ``Settings.llm_parse_strategy``.
+LLM_PARSE_STRATEGIES: frozenset[str] = frozenset({"auto", "single", "sectioned"})
 
 
 class Settings(BaseSettings):
@@ -148,6 +150,24 @@ class Settings(BaseSettings):
     llm_thinking_headroom: Annotated[int, Field(ge=0, le=64_000)] = 4096
     llm_timeout_seconds: Annotated[float, Field(gt=0, le=600)] = 120.0
     llm_max_retries: Annotated[int, Field(ge=0, le=10)] = 2
+    #: **How the brief is asked for: in one question or in five.**
+    #:
+    #: ``single`` hands the model the whole 12,000-character ``RulesSpec``
+    #: schema and asks it to fill in what the brief states. ``sectioned`` asks
+    #: one narrow, separately-constrained question per topic - payout, content,
+    #: publication, audience, leftovers - and assembles the answers.
+    #:
+    #: Measured 2026-09-21 on ``llama3.1:8b`` against a real contentrewards
+    #: page that prints its rate three times: ``single`` returned every field
+    #: null, ``sectioned`` returned every figure correctly. The wall was the
+    #: size of the question, not the size of the model. A frontier model does
+    #: not need the help and pays five times the input tokens for it, which is
+    #: the whole reason this is routed rather than switched.
+    #:
+    #: ``auto`` - the default - reads the provider: local models get
+    #: ``sectioned``, hosted ones get ``single``. Name a strategy explicitly to
+    #: measure one against the other on the same machine.
+    llm_parse_strategy: str = "auto"
 
     #: --- The local model, when ``llm_provider`` is ``ollama`` --------------
     #:
@@ -213,6 +233,35 @@ class Settings(BaseSettings):
                 f"expected one of {', '.join(sorted(LLM_PROVIDERS))}"
             )
         return provider
+
+    @field_validator("llm_parse_strategy")
+    @classmethod
+    def _known_parse_strategy(cls, value: str) -> str:
+        """Refuse a typo here for the same reason the provider does.
+
+        A misspelt strategy falling back to ``single`` would put a local model
+        back in front of the whole schema, and the symptom of that is not an
+        error - it is a spec with every field null that still reaches a human
+        as a campaign nobody could read.
+        """
+        strategy = value.strip().lower()
+        if strategy not in LLM_PARSE_STRATEGIES:
+            raise ValueError(
+                f"{value!r} is not a brief-parsing strategy; "
+                f"expected one of {', '.join(sorted(LLM_PARSE_STRATEGIES))}"
+            )
+        return strategy
+
+    def parse_strategy(self) -> str:
+        """``single`` or ``sectioned``, with ``auto`` resolved by provider.
+
+        Resolved here rather than at the wiring, so that every caller - the
+        worker, the CLI, a test - agrees on what ``auto`` means on this
+        machine.
+        """
+        if self.llm_parse_strategy != "auto":
+            return self.llm_parse_strategy
+        return "sectioned" if self.llm_provider == "ollama" else "single"
 
     # --- Campaign discovery by email (M4+) ----------------------------------
     #: A dedicated mailbox, not a personal one: everything arriving there is
