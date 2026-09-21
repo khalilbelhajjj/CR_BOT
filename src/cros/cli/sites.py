@@ -35,7 +35,7 @@ from pathlib import Path
 
 from cros.campaign.discovery import registered_sites
 from cros.campaign.discovery.guarded_read import PageReader
-from cros.campaign.discovery.site_source import SiteScrapeSource
+from cros.campaign.discovery.site_source import SiteScrapeSource, listing_facts_of
 from cros.campaign.discovery.sites import (
     ClippingSiteScraper,
     flight_payload,
@@ -274,7 +274,7 @@ def _show(campaign_ids: Sequence[str]) -> None:
     campaign that gets parsed should be one somebody picked.
 
     **None of it has been decided upon.** These are the site's claims, carried
-    on the row as ``listing.*`` and printed as they were given. What CROS
+    on the row under ``listing_facts`` and printed as they were given. What CROS
     thinks a campaign is worth comes from the parser and the score, after a
     human asks for one.
     """
@@ -290,8 +290,7 @@ def _show(campaign_ids: Sequence[str]) -> None:
             row = session.get(Campaign, _uuid.UUID(campaign_id))
             if row is None:  # pragma: no cover - ingested and then deleted
                 continue
-            extra = dict(row.extra or {})
-            facts = {k[len("listing.") :]: v for k, v in extra.items() if k.startswith("listing.")}
+            facts = listing_facts_of(row.extra)
             print()
             print(f"  {row.title}")
             print(f"    {row.url}")
@@ -299,7 +298,7 @@ def _show(campaign_ids: Sequence[str]) -> None:
                 # One line, because thirteen labelled lines per campaign is a
                 # wall nobody reads, and the rate has to be findable at a
                 # glance across twenty-five of them.
-                print("    " + "  ".join(f"{label} {value}" for label, value in facts.items()))
+                print("    " + "  ".join(f"{label} {value}" for label, value in facts))
             print(f"    {row.id}")
     print()
 

@@ -327,6 +327,17 @@ class ClippingSiteScraper:
     #: project promised a platform in writing, and spending one to arrive at an
     #: empty shell is spending somebody else's goodwill on a known outcome.
     needs_javascript: ClassVar[bool] = False
+    #: The figures this site prints beside a campaign, in the order it prints
+    #: them - labels only, matching the keys of :attr:`SiteEntry.facts`.
+    #:
+    #: Declared rather than inferred for one reason: a campaign row written
+    #: before 2026-09-21 stored those figures as ``listing.<label>`` keys in a
+    #: ``jsonb`` column, and Postgres re-sorts an object's keys. The order a
+    #: board chose - rate first, because that is what a person looks for - is
+    #: unrecoverable from such a row unless the site still says what it was.
+    #: This is the site still saying it. Empty is fine: the figures are then
+    #: read in whatever order they come back, which is what happened before.
+    fact_labels: ClassVar[tuple[str, ...]] = ()
     #: Whether each campaign has a page of its own worth reading. ``True`` is
     #: the normal case and the better one - the page states the terms, and the
     #: parser reads terms better than a blurb. ``False`` is for the sites whose

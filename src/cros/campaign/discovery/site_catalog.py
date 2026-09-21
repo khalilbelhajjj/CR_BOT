@@ -194,6 +194,11 @@ class ContentRewards(ClippingSiteScraper):
         ("fundedAgo", "funded"),
     )
 
+    #: The same order, as the base class declares it. Derived rather than
+    #: retyped so the two cannot drift - a hand-kept copy of a thirteen-item
+    #: list is a copy that is wrong within a month.
+    fact_labels: ClassVar[tuple[str, ...]] = tuple(label for _field, label in _FACTS)
+
     def entries(self, html: str, *, base_url: str | None = None) -> tuple[SiteEntry, ...]:
         """Every campaign in the page's streamed data, as a candidate.
 

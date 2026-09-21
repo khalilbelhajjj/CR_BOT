@@ -33,17 +33,22 @@ standing rule: nothing on a timer may spend money.
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from typing import Final
 
 from cros.campaign.discovery.consent import FetchGrant
 from cros.campaign.discovery.guarded_read import GuardedReader, PageReader, host_of
-from cros.campaign.discovery.sites import ClippingSiteScraper, SiteEntry, registered_sites
+from cros.campaign.discovery.sites import (
+    ClippingSiteScraper,
+    SiteEntry,
+    registered_sites,
+    site,
+)
 from cros.campaign.discovery.trust import TrustLevel, truncate
 from cros.campaign.discovery.web_text import page_title, strip_html
 from cros.core.clock import Clock, SystemClock
-from cros.core.errors import UnsupportedCapabilityError
+from cros.core.errors import CrosError, UnsupportedCapabilityError
 from cros.core.logging import get_logger
 from cros.core.ports.campaign_source import RawCampaign
 from cros.core.services.idempotency import content_hash
@@ -51,6 +56,18 @@ from cros.core.services.idempotency import content_hash
 logger = get_logger(__name__)
 
 SOURCE_PREFIX: Final[str] = "site"
+
+#: Key on ``Campaign.extra`` holding the listing's own claims, in the order
+#: the board printed them: ``[[label, value], ...]``.
+LISTING_FACTS: Final[str] = "listing_facts"
+
+#: How the same facts were written before 2026-09-21 - one ``listing.<label>``
+#: key each. Still read, because the rows a sweep already brought in carry it
+#: and they are the campaigns the operator is looking at this week. What
+#: ``jsonb`` gives back is sorted by key length, which is the defect that ended
+#: the format; the site's own :attr:`~cros.campaign.discovery.sites.
+#: ClippingSiteScraper.fact_labels` is what puts the order back.
+LISTING_PREFIX: Final[str] = "listing."
 
 #: A brief shorter than this is not a brief. The same floor the listing ingress
 #: uses and for the same reason: sites serve interstitials, consent walls and
@@ -280,17 +297,85 @@ class SiteScrapeSource:
                 "site_name": scraper.name,
                 "listing_url": scraper.listing_url,
                 "content_sha256": digest,
-                # **What the listing claimed, kept beside the brief.** Prefixed
-                # so nothing can confuse one of these with a figure CROS
-                # decided: every key here is the site's word, and the parser,
-                # the gates, the score and the payout all read the brief and
-                # the spec, never this. It exists so a person can look at
-                # twenty-five campaigns on a phone - rate, how much of the pool
-                # is left, which platforms - and choose which one is worth
-                # paying to parse. See ``SiteEntry.facts``.
-                **{f"listing.{label}": value for label, value in entry.facts.items()},
+                # **What the listing claimed, kept beside the brief.** Under
+                # one key so nothing can confuse one of these with a figure
+                # CROS decided: every pair here is the site's word, and the
+                # parser, the gates, the score and the payout all read the
+                # brief and the spec, never this. It exists so a person can
+                # look at twenty-five campaigns on a phone - rate, how much of
+                # the pool is left, which platforms - and choose which one is
+                # worth paying to parse. See ``SiteEntry.facts``.
+                #
+                # **A list, because a dict would lose the order.** These were
+                # thirteen ``listing.<label>`` keys until 2026-09-21, and
+                # ``extra`` is a ``jsonb`` column: Postgres sorts an object's
+                # keys by length and then by bytes, so what came back was
+                # "left, pays, brand, ... rate per 1k" - the one figure a
+                # person is looking for, sorted to the bottom. A board leads
+                # with the rate on purpose, and that ordering is information.
+                # A JSON array keeps it.
+                LISTING_FACTS: [[label, value] for label, value in entry.facts.items()],
             },
         )
 
 
-__all__ = ["MIN_BRIEF_CHARS", "SOURCE_PREFIX", "SiteScrapeSource"]
+def listing_facts_of(extra: Mapping[str, object] | None) -> tuple[tuple[str, str], ...]:
+    """What the board printed beside a campaign, for a reader of the row.
+
+    Shared by the phone card and the ``sites`` CLI so the two cannot drift on
+    which keys count as the site's claim - the distinction the prefix and the
+    key exist to protect.
+
+    **A row in the old shape has its order put back.** ``jsonb`` re-sorted
+    those keys by length, so what came back was "left, pays, brand, ... rate
+    per 1k" - the figure a person looks for, last of thirteen. The site still
+    declares the order it prints them in, so a legacy row is re-read through
+    that declaration rather than shown as Postgres happens to return it. A site
+    that declares nothing, or a label it no longer prints, keeps the order it
+    came back in: putting a figure somewhere on the card beats dropping it.
+    """
+    extra = extra or {}
+    facts = extra.get(LISTING_FACTS)
+    if isinstance(facts, list):
+        return tuple(
+            (str(pair[0]), str(pair[1]))
+            for pair in facts
+            if isinstance(pair, (list, tuple)) and len(pair) == 2 and str(pair[1]).strip()
+        )
+    legacy = tuple(
+        (key[len(LISTING_PREFIX) :], str(value))
+        for key, value in extra.items()
+        if key.startswith(LISTING_PREFIX) and str(value).strip()
+    )
+    return _in_declared_order(legacy, str(extra.get("site") or ""))
+
+
+def _in_declared_order(
+    facts: tuple[tuple[str, str], ...], site_id: str
+) -> tuple[tuple[str, str], ...]:
+    """Re-sort ``facts`` into the order ``site_id`` says it prints them in."""
+    if not site_id or len(facts) < 2:
+        return facts
+    try:
+        declared = site(site_id).fact_labels
+    except CrosError:
+        # A row from a site that has since been removed from the registry. Its
+        # figures are still true and still worth reading; only their order is
+        # lost, and it was already lost.
+        return facts
+    if not declared:
+        return facts
+    # A label the site no longer declares sorts to the end rather than out of
+    # the card: this function re-orders, it never filters.
+    rank = {label: position for position, label in enumerate(declared)}
+    return tuple(sorted(facts, key=lambda fact: rank.get(fact[0], len(rank))))
+
+
+__all__ = [
+    "LISTING_FACTS",
+    "LISTING_PREFIX",
+    "MIN_BRIEF_CHARS",
+    "SOURCE_PREFIX",
+    "SiteScrapeSource",
+    "listing_facts_of",
+]

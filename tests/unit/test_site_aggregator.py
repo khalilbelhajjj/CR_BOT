@@ -23,7 +23,11 @@ import pytest
 
 from cros.campaign.discovery.consent import FetchGrant
 from cros.campaign.discovery.guarded_read import PageReader
-from cros.campaign.discovery.site_source import MIN_BRIEF_CHARS, SiteScrapeSource
+from cros.campaign.discovery.site_source import (
+    MIN_BRIEF_CHARS,
+    SiteScrapeSource,
+    listing_facts_of,
+)
 from cros.campaign.discovery.sites import (
     ClippingSiteScraper,
     SiteEntry,
@@ -317,6 +321,96 @@ def test_a_campaign_read_from_the_platform_itself_is_verified() -> None:
     assert "example.com" in found[0].metadata["trust_reason"]
     # Read by the Telegram alert, which names the site for a human.
     assert found[0].metadata["site_name"] == "Example Clips"
+
+
+def test_the_listing_s_own_figures_are_carried_onto_the_campaign_in_order() -> None:
+    """The write half of what a phone card and ``sites --show`` read.
+
+    **A list, not thirteen keys.** ``extra`` is ``jsonb``, and Postgres sorts
+    an object's keys by length then bytes - so under the old
+    ``listing.<label>`` shape the figures came back "left, pays, brand, ...
+    rate per 1k", with the one figure a person is looking for sorted to the
+    bottom of thirteen. A board leads with the rate deliberately; that order is
+    information and an array keeps it.
+    """
+
+    class _Board(_Site):
+        site_id = "ordered"
+        display_name = "Ordered Board"
+        listing_url = "https://example.com/campaigns/"
+
+        def entries(self, html: str, *, base_url: str | None = None) -> tuple[SiteEntry, ...]:
+            return (
+                SiteEntry(
+                    site_id=self.site_id,
+                    url="https://example.com/c/1",
+                    title="Row",
+                    facts={"rate per 1k": "$1.50", "left": "$4,200", "brand": "MrBeast"},
+                ),
+            )
+
+    found = _source(_Board(), grants=(_grant("example.com"),)).fetch()
+
+    assert found[0].metadata["listing_facts"] == [
+        ["rate per 1k", "$1.50"],
+        ["left", "$4,200"],
+        ["brand", "MrBeast"],
+    ]
+    # And never as a figure CROS decided: the parser, the gates, the score and
+    # the payout read the brief and the spec, never this.
+    assert "rate" not in found[0].metadata
+
+
+def test_a_row_written_in_the_old_shape_has_its_order_put_back() -> None:
+    """The fifty-two campaigns already on file, read the way the board wrote them.
+
+    ``jsonb`` re-sorted their keys by length, so "rate per 1k" - eleven
+    characters and the first thing a person looks for - came back last of
+    thirteen. The site still declares the order it prints them in, and that
+    declaration is what recovers it.
+    """
+    legacy = {
+        "site": "contentrewards",
+        "listing.left": "$4,533",
+        "listing.pays": "cpm",
+        "listing.brand": "Yomi Denzel Clipping",
+        "listing.budget used": "98%",
+        "listing.rate per 1k": "$1",
+    }
+
+    assert [label for label, _value in listing_facts_of(legacy)] == [
+        "brand",
+        "rate per 1k",
+        "pays",
+        "budget used",
+        "left",
+    ]
+
+
+def test_a_row_from_a_site_nobody_declares_any_more_keeps_its_figures() -> None:
+    """Re-ordering is not filtering.
+
+    A site removed from the registry, or a label it has stopped printing, has
+    lost its order - which was already lost. Dropping the figures instead would
+    be losing the campaign's only readable terms to a tidy-up.
+    """
+    facts = listing_facts_of({"site": "gone", "listing.rate per 1k": "$1", "listing.x": "y"})
+
+    assert dict(facts) == {"rate per 1k": "$1", "x": "y"}
+
+    known = listing_facts_of(
+        {"site": "contentrewards", "listing.rate per 1k": "$1", "listing.mystery": "?"}
+    )
+    assert [label for label, _value in known] == ["rate per 1k", "mystery"]
+
+
+def test_the_new_shape_is_never_re_sorted() -> None:
+    """It arrived in the site's order and nothing has touched it since."""
+    facts = listing_facts_of(
+        {"site": "contentrewards", "listing_facts": [["left", "$1"], ["brand", "X"]]}
+    )
+
+    assert facts == (("left", "$1"), ("brand", "X"))
 
 
 def test_a_page_that_changed_since_the_last_sweep_is_the_same_campaign() -> None:

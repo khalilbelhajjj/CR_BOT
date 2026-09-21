@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,7 +38,13 @@ class RawCampaign:
     raw_brief: str
     discovered_at: datetime
     advertiser: str | None = None
-    metadata: dict[str, str] = field(default_factory=dict)
+    #: Whatever the ingress knows beside the brief, on its way to the row's
+    #: ``extra`` (a ``jsonb`` column). ``Any`` rather than ``str`` because the
+    #: values are JSON, not text: the site ingress carries the listing's own
+    #: figures here as ``[[label, value], ...]``, an ordered list precisely
+    #: because a JSON *object* would have its keys re-sorted by Postgres. Read
+    #: by people and by nothing that decides.
+    metadata: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not self.external_id.strip():
