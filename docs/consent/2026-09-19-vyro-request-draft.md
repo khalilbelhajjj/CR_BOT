@@ -1,9 +1,15 @@
 # Vyro: the request to send, and why it is a letter and not a renderer
 
-**Status: draft, unsent.** Nothing in CROS reads `vyro.com`. The catalogue entry
-in `campaign/discovery/site_catalog.py` is declared and never fetched, because
-no grant exists and `site_source.py` skips a site with no live grant. This file
-is what would change that.
+**Status: SENT 2026-09-21** to `team@vyro.com` from the operator's own
+address, signed *Khalil Belhadj*, subject *Permission for automated access to
+public campaign pages*. Gmail thread `1a0c64e5a84b8f59`. The text below is what
+went out, verbatim apart from the section signs (`5.1(g)` rather than `§5.1(g)`,
+because the outgoing mail is plain text). No reply yet.
+
+Nothing in CROS reads `vyro.com` yet, and nothing will until a reply is on file.
+The catalogue entry in `campaign/discovery/site_catalog.py` is declared and
+never fetched, because no grant exists and `site_source.py` skips a site with no
+live grant. A reply is what changes that - see the last section.
 
 It is kept here for a second reason: **the letter that won Whop's authorisation
 was never saved.** Only the reply was
@@ -11,12 +17,12 @@ was never saved.** Only the reply was
 worked once and we cannot re-read what we said. This time the outgoing text is
 on file before it is sent.
 
-## Two things to do before sending, and one not to do
+## Two things done before sending, and one still not to do
 
-1. **Send from the operator's own address**, as a person describing their own
+1. **Sent from the operator's own address**, as a person describing their own
    work. The Whop request was sent that way on 2026-08-27 and answered in three
    weeks.
-2. **Send to `team@vyro.com`.** It is the address Vyro publishes in the footer
+2. **Sent to `team@vyro.com`.** It is the address Vyro publishes in the footer
    of their own Terms page, read 2026-09-19. `privacy@vyro.com` is the *dispute*
    notice address under §9 and `copyright@vyro.com` is for DMCA - neither is
    this.
@@ -82,7 +88,7 @@ one breath.
 >
 > Thank you for your time,
 >
-> [name]
+> Khalil Belhadj
 
 ## What to do with a reply
 
