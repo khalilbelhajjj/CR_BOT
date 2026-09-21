@@ -58,7 +58,12 @@ from cros.core.domain.enums import (
 from cros.core.domain.events import Actor, EntityType, EventType
 from cros.core.domain.rules_spec import RulesSpec
 from cros.core.economics import AccountCapacity, CampaignScore, ScoreContext, best_of
-from cros.core.errors import CrosError, ProviderCreditError, ProviderError
+from cros.core.errors import (
+    CrosError,
+    ProviderCreditError,
+    ProviderError,
+    ProviderUnavailableError,
+)
 from cros.core.ethical import MODEL_JUDGEMENT, EthicalGate, EthicalVerdict
 from cros.core.legal import LegalVerdict, legal_gate
 from cros.core.logging import get_logger
@@ -306,6 +311,41 @@ def parse_campaign(campaign_id: uuid.UUID) -> dict[str, Any]:
         result = call.result
         usage = call.usage
         failure: ProviderError | None = None
+    except (ProviderUnavailableError, ProviderCreditError) as exc:
+        # **Nothing about the brief is wrong, so nothing about the brief is
+        # written.** The model was unreachable or the account was unpaid; the
+        # words on the page were never read. Recording that as a spec that
+        # understood nothing is not the truth - it is an outage wearing a
+        # verdict's clothes, and it does lasting damage, because the row is
+        # keyed on ``(campaign, parser_version, content_hash)`` and the cache
+        # hit above would hand that empty spec back forever. One crashed model
+        # would permanently cost the campaign its terms.
+        #
+        # So the walk stops here instead, at DEDUPED, with the outage as its
+        # error. The campaign is exactly where a retry can pick it up.
+        # ``ProviderCreditError``'s own docstring has said this since
+        # 2026-09-08 - "routing it to human review as an unparseable campaign
+        # would put the operator in front of the wrong question entirely" -
+        # and this is the line that finally obeys it. Found 2026-09-21, when
+        # Ollama's llama-server crashed on an unsupported Vulkan backend and
+        # a campaign arrived at REVIEW_REQUIRED with no payout, no platforms
+        # and no content types, indistinguishable from a brief that states
+        # none.
+        if isinstance(exc, ProviderCreditError) and exc.context.get("provider"):
+            # Still written down, for the reason below: an unpaid account
+            # fails every call the same way, and the only other evidence is a
+            # pile of campaigns that stopped.
+            with session_scope() as session:
+                runway_store.record_refusal(
+                    session, str(exc.context["provider"]), detail=exc.message
+                )
+        logger.warning(
+            "parse_campaign.provider_unavailable",
+            campaign_id=str(campaign_id),
+            error=exc.message,
+            consequence="campaign stays at DEDUPED; no rules row written",
+        )
+        raise
     except ProviderError as exc:
         # Not retried and not swallowed. The model answered, the answer was
         # unusable, and asking again produces another unusable answer. Recorded
@@ -319,20 +359,6 @@ def parse_campaign(campaign_id: uuid.UUID) -> dict[str, Any]:
         )
         usage = None
         failure = exc
-
-    if isinstance(failure, ProviderCreditError) and failure.context.get("provider"):
-        # **Written down here, not just logged.** An unpaid account fails every
-        # call the same way, so without this the operator's only evidence is a
-        # growing pile of campaigns that "could not be parsed" - which reads as
-        # a model problem and sends them to look at the wrong thing. Recorded,
-        # it becomes a top-up on the same Telegram digest as everything else.
-        #
-        # The provider is read off the error rather than named here, so this
-        # stays true the day a second paid model is wired.
-        with session_scope() as session:
-            runway_store.record_refusal(
-                session, str(failure.context["provider"]), detail=failure.message
-            )
 
     with session_scope() as session:
         campaign_rules_store.save(session, campaign_id=campaign_id, result=result)
