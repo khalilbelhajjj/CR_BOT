@@ -57,6 +57,18 @@ def create_db_engine(settings: Settings | None = None) -> Engine:
             cursor.execute("SET TIME ZONE 'UTC'")
         finally:
             cursor.close()
+        # **Hand the connection back with no transaction open.** psycopg is not
+        # in autocommit here, so the three statements above have started one,
+        # and a brand-new connection goes straight from this listener to its
+        # caller without the pool's reset ever running. A caller that then asks
+        # for ``isolation_level="AUTOCOMMIT"`` - which is what
+        # :mod:`walk_lock` does to hold an advisory lock - is refused by the
+        # driver with *can't change 'autocommit' now: connection in
+        # transaction status INTRANS*, and since the walk lock is claimed
+        # before any step runs, that refusal stopped **every** campaign,
+        # asset and clip walk in the process. Found 2026-09-21 against a
+        # database holding 59 campaigns that had never left ``DISCOVERED``.
+        dbapi_connection.commit()  # type: ignore[attr-defined]
 
     return engine
 
