@@ -52,7 +52,13 @@ logger = get_logger(__name__)
 
 
 class CampaignAlerter:
-    """Sends one rich card per newly parsed campaign, at most once each.
+    """Sends one rich card per campaign found or read, at most once each.
+
+    Two moments, not one. A sweep brings in campaigns nobody has paid to read
+    and, under the operator's standing rule, a parse is a human's dispatch - so
+    a card goes out when a campaign is *found*, carrying what the board claimed
+    about it, and again when somebody has had its brief read. The first asks
+    whether it is worth reading; the second answers it.
 
     ``control_for`` is the same factory the poll loop uses to answer a command,
     so an alert is built exactly like a reply and reaches the same chat. Passed

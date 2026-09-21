@@ -70,6 +70,11 @@ _MAX_MESSAGE = 3500
 #: Campaigns shown in a sweep card. Enough to see where the work went,
 #: few enough that a phone does not scroll for a minute.
 _SWEEP_LINES = 6
+#: How wide a packed line of listing figures may get before it wraps. Telegram
+#: wraps on its own at whatever the handset's width is; this is narrower on
+#: purpose, so the break falls between two figures rather than through one.
+_FACT_LINE = 38
+_FACT_SEPARATOR = " · "
 
 
 #: The instruction a parked campaign gets, one per remedy, verbatim.
@@ -188,7 +193,23 @@ def campaign_alert_card(alert: CampaignAlert) -> str:
     campaign, and printing "0.00" for it would invert that. A missing niche
     means the brief named no audience, which is normal. A missing summary means
     the parser could not read the brief at all, which is not.
+
+    **And one card is two cards.** A campaign a sweep just found has no brief
+    read and no spec, so four of those five lines would be "nobody could read
+    it" - which is false and, worse, is the exact sentence a genuinely failed
+    parse prints. So an unparsed campaign gets its own shorter card, built out
+    of what the *listing* claimed, and it says plainly that nothing has been
+    read yet. See :func:`_unparsed_alert_card`.
+
+    **The listing's figures stay on the card after the parse.** A brief states
+    the terms; it does not state that 96% of the pool is already spent and $83
+    is left, and that is decisive for the question this card asks. So what the
+    board claimed rides along under the terms, still labelled as the board's
+    word and still read by nothing that decides.
     """
+    if not alert.parsed:
+        return _unparsed_alert_card(alert)
+
     site = alert.site_name or "source inconnue"
     lines = [
         f"🚀 Nouvelle Campagne ({site})",
@@ -200,6 +221,11 @@ def campaign_alert_card(alert: CampaignAlert) -> str:
     if alert.url:
         lines.append(f"🔗 Lien : {alert.url}")
 
+    if alert.listing_facts:
+        lines.append("")
+        lines.append("📋 Ce que le site annonçait (non vérifié) :")
+        lines.extend(_listing_lines(alert.listing_facts))
+
     if alert.needs_review:
         lines.append("")
         lines.append(
@@ -210,6 +236,82 @@ def campaign_alert_card(alert: CampaignAlert) -> str:
     lines.append("")
     lines.append(f"id {alert.campaign_id}")
     return "\n".join(lines)
+
+
+def _unparsed_alert_card(alert: CampaignAlert) -> str:
+    """A campaign a sweep found, before anybody has paid to read its brief.
+
+    **The question this card asks is not the other one's.** The parsed card
+    asks "cut this or not"; this one asks "is this worth reading", and the only
+    honest material for that is what the board itself printed. So every figure
+    here is labelled as the site's claim, once, at the top - not per line,
+    which would be a wall - and none of it has been through the parser, the
+    score or the payout model. A rate here is a rate *the site says*.
+
+    **All of them, and not one per line.** Rendered against the real sweep on
+    2026-09-21 a contentrewards campaign carries eleven figures, and eight of
+    those cards arrive in one pass: one label per line is ninety lines to
+    scroll past on a phone. Dropping some of them is the other wrong answer -
+    which eleven is a judgement about a site this module has no business
+    making. So they are packed, in the site's own order. See
+    :func:`_listing_lines`.
+
+    **Why it does not borrow the CPM line.** The parsed card's CPM line is a
+    figure CROS read and checked the unit of. The listing's "rate per 1k" is a
+    string off a page, and printing it on that line would make the two
+    indistinguishable on a phone - which is the one place they must not be.
+    """
+    site = alert.site_name or "source inconnue"
+    lines = [
+        f"🔎 Campagne repérée ({site})",
+        f"Titre : {alert.title}",
+        "",
+    ]
+    if alert.listing_facts:
+        lines.append("📋 Ce que le site annonce (non vérifié) :")
+        lines.extend(_listing_lines(alert.listing_facts))
+    else:
+        # A listing that printed nothing beside the campaign. Said out loud,
+        # because the alternative is a card with a title and a link on it that
+        # reads like the sweeper losing half its work.
+        lines.append("📋 Le site n'annonce aucun chiffre à côté de cette campagne.")
+
+    if alert.url:
+        lines.append("")
+        lines.append(f"🔗 Lien : {alert.url}")
+
+    lines.append("")
+    lines.append("⏸ Brief pas encore lu - personne n'a payé pour le parser.")
+    lines.append("")
+    lines.append(f"id {alert.campaign_id}")
+    return "\n".join(lines)
+
+
+def _listing_lines(facts: tuple[tuple[str, str], ...]) -> list[str]:
+    """A board's figures packed onto as few lines as a phone can read.
+
+    The order is the site's and is never re-sorted: a board leads with the rate
+    because that is what somebody is looking for, and that ordering is the only
+    ranking this card has. Packing keeps it while spending three lines on
+    eleven figures instead of eleven.
+
+    ``textwrap`` is not used: it breaks on spaces, and a label like "rate per
+    1k" has two. A figure split across two lines is worse than a long line.
+    """
+    lines: list[str] = []
+    current = ""
+    for label, value in facts:
+        piece = f"{label} {value}"
+        if not current:
+            current = piece
+        elif len(current) + len(_FACT_SEPARATOR) + len(piece) <= _FACT_LINE:
+            current = f"{current}{_FACT_SEPARATOR}{piece}"
+        else:
+            lines.append(f"   {current}")
+            current = piece
+    if current:
+        lines.append(f"   {current}")
+    return lines
 
 
 def _summary_of(alert: CampaignAlert) -> str:

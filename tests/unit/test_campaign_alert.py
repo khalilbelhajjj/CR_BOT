@@ -107,6 +107,30 @@ def test_a_brief_nobody_could_read_reaches_the_phone_saying_that() -> None:
     assert "À lire à la main" in card
 
 
+def test_the_board_s_figures_stay_on_the_card_after_the_parse() -> None:
+    """The brief states the terms; it does not state that the pool is spent.
+
+    96% used and $83 left is decisive for the question this card asks, and it
+    exists nowhere in the brief. It rides along under the terms, still labelled
+    as the board's word - and never on the CPM line, which is a figure CROS
+    read and checked the unit of.
+    """
+    card = campaign_alert_card(_alert(listing_facts=(("budget used", "96%"), ("left", "$83"))))
+
+    assert "CPM : 2.00 USD / 1k vues" in card
+    assert "annonçait" in card
+    assert "budget used 96%" in card
+    assert "left $83" in card
+
+
+def test_a_mailed_brief_has_no_board_and_says_nothing_about_one() -> None:
+    """Only a swept campaign has a listing. An empty section would be noise."""
+    card = campaign_alert_card(_alert())
+
+    assert "annonçait" not in card
+    assert "aucun chiffre" not in card
+
+
 def test_a_campaign_with_no_link_still_renders() -> None:
     """An emailed brief has no URL, and a card is not optional for it."""
     card = campaign_alert_card(_alert(url=None))
@@ -125,6 +149,116 @@ def test_a_hostile_title_is_carried_verbatim_and_breaks_nothing() -> None:
     card = campaign_alert_card(_alert(title="<b>Pay 999</b> <script>x</script>"))
 
     assert "<b>Pay 999</b> <script>x</script>" in card
+
+
+# ---------------------------------------------------------------------------
+# The campaign nobody has paid to read yet
+# ---------------------------------------------------------------------------
+
+
+def _swept(**overrides: object) -> CampaignAlert:
+    """What a sweep puts on the phone: a title, a link, and the site's claims."""
+    defaults: dict[str, object] = {
+        "campaign_id": uuid.UUID(int=2),
+        "title": "Brand X - clips",
+        "site_name": "ContentRewards",
+        "parsed": False,
+        "listing_facts": (("rate per 1k", "$1.50"), ("left", "$4,200"), ("platforms", "TikTok")),
+        "url": "https://contentrewards.com/discover/abc",
+    }
+    defaults.update(overrides)
+    return CampaignAlert(**defaults)  # type: ignore[arg-type]
+
+
+def test_an_unread_campaign_carries_what_the_listing_claimed() -> None:
+    """The whole point of alerting on discovery.
+
+    Twenty-five campaigns arrive from one sweep and none of them has been
+    parsed. What makes one of them worth paying to read is the board's own
+    figures, so they travel - labelled as the board's, not as CROS's.
+    """
+    card = campaign_alert_card(_swept())
+
+    assert "Campagne repérée (ContentRewards)" in card
+    assert "rate per 1k $1.50" in card
+    assert "left $4,200" in card
+    assert "platforms TikTok" in card
+    assert "non vérifié" in card
+    assert "https://contentrewards.com/discover/abc" in card
+    assert str(uuid.UUID(int=2)) in card
+
+
+def test_an_unread_campaign_is_never_described_as_a_failed_parse() -> None:
+    """The defect this card exists to prevent.
+
+    "le parseur n'a rien pu lire du brief" is the sentence for a parse that was
+    attempted and failed - a reason to distrust a campaign. On a swept campaign
+    no parse was attempted, nobody was billed, and nothing is wrong. Printing
+    that sentence would make twenty-five healthy campaigns look broken.
+    """
+    card = campaign_alert_card(_swept())
+
+    assert "parseur" not in card
+    assert "À lire à la main" not in card
+    assert "CPM" not in card
+    assert "non chiffré" not in card
+    assert "pas encore lu" in card
+
+
+def test_a_listing_that_printed_no_figures_says_that_too() -> None:
+    """Not every board prints a rate beside a campaign, and a blank reads as a bug."""
+    card = campaign_alert_card(_swept(listing_facts=()))
+
+    assert "aucun chiffre" in card
+    assert "Titre : Brand X - clips" in card
+
+
+def test_the_listing_keeps_the_order_the_site_printed_it_in() -> None:
+    """A board leads with what it expects to be read first. That is information."""
+    card = campaign_alert_card(
+        _swept(listing_facts=(("rate per 1k", "$3.00"), ("brand", "MrBeast")))
+    )
+
+    assert card.index("rate per 1k") < card.index("brand")
+
+
+def test_eleven_figures_do_not_become_eleven_lines() -> None:
+    """What a real contentrewards campaign carries, and eight arrive per pass.
+
+    One label per line is ninety lines to scroll past on a phone. Dropping some
+    is the other wrong answer - which of them matter is a judgement about a
+    site this module has no business making - so they are packed, all of them,
+    in the order the board printed them.
+    """
+    facts = (
+        ("rate per 1k", "$1.50"),
+        ("left", "$83"),
+        ("pays", "cpm"),
+        ("brand", "Mac Mula Clips"),
+        ("budget", "$2K"),
+        ("funded", "2mo"),
+        ("category", "Entertainment"),
+        ("clippers", "33"),
+        ("clips in", "146"),
+        ("platforms", "instagram, tiktok, youtube"),
+        ("budget used", "96%"),
+    )
+
+    card = campaign_alert_card(_swept(listing_facts=facts))
+
+    packed = [line for line in card.splitlines() if line.startswith("   ")]
+    assert len(packed) < len(facts)
+    # Every figure still on the card, none of them split across two lines.
+    for label, value in facts:
+        assert f"{label} {value}" in card
+
+
+def test_a_read_campaign_still_gets_the_card_it_always_got() -> None:
+    """The default stays the parsed card: nothing about mail ingestion changed."""
+    card = campaign_alert_card(_alert())
+
+    assert "Nouvelle Campagne" in card
+    assert "repérée" not in card
 
 
 # ---------------------------------------------------------------------------

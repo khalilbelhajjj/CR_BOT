@@ -216,6 +216,19 @@ class CampaignAlert:
     #: the alert can say "this one needs you to read it" rather than presenting
     #: a half-parsed brief as a decided one.
     needs_review: bool = False
+    #: **False when the brief has not been read yet**, which is the state every
+    #: campaign a sweep finds is in. It is not a degraded version of a parsed
+    #: alert: it is the earlier, cheaper message, and it exists because a
+    #: campaign can be *chosen* long before anybody pays to parse it. The card
+    #: says which of the two it is rather than letting an absent summary imply
+    #: a parser that failed.
+    parsed: bool = True
+    #: **What the listing claimed, in the site's own words, label first.** The
+    #: figures a board prints beside a campaign - rate, budget left, platforms -
+    #: carried here so the operator can judge one on a phone before spending
+    #: anything on it. Strings, never numbers, and read by nothing that decides:
+    #: the same rule as ``listing.*`` on the row. See ``discovery/sites.py``.
+    listing_facts: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

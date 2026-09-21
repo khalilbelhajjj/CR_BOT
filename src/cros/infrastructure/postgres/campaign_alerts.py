@@ -1,4 +1,4 @@
-"""Newly parsed campaigns, read forward once, with their terms attached.
+"""Campaigns found and campaigns read, forward once, with their terms attached.
 
 The sibling of ``announcements.py`` and built the same way - a cursor over
 ``events``, one row in ``system_flags`` - and the differences are all downstream
@@ -6,10 +6,19 @@ of what each message is for.
 
 ``announcements`` counts: it fetches only the allowlisted event types, turns
 them into "3 new campaigns found", and never looks at the entities behind them.
-This one is subscribed to exactly one event, ``CAMPAIGN_PARSED``, and then goes
-and *reads the campaign*: its title, its link, and the ``RulesSpec`` the parse
-produced. That is what makes one message judgeable - the operator's loop is
-find, judge, cut, and judging happens on the summary, the niche and the rate.
+This one is subscribed to two events, :data:`ALERTED`, and then goes and *reads
+the campaign*: its title, its link, what the listing claimed about it, and the
+``RulesSpec`` a parse produced if one has. That is what makes one message
+judgeable - the operator's loop is find, judge, cut, and judging happens on the
+summary, the niche and the rate.
+
+**A pass is measured in cards, not in rows.** An event whose campaign has been
+deleted produces no card, and this database holds eighty-eight of them in a
+row - one sweep from 2026-09-19 whose campaigns were purged. Reading a fixed
+eight *events* per pass meant eleven passes that buzzed nobody before the first
+real card, with fifty-two live campaigns waiting behind them. So the scan runs
+until it has a pass's worth of cards or runs out of events, bounded by
+:data:`SCAN_CEILING` so one pass can never walk the whole log.
 
 **Its own cursor, and that is not duplication.** Two channels reading the same
 log for different purposes must be able to be behind by different amounts, and
@@ -39,6 +48,7 @@ from typing import Any, Final
 from sqlalchemy import func, or_, select, tuple_
 from sqlalchemy.orm import Session
 
+from cros.campaign.discovery.site_source import listing_facts_of
 from cros.core.clock import Clock, SystemClock, ensure_utc
 from cros.core.domain.events import EventType
 from cros.core.notify import CampaignAlert
@@ -57,6 +67,40 @@ MAX_PER_PASS: Final[int] = 8
 #: How much of a parser summary travels to the phone. Long enough to judge a
 #: campaign on, short enough that eight of them are not a wall.
 MAX_SUMMARY: Final[int] = 400
+
+#: The most *events* one pass will read looking for those alerts. It bounds the
+#: work a single tick can do when the log ahead is full of events that produce
+#: no card - a purged sweep, an ingress that was rolled back - so a pass stays
+#: a pass rather than becoming a walk of the whole table. Reached rather than
+#: exhausted, the batch is empty, the cursor still moves, and the next tick
+#: picks up where this one stopped: progress is made either way.
+SCAN_CEILING: Final[int] = 500
+
+#: How many events a scanning round trip fetches, as a multiple of the cards
+#: wanted. Four is enough that the ordinary pass - where nearly every event has
+#: a campaign behind it - finishes in one query, and small enough that a pass
+#: through dead history is not one query per event.
+_SCAN_CHUNK: Final[int] = 4
+
+#: **The two moments a campaign is worth a message, not one.**
+#:
+#: ``CAMPAIGN_PARSED`` was the only one for as long as every campaign arrived
+#: by mail and was parsed on the way in. A sweep breaks that: it brings in
+#: twenty-five campaigns nobody has paid to read, and under the operator's
+#: standing rule a parse is a human's dispatch, so those twenty-five would sit
+#: in the database being *nothing to anybody* until somebody opened a terminal
+#: and ran ``cros.cli.sites --show``. That is the one thing this deployment is
+#: not allowed to require. So discovery alerts too, carrying what the listing
+#: claimed, and the parse alerts again with what the brief actually said.
+#:
+#: Two cards for one campaign is the intended shape, not a duplicate: the
+#: first asks "is this worth paying to read", the second answers it. They are
+#: minutes to days apart and the second only exists because the operator asked
+#: for it.
+ALERTED: Final[tuple[EventType, ...]] = (
+    EventType.CAMPAIGN_DISCOVERED,
+    EventType.CAMPAIGN_PARSED,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,70 +121,104 @@ class AlertBatch:
 
 
 class CampaignAlertStore:
-    """Campaigns parsed since the last alert went out."""
+    """Campaigns found or read since the last alert went out."""
 
     def __init__(self, clock: Clock | None = None) -> None:
         self._clock = clock or SystemClock()
 
     def pending(self, session: Session, *, limit: int = MAX_PER_PASS) -> AlertBatch:
-        """The next campaigns to alert about, oldest first."""
-        statement = (
-            select(Event)
-            .where(Event.event_type == EventType.CAMPAIGN_PARSED.value)
-            .order_by(Event.occurred_at.asc(), Event.id.asc())
-        )
+        """The next campaigns to alert about, oldest first.
 
-        cursor = self._cursor(session)
-        if cursor is not None:
-            moment, last_id = cursor
-            statement = statement.where(
-                or_(
-                    Event.occurred_at > moment,
-                    tuple_(Event.occurred_at, Event.id) > (moment, last_id),
-                )
-            )
+        Reads forward in chunks until it has ``limit`` cards, runs out of
+        events, or hits :data:`SCAN_CEILING`. The cursor in the returned batch
+        is the last event *read*, not the last one that produced a card, so the
+        events that produced nothing are passed for good rather than re-read on
+        every tick for ever.
+        """
+        # One campaign discovered *and* parsed before either was sent is one
+        # card, not two. The two-card shape is about two moments a person lives
+        # through - find it, then read it - and both events arriving inside one
+        # pass means the operator never saw the first. The parsed card wins: it
+        # carries the brief's own terms, which the listing's claims were only
+        # ever standing in for.
+        by_campaign: dict[uuid.UUID, CampaignAlert] = {}
+        after = self._cursor(session)
+        last: tuple[datetime, uuid.UUID] | None = None
+        scanned = 0
+        exhausted = False
 
-        # One more than the cap tells us *whether* there is a remainder for
-        # free. How big it is takes a count, and only when there is one - the
-        # common pass reads nothing extra, and the pass that does is the one
-        # whose number is about to be logged and read.
-        rows = list(session.execute(statement.limit(limit + 1)).scalars())
-        overflow = 0
-        if len(rows) > limit:
-            overflow = self._count_pending(session, statement) - limit
-        rows = rows[:limit]
-        if not rows:
+        chunk = max(1, limit) * _SCAN_CHUNK
+        while len(by_campaign) < limit and scanned < SCAN_CEILING:
+            rows = list(session.execute(self._events_after(after).limit(chunk)).scalars())
+            if not rows:
+                exhausted = True
+                break
+            scanned += len(rows)
+            for row in rows:
+                if row.entity_id is None:  # pragma: no cover - defensive
+                    continue
+                already = by_campaign.get(row.entity_id)
+                if already is not None and row.event_type != EventType.CAMPAIGN_PARSED.value:
+                    continue
+                # A campaign already carded does not spend a slot a second
+                # time, so the cap counts campaigns rather than cards built.
+                if already is None and len(by_campaign) >= limit:
+                    break
+                alert = self._alert_for(session, row.entity_id, event_type=row.event_type)
+                if alert is not None:
+                    by_campaign[row.entity_id] = alert
+                last = (ensure_utc(row.occurred_at), row.id)
+                after = last
+
+        if last is None:
             return AlertBatch()
 
-        alerts: list[CampaignAlert] = []
-        for row in rows:
-            if row.entity_id is None:  # pragma: no cover - defensive
-                continue
-            alert = self._alert_for(session, row.entity_id)
-            if alert is not None:
-                alerts.append(alert)
-
-        last = rows[-1]
         return AlertBatch(
-            alerts=tuple(alerts),
+            # Insertion order is event order, so the campaign found first is
+            # first on the phone even where a later event replaced its card.
+            alerts=tuple(by_campaign.values()),
             # The cursor advances past every event that was *read*, including
             # one whose campaign has since been deleted. Otherwise a single
             # unresolvable row would be re-read on every pass for ever, and the
             # alerts behind it would never be sent.
-            last_event=(ensure_utc(last.occurred_at), last.id),
-            overflow=overflow,
+            last_event=last,
+            overflow=0 if exhausted else self._campaigns_waiting(session, last),
         )
 
-    def _count_pending(self, session: Session, statement: Any) -> int:
-        """How many events the cursor-filtered query matches, ordering dropped.
+    def _events_after(self, cursor: tuple[datetime, uuid.UUID] | None) -> Any:
+        """The alerted events past ``cursor``, oldest first."""
+        statement = (
+            select(Event)
+            .where(Event.event_type.in_([event.value for event in ALERTED]))
+            .order_by(Event.occurred_at.asc(), Event.id.asc())
+        )
+        if cursor is None:
+            return statement
+        moment, last_id = cursor
+        return statement.where(
+            or_(
+                Event.occurred_at > moment,
+                tuple_(Event.occurred_at, Event.id) > (moment, last_id),
+            )
+        )
 
-        ``ORDER BY`` on a count is work the database does for nobody, and the
-        subquery is the plainest way to reuse the ``where`` this method already
-        built rather than restating the cursor comparison and letting the two
-        drift.
+    def _campaigns_waiting(self, session: Session, after: tuple[datetime, uuid.UUID]) -> int:
+        """How many more campaigns are behind the cap - campaigns, not events.
+
+        Three events about one campaign are one more message, and an event
+        whose campaign was purged is none at all. Counted rather than estimated
+        because this number is read by a human deciding whether to wait: told
+        "80 more waiting" when every one of the eighty is a deleted row, they
+        would wait for messages that are never coming.
         """
-        counted = statement.order_by(None).subquery()
-        return int(session.execute(select(func.count()).select_from(counted)).scalar_one())
+        counted = self._events_after(after).order_by(None).subquery()
+        return int(
+            session.execute(
+                select(func.count(func.distinct(counted.c.entity_id))).where(
+                    counted.c.entity_id.in_(select(Campaign.id))
+                )
+            ).scalar_one()
+        )
 
     def advance_past(self, session: Session, batch: AlertBatch) -> None:
         """Move the cursor to the end of ``batch``. Called only after delivery."""
@@ -153,17 +231,17 @@ class CampaignAlertStore:
         """Skip everything already on file.
 
         Used the first time alerts are switched on. Without it, turning the
-        feature on would send one message per campaign ever parsed - which for
+        feature on would send one message per campaign ever found - which for
         this deployment is thousands, arriving eight at a time, for hours.
         """
         row = session.execute(
             select(Event)
-            .where(Event.event_type == EventType.CAMPAIGN_PARSED.value)
+            .where(Event.event_type.in_([event.value for event in ALERTED]))
             .order_by(Event.occurred_at.desc(), Event.id.desc())
             .limit(1)
         ).scalar_one_or_none()
         if row is None:
-            # No campaign has ever been parsed, so there is nothing to skip -
+            # No campaign has ever been found, so there is nothing to skip -
             # and nothing to remember either. ``has_cursor`` stays False and the
             # first real parse is alerted, which is the desired behaviour on a
             # fresh install.
@@ -175,7 +253,18 @@ class CampaignAlertStore:
 
     # --- One campaign -------------------------------------------------------
 
-    def _alert_for(self, session: Session, campaign_id: uuid.UUID) -> CampaignAlert | None:
+    def _alert_for(
+        self, session: Session, campaign_id: uuid.UUID, *, event_type: str
+    ) -> CampaignAlert | None:
+        """One campaign as the card that answers ``event_type`` should say it.
+
+        **The event, not the spec, decides which card this is.** A campaign
+        with no ``RulesSpec`` is two entirely different situations: nobody has
+        read the brief yet, which is every campaign a sweep finds and is not a
+        fault; or somebody read it and could not make sense of it, which is the
+        loudest thing this channel ever says. Only the event distinguishes
+        them, and reading "no spec" as either one silently mislabels the other.
+        """
         campaign = session.get(Campaign, campaign_id)
         if campaign is None:  # pragma: no cover - a purged campaign
             return None
@@ -183,6 +272,7 @@ class CampaignAlertStore:
         rules_row = campaign_rules_store.current(session, campaign_id)
         spec = campaign_rules_store.spec_of(rules_row) if rules_row is not None else None
 
+        parsed = event_type == EventType.CAMPAIGN_PARSED.value
         summary = (spec.summary or "").strip() if spec is not None else ""
         return CampaignAlert(
             campaign_id=campaign_id,
@@ -194,9 +284,18 @@ class CampaignAlertStore:
             currency=spec.payout.currency if spec is not None else "USD",
             payout_model=str(spec.payout.model_type) if spec is not None else "UNKNOWN",
             url=campaign.url,
-            # No spec at all is the most incomplete a campaign can be, so it
-            # needs review by definition rather than by the spec's own opinion.
-            needs_review=spec.requires_human_review() if spec is not None else True,
+            # A parse that produced no spec at all is the most incomplete a
+            # campaign can be, so it needs review by definition rather than by
+            # the spec's own opinion. A campaign nobody has parsed needs no
+            # review: there is nothing yet to review, and saying otherwise
+            # would put "the brief was not understood" on twenty-five campaigns
+            # nobody has spent a cent on.
+            needs_review=spec.requires_human_review() if spec is not None else parsed,
+            parsed=parsed,
+            # The order the board printed them in, kept: a listing leads with
+            # the rate because that is what a person looks for. See
+            # ``site_source.listing_facts_of``.
+            listing_facts=listing_facts_of(campaign.extra),
         )
 
     # --- The flag -----------------------------------------------------------
@@ -216,7 +315,7 @@ class CampaignAlertStore:
             session,
             CURSOR_FLAG,
             {"occurred_at": moment.isoformat(), "event_id": str(event_id)},
-            reason="the last parsed campaign alerted to the operator",
+            reason="the last campaign alerted to the operator",
             actor="campaign_alerter",
         )
 
@@ -242,6 +341,7 @@ def _site_name_of(campaign: Campaign) -> str:
 campaign_alert_store = CampaignAlertStore()
 
 __all__ = [
+    "ALERTED",
     "CURSOR_FLAG",
     "MAX_PER_PASS",
     "AlertBatch",
