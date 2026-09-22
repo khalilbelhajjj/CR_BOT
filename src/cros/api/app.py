@@ -1,10 +1,14 @@
 """FastAPI application (SPEC 33, SPEC 41).
 
 Deliberately minimal, and it stays that way: the endpoints are operational -
-liveness, readiness, a redacted status view - plus one read-only page that adds
-up what has been spent and what has come back. Every decision that *matters*
-still goes through Telegram, where a human is on the other end (SPEC 4).
-Nothing here changes any state.
+liveness, readiness, a redacted status view - plus two pages. One adds up what
+has been spent and what has come back; the other is the campaign board, where
+the decisions are taken.
+
+**The board is a transport, not a second control plane.** Every decision still
+belongs to :mod:`cros.control.service` and is taken through it (SPEC 4) - the
+board mints its buttons there, presses them there, and is refused there. What
+changed when it was added is where the operator stands, not who decides.
 """
 
 from __future__ import annotations
@@ -16,6 +20,8 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, Response
 
 from cros import __version__
+from cros.api.board import router as board_router
+from cros.api.clips import router as clips_router
 from cros.api.dashboard import router as dashboard_router
 from cros.api.health import router as health_router
 from cros.core.config import get_settings
@@ -81,6 +87,18 @@ def create_app() -> FastAPI:
     # anything else. Said in dashboard.py too, because that is where somebody
     # reading the page's code will be.
     app.include_router(dashboard_router)
+    # **The one part of this app that changes state**, and the exception to the
+    # sentence at the top of this file. The campaign board is a third transport
+    # in front of the control plane - the phone and the CLI are the others - and
+    # it decides nothing on its own: every button it draws was minted by
+    # ``ControlPlane`` and is pressed back through it, with the same tokens, the
+    # same gates and the same audit trail. Its mutating routes want a header the
+    # page is served with, because loopback stops a stranger and does not stop
+    # the operator's own browser being aimed at us by somebody else's tab.
+    app.include_router(board_router)
+    # The clip queue, the same transport one page further on: a browser can
+    # play a video the phone had to be sent.
+    app.include_router(clips_router)
     return app
 
 

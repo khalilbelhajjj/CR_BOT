@@ -12,8 +12,9 @@ formatting a message, which turns "draw a card" into a query nobody can see.
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
+from decimal import Decimal
 from typing import Any
 
 from cros.campaign.discovery import FetchGrant
@@ -63,6 +64,88 @@ class CampaignView:
         if self.ends_at is None:
             return None
         return max((self.ends_at - now).days, 0)
+
+
+@dataclass(frozen=True, slots=True)
+class BoardRow:
+    """One campaign as a board shows it: the decision, and the terms behind it.
+
+    A :class:`CampaignView` plus what a person scanning a list needs before
+    they open anything - where it came from, what it pays, on which platforms,
+    and whether anybody has read the brief yet. The view is *held* rather than
+    inherited from, so every rule already written about a campaign card keeps
+    working against ``row.view`` unchanged and there is one definition of what
+    a campaign is, not two that drift.
+
+    **Every commercial field is nullable and means it.** ``rate`` is ``None``
+    when the brief quantified nothing, which is the single best reason to skip
+    a campaign; printing ``0.00`` there would invert that. ``parsed`` is False
+    when nobody has paid to read the brief at all - a different situation from
+    a brief that was read and understood nothing, and the board says which.
+    """
+
+    view: CampaignView
+    #: "ContentRewards", not "listing:contentrewards.com".
+    site_name: str
+    source: str
+    discovered_at: datetime
+    #: False when no ``RulesSpec`` exists - nobody has read this brief.
+    parsed: bool = False
+    summary: str | None = None
+    niches: tuple[str, ...] = ()
+    rate: Decimal | None = None
+    currency: str = "USD"
+    payout_model: str = "UNKNOWN"
+    #: Total pool across all creators, when the brief stated one.
+    pool_total: Decimal | None = None
+    #: Views below which this campaign pays nothing.
+    minimum_views: int | None = None
+    platforms: tuple[str, ...] = ()
+    #: ``(platform, rate)`` where the brief pays differently per platform,
+    #: which is the normal shape of a clipping campaign. Empty when it states
+    #: one rate for everything.
+    platform_rates: tuple[tuple[str, Decimal], ...] = ()
+    #: True when the spec is too incomplete to act on automatically.
+    needs_review: bool = False
+    #: What the listing claimed, in the site's own words, in the site's own
+    #: order. Strings, never numbers, and read by nothing that decides.
+    listing_facts: tuple[tuple[str, str], ...] = ()
+
+    @property
+    def campaign_id(self) -> uuid.UUID:
+        return self.view.campaign_id
+
+    @property
+    def title(self) -> str:
+        return self.view.title
+
+    @property
+    def state(self) -> str:
+        return self.view.state
+
+
+@dataclass(frozen=True, slots=True)
+class BoardPage:
+    """One screenful of the board, and how much of it there is.
+
+    The total is counted against the filter rather than taken from the rows,
+    for the reason :class:`ClipPage` counts its own: a number read off a capped
+    page says "60" for ever, and an operator reading it would think the backlog
+    was a screenful when it is four.
+    """
+
+    rows: tuple[BoardRow, ...] = ()
+    total: int = 0
+    offset: int = 0
+    bucket: str = "all"
+    search: str | None = None
+    #: How many campaigns each bucket holds, counted at the same instant.
+    counts: dict[str, int] = field(default_factory=dict)
+
+    @property
+    def next_offset(self) -> int | None:
+        seen = self.offset + len(self.rows)
+        return seen if seen < self.total else None
 
 
 @dataclass(frozen=True, slots=True)

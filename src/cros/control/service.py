@@ -32,7 +32,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -230,6 +230,12 @@ class PressOutcome:
     #: with a package and two things an operator can say about it, and they
     #: should not have to type a command to get the card that offers them.
     follow_with_post: uuid.UUID | None = None
+    #: Whether the follow-up walk reached the queue. ``None`` means no walk was
+    #: called for, which is the ordinary case for most presses - approving a
+    #: campaign hands it to a person, not to a worker. ``False`` means one was
+    #: called for and the queue refused it, and that is the value worth having:
+    #: the decision stands, and nothing is going to act on it.
+    dispatched: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -960,7 +966,13 @@ class ControlPlane:
             )
 
         text = clip_card(view)
-        video = self._video_bytes(clip_id) if view.has_video else None
+        # A transport that fetches links itself is handed the link. See
+        # ``NotificationProvider.fetches_media_urls``: the bytes path exists
+        # because Telegram's servers cannot reach a loopback bucket, and a
+        # browser on this machine can - so for that one the upload is the same
+        # video moved twice.
+        links = bool(getattr(self._notifier, "fetches_media_urls", False))
+        video = self._video_bytes(clip_id) if view.has_video and not links else None
         media = None
         if video is None and view.has_video:
             media = self._video_url(clip_id)
@@ -1417,7 +1429,7 @@ class ControlPlane:
         if outcome.follow_with_post is not None:
             self._present_quietly(outcome.follow_with_post, to_user_id=by_user_id)
         if outcome.applied:
-            self._dispatch(outcome)
+            outcome = self._dispatch(outcome)
         return outcome
 
     def reply(
@@ -1489,7 +1501,13 @@ class ControlPlane:
         # question that does the same must be too - otherwise the clearance is
         # recorded, the campaign sits in the gate, and nothing runs it.
         if outcome.applied and outcome.entity_type == CAMPAIGN_ENTITY:
-            self._advance(outcome.entity_id)
+            refusal = self._advance(outcome.entity_id)
+            if refusal is not None:
+                # Said, not only logged, for the reason ``_advance`` gives: the
+                # answer was accepted and the campaign is going nowhere, and
+                # the operator is the one person who cannot tell those apart
+                # from the outside.
+                outcome = replace(outcome, message=f"{outcome.message}\n\n{refusal}")
         return outcome
 
     def _ask(self, session: Session, consumed: ConsumedAction, prompt: PromptSpec) -> PressOutcome:
@@ -2049,29 +2067,45 @@ class ControlPlane:
                 error=str(exc),
             )
 
-    def _dispatch(self, outcome: PressOutcome) -> None:
+    def _dispatch(self, outcome: PressOutcome) -> PressOutcome:
         """Ask for the pipeline to carry on from wherever the action left it.
 
         Only for the states something downstream handles. Approving a campaign
         parks it at ``MANUAL_JOIN_REQUIRED`` waiting for a person to go and
         join it, and nothing should be queued for that - the next step is the
         operator's, not the system's.
+
+        Returns the outcome, amended when the queue refused it. See
+        :meth:`_advance` for why that sentence has to reach a person.
         """
         if outcome.entity_type != CAMPAIGN_ENTITY:
             # Nothing follows a decided clip. Approving one hands it to M6,
             # which does not exist; queueing a walk for it would be queueing
             # work for a publisher nobody has written.
-            return
+            return outcome
         if outcome.to_state not in (CampaignState.DEDUPED, CampaignState.ETHICAL_REVIEW):
-            return
-        self._advance(outcome.entity_id)
+            return outcome
+        refusal = self._advance(outcome.entity_id)
+        if refusal is None:
+            return replace(outcome, dispatched=True)
+        return replace(outcome, message=f"{outcome.message}\n\n{refusal}", dispatched=False)
 
-    def _advance(self, campaign_id: uuid.UUID) -> None:
+    def _advance(self, campaign_id: uuid.UUID) -> str | None:
         """Ask for the walk, and never let its failure undo what was decided.
 
         The transition is already committed by the time this runs. A broker
         that is down must therefore be logged and survived: raising here would
         report a refusal for a decision the database has already accepted.
+
+        **And survived is not the same as unsaid.** For as long as this only
+        logged, a press against a dead broker looked exactly like a press
+        against a live one: the card said the campaign had moved, which was
+        true, and nothing ever ran, which nobody was told. That is this
+        project's oldest defect shape - on file, never shown - and it is worse
+        here than usual, because the operator's next move is to wait for a
+        result that is not coming. So the refusal is appended to the message
+        the press hands back, which reaches the phone's toast and the board's
+        status line without either of them learning what a broker is.
         """
         try:
             note = self._dispatcher.advance(campaign_id)
@@ -2081,8 +2115,13 @@ class ControlPlane:
                 campaign_id=str(campaign_id),
                 error=str(exc),
             )
-            return
+            return (
+                "It moved, but nothing could be queued to carry it on - the worker "
+                "queue did not accept it. It will stay where it is until somebody "
+                "runs the walk."
+            )
         logger.info("control.dispatched", campaign_id=str(campaign_id), note=note)
+        return None
 
     # =========================================================================
     # The switch

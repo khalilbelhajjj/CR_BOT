@@ -654,6 +654,16 @@ class Settings(BaseSettings):
     #: process died at import for the value ``.env.example`` ships.
     telegram_allowed_user_ids: Annotated[frozenset[int], NoDecode] = frozenset()
     telegram_action_ttl_seconds: Annotated[int, Field(ge=60, le=86_400)] = 3_600
+    #: **The board's anti-CSRF token, not a password.** The campaign board at
+    #: ``/board`` changes state, so a page in another tab must not be able to
+    #: POST to it; every mutating route wants this value in a header, which a
+    #: cross-origin script can neither read nor set. Empty is the ordinary
+    #: setting and does not disable anything: the API mints one per process and
+    #: serves the page with it, so an open tab stops working across a restart
+    #: and nothing else does. Set it only to drive ``/board``'s JSON API from a
+    #: script that has to survive one. It is *not* authentication - the fence
+    #: is the bind address, and this service listens on loopback.
+    board_token: SecretStr = SecretStr("")
 
     # --- Safety -------------------------------------------------------------
     kill_switch_default: bool = False

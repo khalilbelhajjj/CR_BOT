@@ -1,0 +1,253 @@
+"""What the board says, with no database in sight.
+
+The board is a *rendering* of things the control plane already produced, so
+what is worth holding down here is the rendering's own judgements - the ones a
+person reads and acts on:
+
+* **an absent rate is words, never a zero.** "Not read yet" and "no rate
+  stated" are opposite facts about a campaign and only one of them is a reason
+  to skip it; a ``0.00`` in that slot would say the worst thing about the best
+  case.
+* **every string on the page came from somebody else's web page**, so the
+  escaping is asserted against a title that is an attempt.
+* **a question is found by its flag**, not by being last. A press can say
+  several things and only one of them is the thing the operator has to answer.
+
+The store and the routes are in ``tests/integration/test_board.py``: buckets
+are a ``WHERE`` clause and a press is a transaction, and neither can be
+honestly tested against a fake.
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+
+from cros.api import board as page
+from cros.control.views import BoardPage, BoardRow, CampaignView
+from cros.control.web import WEB_CHAT_ID, WebNotifier
+from cros.core.ports.notification import ActionButton, DeliveredMessage, OutboundMessage
+
+NOW = datetime(2026, 9, 22, 12, 0, tzinfo=UTC)
+
+
+def _row(**kwargs: object) -> BoardRow:
+    view_fields = {
+        "campaign_id": uuid.uuid4(),
+        "title": "A campaign",
+        "state": "REVIEW_REQUIRED",
+    }
+    for key in ("campaign_id", "title", "state", "url", "state_reason", "ends_at"):
+        if key in kwargs:
+            view_fields[key] = kwargs.pop(key)  # type: ignore[assignment]
+    return BoardRow(
+        view=CampaignView(**view_fields),  # type: ignore[arg-type]
+        site_name=str(kwargs.pop("site_name", "Content Rewards")),
+        source=str(kwargs.pop("source", "listing:contentrewards.com")),
+        discovered_at=NOW - timedelta(days=1),
+        **kwargs,  # type: ignore[arg-type]
+    )
+
+
+# =============================================================================
+# The rate, and the two absences it can have
+# =============================================================================
+
+
+def test_an_unread_brief_says_so_rather_than_showing_a_zero() -> None:
+    cell = page._rate_cell(_row(parsed=False))
+    assert "not read yet" in cell
+    assert "0.00" not in cell
+
+
+def test_a_brief_that_quantified_nothing_is_a_different_sentence() -> None:
+    """The loud one. Somebody paid to read this and it states no rate."""
+    cell = page._rate_cell(_row(parsed=True))
+    assert "no rate stated" in cell
+    assert "not read yet" not in cell
+
+
+def test_a_rate_is_printed_with_its_currency_and_its_unit() -> None:
+    cell = page._rate_cell(
+        _row(parsed=True, rate=Decimal("1.75"), currency="USD", payout_model="PER_THOUSAND_VIEWS")
+    )
+    assert "1.75" in cell
+    assert "USD" in cell
+
+
+def test_per_platform_rates_are_shown_beside_the_one_the_card_leads_with() -> None:
+    """A clipping campaign pays three numbers and the card leads with the
+    lowest - ``PayoutTerms``' own rule. Showing only that one would read as the
+    campaign paying 1.50 everywhere, which is wrong about two platforms."""
+    cell = page._rate_cell(
+        _row(
+            parsed=True,
+            rate=Decimal("1.50"),
+            payout_model="PER_THOUSAND_VIEWS",
+            platform_rates=(
+                ("tiktok", Decimal("1.75")),
+                ("instagram", Decimal("1.50")),
+                ("youtube", Decimal("1.75")),
+            ),
+        )
+    )
+    assert "tiktok 1.75" in cell
+    assert "instagram 1.50" in cell
+
+
+# =============================================================================
+# Everything here came from a web page somebody else controls
+# =============================================================================
+
+
+def test_a_hostile_title_cannot_close_the_card() -> None:
+    row = _row(title='</h2><script>alert(1)</script><h2 class="', parsed=False)
+    card = page._card(row, NOW)
+    assert "<script>" not in card
+    assert "&lt;script&gt;" in card
+
+
+def test_a_hostile_listing_label_is_escaped_too() -> None:
+    row = _row(parsed=False, listing_facts=(("<img src=x onerror=1>", "83 left"),))
+    card = page._card(row, NOW)
+    assert "<img" not in card
+    assert "&lt;img" in card
+
+
+def test_a_url_that_is_not_a_url_cannot_break_out_of_the_attribute() -> None:
+    row = _row(url='" onmouseover="steal()', parsed=False)
+    card = page._card(row, NOW)
+    assert 'onmouseover="steal()"' not in card
+
+
+# =============================================================================
+# The pill, the window, and what the card says when it knows nothing
+# =============================================================================
+
+
+def test_a_campaign_waiting_on_a_person_is_marked_differently_from_a_dead_one() -> None:
+    waiting = page._pill(_row(state="REVIEW_REQUIRED"))
+    dead = page._pill(_row(state="HUMAN_REJECTED"))
+    assert "pill wait" in waiting
+    assert "pill dead" in dead
+
+
+def test_an_unparsed_deadline_says_it_is_unknown_rather_than_showing_none() -> None:
+    card = page._card(_row(parsed=False), NOW)
+    assert "no end date" in card
+
+
+def test_a_deadline_is_counted_in_whole_days() -> None:
+    card = page._card(_row(parsed=True, ends_at=NOW + timedelta(days=3, hours=2)), NOW)
+    assert "3d left" in card
+
+
+def test_a_campaign_nobody_has_read_says_so_on_its_face() -> None:
+    card = page._card(_row(parsed=False), NOW)
+    assert "Nobody has read this brief yet" in card
+
+
+def test_a_half_understood_brief_is_flagged_where_the_operator_will_see_it() -> None:
+    card = page._card(_row(parsed=True, needs_review=True, rate=Decimal("1")), NOW)
+    assert "not fully understood" in card
+
+
+# =============================================================================
+# The page shell
+# =============================================================================
+
+
+def test_the_headline_counts_what_is_waiting_on_the_operator() -> None:
+    html = page._page(
+        BoardPage(rows=(_row(),), total=1, counts={"waiting": 4, "open": 9, "all": 9})
+    )
+    assert "4 campaigns waiting on you" in html
+
+
+def test_one_waiting_campaign_is_not_called_campaigns() -> None:
+    html = page._page(BoardPage(rows=(_row(),), total=1, counts={"waiting": 1}))
+    assert "1 campaign waiting on you" in html
+
+
+def test_an_empty_board_says_what_fills_it() -> None:
+    html = page._page(BoardPage(rows=(), total=0, counts={}))
+    assert "No campaign matches" in html
+    assert "--sweep" in html
+
+
+def test_the_token_reaches_the_page_so_the_page_can_act() -> None:
+    html = page._page(BoardPage(rows=(), total=0, counts={}))
+    assert page.board_token() in html
+
+
+# =============================================================================
+# The notifier: a page is not a chat
+# =============================================================================
+
+
+def test_every_message_gets_its_own_address_to_be_answered_at() -> None:
+    notifier = WebNotifier()
+    first = notifier.send(OutboundMessage(text="one"))
+    second = notifier.send(OutboundMessage(text="two"))
+    assert first.message_id != second.message_id
+    assert first.chat_id == second.chat_id == WEB_CHAT_ID
+
+
+def test_an_edit_replaces_the_message_it_names() -> None:
+    notifier = WebNotifier()
+    delivered = notifier.send(OutboundMessage(text="with buttons"))
+    notifier.edit(delivered, OutboundMessage(text="buttons stripped"))
+    assert notifier.texts() == ("buttons stripped",)
+
+
+def test_an_edit_of_a_message_from_another_request_is_kept_not_dropped() -> None:
+    """The ordinary case: the card was drawn by an earlier HTTP request, so
+    this process never sent it. What the control plane said about it is still
+    the thing the operator needs to read."""
+    notifier = WebNotifier()
+    notifier.edit(DeliveredMessage(chat_id=WEB_CHAT_ID, message_id=404), OutboundMessage(text="x"))
+    assert notifier.texts() == ("x",)
+
+
+def test_a_browser_is_handed_links_rather_than_bytes() -> None:
+    assert WebNotifier().fetches_media_urls is True
+
+
+# =============================================================================
+# Reading the control plane's answer
+# =============================================================================
+
+
+def test_the_card_is_the_last_message_and_the_rest_is_context() -> None:
+    """``present`` sends the unparsed clauses first and the card last. Folding
+    them together would bury the buttons under a page of obligations."""
+    notifier = WebNotifier()
+    notifier.send(OutboundMessage(text="clause one"))
+    notifier.send(
+        OutboundMessage(text="the card", buttons=(ActionButton(uuid.uuid4(), "Re-run gates"),))
+    )
+    spoken = page._spoken(notifier)
+    assert spoken["card"] == "the card"
+    assert spoken["notes"] == ["clause one"]
+    assert [button["label"] for button in spoken["buttons"]] == ["Re-run gates"]
+
+
+def test_a_question_is_found_by_its_flag_not_by_being_last() -> None:
+    notifier = WebNotifier()
+    notifier.send(OutboundMessage(text="why?", force_reply=True, input_placeholder="a reason"))
+    notifier.send(OutboundMessage(text="a later, unrelated message"))
+    question = page._question(notifier)
+    assert question is not None
+    assert question["text"] == "why?"
+    assert question["placeholder"] == "a reason"
+
+
+def test_a_press_that_asked_nothing_reports_no_question() -> None:
+    notifier = WebNotifier()
+    notifier.send(OutboundMessage(text="moved"))
+    assert page._question(notifier) is None
+
+
+def test_nothing_said_is_not_an_error() -> None:
+    assert page._spoken(WebNotifier())["card"] is None

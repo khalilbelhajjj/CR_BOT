@@ -72,6 +72,40 @@ def create_celery_app() -> Celery:
         task_track_started=True,
         result_expires=3600,
         broker_connection_retry_on_startup=True,
+        # --- How long a *caller* waits to find out the queue is down --------
+        #
+        # Measured, not guessed: with the defaults, one ``.delay()`` from a
+        # process that could not reach Redis retried the result backend twenty
+        # times at one second each and returned after **64 seconds**. The call
+        # site was an HTTP request taking a human decision, so the operator sat
+        # in front of a spinner for a minute to be told nothing.
+        #
+        # The worker is not what these bound. A worker blocks on the broker by
+        # design - that is what waiting for work is - which is why the connect
+        # is bounded and the *read* is not: a ``socket_timeout`` on the broker
+        # would cut the long poll a worker lives in.
+        broker_connection_timeout=3.0,
+        broker_transport_options={"socket_connect_timeout": 3.0},
+        # The result backend is the one that was retrying. Its default policy
+        # is twenty attempts a second apart; three is enough to survive a
+        # restart and short enough that a caller learns the truth promptly.
+        result_backend_transport_options={
+            "socket_connect_timeout": 3.0,
+            "socket_timeout": 5.0,
+            "retry_policy": {
+                "max_retries": 3,
+                "interval_start": 0,
+                "interval_step": 0.3,
+                "interval_max": 1.0,
+            },
+        },
+        # And the publish itself, for the same reason.
+        task_publish_retry_policy={
+            "max_retries": 2,
+            "interval_start": 0,
+            "interval_step": 0.3,
+            "interval_max": 1.0,
+        },
         # A task that outlives this is stuck, not slow.
         task_soft_time_limit=1800,
         task_time_limit=2100,

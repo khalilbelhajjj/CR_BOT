@@ -77,6 +77,19 @@ class DeliveredMessage:
 
 @runtime_checkable
 class NotificationProvider(Protocol):
+    #: **Whether this transport can fetch a link itself.** False is the safe
+    #: reading and the one Telegram needs: its servers fetch the URL, and on a
+    #: deployment whose object store listens on loopback that fetch resolves
+    #: for nobody - so a clip card uploads the bytes instead. A transport
+    #: whose *reader* is on this machine, such as a browser on the operator's
+    #: own laptop, sets it True and gets the presigned link, which is the same
+    #: frame without paying to move the file twice.
+    #:
+    #: Declared on the port rather than sniffed per transport, because the
+    #: alternative was a caller asking "is this the Telegram one" - a check
+    #: that names an implementation and is wrong the moment there is a third.
+    fetches_media_urls: bool = False
+
     def send(self, message: OutboundMessage) -> DeliveredMessage:
         """Deliver a message to the operator.
 

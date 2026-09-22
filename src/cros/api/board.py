@@ -1,0 +1,920 @@
+"""The campaign board: every campaign at once, and every decision on it.
+
+**Why this exists, when the phone already worked.** One message per campaign is
+the right shape for *news* and the wrong shape for a *market*. The operator's
+loop is find, judge, cut - and judging fifty-seven campaigns means comparing
+them, which a chat cannot do: the rate is in message eleven, the one that pays
+twice as much is in message forty, and neither is on screen at the same time. A
+board is the artefact the job needs. The phone stays for what it is good at -
+telling you something happened while you are not at the desk.
+
+**It decides nothing.** Every button here is minted by
+:class:`~cros.control.service.ControlPlane`, pressed through the same
+``press``, spent by the same one-shot token, refused by the same kill switch
+and audited into the same table as the phone's. The page is a *rendering* of
+the cards the control plane produces, which is why there is no second copy of
+any rule in this file: it asks the control plane to present a campaign and
+draws what came back. See :mod:`cros.control.web`.
+
+**Loopback, and the header is not decoration.** Like the rest of this API the
+service binds to ``127.0.0.1``, so the network is the outer fence. The inner
+one is real and worth stating: this page *changes state*, so a drive-by page in
+another tab must not be able to POST to it. Every mutating route requires
+``X-CROS-Board`` carrying a token the page is served with, which a cross-origin
+script cannot read (it is never allowed to read our responses) and a
+cross-origin form cannot set (a custom header forces a preflight we answer to
+nobody). Unset in the environment, the token is minted per process - so the
+board works out of the box and an open tab stops working when the API
+restarts, which is the right way round.
+
+**Reads stay open.** ``/board`` and ``/board.json`` are as unauthenticated as
+``/dashboard`` is, and for the same reason: the fence is the bind address. If
+this service is ever published past loopback, it needs real authentication
+before it needs anything else - and that sentence is in ``dashboard.py`` and in
+``app.py`` too, because it is the one that stops being true quietly.
+"""
+
+from __future__ import annotations
+
+import html
+import json
+import secrets
+import uuid
+from datetime import UTC, datetime
+from decimal import Decimal
+from functools import lru_cache
+from typing import Annotated, Any
+
+from fastapi import APIRouter, Body, Header, HTTPException, Query
+from fastapi.responses import HTMLResponse
+
+from cros import __version__
+from cros.control.views import BoardPage, BoardRow, ClipView
+from cros.control.web import WebNotifier, board_control, board_user_id
+from cros.core.config import get_settings
+from cros.core.errors import CrosError, UnauthorisedError
+from cros.core.logging import get_logger
+from cros.core.ports.notification import ActionButton
+from cros.infrastructure.postgres.board import board_store
+from cros.infrastructure.postgres.session import session_scope
+
+logger = get_logger(__name__)
+
+router = APIRouter(tags=["board"])
+
+#: The header a mutating request must carry. See the module docstring - it is
+#: an anti-CSRF measure, not authentication, and the difference matters: it
+#: stops another origin acting *as* the operator's browser and does nothing
+#: about somebody who can already reach this port.
+TOKEN_HEADER = "X-CROS-Board"  # noqa: S105 - a header name, not a secret
+
+#: The buckets the board offers, in the order it offers them. ``open`` first
+#: because it is the one somebody scanning for work wants - everything that has
+#: not been decided, which is not any single state.
+BUCKETS: tuple[tuple[str, str], ...] = (
+    ("open", "Open"),
+    ("waiting", "Needs you"),
+    ("unread", "Unread"),
+    ("live", "Live"),
+    ("closed", "Closed"),
+    ("all", "All"),
+)
+
+#: How a state reads to a person, where the enum's own word would mislead. Only
+#: the ones that need it: ``ACTIVE`` and ``COMPLETED`` say what they mean.
+STATE_WORDS: dict[str, str] = {
+    "DISCOVERED": "found, unread",
+    "DEDUPED": "unread",
+    "PARSED": "read",
+    "REVIEW_REQUIRED": "needs you",
+    "RECOMMENDED": "recommended",
+    "HUMAN_APPROVED": "approved",
+    "MANUAL_JOIN_REQUIRED": "join it yourself",
+    "NOT_ELIGIBLE": "not eligible",
+    "HUMAN_REJECTED": "you rejected it",
+    "REJECTED_ETHICAL": "refused, ethics",
+    "REJECTED_LEGAL": "refused, legal",
+    "REJECTED_RISK": "refused, risk",
+}
+
+#: Which colour a state's pill takes. Three classes, not twenty-two: a person
+#: scanning wants "mine to answer" / "running" / "over", and a palette with one
+#: entry per state is a legend to memorise.
+_WAITING_LOOK = ("REVIEW_REQUIRED", "RECOMMENDED", "HUMAN_APPROVED", "MANUAL_JOIN_REQUIRED")
+_DEAD_LOOK = (
+    "REJECTED_ETHICAL",
+    "REJECTED_LEGAL",
+    "REJECTED_RISK",
+    "NOT_ELIGIBLE",
+    "HUMAN_REJECTED",
+    "EXPIRED",
+    "ABANDONED",
+    "KILLED",
+)
+
+
+@lru_cache(maxsize=1)
+def board_token() -> str:
+    """The token the page is served with and mutating routes demand.
+
+    Configured, it is stable across restarts, which is what a script driving
+    the JSON API needs. Unconfigured, it is minted once per process: the board
+    works with no setup, and a tab left open across a restart stops being able
+    to change anything until it is reloaded. That is the failure everybody
+    wants - a reload - rather than a board that refuses to do anything until
+    somebody reads a docstring.
+    """
+    configured = get_settings().board_token.get_secret_value().strip()
+    return configured or secrets.token_urlsafe(32)
+
+
+def _authorise(token: str | None) -> int:
+    """Refuse anything that did not come from the page, and say who is acting.
+
+    Two refusals, and they are different situations: a request with no valid
+    token is somebody else's page talking to ours, and a valid token with no
+    operator configured is *this* board with nobody authorised to act - the
+    same fail-closed rule the Telegram allowlist follows, reached from the
+    other side.
+    """
+    if not token or not secrets.compare_digest(token, board_token()):
+        raise HTTPException(status_code=403, detail="This request did not come from the board.")
+    user_id = board_user_id()
+    if user_id is None:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Nobody is authorised to decide anything: CROS_TELEGRAM_ALLOWED_USER_IDS is empty."
+            ),
+        )
+    return user_id
+
+
+# =============================================================================
+# JSON
+# =============================================================================
+
+
+@router.get("/board.json")
+def board_json(
+    bucket: str = Query("open"),
+    search: str | None = Query(None),
+    limit: int = Query(60, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+) -> dict[str, Any]:
+    """The board as data, so the page is never the only way to read it."""
+    with session_scope() as session:
+        page = board_store.page(session, bucket=bucket, search=search, limit=limit, offset=offset)
+    return _page_json(page)
+
+
+def _page_json(page: BoardPage) -> dict[str, Any]:
+    return {
+        "at": datetime.now(UTC).isoformat(),
+        "version": __version__,
+        "bucket": page.bucket,
+        "search": page.search,
+        "total": page.total,
+        "offset": page.offset,
+        "next_offset": page.next_offset,
+        "counts": page.counts,
+        "rows": [_row_json(row) for row in page.rows],
+    }
+
+
+def _row_json(row: BoardRow) -> dict[str, Any]:
+    return {
+        "campaign_id": str(row.campaign_id),
+        "title": row.title,
+        "state": row.state,
+        "state_word": STATE_WORDS.get(row.state, row.state.replace("_", " ").lower()),
+        "state_reason": row.view.state_reason,
+        "advertiser": row.view.advertiser,
+        "site": row.site_name,
+        "source": row.source,
+        "url": row.view.url,
+        "discovered_at": row.discovered_at.isoformat(),
+        "ends_at": row.view.ends_at.isoformat() if row.view.ends_at else None,
+        "parsed": row.parsed,
+        "needs_review": row.needs_review,
+        "summary": row.summary,
+        "niches": list(row.niches),
+        "rate": _num(row.rate),
+        "currency": row.currency,
+        "payout_model": row.payout_model,
+        "pool_total": _num(row.pool_total),
+        "minimum_views": row.minimum_views,
+        "platforms": list(row.platforms),
+        "platform_rates": [
+            {"platform": platform, "rate": _num(rate)} for platform, rate in row.platform_rates
+        ],
+        "unparsed_clauses": list(row.view.unparsed_clauses),
+        "listing_facts": [{"label": label, "value": value} for label, value in row.listing_facts],
+        "score": _score_json(row),
+    }
+
+
+def _score_json(row: BoardRow) -> dict[str, Any] | None:
+    score = row.view.score
+    if score is None:
+        return None
+    return {
+        "decision": str(getattr(score, "decision", "")),
+        "expected_value": _num(getattr(score, "expected_value", None)),
+        "break_even_views": getattr(score, "break_even_views", None),
+        "confidence": _num(getattr(score, "confidence", None)),
+    }
+
+
+def _num(value: Decimal | float | None) -> float | None:
+    """A figure for JSON, or ``None``. Never ``0`` standing in for an absence."""
+    return None if value is None else float(value)
+
+
+@router.get("/board/campaign/{campaign_id}")
+def campaign_card(campaign_id: uuid.UUID) -> dict[str, Any]:
+    """One campaign, with the buttons its current state allows.
+
+    The tokens are minted by ``ControlPlane.present`` - the same call the phone
+    makes - and the message it would have sent is read back off the notifier
+    rather than re-rendered here. So the text on the board is the text on the
+    phone, and a rule that changes one changes both.
+
+    **Opening a campaign mints tokens.** That is the same trade the phone makes
+    every time a card is drawn, and the tokens expire; nothing is decided by
+    minting one.
+    """
+    user_id = board_user_id()
+    control, notifier = board_control()
+    try:
+        control.present(campaign_id, to_user_id=user_id)
+    except CrosError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    with session_scope() as session:
+        row = board_store.get(session, campaign_id)
+    if row is None:  # pragma: no cover - present would have raised first
+        raise HTTPException(status_code=404, detail="campaign not found")
+
+    return {"row": _row_json(row), **_spoken(notifier)}
+
+
+@router.get("/board/clips")
+def clip_queue(limit: int = Query(12, ge=1, le=50), offset: int = Query(0, ge=0)) -> dict[str, Any]:
+    """Clips waiting to be watched, each with its video and its buttons.
+
+    The video travels as a presigned link rather than as bytes, which is the
+    one thing a browser can do that Telegram could not on this deployment: the
+    object store is on loopback and so is the operator. See
+    ``WebNotifier.fetches_media_urls``.
+    """
+    user_id = board_user_id()
+    control, _ = board_control()
+    page = control.clip_queue(limit=limit, offset=offset)
+
+    clips: list[dict[str, Any]] = []
+    for view in page.views:
+        # One notifier per clip, so the card and the buttons that came back
+        # belong to that clip and not to whichever was presented last.
+        one_control, one_notifier = board_control()
+        try:
+            one_control.present_clip(view.clip_id, to_user_id=user_id)
+        except CrosError as exc:  # pragma: no cover - a clip deleted mid-page
+            logger.info("board.clip_unpresentable", clip_id=str(view.clip_id), error=str(exc))
+            continue
+        clips.append({**_clip_json(view), **_spoken(one_notifier)})
+
+    return {
+        "total": page.total,
+        "offset": page.offset,
+        "next_offset": page.next_offset,
+        "clips": clips,
+    }
+
+
+def _clip_json(view: ClipView) -> dict[str, Any]:
+    return {
+        "clip_id": str(view.clip_id),
+        "state": view.state,
+        "content_type": view.content_type,
+        "template": view.template,
+        "duration_s": view.duration_s,
+        "frame": view.frame,
+        "campaign_title": view.campaign_title,
+        "state_reason": view.state_reason,
+        "hook_card": view.hook_card,
+        "edit_notes": list(view.edit_notes),
+        "has_video": view.has_video,
+    }
+
+
+def _spoken(notifier: WebNotifier) -> dict[str, Any]:
+    """What the control plane said, as the page needs it.
+
+    The last message is the card; anything before it is context the control
+    plane sent first - the unparsed clauses, which are obligations and are
+    deliberately not folded into the card.
+    """
+    if not notifier.sent:
+        return {"card": None, "notes": [], "buttons": [], "media": None}
+    delivered, message = notifier.sent[-1]
+    return {
+        "card": message.text,
+        "notes": [earlier.text for _, earlier in notifier.sent[:-1] if earlier.text],
+        "buttons": [_button_json(button) for button in message.buttons],
+        "media": message.media_key,
+        "message": {"chat_id": delivered.chat_id, "message_id": delivered.message_id},
+    }
+
+
+def _button_json(button: ActionButton) -> dict[str, str]:
+    return {"action_id": str(button.action_id), "label": button.label}
+
+
+@router.post("/board/press")
+def press(
+    payload: Annotated[dict[str, str], Body()],
+    token: Annotated[str | None, Header(alias=TOKEN_HEADER)] = None,
+) -> dict[str, Any]:
+    """Press one button, through the same path the phone presses it.
+
+    A refusal is a 200 with ``applied: false``, not an error status. A stale
+    button is an ordinary event in a system where a card can sit on a screen
+    for a day, and the operator needs the sentence explaining what happened -
+    which an HTTP error would turn into a red toast with no content.
+    """
+    user_id = _authorise(token)
+    try:
+        action_id = uuid.UUID(str(payload.get("action_id", "")))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="action_id must be a uuid") from exc
+
+    control, notifier = board_control()
+    try:
+        outcome = control.press(action_id, by_user_id=user_id)
+    except UnauthorisedError as exc:
+        # Not the same thing as a refused press, and it must not be dressed as
+        # one: this is the board acting as somebody the control plane does not
+        # know, which is a misconfiguration rather than a decision.
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except CrosError as exc:
+        # A spent or expired token, a kill switch thrown, a campaign that
+        # moved. All of them are things the operator has to read, so they come
+        # back as text rather than as a status code.
+        return {"applied": False, "message": str(exc), "question": None}
+
+    return {
+        "applied": outcome.applied,
+        "message": outcome.message,
+        "entity_type": outcome.entity_type,
+        "entity_id": str(outcome.entity_id),
+        "from_state": outcome.from_state,
+        "to_state": outcome.to_state,
+        "dispatched": outcome.dispatched,
+        "question": _question(notifier),
+        "follow_with_post": (
+            str(outcome.follow_with_post) if outcome.follow_with_post is not None else None
+        ),
+    }
+
+
+def _question(notifier: WebNotifier) -> dict[str, Any] | None:
+    """The question a press asked, addressed so an answer can find it.
+
+    A prompt is routed back by the pair its question was delivered under, so
+    those ids go to the page and come back with the answer. Nothing else the
+    control plane said is a question, which is why this looks for the flag
+    rather than assuming the last message is one.
+    """
+    for delivered, message in reversed(notifier.sent):
+        if message.force_reply:
+            return {
+                "chat_id": delivered.chat_id,
+                "message_id": delivered.message_id,
+                "text": message.text,
+                "placeholder": message.input_placeholder,
+            }
+    return None
+
+
+@router.post("/board/answer")
+def answer(
+    payload: Annotated[dict[str, Any], Body()],
+    token: Annotated[str | None, Header(alias=TOKEN_HEADER)] = None,
+) -> dict[str, Any]:
+    """Answer a question a press asked - a reason, a URL, a view count.
+
+    ``matched: false`` is the ordinary "that answers nothing of ours", exactly
+    as it is on the phone, and it is not an error either: a question that has
+    already been answered or has expired leaves the operator needing a
+    sentence, not a status code.
+    """
+    user_id = _authorise(token)
+    text = str(payload.get("text", "")).strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="text must not be empty")
+    try:
+        chat_id = int(payload["chat_id"])
+        message_id = int(payload["message_id"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="chat_id and message_id are required") from exc
+
+    control, _ = board_control()
+    try:
+        outcome = control.reply(
+            chat_id=chat_id, message_id=message_id, text=text, by_user_id=user_id
+        )
+    except UnauthorisedError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except CrosError as exc:
+        return {"matched": True, "applied": False, "message": str(exc)}
+
+    if outcome is None:
+        return {
+            "matched": False,
+            "applied": False,
+            "message": "That answers no question this board is waiting on.",
+        }
+    return {
+        "matched": True,
+        "applied": outcome.applied,
+        "spent": outcome.spent,
+        "message": outcome.message,
+        "entity_type": outcome.entity_type,
+        "entity_id": str(outcome.entity_id),
+    }
+
+
+@router.post("/board/campaign/{campaign_id}/parse")
+def parse_now(
+    campaign_id: uuid.UUID,
+    token: Annotated[str | None, Header(alias=TOKEN_HEADER)] = None,
+) -> dict[str, Any]:
+    """Ask for this campaign's brief to be read, and say so.
+
+    The board's one addition to the vocabulary, and it adds no *decision*: a
+    campaign a sweep found sits at ``DISCOVERED`` until somebody dispatches the
+    parse, which under this operator's standing rule is a human's call because
+    it is the step that spends. Pressing it queues the same walk the phone's
+    ``/parse`` queues and the same walk the CLI runs; nothing here decides
+    whether the campaign is any good.
+    """
+    _authorise(token)
+    from cros.infrastructure.workers.pipeline import advance_campaign_task
+
+    try:
+        advance_campaign_task.delay(str(campaign_id))
+    except Exception as exc:  # pragma: no cover - broker down
+        logger.warning("board.parse_dispatch_failed", campaign_id=str(campaign_id), error=str(exc))
+        return {
+            "queued": False,
+            "message": (f"The queue did not take it - the worker or Redis is not running. ({exc})"),
+        }
+    return {"queued": True, "message": "Queued. The brief is being read; this takes minutes."}
+
+
+# =============================================================================
+# The page
+#
+# **A board, not a statement.** ``dashboard.py`` renders a ledger and borrows
+# from a printed account: ruled lines, one large number, everything quiet. This
+# is the other kind of page - a working surface somebody scans for the next
+# thing to do - so it borrows from a job board: one card per campaign, the rate
+# where the eye lands first, and the state as a pill you can pick out of forty
+# without reading a word.
+#
+# The two share their palette and their typefaces on purpose. They are one
+# system seen from two sides, and a second visual language would make them look
+# like two products stitched together.
+#
+# Hand-written HTML and one inline script, no build step and no framework: the
+# page is a list, a filter and a fetch, and every dependency this project does
+# not take is one that cannot go stale in a container nobody rebuilds.
+# =============================================================================
+
+
+#: The palette, the type and the page frame, shared by both pages this module
+#: serves. Lifted out of the board's own stylesheet the moment there were two:
+#: a second copy of a colour is a second answer to "what does 'waiting' look
+#: like", and the two pages are one system seen from two sides.
+_BASE_CSS = """  :root {
+    --paper:#eceff1; --field:#f7f8f9; --ink:#191d21; --soft:#5a646c; --faint:#8b959c;
+    --rule:#c7ced3; --hair:#dde2e6;
+    --wait:#8a5a1f; --waitbg:#f3e6cf; --calm:#2b4d6b; --calmbg:#dce7f0;
+    --dead:#6b6f73; --deadbg:#e2e5e8; --credit:#1f5d3f; --debit:#8c2f22;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --paper:#14181b; --field:#1b2024; --ink:#e6eaed; --soft:#9aa4ab; --faint:#6f797f;
+      --rule:#333b41; --hair:#262d32;
+      --wait:#e0b463; --waitbg:#33291a; --calm:#8fc0e6; --calmbg:#1a252f;
+      --dead:#8b949b; --deadbg:#22282c; --credit:#6fb98f; --debit:#d98374;
+    }
+  }
+  *{box-sizing:border-box}
+  body{
+    margin:0;background:var(--paper);color:var(--ink);
+    font:400 15px/1.5 Archivo,"Segoe UI",system-ui,sans-serif;-webkit-font-smoothing:antialiased;
+  }
+"""
+
+
+def _e(text: object) -> str:
+    """Escape. Every string here came from somebody else's web page."""
+    return html.escape(str(text), quote=True)
+
+
+def _rate_cell(row: BoardRow) -> str:
+    """What it pays, and the single most important absence on the board.
+
+    A brief that quantified nothing gets the word, not a zero: "unread" and
+    "pays nothing" are opposite facts and only one of them is a reason to skip
+    a campaign. The per-platform rates go under it, because a clipping campaign
+    that pays three different numbers has no single rate and the one on the
+    card is the lowest of them by ``PayoutTerms``' own rule.
+    """
+    if row.rate is None:
+        word = "not read yet" if not row.parsed else "no rate stated"
+        return f'<div class="rate none">{word}</div>'
+
+    unit = "per 1k" if row.payout_model.upper().endswith("CPM") else row.payout_model.lower()
+    extra = ""
+    if len(row.platform_rates) > 1:
+        pairs = " &middot; ".join(
+            f"{_e(platform)} {rate:,.2f}" for platform, rate in row.platform_rates
+        )
+        extra = f'<div class="rates">{pairs}</div>'
+    return (
+        f'<div class="rate"><span class="amt">{row.rate:,.2f}</span>'
+        f'<span class="cur">{_e(row.currency)}</span>'
+        f'<span class="unit">{_e(unit)}</span></div>{extra}'
+    )
+
+
+def _pill(row: BoardRow) -> str:
+    look = "wait" if row.state in _WAITING_LOOK else "dead" if row.state in _DEAD_LOOK else "calm"
+    word = STATE_WORDS.get(row.state, row.state.replace("_", " ").lower())
+    return f'<span class="pill {look}" title="{_e(row.state)}">{_e(word)}</span>'
+
+
+def _chips(row: BoardRow) -> str:
+    chips = [f'<span class="chip">{_e(platform)}</span>' for platform in row.platforms]
+    chips += [f'<span class="chip soft">{_e(niche)}</span>' for niche in row.niches[:3]]
+    if row.minimum_views:
+        chips.append(f'<span class="chip soft">min {row.minimum_views:,} views</span>')
+    if row.pool_total:
+        chips.append(f'<span class="chip soft">pool {row.pool_total:,.0f}</span>')
+    return "".join(chips)
+
+
+def _listing(row: BoardRow) -> str:
+    """What the site claimed, labelled as the site's word and nothing else.
+
+    Kept on the board after a parse for the reason the phone card keeps it: a
+    brief states its terms and does not state that 96% of the pool is already
+    spent, and that is decisive for whether a campaign is worth a clip. Read by
+    nothing that decides - here as much as anywhere.
+    """
+    if not row.listing_facts:
+        return ""
+    items = "".join(
+        f"<li><span>{_e(label)}</span><b>{_e(value)}</b></li>" for label, value in row.listing_facts
+    )
+    return (
+        f'<details class="listing"><summary>What the site said</summary><ul>{items}</ul></details>'
+    )
+
+
+def _card(row: BoardRow, now: datetime) -> str:
+    days = row.view.days_left(now)
+    if days is None:
+        window = "no end date"
+    elif days == 0:
+        window = "closes today"
+    else:
+        window = f"{days}d left"
+
+    review = (
+        '<span class="flag">the brief was not fully understood</span>' if row.needs_review else ""
+    )
+    summary = (
+        f'<p class="sum">{_e(row.summary)}</p>'
+        if row.summary
+        else '<p class="sum none">Nobody has read this brief yet.</p>'
+        if not row.parsed
+        else ""
+    )
+    link = (
+        f'<a class="src" href="{_e(row.view.url)}" target="_blank" rel="noreferrer noopener">'
+        f"{_e(row.site_name)} &rarr;</a>"
+        if row.view.url
+        else f'<span class="src">{_e(row.site_name)}</span>'
+    )
+
+    return f"""<article class="card" data-id="{row.campaign_id}" data-state="{_e(row.state)}">
+  <header>
+    <div class="who">{link}<span class="when">{_e(window)}</span></div>
+    {_pill(row)}
+  </header>
+  <h2>{_e(row.title)}</h2>
+  {_rate_cell(row)}
+  <div class="chips">{_chips(row)}</div>
+  {summary}
+  {review}
+  {_listing(row)}
+  <footer>
+    <button class="open" data-id="{row.campaign_id}">Decide</button>
+    <span class="msg" role="status"></span>
+  </footer>
+  <div class="panel" hidden></div>
+</article>"""
+
+
+def _tabs(page: BoardPage) -> str:
+    out = []
+    for key, label in BUCKETS:
+        count = page.counts.get(key, 0)
+        live = " on" if key == page.bucket else ""
+        out.append(
+            f'<a class="tab{live}" href="/board?bucket={key}">{_e(label)}<b>{count:,}</b></a>'
+        )
+    return "".join(out)
+
+
+@router.get("/board", response_class=HTMLResponse)
+def board(
+    bucket: str = Query("open"),
+    search: str | None = Query(None),
+    limit: int = Query(60, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+) -> HTMLResponse:
+    """The page."""
+    with session_scope() as session:
+        page = board_store.page(session, bucket=bucket, search=search, limit=limit, offset=offset)
+    return HTMLResponse(_page(page))
+
+
+def _page(page: BoardPage) -> str:
+    now = datetime.now(UTC)
+    cards = "".join(_card(row, now) for row in page.rows) or (
+        '<p class="empty">No campaign matches. The sweeper finds them; '
+        "<code>python -m cros.cli.sites --sweep</code> runs one.</p>"
+    )
+    waiting = page.counts.get("waiting", 0)
+    headline = (
+        f"{waiting:,} campaign{'' if waiting == 1 else 's'} waiting on you"
+        if waiting
+        else "Nothing is waiting on you"
+    )
+    more = (
+        f'<a class="more" href="/board?bucket={_e(page.bucket)}&amp;offset={page.next_offset}">'
+        f"Next {min(len(page.rows), page.total - (page.next_offset or 0)):,} &rarr;</a>"
+        if page.next_offset is not None
+        else ""
+    )
+
+    return f"""<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CROS &mdash; campaigns</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;500;600&amp;family=Newsreader:opsz,wght@6..72,300;6..72,400&amp;display=swap">
+<style>
+{_BASE_CSS}
+  .sheet{{max-width:82rem;margin:0 auto;padding:2.2rem 1.25rem 5rem}}
+  header.top{{display:flex;flex-wrap:wrap;gap:.6rem 1.5rem;align-items:baseline;
+    border-bottom:2px solid var(--ink);padding-bottom:1rem}}
+  header.top h1{{
+    font-family:Newsreader,Georgia,serif;font-weight:300;letter-spacing:-.02em;
+    font-size:clamp(1.7rem,4.5vw,2.6rem);margin:0;
+  }}
+  header.top nav{{margin-left:auto;display:flex;gap:1rem;font-size:.85rem}}
+  header.top nav a{{color:var(--soft);text-decoration:none;border-bottom:1px solid transparent}}
+  header.top nav a:hover{{color:var(--ink);border-color:var(--rule)}}
+
+  .tabs{{display:flex;flex-wrap:wrap;gap:.35rem;margin:1.1rem 0 .4rem}}
+  .tab{{
+    display:inline-flex;gap:.45rem;align-items:baseline;padding:.35rem .7rem;
+    border:1px solid var(--rule);border-radius:2rem;color:var(--soft);
+    text-decoration:none;font-size:.85rem;background:var(--field);
+  }}
+  .tab b{{font-weight:500;color:var(--faint);font-variant-numeric:tabular-nums}}
+  .tab.on{{background:var(--ink);color:var(--paper);border-color:var(--ink)}}
+  .tab.on b{{color:var(--paper);opacity:.7}}
+  form.find{{margin:.6rem 0 1.4rem;display:flex;gap:.5rem}}
+  form.find input{{
+    flex:1 1 auto;max-width:22rem;padding:.45rem .7rem;border:1px solid var(--rule);
+    border-radius:.3rem;background:var(--field);color:var(--ink);font:inherit;
+  }}
+  form.find button{{
+    padding:.45rem .9rem;border:1px solid var(--rule);border-radius:.3rem;
+    background:var(--field);color:var(--ink);font:inherit;cursor:pointer;
+  }}
+
+  .grid{{display:grid;gap:.9rem;grid-template-columns:repeat(auto-fill,minmax(19rem,1fr))}}
+  .card{{
+    background:var(--field);border:1px solid var(--hair);border-radius:.5rem;
+    padding:.9rem 1rem 1rem;display:flex;flex-direction:column;gap:.55rem;
+  }}
+  .card header{{display:flex;align-items:center;gap:.6rem}}
+  .who{{display:flex;flex-direction:column;gap:.1rem;min-width:0}}
+  .src{{color:var(--soft);text-decoration:none;font-size:.82rem;white-space:nowrap;
+    overflow:hidden;text-overflow:ellipsis}}
+  a.src:hover{{color:var(--ink)}}
+  .when{{color:var(--faint);font-size:.75rem}}
+  .pill{{
+    margin-left:auto;padding:.15rem .55rem;border-radius:2rem;font-size:.72rem;
+    white-space:nowrap;background:var(--calmbg);color:var(--calm);
+  }}
+  .pill.wait{{background:var(--waitbg);color:var(--wait);font-weight:500}}
+  .pill.dead{{background:var(--deadbg);color:var(--dead)}}
+  .card h2{{
+    margin:0;font-size:1.02rem;font-weight:500;line-height:1.3;
+    display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;
+  }}
+  .rate{{
+    font-family:Newsreader,Georgia,serif;font-variant-numeric:tabular-nums lining-nums;
+    display:flex;align-items:baseline;gap:.35rem;
+  }}
+  .rate .amt{{font-size:1.9rem;line-height:1;letter-spacing:-.02em}}
+  .rate .cur,.rate .unit{{font-family:Archivo,sans-serif;font-size:.78rem;color:var(--soft)}}
+  .rate.none{{font-family:Archivo,sans-serif;font-size:.85rem;color:var(--faint);font-style:italic}}
+  .rates{{font-size:.78rem;color:var(--soft);margin-top:-.25rem}}
+  .chips{{display:flex;flex-wrap:wrap;gap:.3rem}}
+  .chip{{
+    font-size:.72rem;padding:.12rem .45rem;border-radius:.25rem;
+    background:var(--calmbg);color:var(--calm);
+  }}
+  .chip.soft{{background:transparent;border:1px solid var(--hair);color:var(--faint)}}
+  .sum{{margin:0;font-size:.86rem;color:var(--soft);
+    display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}}
+  .sum.none{{font-style:italic;color:var(--faint)}}
+  .flag{{font-size:.76rem;color:var(--wait)}}
+  .listing summary{{font-size:.78rem;color:var(--faint);cursor:pointer}}
+  .listing ul{{list-style:none;margin:.4rem 0 0;padding:0;font-size:.78rem}}
+  .listing li{{display:flex;justify-content:space-between;gap:1rem;padding:.12rem 0;
+    border-bottom:1px solid var(--hair)}}
+  .listing li span{{color:var(--faint)}}
+  .card footer{{margin-top:auto;display:flex;align-items:center;gap:.6rem;padding-top:.3rem}}
+  button.open,.panel button{{
+    border:1px solid var(--rule);border-radius:.3rem;background:var(--paper);color:var(--ink);
+    font:inherit;font-size:.82rem;padding:.3rem .7rem;cursor:pointer;
+  }}
+  button.open:hover,.panel button:hover{{border-color:var(--ink)}}
+  .panel button.go{{background:var(--ink);color:var(--paper);border-color:var(--ink)}}
+  .msg{{font-size:.78rem;color:var(--soft)}}
+  .panel{{border-top:1px solid var(--hair);padding-top:.6rem;display:flex;
+    flex-direction:column;gap:.5rem}}
+  .panel pre{{
+    margin:0;white-space:pre-wrap;font:400 .8rem/1.45 Archivo,sans-serif;color:var(--soft);
+    max-height:16rem;overflow:auto;
+  }}
+  .panel .acts{{display:flex;flex-wrap:wrap;gap:.35rem}}
+  .panel input{{
+    padding:.35rem .6rem;border:1px solid var(--rule);border-radius:.3rem;
+    background:var(--paper);color:var(--ink);font:inherit;font-size:.82rem;
+  }}
+  .empty{{color:var(--faint);padding:2rem 0}}
+  .more{{display:inline-block;margin:1.5rem 0 0;color:var(--soft)}}
+  .foot{{margin-top:3rem;padding-top:1rem;border-top:1px solid var(--hair);
+    color:var(--faint);font-size:.78rem}}
+</style>
+</head><body>
+<div class="sheet">
+  <header class="top">
+    <h1>{_e(headline)}</h1>
+    <nav>
+      <a href="/clips">Clips</a>
+      <a href="/dashboard">Money</a>
+      <a href="/status">Status</a>
+      <a href="/board.json?bucket={_e(page.bucket)}">JSON</a>
+    </nav>
+  </header>
+
+  <div class="tabs">{_tabs(page)}</div>
+  <form class="find" method="get" action="/board">
+    <input type="hidden" name="bucket" value="{_e(page.bucket)}">
+    <input name="search" value="{_e(page.search or "")}" placeholder="title or advertiser">
+    <button type="submit">Find</button>
+  </form>
+
+  <div class="grid">{cards}</div>
+  {more}
+
+  <p class="foot">
+    {page.total:,} campaign(s) in this view &middot; every decision here is the one the
+    phone makes, through the same gates and the same audit trail &middot; CROS {_e(__version__)}
+  </p>
+</div>
+<script>
+const TOKEN = {json.dumps(board_token())};
+
+async function call(url, body) {{
+  const opts = body === undefined
+    ? {{}}
+    : {{method:'POST', headers:{{'Content-Type':'application/json','{TOKEN_HEADER}':TOKEN}},
+        body: JSON.stringify(body)}};
+  const res = await fetch(url, opts);
+  const data = await res.json().catch(() => ({{}}));
+  if (!res.ok) throw new Error(data.detail || res.statusText);
+  return data;
+}}
+
+function say(card, text) {{ card.querySelector('.msg').textContent = text || ''; }}
+
+async function draw(card) {{
+  const id = card.dataset.id;
+  const panel = card.querySelector('.panel');
+  panel.hidden = false;
+  panel.innerHTML = '<p class="msg">Reading…</p>';
+  try {{
+    const data = await call('/board/campaign/' + id);
+    render(card, panel, data);
+  }} catch (err) {{
+    panel.innerHTML = '';
+    say(card, String(err.message || err));
+  }}
+}}
+
+function render(card, panel, data) {{
+  panel.innerHTML = '';
+  const pre = document.createElement('pre');
+  pre.textContent = [...(data.notes || []), data.card || ''].join('\\n\\n');
+  panel.appendChild(pre);
+
+  const acts = document.createElement('div');
+  acts.className = 'acts';
+  for (const b of data.buttons || []) {{
+    const btn = document.createElement('button');
+    btn.textContent = b.label;
+    btn.className = 'go';
+    btn.onclick = () => press(card, panel, b.action_id);
+    acts.appendChild(btn);
+  }}
+  if ((data.row || {{}}).parsed === false) {{
+    const btn = document.createElement('button');
+    btn.textContent = 'Read the brief';
+    btn.onclick = async () => {{
+      btn.disabled = true;
+      try {{ const r = await call('/board/campaign/' + card.dataset.id + '/parse', {{}});
+             say(card, r.message); }}
+      catch (err) {{ say(card, String(err.message || err)); }}
+    }};
+    acts.appendChild(btn);
+  }}
+  panel.appendChild(acts);
+}}
+
+async function press(card, panel, actionId) {{
+  panel.querySelectorAll('button').forEach(b => b.disabled = true);
+  try {{
+    const out = await call('/board/press', {{action_id: actionId}});
+    say(card, out.message);
+    if (out.question) {{ ask(card, panel, out.question); return; }}
+    if (out.applied) {{ setTimeout(() => draw(card), 400); }}
+    else {{ draw(card); }}
+  }} catch (err) {{
+    say(card, String(err.message || err));
+    draw(card);
+  }}
+}}
+
+function ask(card, panel, question) {{
+  panel.innerHTML = '';
+  const p = document.createElement('pre');
+  p.textContent = question.text;
+  const input = document.createElement('input');
+  input.placeholder = question.placeholder || 'your answer';
+  const send = document.createElement('button');
+  send.className = 'go';
+  send.textContent = 'Answer';
+  send.onclick = async () => {{
+    send.disabled = true;
+    try {{
+      const out = await call('/board/answer', {{
+        chat_id: question.chat_id, message_id: question.message_id, text: input.value
+      }});
+      say(card, out.message);
+      draw(card);
+    }} catch (err) {{ send.disabled = false; say(card, String(err.message || err)); }}
+  }};
+  input.onkeydown = (e) => {{ if (e.key === 'Enter') send.click(); }};
+  panel.append(p, input, send);
+  input.focus();
+}}
+
+document.querySelectorAll('button.open').forEach(btn => {{
+  btn.onclick = () => {{
+    const card = btn.closest('.card');
+    const panel = card.querySelector('.panel');
+    if (!panel.hidden) {{
+      panel.hidden = true; panel.innerHTML = ''; btn.textContent = 'Decide'; return;
+    }}
+    btn.textContent = 'Close';
+    draw(card);
+  }};
+}});
+</script>
+</body></html>"""

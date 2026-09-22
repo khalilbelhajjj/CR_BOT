@@ -1,5 +1,128 @@
 # Resume here
 
+**2026-09-22, twenty-first session: the operator said the phone was sending the
+same campaigns twice and asked for a board instead. It was not a bug, and the
+board is the right answer anyway.**
+
+The complaint first, because it is the one that was true. Nothing was sending
+duplicate *campaigns*: the database holds 65 campaigns with 65 distinct content
+hashes and no repeated URL. What the phone was sending was **two cards per
+campaign** - one when a sweep finds it, one when somebody pays to read its
+brief - which `campaign_alerts.py` documents as "the intended shape, not a
+duplicate". The intent is defensible and the experience is not: with 57
+campaigns queued to parse, the second card is fifty-seven more buzzes for
+campaigns the operator has already seen once.
+
+So `CROS_CAMPAIGN_ALERT_ENABLED=false`. The channel is off, not deleted; the
+phone still answers `/queue`, still takes every decision, and still carries the
+kill switch. **What replaced it is a page.**
+
+## The board
+
+`/board`, served by the same API as `/dashboard`, on `127.0.0.1:8000`.
+
+- Every campaign at once, as cards: the rate where the eye lands, the payout
+  model, the platforms, the pool, the minimum views, the site it came from, the
+  state as one of three colours, and what the *listing* claimed under a
+  disclosure.
+- Six buckets - open, needs you, unread, live, closed, all - counted at one
+  instant, and a title/advertiser search.
+- **Decide** on any card opens the campaign's real control-plane card and its
+  real buttons.
+- `/clips` is the same idea one page on: the clip queue with each video
+  **playable in place**.
+- `/board.json`, `/board/clips` for anything that is not a browser.
+
+**It decides nothing.** That is the whole design and it is worth restating:
+`cros/control/web.py` is a third transport in front of `ControlPlane` - the
+phone and the CLI are the others - and every button the page draws was minted
+by `present()`, is spent by the same one-shot token, refused by the same kill
+switch, recorded in the same audit table. There is no rule in `api/board.py`;
+it asks the control plane to present a campaign and renders what came back.
+Which is why the page's text and the phone's card are the same string.
+
+Three pieces make that work, and each is small:
+
+- **`WebNotifier` collects instead of sending.** A page is not a chat: the
+  answer to a press is the HTTP response. It mints real `(chat_id, message_id)`
+  pairs, so a question the control plane asks - a clearance reason, a post URL -
+  is routed back exactly as the phone's replies are.
+- **`fetches_media_urls` on the notification port.** A clip card uploads bytes
+  because *Telegram* cannot fetch a bucket on loopback. A browser on this
+  machine can, so it is handed the presigned link and plays it. Declared on the
+  port rather than sniffed, because the alternative is a caller asking "is this
+  the Telegram one".
+- **An anti-CSRF header, not a login.** Loopback stops a stranger; it does not
+  stop somebody else's tab aiming *your* browser at this port, and this page
+  changes state. Every mutating route wants `X-CROS-Board`, which the page is
+  served with and no cross-origin script can read or set. Unset in the
+  environment it is minted per process, so there is nothing to configure and a
+  tab open across a restart just needs reloading.
+
+Who the board acts as is `CROS_TELEGRAM_ALLOWED_USER_IDS`' lowest id - the same
+allowlist, deliberately, so there is one answer to "who may decide things".
+
+## Two defects the board found, both older than it
+
+**1. A press against a dead broker said nothing.** `_advance` logged the
+failure and returned. So the card said the campaign had moved - true - and
+nothing was ever queued to carry it on, which nobody was told. That is this
+project's oldest defect shape (*on file, never shown*) and it is worse here
+than usual, because the operator's next move is to wait for a result that is
+not coming. The refusal is now appended to the message the press hands back, so
+it reaches the phone's toast and the board's status line without either
+learning what a broker is. `PressOutcome.dispatched` carries the fact for
+anything that wants it. The answered-question path got the same sentence, for
+the same reason.
+
+**2. That press took 64 seconds to fail.** Measured, from the board: Celery's
+redis *result backend* retries twenty times at a second each, and one `.delay()`
+from a process that could not reach Redis sat there for over a minute. An HTTP
+request taking a human decision is not the place for that. `celery_app.py` now
+bounds the connect (3 s) and the backend's retry policy (3 attempts) and the
+publish policy (2). **The worker's own broker read is deliberately left
+unbounded** - a worker blocks on the broker by design, and a `socket_timeout`
+there would cut the long poll it lives in.
+
+## Three things about this machine that were wrong
+
+- **Redis was not published to the host.** `docker-compose.override.yml`
+  published Postgres and MinIO for host-venv runs and not the broker, so any
+  decision taken from the host queued nothing. It is published now, same
+  loopback binding, same reasoning as the other two.
+- **The containers could not reach Ollama.** `ollama_base_url` defaults to
+  `localhost:11434`, which inside a container is the container. So the worker's
+  every parse would have failed with a connection refused nobody sees - because
+  the walk that fails is one nobody ran by hand. `.env` now names
+  `http://host.docker.internal:11434` (verified from inside a container), and
+  host runs override it back to `127.0.0.1`.
+- **`api` and `worker` were on stale images**, as the last session left them.
+  Both rebuilt and up; `control` restarted to pick the alert switch up.
+
+## Where the 57 campaigns are
+
+Queued to the worker, two at a time, parsing against the local 8B on CPU at
+roughly four to six minutes each. That is hours, and it is free. The board
+fills as they land - no card, no buzz, nothing to dismiss. Check
+`docker logs cros-worker-1` and the `unread` bucket's count.
+
+The overnight batch the last session left running had managed **three**
+campaigns before it died with the terminal that started it; that is why 55 were
+still `DISCOVERED` this morning. Nothing on this machine runs walks on a timer,
+so the right home for a long parse is the worker, which is where it is now.
+
+## Still open
+
+- **The ethical gate still defers on every campaign** and each needs one tap.
+  Unchanged, and still a policy decision rather than a bug - see the note in the
+  session below. It is one button on the board now instead of one on the phone.
+- **Vyro: still waiting on a reply** (sent 2026-09-21). Nothing reads vyro.com
+  until one arrives and a grant is recorded.
+- `cros_test` still holds ~3.5k leftover clips. The Drive token is still dead.
+- `beat` is still down, deliberately: nothing on a timer may spend money.
+
+---
+
 **2026-09-21, twentieth session: nothing had been able to move for days, and the
 reason the local model "could not parse a brief" was that it was being asked one
 question with forty answers.**
