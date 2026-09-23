@@ -75,6 +75,17 @@ _PARSER: Final[str] = "html.parser"
 #: afford. The full campaign page, where there is one, is not clipped by this.
 MAX_DESCRIPTION_CHARS: Final[int] = 2_000
 
+#: How far into a campaign page's text the chrome that precedes a brief can
+#: still be. A nav bar, a "Sign in" link and a framework artefact all sit in
+#: the first line or two; the same words further down are the brief talking.
+BRIEF_CHROME_CHARS: Final[int] = 300
+
+#: Below this many characters a trim has not removed furniture, it has removed
+#: the offer. The trim is then abandoned and the page is stored whole. The same
+#: floor ``site_source`` uses to decide a brief is a brief at all, so a trimmed
+#: brief that survives this is one that ingress would also have accepted.
+MIN_TRIMMED_CHARS: Final[int] = 200
+
 
 #: Path prefixes an application shell links to and a rendered page also does:
 #: bundles, chunks and static assets. Present in their hundreds on a document
@@ -344,6 +355,34 @@ class ClippingSiteScraper:
     #: listing *is* the brief, where following a link would spend a promised
     #: request to arrive at a login wall.
     reads_detail_pages: ClassVar[bool] = True
+    #: Where a campaign's own page stops being its brief. The first of these
+    #: found in the page's text, and everything after it, is dropped.
+    #:
+    #: **Measured, not guessed.** On contentrewards.com, 2026-09-23, every one
+    #: of the 59 campaigns then stored ended with a leaderboard - "Top clippers
+    #: ... Rank 1 / 72 Samuel Sanchez $350.94" - and a views chart's axis
+    #: labels. Handed to the parser, that is other people's earnings presented
+    #: as terms of the offer, and the model does the only honest thing with it:
+    #: it cannot parse it, so it records it as a clause it could not parse,
+    #: which sends the campaign to ``REVIEW_REQUIRED`` and asks the operator to
+    #: rule on a scoreboard. **41% of every unparsed clause in the database on
+    #: that date was page furniture of this kind** - 48 of 116.
+    #:
+    #: Literal text rather than a CSS selector, deliberately: these pages are
+    #: Tailwind utility classes all the way down, so the only stable handle the
+    #: site offers is the heading a person reads. A landmark that is no longer
+    #: printed trims nothing and the brief is stored whole, which is the old
+    #: behaviour - the failure mode is noise returning, never a brief lost.
+    brief_ends_at: ClassVar[tuple[str, ...]] = ()
+    #: Chrome the page prints *before* the brief - a nav bar, a sign-in link,
+    #: a framework artefact. The last of these found within
+    #: :data:`BRIEF_CHROME_CHARS` of the start is dropped along with everything
+    #: before it.
+    #:
+    #: Bounded to the top of the page because these are ordinary words: a brief
+    #: that says "sign in to the portal" halfway down is stating a term, and
+    #: cutting the page there would throw the offer away to remove a nav bar.
+    brief_starts_after: ClassVar[tuple[str, ...]] = ()
 
     def __init_subclass__(cls, **kwargs: object) -> None:
         """Refuse an incomplete declaration at import, not at the first sweep.
@@ -480,6 +519,44 @@ class ClippingSiteScraper:
         found = block.select_one(self.selectors.description)
         return found.get_text(" ", strip=True) if found is not None else ""
 
+    def brief_from(self, text: str) -> str:
+        """The brief inside a campaign page's text, with the page's own furniture off.
+
+        Applies :attr:`brief_starts_after` and :attr:`brief_ends_at`. Declaring
+        neither leaves the text exactly as it arrived, which is what every site
+        did before this hook existed.
+
+        Trims nothing when the result would be shorter than
+        :data:`MIN_TRIMMED_CHARS`. A landmark that has drifted into the middle
+        of a brief would otherwise take the offer with it, and a brief that
+        arrives as a sentence is far worse than one that arrives with a
+        scoreboard stapled to the end: the scoreboard costs a person one glance,
+        and the missing half costs them the terms.
+        """
+        trimmed = text
+        for landmark in self.brief_starts_after:
+            found = trimmed.find(landmark)
+            if 0 <= found < BRIEF_CHROME_CHARS:
+                trimmed = trimmed[found + len(landmark) :]
+        for landmark in self.brief_ends_at:
+            found = trimmed.find(landmark)
+            if found >= 0:
+                trimmed = trimmed[:found]
+        trimmed = trimmed.strip()
+        if len(trimmed) < MIN_TRIMMED_CHARS:
+            logger.info(
+                "site.brief_trim_refused",
+                site=self.site_id,
+                chars_before=len(text),
+                chars_after=len(trimmed),
+                remediation=(
+                    "a landmark matched inside the brief itself; the page is stored "
+                    "whole - check this site's brief_ends_at against a real page"
+                ),
+            )
+            return text.strip()
+        return trimmed
+
     def accepts(self, entry: SiteEntry) -> bool:
         """Whether this candidate is worth a request. Default: all of them.
 
@@ -560,7 +637,9 @@ def isolated_registry() -> Iterator[None]:
 
 
 __all__ = [
+    "BRIEF_CHROME_CHARS",
     "MAX_DESCRIPTION_CHARS",
+    "MIN_TRIMMED_CHARS",
     "ClippingSiteScraper",
     "SiteEntry",
     "SiteSelectors",

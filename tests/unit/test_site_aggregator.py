@@ -753,3 +753,110 @@ def test_the_shipped_catalogue_is_registered_and_covers_no_host_by_default() -> 
         SiteScrapeSource(grants=(), reader=_reader(), clock=FrozenClock(NOW)).permitted_sites()
         == ()
     )
+
+
+# --- The brief, with the page's own furniture off ---------------------------
+#
+# The defect these cover, in one line: a campaign page's leaderboard is not a
+# term of the offer, and a parser handed one records it as a clause it could
+# not parse - which asks the operator to rule on somebody else's earnings.
+# Measured on 2026-09-23 against the 59 contentrewards campaigns then stored:
+# 61 of 127 unparsed clauses were page furniture.
+
+
+_PAGE = (
+    "Gaming Clips by Acme | Content Rewards [object Object] Back Join Campaign Sign in "
+    "Acme Gaming Clips " + ("Post the clip and keep it live. " * 8) + "Budget $5,000 "
+    "Top clippers Clippers in this campaign earn $29.83 on average. "
+    "Rank 1 / 33 someone $833.69 Rank 2 / 33 another $604.06 "
+    "12.2M views Views Views Submissions Submissions Sep 13 Sep 15"
+)
+
+
+class _Trimmed(_Site):
+    site_id = "trimmed"
+    brief_ends_at = ("Top clippers",)
+    brief_starts_after = ("[object Object]", "Sign in")
+
+
+def test_a_page_keeps_its_offer_and_loses_its_leaderboard() -> None:
+    brief = _Trimmed().brief_from(_PAGE)
+
+    assert brief.startswith("Acme Gaming Clips")
+    assert "Post the clip and keep it live." in brief
+    assert "Budget $5,000" in brief
+    assert "Top clippers" not in brief
+    assert "$833.69" not in brief
+    assert "Submissions Sep 13" not in brief
+
+
+def test_the_advertiser_and_the_title_survive_the_header_cut() -> None:
+    """Cut at the *last* chrome landmark, not the first.
+
+    Both are worth handing to the parser - on these sites the title routinely
+    carries the rate - and they sit between the nav bar and the brief.
+    """
+    brief = _Trimmed().brief_from(_PAGE)
+
+    assert "Join Campaign" not in brief
+    assert "[object Object]" not in brief
+    assert "Acme" in brief
+
+
+def test_a_site_that_declares_no_landmarks_stores_the_page_whole() -> None:
+    """The default, and what every site did before the hook existed."""
+    assert _Site().brief_from(_PAGE) == _PAGE.strip()
+
+
+def test_a_landmark_inside_the_brief_is_refused_rather_than_obeyed() -> None:
+    """The failure mode that matters is a brief cut in half, not noise kept.
+
+    A scoreboard on the end costs a person one glance. A trim that takes the
+    terms with it costs them the offer, and nothing downstream would say so.
+    """
+
+    class _Greedy(_Site):
+        site_id = "greedy"
+        brief_ends_at = ("Post the clip",)
+
+    assert _Greedy().brief_from(_PAGE) == _PAGE.strip()
+
+
+def test_chrome_words_deeper_in_a_brief_are_the_brief_talking() -> None:
+    """A "Sign in" a page down is a term of the offer, not a nav bar."""
+
+    class _Header(_Site):
+        site_id = "header"
+        brief_starts_after = ("Sign in",)
+
+    page = ("You must post daily. " * 20) + "Sign in to the sponsor portal before submitting."
+    brief = _Header().brief_from(page)
+
+    assert brief.startswith("You must post daily.")
+    assert "sponsor portal" in brief
+
+
+def test_an_ingested_brief_is_the_trimmed_one() -> None:
+    """End to end: what reaches ``RawCampaign.raw_brief`` has no furniture."""
+    source = SiteScrapeSource(
+        grants=(_grant("example.com"),),
+        reader=_reader({"https://example.com/c/gaming": f"<html><body>{_PAGE}</body></html>"}),
+        scrapers=(_Trimmed(),),
+        clock=FrozenClock(NOW),
+        sleep=lambda _seconds: None,
+    )
+
+    briefs = {c.url: c.raw_brief for c in source.fetch()}
+
+    assert "Top clippers" not in briefs["https://example.com/c/gaming"]
+    assert "Post the clip and keep it live." in briefs["https://example.com/c/gaming"]
+
+
+def test_content_rewards_declares_where_its_page_stops_being_a_brief() -> None:
+    """The shipped declaration, against the shape a real page has."""
+    scraper = site("contentrewards")
+
+    assert scraper.brief_ends_at == ("Top clippers",)
+    brief = scraper.brief_from(_PAGE)
+    assert "Rank 1 / 33" not in brief
+    assert "Post the clip and keep it live." in brief

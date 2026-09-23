@@ -173,6 +173,20 @@ class ContentRewards(ClippingSiteScraper):
     #: request, so a full sweep is about eight and a half minutes.
     max_campaigns = 50
 
+    #: **Where this site stops describing the offer.** Everything from "Top
+    #: clippers" on is a leaderboard of what other people have earned and the
+    #: axis labels of a views chart - checked against all 59 campaigns stored
+    #: on 2026-09-23, and in every one of them the page ends there. See
+    #: :attr:`~cros.campaign.discovery.sites.ClippingSiteScraper.brief_ends_at`
+    #: for why that mattered enough to write down.
+    brief_ends_at: ClassVar[tuple[str, ...]] = ("Top clippers",)
+    #: The header, in the order the page prints it: a framework artefact, a
+    #: back link, the join button and the sign-in link. Cut at the last of
+    #: them, which leaves the advertiser and the title standing in front of the
+    #: brief - both worth handing to the parser, because on this site the title
+    #: routinely carries the rate.
+    brief_starts_after: ClassVar[tuple[str, ...]] = ("[object Object]", "Sign in")
+
     #: What the board prints beside each campaign, in the payload's own field
     #: names, mapped to the words the operator reads. **None of it decides
     #: anything** - see :attr:`~cros.campaign.discovery.sites.SiteEntry.facts`.

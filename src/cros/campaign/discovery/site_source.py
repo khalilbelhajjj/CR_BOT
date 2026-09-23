@@ -225,7 +225,12 @@ class SiteScrapeSource:
             html = self._guard.read(entry.url, log_prefix="site")
 
         if html is not None:
-            text = strip_html(html)
+            # Trimmed by the site's own declaration before anything reads it:
+            # the page's leaderboard and nav bar are not terms of the offer,
+            # and a parser handed them records them as clauses it could not
+            # parse, which is a human tap spent on a scoreboard. See
+            # ``ClippingSiteScraper.brief_ends_at``.
+            text = scraper.brief_from(strip_html(html))
             title = entry.title or page_title(html) or entry.url
         elif scraper.reads_detail_pages:
             # The page was refused, timed out or is off the granted scope. The
