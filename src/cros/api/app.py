@@ -39,6 +39,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
     configure_logging(settings)
     logger.info("api.startup", env=settings.env.value, version=__version__)
+    # Same wiring `worker` and `control` do at start-up, imported here for the
+    # same reason: `ControlPlane.present` asks the ethical gate whether a
+    # campaign has a releasable finding (`TaskEthicalReleaser.releasable`),
+    # and unwired that call raises "No ethical gate is configured" - which
+    # `_clearance_prompts` swallows on purpose, so the failure was a button
+    # that silently never drew rather than an error anyone saw. Every campaign
+    # the local model deferred on was released only from the CLI as a result.
+    from cros.infrastructure.providers.wiring import configure_providers_from_settings
+
+    configure_providers_from_settings(settings)
     try:
         yield
     finally:
@@ -51,7 +61,7 @@ def create_app() -> FastAPI:
     app = FastAPI(
         title="Content Rewards OS",
         version=__version__,
-        description="Operational surface. The control plane is Telegram.",
+        description="Operational surface: health, the dashboard, and the board.",
         lifespan=lifespan,
         # Interactive docs off in production: a schema browser is an
         # unnecessary invitation on a service that should be private.

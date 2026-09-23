@@ -214,6 +214,26 @@ class TestEveryMachineIsWired:
 
         assert not missing, f"machines the production wiring never mentions: {missing}"
 
+    def test_the_api_process_wires_providers_too(self) -> None:
+        """The ninth defect of the same shape, found testing the board by hand.
+
+        ``ControlPlane.present`` asks ``TaskEthicalReleaser.releasable``,
+        which calls ``campaign_tasks._require_gate()`` - unconfigured in the
+        ``api`` process, since only ``worker``, ``control`` and ``beat`` ever
+        called ``configure_providers_from_settings``. ``_clearance_prompts``
+        swallows that ``CrosError`` on purpose (a blinked database should cost
+        one button, not the whole card), which is exactly what turned a
+        missing wire into a clearance button that silently never drew, on
+        every campaign, for as long as the board has existed - the CLI was the
+        only surface that could ever release a finding.
+        """
+        import inspect
+
+        import cros.api.app as api_app
+
+        source = inspect.getsource(api_app)
+        assert "configure_providers_from_settings" in source
+
     def test_content_is_wired_on_a_machine_with_no_credentials_at_all(self) -> None:
         """Storage, fetching, transcription and rendering need no key.
 
