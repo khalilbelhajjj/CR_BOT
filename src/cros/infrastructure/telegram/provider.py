@@ -49,6 +49,11 @@ def _as_form(value: Any) -> str:
 class TelegramNotificationProvider:
     """Delivers operator messages to one chat."""
 
+    #: Telegram's own servers fetch a media URL, and on a deployment whose
+    #: object store listens on loopback that fetch resolves for nobody - so a
+    #: clip card uploads the bytes instead. See ``NotificationProvider``.
+    fetches_media_urls: bool = False
+
     def __init__(self, api: BotApi, *, chat_id: int) -> None:
         self._api = api
         self._chat_id = chat_id
