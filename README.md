@@ -419,6 +419,54 @@ interesting states — a terminal outcome, or a place where a human is owed a
 decision. It is not a scheduler; nothing calls it on a timer. It runs because a
 human pressed a button, which is still the only reason anything in CROS moves.
 
+### The board — a third transport, and the default one
+
+One message per campaign is the right shape for news and the wrong shape for a
+market: judging fifty-plus campaigns at once means comparing them, which a chat
+scrollback cannot do. `/board`, served by the `api` container on
+`127.0.0.1:8000`, is every campaign at once — rate, payout model, platforms,
+pool, minimum views, source, state, and what the listing itself claimed under a
+disclosure — with six buckets (open, needs you, unread, live, closed, all) and
+a title/advertiser search. `/clips` is the same idea one page on: the clip
+queue with each video playable in place. `/board.json` and `/board/clips` serve
+the same data to anything that is not a browser.
+
+**It decides nothing.** `api/board.py` is a transport in front of the same
+`ControlPlane`, not a second one: every button the page draws is minted by
+`present()`, spent by the same one-shot token, refused by the same kill switch,
+audited into the same `events` table as a Telegram press. The page's text and
+the phone's card are the same string for that reason.
+
+- **`WebNotifier` collects instead of sending.** A page is not a chat: the
+  answer to a press is the HTTP response. It mints real `(chat_id, message_id)`
+  pairs, so a question the control plane asks — a clearance reason, a post URL
+  — is routed back exactly as a phone's reply is, which is why the board needs
+  no separate flow for "the two decisions a button cannot carry" above.
+- **A clip card uploads bytes on Telegram and links a file here.** Telegram's
+  servers fetch a URL; on a deployment whose object store listens on loopback
+  that fetch resolves for nobody. A browser on this machine can reach the
+  bucket, so it is handed the presigned link instead. Declared on the
+  `NotificationProvider` port as `fetches_media_urls` rather than sniffed per
+  transport — a caller asking "is this the Telegram one" is wrong the moment
+  there is a third.
+- **An anti-CSRF header stands in for a login.** Loopback stops a stranger; it
+  does not stop another tab on this machine aiming a script at this port, and
+  the page changes state. Every mutating route wants `X-CROS-Board`, minted
+  per process and served with the page, which no cross-origin script can read.
+
+Who the board acts as is `CROS_TELEGRAM_ALLOWED_USER_IDS`' lowest id — the same
+allowlist Telegram commands are checked against, deliberately, so there is one
+answer to "who may decide things" regardless of which transport asked.
+
+**Telegram is not gone, only optional.** `control` moved behind
+`profiles: [telegram]` in `docker-compose.yml` and is not part of the default
+stack; per-campaign chat alerts (`CROS_CAMPAIGN_ALERT_ENABLED`) and the nudge
+digest (`CROS_NUDGE_ENABLED`) both live inside that one process, so stopping it
+stops both. The board is pull, not push — nothing here notifies anybody, which
+is the one property Telegram had that the board does not replace. Bring it back
+with `docker compose --profile telegram up -d control` if a push channel is
+ever wanted again; nothing else in CROS depends on it running.
+
 ### What M3 added
 
 A second pipeline, over content instead of campaigns:
@@ -540,7 +588,11 @@ docker compose up -d
 ```
 
 Services: `postgres`, `redis`, `minio`, `minio-init`, `api`, `worker`, `beat`,
-`control`, `backup`.
+`backup`. Decisions are taken from `/board` (served by `api`, see "The board"
+below), which is why `control` — the Telegram transport — is not part of the
+default stack: `profiles: [telegram]` in `docker-compose.yml`. It still exists
+and still answers every command the board does; bring it up on its own with
+`docker compose --profile telegram up -d control` if Telegram is wanted again.
 
 `control` long-polls Telegram, so it publishes no port and needs no inbound
 path: nothing reaches in, it reaches out. It is the one service allowed to exit
