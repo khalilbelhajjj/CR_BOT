@@ -48,10 +48,16 @@ depends_on: str | Sequence[str] | None = None
 
 def upgrade() -> None:
     op.rename_table("ethical_clearances", "gate_clearances")
-    op.execute("ALTER INDEX ix_ethical_clearances_campaign_id RENAME TO ix_gate_clearances_campaign_id")
+    op.execute(
+        "ALTER INDEX ix_ethical_clearances_campaign_id RENAME TO ix_gate_clearances_campaign_id"
+    )
     op.execute("ALTER INDEX ix_ethical_clearances_lookup RENAME TO ix_gate_clearances_lookup")
-    op.execute("ALTER INDEX ix_ethical_clearances_created_at RENAME TO ix_gate_clearances_created_at")
-    op.execute("ALTER TABLE gate_clearances RENAME CONSTRAINT pk_ethical_clearances TO pk_gate_clearances")
+    op.execute(
+        "ALTER INDEX ix_ethical_clearances_created_at RENAME TO ix_gate_clearances_created_at"
+    )
+    op.execute(
+        "ALTER TABLE gate_clearances RENAME CONSTRAINT pk_ethical_clearances TO pk_gate_clearances"
+    )
     op.execute(
         "ALTER TABLE gate_clearances RENAME CONSTRAINT "
         "fk_ethical_clearances_campaign_id_campaigns TO fk_gate_clearances_campaign_id_campaigns"
@@ -63,8 +69,14 @@ def downgrade() -> None:
         "ALTER TABLE gate_clearances RENAME CONSTRAINT "
         "fk_gate_clearances_campaign_id_campaigns TO fk_ethical_clearances_campaign_id_campaigns"
     )
-    op.execute("ALTER TABLE gate_clearances RENAME CONSTRAINT pk_gate_clearances TO pk_ethical_clearances")
-    op.execute("ALTER INDEX ix_gate_clearances_created_at RENAME TO ix_ethical_clearances_created_at")
+    op.execute(
+        "ALTER TABLE gate_clearances RENAME CONSTRAINT pk_gate_clearances TO pk_ethical_clearances"
+    )
+    op.execute(
+        "ALTER INDEX ix_gate_clearances_created_at RENAME TO ix_ethical_clearances_created_at"
+    )
     op.execute("ALTER INDEX ix_gate_clearances_lookup RENAME TO ix_ethical_clearances_lookup")
-    op.execute("ALTER INDEX ix_gate_clearances_campaign_id RENAME TO ix_ethical_clearances_campaign_id")
+    op.execute(
+        "ALTER INDEX ix_gate_clearances_campaign_id RENAME TO ix_ethical_clearances_campaign_id"
+    )
     op.rename_table("gate_clearances", "ethical_clearances")

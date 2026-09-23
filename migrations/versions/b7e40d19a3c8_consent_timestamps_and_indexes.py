@@ -67,9 +67,7 @@ def upgrade() -> None:
     op.create_index(
         op.f("ix_fetch_grants_created_at"), "fetch_grants", ["created_at"], unique=False
     )
-    op.create_index(
-        op.f("ix_crawl_plans_created_at"), "crawl_plans", ["created_at"], unique=False
-    )
+    op.create_index(op.f("ix_crawl_plans_created_at"), "crawl_plans", ["created_at"], unique=False)
 
 
 def downgrade() -> None:
