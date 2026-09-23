@@ -33,16 +33,20 @@ from sqlalchemy.orm import Session, sessionmaker
 from cros.api import board as board_api
 from cros.control.dispatch import NullDispatcher
 from cros.control.web import WebNotifier, board_control
+from cros.core.domain.enums import ConfidenceLevel, ContentType, SaturationLevel, ScoreVerdict
 from cros.core.domain.rules_spec import (
+    PayoutModel,
     PayoutTerms,
     PublicationRules,
     RulesSpec,
 )
+from cros.core.economics.models import CampaignScore as Score
 from cros.core.ports.brief_parser import ParseResult
 from cros.infrastructure.postgres import session as session_module
 from cros.infrastructure.postgres.board import board_store
 from cros.infrastructure.postgres.campaign_rules import campaign_rules_store
 from cros.infrastructure.postgres.models import Campaign, TelegramAction
+from cros.infrastructure.postgres.scores import score_store
 from cros.infrastructure.workers import guards
 
 pytestmark = pytest.mark.integration
@@ -286,6 +290,51 @@ def test_the_json_carries_the_same_rows_as_the_page(
     payload = client.get("/board.json", params={"bucket": "unread"}).json()
     assert any(row["campaign_id"] == str(campaign_id) for row in payload["rows"])
     assert payload["counts"]["unread"] >= 1
+
+
+def test_a_scored_campaigns_confidence_is_a_word_not_a_number(
+    client: TestClient, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+) -> None:
+    """``confidence`` is ``NO_DATA``/``LOW``/``MEDIUM``/``HIGH`` (SPEC 46's
+    "no fabricated numbers" rule) - never a float. ``_row_json`` fed it through
+    the same ``_num()`` helper as the money fields and every row with a score
+    turned the whole page into a 500."""
+    session = factory()
+    try:
+        campaign_id = _campaign(session, state="REVIEW_REQUIRED")
+        score_store.record(
+            session,
+            campaign_id=campaign_id,
+            rules_content_hash="a" * 64,
+            score=Score(
+                verdict=ScoreVerdict.UNSCOREABLE,
+                content_type=ContentType.DIRECT_CLIP,
+                payout_model=PayoutModel.PER_THOUSAND_VIEWS,
+                currency="USD",
+                cost_per_clip=None,
+                revenue_per_unit=None,
+                margin_per_unit=None,
+                break_even_views=None,
+                brief_minimum_views=None,
+                capacity_posts=None,
+                saturation=SaturationLevel.UNKNOWN,
+                confidence=ConfidenceLevel.NO_DATA,
+                observation_count=0,
+                expected_value=None,
+                factors=(),
+                policy_version="test",
+                scored_at=NOW,
+            ),
+        )
+        session.commit()
+    finally:
+        session.close()
+    cleanup.append(campaign_id)
+
+    response = client.get("/board.json", params={"bucket": "waiting"})
+    assert response.status_code == 200
+    row = next(r for r in response.json()["rows"] if r["campaign_id"] == str(campaign_id))
+    assert row["score"]["confidence"] == "NO_DATA"
 
 
 def test_opening_a_campaign_mints_the_buttons_its_state_allows(

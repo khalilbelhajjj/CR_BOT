@@ -218,11 +218,12 @@ def _score_json(row: BoardRow) -> dict[str, Any] | None:
     score = row.view.score
     if score is None:
         return None
+    confidence = getattr(score, "confidence", None)
     return {
         "decision": str(getattr(score, "decision", "")),
         "expected_value": _num(getattr(score, "expected_value", None)),
         "break_even_views": getattr(score, "break_even_views", None),
-        "confidence": _num(getattr(score, "confidence", None)),
+        "confidence": None if confidence is None else str(confidence),
     }
 
 
