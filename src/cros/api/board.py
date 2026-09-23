@@ -219,9 +219,16 @@ def _score_json(row: BoardRow) -> dict[str, Any] | None:
     if score is None:
         return None
     confidence = getattr(score, "confidence", None)
+    expected_value = getattr(score, "expected_value", None)
     return {
-        "decision": str(getattr(score, "decision", "")),
-        "expected_value": _num(getattr(score, "expected_value", None)),
+        # CampaignScore's field is `verdict`, not `decision` - the getattr
+        # default made every card report "" instead of raising, the same
+        # shape as the two defects below.
+        "decision": str(getattr(score, "verdict", "")),
+        # A Money, not a bare Decimal - unlike every other field here, which
+        # board_store has already reduced to plain numbers at the query. This
+        # is the one place _row_json touches the domain CampaignScore itself.
+        "expected_value": None if expected_value is None else _num(expected_value.amount),
         "break_even_views": getattr(score, "break_even_views", None),
         "confidence": None if confidence is None else str(confidence),
     }

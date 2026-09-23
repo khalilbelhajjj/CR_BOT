@@ -23,6 +23,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 
 import pytest
 from fastapi import FastAPI
@@ -335,6 +336,99 @@ def test_a_scored_campaigns_confidence_is_a_word_not_a_number(
     assert response.status_code == 200
     row = next(r for r in response.json()["rows"] if r["campaign_id"] == str(campaign_id))
     assert row["score"]["confidence"] == "NO_DATA"
+
+
+def test_a_scored_campaigns_expected_value_is_a_number_not_a_money(
+    client: TestClient, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+) -> None:
+    """``expected_value`` is the one field on ``CampaignScore`` that is a
+    ``Money``, not a plain ``Decimal`` - every other figure ``_row_json`` reads
+    comes pre-reduced off ``board_store``'s query. Found the same way as the
+    ``confidence`` defect above and by the same mechanism: nothing populated
+    this field with a real value until a campaign had matured observations."""
+    from cros.core.ports.usage import Money
+
+    session = factory()
+    try:
+        campaign_id = _campaign(session, state="REVIEW_REQUIRED")
+        score_store.record(
+            session,
+            campaign_id=campaign_id,
+            rules_content_hash="b" * 64,
+            score=Score(
+                verdict=ScoreVerdict.VIABLE,
+                content_type=ContentType.DIRECT_CLIP,
+                payout_model=PayoutModel.PER_THOUSAND_VIEWS,
+                currency="USD",
+                cost_per_clip=None,
+                revenue_per_unit=None,
+                margin_per_unit=None,
+                break_even_views=2000,
+                brief_minimum_views=None,
+                capacity_posts=None,
+                saturation=SaturationLevel.LOW,
+                confidence=ConfidenceLevel.LOW,
+                observation_count=3,
+                expected_value=Money(Decimal("12.50")),
+                factors=(),
+                policy_version="test",
+                scored_at=NOW,
+            ),
+        )
+        session.commit()
+    finally:
+        session.close()
+    cleanup.append(campaign_id)
+
+    response = client.get("/board.json", params={"bucket": "waiting"})
+    assert response.status_code == 200
+    row = next(r for r in response.json()["rows"] if r["campaign_id"] == str(campaign_id))
+    assert row["score"]["expected_value"] == 12.50
+
+
+def test_a_scored_campaigns_decision_is_its_verdict(
+    client: TestClient, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+) -> None:
+    """``CampaignScore`` has no ``decision`` field - it is ``verdict``. The same
+    getattr-default shape as ``confidence`` and ``expected_value`` above, found
+    the same way, except this one had no test at all: every card's "decision"
+    silently read as ``""`` instead of the verdict CROS actually reached."""
+    session = factory()
+    try:
+        campaign_id = _campaign(session, state="REVIEW_REQUIRED")
+        score_store.record(
+            session,
+            campaign_id=campaign_id,
+            rules_content_hash="c" * 64,
+            score=Score(
+                verdict=ScoreVerdict.VIABLE,
+                content_type=ContentType.DIRECT_CLIP,
+                payout_model=PayoutModel.PER_THOUSAND_VIEWS,
+                currency="USD",
+                cost_per_clip=None,
+                revenue_per_unit=None,
+                margin_per_unit=None,
+                break_even_views=None,
+                brief_minimum_views=None,
+                capacity_posts=None,
+                saturation=SaturationLevel.UNKNOWN,
+                confidence=ConfidenceLevel.NO_DATA,
+                observation_count=0,
+                expected_value=None,
+                factors=(),
+                policy_version="test",
+                scored_at=NOW,
+            ),
+        )
+        session.commit()
+    finally:
+        session.close()
+    cleanup.append(campaign_id)
+
+    response = client.get("/board.json", params={"bucket": "waiting"})
+    assert response.status_code == 200
+    row = next(r for r in response.json()["rows"] if r["campaign_id"] == str(campaign_id))
+    assert row["score"]["decision"] == "VIABLE"
 
 
 def test_opening_a_campaign_mints_the_buttons_its_state_allows(
