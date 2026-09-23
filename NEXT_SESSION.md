@@ -1,5 +1,48 @@
 # Resume here
 
+**2026-09-23, twenty-second session: `/board.json` was 500ing on every campaign
+with a computed expected value, and had been since the board shipped.**
+
+Picked up mid-audit: a prior pass through `_score_json` had already found and
+fixed the `confidence` defect (committed as `57a9a81`) and left an uncommitted
+fix for a second one - `expected_value` is a `Money` on the domain
+`CampaignScore`, not the bare `Decimal` every other field here is by the time
+`board_store` hands it over, and `_num()` was calling `float()` on it directly.
+Verified against the running `api` container before doing anything else: the
+traceback was live, `float() argument must be a string or a real number, not
+'Money'`, on the first campaign in the queue with a score. Not a theoretical
+bug - the endpoint was down for anyone past the first unscored row.
+
+Finishing that audit rather than just landing the one fix found a third
+defect in the same function, same shape, no test catching it either:
+`"decision": str(getattr(score, "decision", ""))` reads an attribute that has
+never existed on `CampaignScore` - the field is `verdict`. `getattr` with a
+default doesn't raise on a typo, it just answers `""`, so every card's
+decision has silently been the empty string since the board shipped. Fixed to
+read `verdict`, with its own regression test - `_score_json` now has full
+coverage on all four of its fields where it had one before.
+
+Both fixes are one commit (`5e546a1`): 3207 tests green, ruff and mypy clean,
+`api`/`control`/`worker` rebuilt and recreated. Confirmed live:
+`/board.json?bucket=all` now returns real verdicts (`VIABLE`, `UNSCOREABLE`)
+and numeric expected values instead of a 500.
+
+**The shape to remember, again:** `getattr(obj, name, default)` on a known
+dataclass is never the right tool - it turns a typo into a silent wrong
+answer instead of an `AttributeError` at the call site. Every field in
+`_score_json` should read the attribute directly now; if a fifth one needs
+adding, resist reaching for `getattr` with a default to do it.
+
+**Still open, unchanged from last session:**
+
+- The ethical gate still defers on every campaign; each needs one tap. Policy
+  decision, not a bug.
+- Vyro: still waiting on a reply (sent 2026-09-21).
+- `cros_test` still holds ~3.5k leftover clips. The Drive token is still dead.
+- `beat` is still down, deliberately.
+
+---
+
 **2026-09-22, twenty-first session: the operator said the phone was sending the
 same campaigns twice and asked for a board instead. It was not a bug, and the
 board is the right answer anyway.**
