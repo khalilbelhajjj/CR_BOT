@@ -338,6 +338,36 @@ def watched_sources(settings: Settings | None = None) -> frozenset[str]:
     return frozenset(watched)
 
 
+def _known_listing_urls() -> frozenset[str]:
+    """Every campaign URL this ingress has already stored.
+
+    Read at sweep time rather than held, for the same reason the source itself
+    is built per run: what is on file changes between sweeps, and a set pinned
+    at start-up would send the worker back to pages it ingested an hour ago.
+
+    Scoped to this ingress by its source prefix. A campaign the operator pasted
+    in by hand is not a page this sweep would fetch, and letting one suppress
+    the other would make a manual submission quietly shrink what discovery can
+    see.
+    """
+    from sqlalchemy import select
+
+    from cros.infrastructure.postgres.models import Campaign
+    from cros.infrastructure.postgres.session import session_scope
+
+    with session_scope() as session:
+        rows = (
+            session.execute(
+                select(Campaign.external_id).where(
+                    Campaign.source.startswith(f"{LISTING_SOURCE_ID}:")
+                )
+            )
+            .scalars()
+            .all()
+        )
+    return frozenset(rows)
+
+
 def _listing_source(
     grants: Sequence[FetchGrant], plans: Sequence[CrawlPlan]
 ) -> ListingIngestSource:
@@ -345,6 +375,7 @@ def _listing_source(
         grants=grants,
         plans=plans,
         reader=PageReader(HttpPageReader(HttpMediaFetcher())),
+        known_urls=_known_listing_urls,
     )
 
 

@@ -377,6 +377,7 @@ def _source(
     grants: tuple[FetchGrant, ...] = (),
     plans: tuple[CrawlPlan, ...] | None = None,
     waits: list[float] | None = None,
+    known: tuple[str, ...] | None = None,
 ) -> ListingIngestSource:
     return ListingIngestSource(
         grants=grants or (_grant(),),
@@ -386,6 +387,7 @@ def _source(
         reader=PageReader(site),
         clock=FrozenClock(NOW),
         sleep=(waits if waits is not None else []).append,
+        known_urls=None if known is None else lambda: known,
     )
 
 
@@ -470,6 +472,35 @@ def test_the_ceiling_bounds_one_sweep() -> None:
     campaigns = _source(site, plans=(plan,)).fetch()
 
     assert len(campaigns) == 1
+
+
+def test_a_page_already_on_file_is_not_fetched_at_all() -> None:
+    """Not merely discarded downstream: never asked for. This ingress claims on
+    the URL alone, so a second read of one has nothing to teach - and the fetch
+    it skips is that much more of a promised rate limit left for new pages."""
+    site = _site()
+
+    campaigns = _source(site, known=(f"https://{HOST}/c/spring",)).fetch()
+
+    assert [campaign.url for campaign in campaigns] == [f"https://{HOST}/c/summer"]
+    assert f"https://{HOST}/c/spring" not in site.requested
+
+
+def test_the_ceiling_counts_pages_we_do_not_have() -> None:
+    """The sitemap defect, as a test. A listing page is newest-first, so slicing
+    the raw candidate list reads the newest 25 and tomorrow's arrivals push in
+    at the top. A sitemap has no such order and does not change between fetches,
+    so the old slice re-read the same first 25 URLs every sweep and entry 26 was
+    not discovered late - it was unreachable. With the ceiling counting new
+    pages, each sweep advances."""
+    plan = CrawlPlan(listing_url=LISTING, campaign_path_pattern=r"^/c/", max_campaigns=1)
+
+    first = _source(_site(), plans=(plan,)).fetch()
+    assert [campaign.url for campaign in first] == [f"https://{HOST}/c/spring"]
+
+    second = _source(_site(), plans=(plan,), known=(f"https://{HOST}/c/spring",)).fetch()
+
+    assert [campaign.url for campaign in second] == [f"https://{HOST}/c/summer"]
 
 
 def test_every_request_identifies_itself_as_the_grant_promised() -> None:

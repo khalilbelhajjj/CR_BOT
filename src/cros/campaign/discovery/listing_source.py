@@ -49,7 +49,7 @@ from __future__ import annotations
 
 import re
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Final
@@ -126,9 +126,16 @@ class ListingIngestSource:
         reader: PageReader,
         clock: Clock | None = None,
         sleep: Callable[[float], None] = time.sleep,
+        known_urls: Callable[[], Collection[str]] | None = None,
     ) -> None:
         self._plans = tuple(plans)
         self._clock = clock or SystemClock()
+        #: Every campaign URL already on file, asked for once per sweep. Unset
+        #: means "assume nothing is known", which is what every caller did
+        #: before :attr:`CrawlPlan.max_campaigns` learned to count new pages -
+        #: and is still the right default for a source with no database behind
+        #: it, such as the ones in the tests.
+        self._known_urls = known_urls
         #: Consent, robots and the promised rate, in one object shared with
         #: every other reader in this package. See ``guarded_read.py`` for why
         #: this is not four checks written out here any more.
@@ -153,9 +160,14 @@ class ListingIngestSource:
 
         ``since`` is accepted and not used, and that is not an oversight: a
         listing page carries no per-entry timestamp CROS can trust, so filtering
-        by one would mean inventing it. De-duplication happens where it already
-        does - on the content hash, at ingestion - which gets the same result
-        from a fact rather than from a guess.
+        by one would mean inventing it. De-duplication still happens where it
+        always did - on the content hash, at ingestion - which gets the same
+        result from a fact rather than from a guess.
+
+        What ``known_urls`` adds is earlier and cheaper, and is about the
+        ceiling rather than about duplicates: a URL already on file is not
+        fetched at all, so :attr:`CrawlPlan.max_campaigns` limits how many *new*
+        pages one sweep reads. See :meth:`_sweep` for what that fixed.
         """
         if not self._plans:
             return []
@@ -169,10 +181,15 @@ class ListingIngestSource:
                 ),
             )
 
+        # Asked once for the whole sweep rather than once per plan: it is one
+        # question with one answer, and two plans on one host would otherwise
+        # ask it twice for nothing.
+        known = frozenset(self._known_urls()) if self._known_urls is not None else frozenset()
+
         found: list[RawCampaign] = []
         for plan in self._plans:
             try:
-                found.extend(self._sweep(plan))
+                found.extend(self._sweep(plan, known))
             except CrosError as exc:
                 # One platform refusing is not the others failing. A sweep that
                 # aborted on the first bad host would make discovery as fragile
@@ -182,7 +199,7 @@ class ListingIngestSource:
 
     # --- One listing --------------------------------------------------------
 
-    def _sweep(self, plan: CrawlPlan) -> list[RawCampaign]:
+    def _sweep(self, plan: CrawlPlan, known: frozenset[str] = frozenset()) -> list[RawCampaign]:
         listing = self._read(plan.listing_url)
         if listing is None:
             return []
@@ -192,16 +209,38 @@ class ListingIngestSource:
         # the document says which it is, and the same pattern filters both.
         found = listing_links(listing, base_url=plan.listing_url)
         candidates = [link for link in found if matcher.search(path_of(link))]
+        # **The ceiling counts pages we do not have, and the difference is not
+        # cosmetic.** It used to slice the raw candidate list, which is right
+        # for a listing page - ``/discover`` is newest-first, so its top 25 are
+        # the 25 newest and tomorrow's arrivals push in at the top. A sitemap
+        # has no such order and does not change between fetches, so the same 25
+        # URLs were re-read every sweep and entry 26 was not discovered late,
+        # it was unreachable. Found on 2026-09-24: clipping.net's active plan
+        # is its sitemap, and it had ingested exactly 25 campaigns.
+        #
+        # Skipping a page we already hold costs nothing, because there is
+        # nothing to learn by re-reading it: this ingress claims on the URL
+        # alone (see :meth:`_campaign_from`), so a second read of one has always
+        # been discarded as a duplicate - after paying for the fetch. Now it
+        # does not pay for it either, which leaves that much more of a promised
+        # rate limit for pages that are actually new.
+        fresh = [link for link in candidates if link not in known]
         logger.info(
             "listing.read",
             listing_url=plan.listing_url,
             kind="sitemap" if is_sitemap(listing) else "page",
             links=len(candidates),
+            known=len(candidates) - len(fresh),
+            new=len(fresh),
             ceiling=plan.max_campaigns,
+            # The one an operator needs and cannot infer: a sweep that stopped
+            # at its ceiling has more waiting, and says so rather than looking
+            # like a listing that happened to hold exactly that many.
+            capped=len(fresh) > plan.max_campaigns,
         )
 
         campaigns: list[RawCampaign] = []
-        for link in candidates[: plan.max_campaigns]:
+        for link in fresh[: plan.max_campaigns]:
             page = self._read(link)
             if page is None:
                 continue
