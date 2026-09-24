@@ -89,6 +89,11 @@ class BoardRow:
     site_name: str
     source: str
     discovered_at: datetime
+    #: When this campaign's state last changed, falling back to
+    #: ``discovered_at`` for one that has never moved - the same fallback
+    #: ``BoardStore.page`` already sorts by. ``None`` only in a test fixture
+    #: that never set it.
+    last_update: datetime | None = None
     #: False when no ``RulesSpec`` exists - nobody has read this brief.
     parsed: bool = False
     summary: str | None = None

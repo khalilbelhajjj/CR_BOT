@@ -169,6 +169,7 @@ class BoardStore:
             site_name=site_name_of(campaign),
             source=campaign.source,
             discovered_at=campaign.discovered_at,
+            last_update=campaign.state_changed_at,
             # ``parsed`` is the presence of a spec, and here that reading is
             # sound where the alert store's is not: the alert answers an
             # *event* ("somebody just read this") and a board answers the row

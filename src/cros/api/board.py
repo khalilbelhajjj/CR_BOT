@@ -194,6 +194,7 @@ def _row_json(row: BoardRow) -> dict[str, Any]:
         "source": row.source,
         "url": row.view.url,
         "discovered_at": row.discovered_at.isoformat(),
+        "last_update": (row.last_update or row.discovered_at).isoformat(),
         "ends_at": row.view.ends_at.isoformat() if row.view.ends_at else None,
         "parsed": row.parsed,
         "needs_review": row.needs_review,
@@ -506,17 +507,23 @@ def parse_now(
 #: a second copy of a colour is a second answer to "what does 'waiting' look
 #: like", and the two pages are one system seen from two sides.
 _BASE_CSS = """  :root {
-    --paper:#eceff1; --field:#f7f8f9; --ink:#191d21; --soft:#5a646c; --faint:#8b959c;
+    --paper:#eceff1; --field:#ffffff; --ink:#191d21; --soft:#5a646c; --faint:#8b959c;
     --rule:#c7ced3; --hair:#dde2e6;
     --wait:#8a5a1f; --waitbg:#f3e6cf; --calm:#2b4d6b; --calmbg:#dce7f0;
     --dead:#6b6f73; --deadbg:#e2e5e8; --credit:#1f5d3f; --debit:#8c2f22;
+    --accent:#b5472f; --accentbg:#f6e2dc;
+    --shadow:0 1px 2px rgba(25,29,33,.04),0 6px 16px -8px rgba(25,29,33,.12);
+    --shadow-hover:0 2px 4px rgba(25,29,33,.06),0 12px 28px -10px rgba(25,29,33,.18);
   }
   @media (prefers-color-scheme: dark) {
     :root {
-      --paper:#14181b; --field:#1b2024; --ink:#e6eaed; --soft:#9aa4ab; --faint:#6f797f;
+      --paper:#101316; --field:#1b2024; --ink:#e6eaed; --soft:#9aa4ab; --faint:#6f797f;
       --rule:#333b41; --hair:#262d32;
       --wait:#e0b463; --waitbg:#33291a; --calm:#8fc0e6; --calmbg:#1a252f;
       --dead:#8b949b; --deadbg:#22282c; --credit:#6fb98f; --debit:#d98374;
+      --accent:#e2836a; --accentbg:#33211c;
+      --shadow:0 1px 2px rgba(0,0,0,.2),0 6px 16px -8px rgba(0,0,0,.4);
+      --shadow-hover:0 2px 4px rgba(0,0,0,.25),0 12px 28px -10px rgba(0,0,0,.5);
     }
   }
   *{box-sizing:border-box}
@@ -618,8 +625,12 @@ def _card(row: BoardRow, now: datetime) -> str:
         if row.view.url
         else f'<span class="src">{_e(row.site_name)}</span>'
     )
+    updated = row.last_update or row.discovered_at
+    platforms_attr = _e(" ".join(p.lower() for p in row.platforms))
+    niches_attr = _e(" ".join(row.niches))
 
-    return f"""<article class="card" data-id="{row.campaign_id}" data-state="{_e(row.state)}">
+    return f"""<article class="card" data-id="{row.campaign_id}" data-state="{_e(row.state)}"
+  data-platforms="{platforms_attr}" data-niches="{niches_attr}">
   <header>
     <div class="who">{link}<span class="when">{_e(window)}</span></div>
     {_pill(row)}
@@ -633,9 +644,34 @@ def _card(row: BoardRow, now: datetime) -> str:
   <footer>
     <button class="open" data-id="{row.campaign_id}">Decide</button>
     <span class="msg" role="status"></span>
+    <time class="updated" datetime="{updated.isoformat()}" title="{_e(updated.isoformat())}"></time>
   </footer>
   <div class="panel" hidden></div>
 </article>"""
+
+
+def _platform_filters(page: BoardPage) -> str:
+    """Toggle chips for every platform present on this page, derived from the
+    rows themselves rather than a hardcoded list - a niche platform someone
+    adds to a brief shows up here with no code change, same reasoning as
+    ``_chips``.
+
+    Client-side only: it shows or hides cards already on the page rather than
+    re-querying, because platform is not a column a campaign carries - it is
+    read out of the parsed spec, one per card, the same place the chips
+    already came from. Filtering the loaded screenful is consistent with
+    "a board is scrolled, not paged through" already being this page's rule.
+    """
+    seen: dict[str, None] = {}
+    for row in page.rows:
+        for platform in row.platforms:
+            seen.setdefault(platform.lower(), None)
+    if not seen:
+        return ""
+    chips = "".join(
+        f'<button type="button" class="pf" data-platform="{_e(p)}">{_e(p)}</button>' for p in seen
+    )
+    return f'<div class="platforms" role="group" aria-label="Filter by platform">{chips}</div>'
 
 
 def _tabs(page: BoardPage) -> str:
@@ -691,9 +727,14 @@ def _page(page: BoardPage) -> str:
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;500;600&amp;family=Newsreader:opsz,wght@6..72,300;6..72,400&amp;display=swap">
 <style>
 {_BASE_CSS}
-  .sheet{{max-width:82rem;margin:0 auto;padding:2.2rem 1.25rem 5rem}}
-  header.top{{display:flex;flex-wrap:wrap;gap:.6rem 1.5rem;align-items:baseline;
-    border-bottom:2px solid var(--ink);padding-bottom:1rem}}
+  .sheet{{max-width:82rem;margin:0 auto;padding:0 1.25rem 5rem}}
+  header.top{{
+    display:flex;flex-wrap:wrap;gap:.6rem 1.5rem;align-items:baseline;
+    position:sticky;top:0;z-index:5;margin:0 -1.25rem;padding:1.6rem 1.25rem 1rem;
+    background:color-mix(in srgb, var(--paper) 88%, transparent);
+    backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);
+    border-bottom:2px solid var(--ink);
+  }}
   header.top h1{{
     font-family:Newsreader,Georgia,serif;font-weight:300;letter-spacing:-.02em;
     font-size:clamp(1.7rem,4.5vw,2.6rem);margin:0;
@@ -706,12 +747,13 @@ def _page(page: BoardPage) -> str:
   .tab{{
     display:inline-flex;gap:.45rem;align-items:baseline;padding:.35rem .7rem;
     border:1px solid var(--rule);border-radius:2rem;color:var(--soft);
-    text-decoration:none;font-size:.85rem;background:var(--field);
+    text-decoration:none;font-size:.85rem;background:var(--field);transition:border-color .12s;
   }}
+  .tab:hover{{border-color:var(--ink)}}
   .tab b{{font-weight:500;color:var(--faint);font-variant-numeric:tabular-nums}}
   .tab.on{{background:var(--ink);color:var(--paper);border-color:var(--ink)}}
   .tab.on b{{color:var(--paper);opacity:.7}}
-  form.find{{margin:.6rem 0 1.4rem;display:flex;gap:.5rem}}
+  form.find{{margin:.6rem 0 .7rem;display:flex;gap:.5rem}}
   form.find input{{
     flex:1 1 auto;max-width:22rem;padding:.45rem .7rem;border:1px solid var(--rule);
     border-radius:.3rem;background:var(--field);color:var(--ink);font:inherit;
@@ -719,13 +761,27 @@ def _page(page: BoardPage) -> str:
   form.find button{{
     padding:.45rem .9rem;border:1px solid var(--rule);border-radius:.3rem;
     background:var(--field);color:var(--ink);font:inherit;cursor:pointer;
+    transition:border-color .12s;
   }}
+  form.find button:hover{{border-color:var(--ink)}}
 
-  .grid{{display:grid;gap:.9rem;grid-template-columns:repeat(auto-fill,minmax(19rem,1fr))}}
-  .card{{
-    background:var(--field);border:1px solid var(--hair);border-radius:.5rem;
-    padding:.9rem 1rem 1rem;display:flex;flex-direction:column;gap:.55rem;
+  .platforms{{display:flex;flex-wrap:wrap;gap:.4rem;margin:0 0 1.6rem}}
+  .pf{{
+    padding:.3rem .75rem;border:1px solid var(--rule);border-radius:2rem;
+    background:var(--field);color:var(--soft);font:inherit;font-size:.78rem;
+    cursor:pointer;text-transform:capitalize;transition:all .12s;
   }}
+  .pf:hover{{border-color:var(--ink);color:var(--ink)}}
+  .pf.active{{background:var(--accent);border-color:var(--accent);color:#fff}}
+
+  .grid{{display:grid;gap:1rem;grid-template-columns:repeat(auto-fill,minmax(19rem,1fr))}}
+  .card{{
+    background:var(--field);border:1px solid var(--hair);border-radius:.7rem;
+    padding:1rem 1.1rem 1.05rem;display:flex;flex-direction:column;gap:.55rem;
+    box-shadow:var(--shadow);transition:box-shadow .15s,transform .15s;
+  }}
+  .card:hover{{box-shadow:var(--shadow-hover);transform:translateY(-1px)}}
+  .card[data-hide]{{display:none}}
   .card header{{display:flex;align-items:center;gap:.6rem}}
   .who{{display:flex;flex-direction:column;gap:.1rem;min-width:0}}
   .src{{color:var(--soft);text-decoration:none;font-size:.82rem;white-space:nowrap;
@@ -733,10 +789,15 @@ def _page(page: BoardPage) -> str:
   a.src:hover{{color:var(--ink)}}
   .when{{color:var(--faint);font-size:.75rem}}
   .pill{{
-    margin-left:auto;padding:.15rem .55rem;border-radius:2rem;font-size:.72rem;
+    margin-left:auto;padding:.2rem .6rem .2rem .5rem;border-radius:2rem;font-size:.72rem;
     white-space:nowrap;background:var(--calmbg);color:var(--calm);
+    display:inline-flex;align-items:center;gap:.35rem;
   }}
+  .pill::before{{content:"";width:.4rem;height:.4rem;border-radius:50%;background:currentColor;opacity:.6}}
   .pill.wait{{background:var(--waitbg);color:var(--wait);font-weight:500}}
+  .pill.wait::before{{
+    opacity:1;box-shadow:0 0 0 3px color-mix(in srgb, var(--wait) 25%, transparent);
+  }}
   .pill.dead{{background:var(--deadbg);color:var(--dead)}}
   .card h2{{
     margin:0;font-size:1.02rem;font-weight:500;line-height:1.3;
@@ -768,11 +829,12 @@ def _page(page: BoardPage) -> str:
   .card footer{{margin-top:auto;display:flex;align-items:center;gap:.6rem;padding-top:.3rem}}
   button.open,.panel button{{
     border:1px solid var(--rule);border-radius:.3rem;background:var(--paper);color:var(--ink);
-    font:inherit;font-size:.82rem;padding:.3rem .7rem;cursor:pointer;
+    font:inherit;font-size:.82rem;padding:.3rem .7rem;cursor:pointer;transition:border-color .12s;
   }}
   button.open:hover,.panel button:hover{{border-color:var(--ink)}}
   .panel button.go{{background:var(--ink);color:var(--paper);border-color:var(--ink)}}
   .msg{{font-size:.78rem;color:var(--soft)}}
+  .updated{{margin-left:auto;font-size:.72rem;color:var(--faint);white-space:nowrap}}
   .panel{{border-top:1px solid var(--hair);padding-top:.6rem;display:flex;
     flex-direction:column;gap:.5rem}}
   .panel pre{{
@@ -807,6 +869,7 @@ def _page(page: BoardPage) -> str:
     <input name="search" value="{_e(page.search or "")}" placeholder="title or advertiser">
     <button type="submit">Find</button>
   </form>
+  {_platform_filters(page)}
 
   <div class="grid">{cards}</div>
   {more}
@@ -924,5 +987,46 @@ document.querySelectorAll('button.open').forEach(btn => {{
     draw(card);
   }};
 }});
+
+// Last update, in the viewer's own clock rather than baked in at render time -
+// a board tab left open for a day should say "1d ago" at the end of it, not
+// repeat whatever was true when the page loaded.
+function relTime(iso) {{
+  const s = Math.max(0, (Date.now() - new Date(iso).getTime()) / 1000);
+  if (s < 60) return 'just now';
+  const m = Math.floor(s / 60); if (m < 60) return m + 'm ago';
+  const h = Math.floor(m / 60); if (h < 24) return h + 'h ago';
+  const d = Math.floor(h / 24); if (d < 30) return d + 'd ago';
+  const mo = Math.floor(d / 30); if (mo < 12) return mo + 'mo ago';
+  return Math.floor(mo / 12) + 'y ago';
+}}
+function paintUpdated() {{
+  document.querySelectorAll('time.updated[datetime]').forEach(el => {{
+    el.textContent = relTime(el.getAttribute('datetime'));
+  }});
+}}
+paintUpdated();
+setInterval(paintUpdated, 60000);
+
+// Platform filter: client-side show/hide over whatever is already on the
+// page, since platform is not a queryable column - see _platform_filters.
+// Multiple active chips is an OR: any campaign on any of the checked
+// platforms, which is how a person scanning "youtube or tiktok" reads it.
+(function () {{
+  const active = new Set();
+  const cards = [...document.querySelectorAll('.card')];
+  document.querySelectorAll('.pf').forEach(btn => {{
+    btn.onclick = () => {{
+      const p = btn.dataset.platform;
+      if (active.has(p)) {{ active.delete(p); btn.classList.remove('active'); }}
+      else {{ active.add(p); btn.classList.add('active'); }}
+      cards.forEach(card => {{
+        const platforms = (card.dataset.platforms || '').split(' ');
+        const show = active.size === 0 || [...active].some(p => platforms.includes(p));
+        if (show) card.removeAttribute('data-hide'); else card.setAttribute('data-hide', '');
+      }});
+    }};
+  }});
+}})();
 </script>
 </body></html>"""
