@@ -41,6 +41,8 @@ class LogFormat(StrEnum):
 LLM_PROVIDERS: frozenset[str] = frozenset({"anthropic", "ollama"})
 #: How the brief is asked for. See ``Settings.llm_parse_strategy``.
 LLM_PARSE_STRATEGIES: frozenset[str] = frozenset({"auto", "single", "sectioned"})
+#: How the EthicalGate's model layer is asked. See ``Settings.llm_ethical_strategy``.
+LLM_ETHICAL_STRATEGIES: frozenset[str] = frozenset({"auto", "single", "sectioned"})
 
 
 class Settings(BaseSettings):
@@ -169,6 +171,29 @@ class Settings(BaseSettings):
     #: measure one against the other on the same machine.
     llm_parse_strategy: str = "auto"
 
+    #: **How the EthicalGate asks its model layer: in one question or in one
+    #: per policy category.**
+    #:
+    #: ``single`` hands the model every policy category at once and asks for
+    #: one verdict, told to prefer ``REVIEW_REQUIRED`` whenever unsure.
+    #: ``sectioned`` asks a closed yes/no/unsure question per category - each
+    #: call seeing only that category's own name - plus one more for anything
+    #: none of them cover.
+    #:
+    #: Found 2026-09-22/23: with 13 categories in one question, a local 8B
+    #: model was unsure of *something* on almost every brief and deferred
+    #: nearly all of them - a music-clipping campaign came back flagged for
+    #: "speculative assets, such as cryptocurrency", which its brief never
+    #: mentions. The same "size of the question, not size of the model" wall
+    #: ``llm_parse_strategy`` documents for parsing. A hosted frontier model
+    #: needs none of the help and would pay for thirteen calls it does not
+    #: need, which is why this is routed rather than switched.
+    #:
+    #: ``auto`` - the default - reads the provider the same way
+    #: ``llm_parse_strategy`` does: local models get ``sectioned``, hosted
+    #: ones get ``single``.
+    llm_ethical_strategy: str = "auto"
+
     #: --- The local model, when ``llm_provider`` is ``ollama`` --------------
     #:
     #: From a container this must not be ``localhost``: a worker reaching
@@ -252,6 +277,23 @@ class Settings(BaseSettings):
             )
         return strategy
 
+    @field_validator("llm_ethical_strategy")
+    @classmethod
+    def _known_ethical_strategy(cls, value: str) -> str:
+        """Refuse a typo here for the same reason ``llm_parse_strategy`` does.
+
+        A misspelt strategy falling back to ``single`` would put a local model
+        back in front of every policy category at once, and the symptom is not
+        an error - it is a campaign gate deferring on almost everything again.
+        """
+        strategy = value.strip().lower()
+        if strategy not in LLM_ETHICAL_STRATEGIES:
+            raise ValueError(
+                f"{value!r} is not an ethical-review strategy; "
+                f"expected one of {', '.join(sorted(LLM_ETHICAL_STRATEGIES))}"
+            )
+        return strategy
+
     def parse_strategy(self) -> str:
         """``single`` or ``sectioned``, with ``auto`` resolved by provider.
 
@@ -261,6 +303,13 @@ class Settings(BaseSettings):
         """
         if self.llm_parse_strategy != "auto":
             return self.llm_parse_strategy
+        return "sectioned" if self.llm_provider == "ollama" else "single"
+
+    def ethical_strategy(self) -> str:
+        """``single`` or ``sectioned`` for the EthicalGate, ``auto`` resolved
+        the same way :meth:`parse_strategy` resolves it."""
+        if self.llm_ethical_strategy != "auto":
+            return self.llm_ethical_strategy
         return "sectioned" if self.llm_provider == "ollama" else "single"
 
     # --- Campaign discovery by email (M4+) ----------------------------------

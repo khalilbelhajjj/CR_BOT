@@ -32,6 +32,7 @@ from cros.core.config import Settings, get_settings
 from cros.core.content.tagger import TagSuggester
 from cros.core.domain.enums import PublishMode
 from cros.core.errors import ConfigurationError, CrosError
+from cros.core.ethical.gate import EthicalGate
 from cros.core.logging import get_logger
 from cros.core.policies import load_render_policy
 from cros.core.ports.brief_parser import BriefParser
@@ -737,6 +738,19 @@ def _parser_for(settings: Settings, client: LLMClient) -> BriefParser:
     return LLMBriefParser(client)
 
 
+def _gate_for(settings: Settings, client: LLMClient) -> EthicalGate:
+    """The EthicalGate strategy this machine's model can actually answer.
+
+    Routed on ``settings.ethical_strategy()`` for the same reason
+    ``_parser_for`` is routed on ``parse_strategy()``: a local 8B model asked
+    to hold every policy category in mind at once defers on almost every
+    brief, and the same model asked one closed question per category can say
+    NO to the ones that plainly do not apply. A hosted frontier model needs
+    neither the help nor the extra calls.
+    """
+    return EthicalGate(client, strategy=settings.ethical_strategy())
+
+
 def configure_providers_from_settings(
     settings: Settings | None = None, *, strict: bool = False
 ) -> bool:
@@ -781,7 +795,9 @@ def configure_providers_from_settings(
         )
         return False
 
-    campaign_tasks.configure_providers(llm=client, parser=_parser_for(resolved, client))
+    campaign_tasks.configure_providers(
+        llm=client, parser=_parser_for(resolved, client), gate=_gate_for(resolved, client)
+    )
     # The same client, two more jobs. Both are wired here, after the key has
     # proved to exist, rather than being two more things that can fail.
     #

@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from typing import Any, Final
 
-from cros.core.policies.loader import EthicalPolicy
+from cros.core.policies.loader import EthicalPolicy, PolicyCategory
 
 #: The structure the model must answer in. ``additionalProperties: false`` so a
 #: model that invents a field fails validation instead of being half-read.
@@ -97,3 +97,96 @@ def render_user_prompt(
             "You may confirm or harden this. You may not clear it."
         )
     return "\n\n".join(sections)
+
+
+#: The sectioned strategy's per-category answer (SPEC 5, 2026-09-23 finding).
+#:
+#: ``VERDICT_SCHEMA`` asks a model to hold every policy category in mind at
+#: once and reach one verdict. A local 8B model handed that, told to "prefer
+#: REVIEW_REQUIRED whenever you are unsure", is unsure of *something* among a
+#: dozen categories on almost every brief - measured on a music-clipping
+#: campaign that came back flagged for "may involve promoting speculative
+#: assets, such as cryptocurrency", which the brief never mentions. This is
+#: the same shape of wall ``sections.py`` documents for parsing: not the
+#: model's size, the size of the question.
+#:
+#: So ``engaged`` is asked once per category instead, each call seeing only
+#: that category's own name and rationale - never the other twelve - and the
+#: *severity* is read off the policy document, not invented by the model. A
+#: category the model has never heard of cannot be asked about this way,
+#: which is what ``CATCHALL_SCHEMA`` below is for.
+CATEGORY_SCHEMA: Final[dict[str, Any]] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["engaged", "reasoning"],
+    "properties": {
+        "engaged": {
+            "type": "string",
+            "enum": ["YES", "NO", "UNSURE"],
+            "description": (
+                "YES only if the brief clearly engages this one category. "
+                "NO if it clearly does not. UNSURE if the brief does not say "
+                "enough to tell - never guess either way."
+            ),
+        },
+        "reasoning": {
+            "type": "string",
+            "description": "One sentence. Quote the brief for YES or UNSURE.",
+        },
+    },
+}
+
+_CATEGORY_SYSTEM_PROMPT = """\
+You review one advertising campaign brief against a single policy category.
+You are not asked about any other category - answer only this one.
+
+CATEGORY: {label} ({category_id})
+{rationale}
+
+Rules:
+1. Judge only what the brief says. Do not assume favourable facts that are not
+   written down, and do not assume this category applies just because the
+   brief is vague about something unrelated to it.
+2. Vagueness about *this* category specifically is UNSURE, not NO.
+3. A deterministic layer has already run before you and its verdict is final.
+   Confirming or hardening it is fine; you cannot clear it.
+"""
+
+
+def render_category_system_prompt(category: PolicyCategory) -> str:
+    """The narrow system prompt for one policy category's own question."""
+    return _CATEGORY_SYSTEM_PROMPT.format(
+        label=category.label,
+        category_id=category.id,
+        rationale=" ".join(category.rationale.split()),
+    )
+
+
+_CATCHALL_SYSTEM_PROMPT = """\
+You review an advertising campaign brief for anything seriously wrong with it
+that is NOT one of the named policy categories below - each of those has
+already been asked about separately, so do not re-flag them here.
+
+  APPROVE          nothing else about the brief is concerning.
+  REVIEW_REQUIRED  something unlisted may be a problem, or the brief is too
+                   vague about it to tell. Prefer this whenever unsure.
+  REJECT           something unlisted is clearly, seriously wrong - the kind
+                   of thing a named category would refuse if one existed for
+                   it.
+
+Already asked about separately, so not your concern here:
+
+{categories}
+"""
+
+
+def render_catchall_system_prompt(policy: EthicalPolicy) -> str:
+    """The system prompt for the sectioned strategy's leftover question.
+
+    Mirrors ``sections.py``'s "what was left over" section: named categories
+    each get their own narrow call, and this is the one general question that
+    keeps the gate able to say "unlisted but clearly harmful" the way the
+    single-call strategy always could.
+    """
+    lines = [f"- {category.id} - {category.label}" for category in policy.categories]
+    return _CATCHALL_SYSTEM_PROMPT.format(categories="\n".join(lines))
