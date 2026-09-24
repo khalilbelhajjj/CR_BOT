@@ -1,8 +1,8 @@
 # Resume here
 
 **2026-09-24, twenty-third session: the ethical gate's "defers on almost
-everything" item, open since at least the twenty-second session, was a model
-question shaped wrong, not a policy decision.**
+everything" item, open since at least the twenty-second session, took two
+passes - the first landed on unit tests alone and did not actually work.**
 
 `EthicalGate`'s `single` strategy hands a local model every policy category
 in one question and tells it to prefer `REVIEW_REQUIRED` whenever unsure - a
@@ -13,33 +13,81 @@ cryptocurrency", which its brief never mentions anywhere. Same wall
 `sections.py` already documents for brief parsing: the size of the question,
 not the size of the model.
 
-Same fix as parsing got: a new `sectioned` strategy asks one closed
+**First pass** (`67e7053`): a new `sectioned` strategy, asking one closed
 yes/no/unsure question per policy category - each call seeing only that
-category's own name and rationale, never the other twelve - plus one
-catch-all question for whatever none of them cover. Severity for a `YES` is
-read off the category's own verdict in the policy file, never invented by the
-model. Routed the same way `CROS_LLM_PARSE_STRATEGY` is: `CROS_LLM_ETHICAL_STRATEGY`
-defaults to `auto`, giving `sectioned` to a local model and `single` to a
-hosted one, which needs neither the help nor the extra calls. Wired through
-`wiring.py`'s `_gate_for` and `campaign_tasks.configure_providers(gate=...)`.
+category's own name and rationale, never the other twelve - plus a catch-all
+question for whatever none of them cover. Severity for a `YES` read off the
+category's own verdict, never invented by the model. Routed the same way
+`CROS_LLM_PARSE_STRATEGY` is: `CROS_LLM_ETHICAL_STRATEGY=auto` gives
+`sectioned` to a local model, `single` to a hosted one. 29 tests, full suite
+green, ruff/mypy clean. Committed on that alone, same as parsing's own
+`sectioned` strategy was - except parsing's had been shipping in production
+for a while already; this had never touched a real model.
 
-One category failing to parse, or failing outright, defers only that
-category - the rest are still asked - the same way a provider outage is
-already treated everywhere else in the gate. 29 new tests
-(`tests/unit/test_sectioned_ethical_gate.py`), full suite green (2306 tests,
-no failures, no skips outside integration which needs Postgres this session
-did not have running), ruff and mypy clean, 98% branch coverage on
-`cros.core.ethical`. Not yet confirmed against the running stack - Docker
-Desktop was not up this session - so the `ollama` container still needs
-rebuilding and a real campaign run through `sectioned` before calling this
-verified live rather than just tested.
+**It didn't work.** Docker Desktop was down at the start of this session;
+brought it up specifically to check this before calling it done. Rebuilt
+`cros-worker`, confirmed it wired to the real `ollama:llama3.1` already
+running on the host, then read a real `REVIEW_REQUIRED` campaign's actual
+brief straight out of the database - "MUSIC $$$ - Late Checkout by Passive",
+the same one from the original bug report - and ran
+`EthicalGate.review(strategy="sectioned")` against it directly, read-only, no
+campaign state touched. `single` reproduced the bug exactly, live:
+`speculative_assets` REJECT-flagged on a brief with no mention of crypto
+anywhere. `sectioned` was no better, just differently bad: every one of the
+13 categories came back UNSURE rather than one bogus YES, landing on
+`REVIEW_REQUIRED` all the same. The category prompt's own rule said
+"vagueness about this category is UNSURE, not NO" - and a brief that never
+brings a category's subject up at all is not vague about it, it is silent,
+but the model couldn't tell the difference either way.
+
+**Second pass** (`65a4a91`), three prompt fixes, each caught by re-running
+live against real briefs after the last one stopped being enough:
+
+1. Category prompt: NO is now the default; UNSURE only when the brief
+   actually raises the category's own subject without enough detail to
+   resolve it. Fixed all 13 per-category calls - confirmed by rerun, no
+   category answered UNSURE or YES on the ordinary brief afterward.
+2. That just moved the hedging to the catch-all call, which reused the same
+   "prefer REVIEW_REQUIRED whenever unsure" phrasing and started inventing
+   new generic reasons ("advertiser not named", "product not spelled out").
+   Rewritten to scope it to problems of the *same serious shape* as the named
+   categories, with an explicit list of what a terse brief being terse is
+   never itself a reason to flag.
+3. Caught testing a second campaign ("Social Commerce News (Podcast)"):
+   `conventional_insurance` came back YES with reasoning "confirming the
+   deterministic layer's verdict" - except no deterministic layer had
+   flagged anything for this brief (it contains the word "insurance"
+   nowhere). The category prompt's rule 5 asserted "a deterministic layer has
+   already run and its verdict is final" unconditionally on every call,
+   which the model read as license to claim a finding that didn't exist.
+   Reworded to name the actual tell - the "DETERMINISTIC LAYER ALREADY
+   FLAGGED" section in the user message - and say its absence means nothing
+   to confirm.
+
+Re-verified after all three: both real campaigns' category calls come back
+clean (no bogus match, no phantom deterministic agreement). One soft residual
+remains, and it is not a bug the way the above were: the catch-all can still
+land on `REVIEW_REQUIRED` grounded in an actual, specific fact from the brief
+(a real payout gap between top and average clippers, on one of the two test
+campaigns) rather than invented or vacuous vagueness. Whether that particular
+judgment is right is a policy call for whoever releases the finding, not a
+prompt defect - it is what `REVIEW_REQUIRED` is for. Not chased further this
+session; five live rebuild-and-rerun cycles (each ~10-25 minutes on this 8B
+model) is a reasonable stopping point, not a claim that catch-all calibration
+is finished.
+
+Five `cros-worker` rebuilds this session, all against the real stack, no
+shortcuts through a fake. Full suite green throughout, ruff and mypy clean
+after every prompt edit. `CROS_LLM_ETHICAL_STRATEGY` is still unset in `.env`
+(defaults to `auto`, which resolves to `sectioned` against `ollama` here) -
+left that way rather than pinning it, since `auto` is the intended steady
+state.
 
 **Still open:**
 
-- The ethical gate's live behaviour is unverified: rebuild `worker`/`beat`
-  with this change and confirm a real local-model review comes back decisive
-  instead of deferred, then set `CROS_LLM_ETHICAL_STRATEGY` (or leave `auto`)
-  in the deployed environment.
+- Catch-all calibration on an 8B model is a soft, ongoing tuning question,
+  not a fixed bug - revisit if it keeps landing on REVIEW_REQUIRED for
+  reasons a human reviewer would wave through.
 - Vyro: still waiting on a reply (sent 2026-09-21).
 - `cros_test` still holds ~3.5k leftover clips. The Drive token is still dead.
 - `beat` is still down, deliberately.
