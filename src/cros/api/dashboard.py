@@ -412,16 +412,10 @@ def _page(ledger: Ledger, attention: Attention) -> str:
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;500;600&amp;family=Newsreader:opsz,wght@6..72,300;6..72,400;6..72,500&amp;display=swap">
 <style>
   :root {{
-    --paper:#eceff1; --field:#f7f8f9; --ink:#191d21; --soft:#5a646c; --faint:#8b959c;
-    --rule:#c7ced3; --hair:#dde2e6;
-    --debit:#8c2f22; --credit:#1f5d3f; --stated:#8a6a1f;
-  }}
-  @media (prefers-color-scheme: dark) {{
-    :root {{
-      --paper:#14181b; --field:#1b2024; --ink:#e6eaed; --soft:#9aa4ab; --faint:#6f797f;
-      --rule:#333b41; --hair:#262d32;
-      --debit:#d98374; --credit:#6fb98f; --stated:#c7a04a;
-    }}
+    --paper:#0a0c0f; --field:#14171b; --ink:#f1f3f5; --soft:#9aa1ab; --faint:#5b6169;
+    --rule:#2a2f36; --hair:#1e2227;
+    --debit:#ef5a55; --credit:#2fe6a4; --stated:#e3b341;
+    --accent:#2fe6a4; --accentbg:rgba(47,230,164,.12);
   }}
   *{{box-sizing:border-box}}
   body{{
@@ -429,7 +423,14 @@ def _page(ledger: Ledger, attention: Attention) -> str:
     font:400 16px/1.55 Archivo,"Segoe UI",system-ui,sans-serif;
     -webkit-font-smoothing:antialiased;
   }}
-  .sheet{{max-width:70rem;margin:0 auto;padding:3rem 1.5rem 5rem}}
+  .sheet{{max-width:70rem;margin:0 auto;padding:1.6rem 1.5rem 5rem}}
+  nav.top{{
+    display:flex;flex-wrap:wrap;gap:1.1rem;font-size:.85rem;
+    padding-bottom:1.2rem;margin-bottom:1.2rem;border-bottom:1px solid var(--hair);
+  }}
+  nav.top a{{color:var(--soft);text-decoration:none;border-bottom:1px solid transparent}}
+  nav.top a:hover{{color:var(--ink);border-color:var(--rule)}}
+  nav.top a.on{{color:var(--accent)}}
 
   /* --- The one large thing on the page ---------------------------------- */
   .verdict{{
@@ -548,6 +549,14 @@ def _page(ledger: Ledger, attention: Attention) -> str:
 </style>
 </head><body>
 <div class="sheet">
+  <nav class="top">
+    <a href="/board">Board</a>
+    <a href="/clips">Clips</a>
+    <a class="on" href="/dashboard">Earnings</a>
+    <a href="/accounts">Accounts</a>
+    <a href="/status">Status</a>
+    <a href="/dashboard.json">JSON</a>
+  </nav>
 
   <header class="verdict {verdict}">
     <p class="amount">{_money(net)}</p>

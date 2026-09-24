@@ -20,6 +20,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, Response
 
 from cros import __version__
+from cros.api.accounts import router as accounts_router
 from cros.api.board import router as board_router
 from cros.api.clips import router as clips_router
 from cros.api.dashboard import router as dashboard_router
@@ -109,6 +110,9 @@ def create_app() -> FastAPI:
     # The clip queue, the same transport one page further on: a browser can
     # play a video the phone had to be sent.
     app.include_router(clips_router)
+    # Read-only: what AccountStore holds, nothing this page can change. See
+    # its own module docstring for why there is no "Connect" button here.
+    app.include_router(accounts_router)
     return app
 
 

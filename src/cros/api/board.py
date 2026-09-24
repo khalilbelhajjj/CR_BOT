@@ -502,33 +502,24 @@ def parse_now(
 # =============================================================================
 
 
-#: The palette, the type and the page frame, shared by both pages this module
-#: serves. Lifted out of the board's own stylesheet the moment there were two:
-#: a second copy of a colour is a second answer to "what does 'waiting' look
-#: like", and the two pages are one system seen from two sides.
+#: The palette, the type and the page frame, shared by every operator-facing
+#: page this module serves. One deliberate dark look, not a light one with a
+#: dark fallback: the operator asked this to read like a trading-terminal
+#: board (ClipRadar named as the reference), and that reference has no light
+#: mode either - matching it is the point, not a compromise from it.
 _BASE_CSS = """  :root {
-    --paper:#eceff1; --field:#ffffff; --ink:#191d21; --soft:#5a646c; --faint:#8b959c;
-    --rule:#c7ced3; --hair:#dde2e6;
-    --wait:#8a5a1f; --waitbg:#f3e6cf; --calm:#2b4d6b; --calmbg:#dce7f0;
-    --dead:#6b6f73; --deadbg:#e2e5e8; --credit:#1f5d3f; --debit:#8c2f22;
-    --accent:#b5472f; --accentbg:#f6e2dc;
-    --shadow:0 1px 2px rgba(25,29,33,.04),0 6px 16px -8px rgba(25,29,33,.12);
-    --shadow-hover:0 2px 4px rgba(25,29,33,.06),0 12px 28px -10px rgba(25,29,33,.18);
-  }
-  @media (prefers-color-scheme: dark) {
-    :root {
-      --paper:#101316; --field:#1b2024; --ink:#e6eaed; --soft:#9aa4ab; --faint:#6f797f;
-      --rule:#333b41; --hair:#262d32;
-      --wait:#e0b463; --waitbg:#33291a; --calm:#8fc0e6; --calmbg:#1a252f;
-      --dead:#8b949b; --deadbg:#22282c; --credit:#6fb98f; --debit:#d98374;
-      --accent:#e2836a; --accentbg:#33211c;
-      --shadow:0 1px 2px rgba(0,0,0,.2),0 6px 16px -8px rgba(0,0,0,.4);
-      --shadow-hover:0 2px 4px rgba(0,0,0,.25),0 12px 28px -10px rgba(0,0,0,.5);
-    }
+    --bg:#0a0c0f; --panel:#0e1114; --row-hover:#161a1f; --field:#14171b;
+    --ink:#f1f3f5; --soft:#9aa1ab; --faint:#5b6169;
+    --rule:#2a2f36; --hair:#1e2227;
+    --accent:#2fe6a4; --accentbg:rgba(47,230,164,.12);
+    --wait:#e3b341; --waitbg:rgba(227,179,65,.12);
+    --calm:#6fb0e0; --calmbg:rgba(111,176,224,.12);
+    --dead:#7a828c; --deadbg:rgba(122,130,140,.1);
+    --bad:#ef5a55; --badbg:rgba(239,90,85,.12);
   }
   *{box-sizing:border-box}
   body{
-    margin:0;background:var(--paper);color:var(--ink);
+    margin:0;background:var(--bg);color:var(--ink);
     font:400 15px/1.5 Archivo,"Segoe UI",system-ui,sans-serif;-webkit-font-smoothing:antialiased;
   }
 """
@@ -582,6 +573,36 @@ def _chips(row: BoardRow) -> str:
     return "".join(chips)
 
 
+#: A small fixed colour per platform, sampled once and never touched by row
+#: data - the dict is keyed on a lowercased platform name and the value is
+#: always one of these constants, so there is no path from a hostile
+#: ``row.platforms`` entry into the ``style=""`` attribute ``_dots`` writes.
+_PLATFORM_DOT: dict[str, str] = {
+    "youtube": "#ef5a55",
+    "tiktok": "#2dd4bf",
+    "instagram": "#c77dff",
+    "x": "#e6e9ec",
+    "twitter": "#4ba3e3",
+    "facebook": "#5b8def",
+    "discord": "#8b93ff",
+    "whop": "#ff8a3d",
+}
+_DEFAULT_DOT = "#5b6169"
+
+
+def _dots(row: BoardRow) -> str:
+    """One small coloured dot per platform, the way a trading terminal marks
+    which feed a row came from before you have read a word of it."""
+    if not row.platforms:
+        return ""
+    spans = "".join(
+        f'<span class="dot" style="background:{_PLATFORM_DOT.get(p.lower(), _DEFAULT_DOT)}"'
+        f' title="{_e(p)}"></span>'
+        for p in row.platforms[:3]
+    )
+    return f'<span class="dots">{spans}</span>'
+
+
 def _listing(row: BoardRow) -> str:
     """What the site claimed, labelled as the site's word and nothing else.
 
@@ -632,6 +653,7 @@ def _card(row: BoardRow, now: datetime) -> str:
     return f"""<article class="card" data-id="{row.campaign_id}" data-state="{_e(row.state)}"
   data-platforms="{platforms_attr}" data-niches="{niches_attr}">
   <header>
+    {_dots(row)}
     <div class="who">{link}<span class="when">{_e(window)}</span></div>
     {_pill(row)}
   </header>
@@ -731,39 +753,41 @@ def _page(page: BoardPage) -> str:
   header.top{{
     display:flex;flex-wrap:wrap;gap:.6rem 1.5rem;align-items:baseline;
     position:sticky;top:0;z-index:5;margin:0 -1.25rem;padding:1.6rem 1.25rem 1rem;
-    background:color-mix(in srgb, var(--paper) 88%, transparent);
+    background:color-mix(in srgb, var(--bg) 90%, transparent);
     backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);
-    border-bottom:2px solid var(--ink);
+    border-bottom:1px solid var(--hair);
   }}
   header.top h1{{
     font-family:Newsreader,Georgia,serif;font-weight:300;letter-spacing:-.02em;
-    font-size:clamp(1.7rem,4.5vw,2.6rem);margin:0;
+    font-size:clamp(1.7rem,4.5vw,2.6rem);margin:0;color:var(--ink);
   }}
-  header.top nav{{margin-left:auto;display:flex;gap:1rem;font-size:.85rem}}
+  header.top nav{{margin-left:auto;display:flex;gap:1.1rem;font-size:.85rem}}
   header.top nav a{{color:var(--soft);text-decoration:none;border-bottom:1px solid transparent}}
   header.top nav a:hover{{color:var(--ink);border-color:var(--rule)}}
+  header.top nav a.on{{color:var(--accent)}}
 
   .tabs{{display:flex;flex-wrap:wrap;gap:.35rem;margin:1.1rem 0 .4rem}}
   .tab{{
     display:inline-flex;gap:.45rem;align-items:baseline;padding:.35rem .7rem;
     border:1px solid var(--rule);border-radius:2rem;color:var(--soft);
-    text-decoration:none;font-size:.85rem;background:var(--field);transition:border-color .12s;
+    text-decoration:none;font-size:.85rem;background:var(--field);transition:all .12s;
   }}
-  .tab:hover{{border-color:var(--ink)}}
+  .tab:hover{{border-color:var(--soft);color:var(--ink)}}
   .tab b{{font-weight:500;color:var(--faint);font-variant-numeric:tabular-nums}}
-  .tab.on{{background:var(--ink);color:var(--paper);border-color:var(--ink)}}
-  .tab.on b{{color:var(--paper);opacity:.7}}
+  .tab.on{{background:var(--accentbg);color:var(--accent);border-color:var(--accent)}}
+  .tab.on b{{color:var(--accent);opacity:.8}}
   form.find{{margin:.6rem 0 .7rem;display:flex;gap:.5rem}}
   form.find input{{
     flex:1 1 auto;max-width:22rem;padding:.45rem .7rem;border:1px solid var(--rule);
-    border-radius:.3rem;background:var(--field);color:var(--ink);font:inherit;
+    border-radius:.4rem;background:var(--field);color:var(--ink);font:inherit;
   }}
+  form.find input::placeholder{{color:var(--faint)}}
   form.find button{{
-    padding:.45rem .9rem;border:1px solid var(--rule);border-radius:.3rem;
+    padding:.45rem .9rem;border:1px solid var(--rule);border-radius:.4rem;
     background:var(--field);color:var(--ink);font:inherit;cursor:pointer;
     transition:border-color .12s;
   }}
-  form.find button:hover{{border-color:var(--ink)}}
+  form.find button:hover{{border-color:var(--soft)}}
 
   .platforms{{display:flex;flex-wrap:wrap;gap:.4rem;margin:0 0 1.6rem}}
   .pf{{
@@ -771,23 +795,34 @@ def _page(page: BoardPage) -> str:
     background:var(--field);color:var(--soft);font:inherit;font-size:.78rem;
     cursor:pointer;text-transform:capitalize;transition:all .12s;
   }}
-  .pf:hover{{border-color:var(--ink);color:var(--ink)}}
-  .pf.active{{background:var(--accent);border-color:var(--accent);color:#fff}}
+  .pf:hover{{border-color:var(--soft);color:var(--ink)}}
+  .pf.active{{background:var(--accentbg);border-color:var(--accent);color:var(--accent)}}
 
-  .grid{{display:grid;gap:1rem;grid-template-columns:repeat(auto-fill,minmax(19rem,1fr))}}
-  .card{{
-    background:var(--field);border:1px solid var(--hair);border-radius:.7rem;
-    padding:1rem 1.1rem 1.05rem;display:flex;flex-direction:column;gap:.55rem;
-    box-shadow:var(--shadow);transition:box-shadow .15s,transform .15s;
+  /* One bordered panel holding every row, hairline-separated - not a grid of
+     independent boxes sitting side by side. */
+  .grid{{
+    display:flex;flex-direction:column;
+    border:1px solid var(--hair);border-radius:.75rem;overflow:hidden;background:var(--panel);
   }}
-  .card:hover{{box-shadow:var(--shadow-hover);transform:translateY(-1px)}}
+  .card{{
+    background:transparent;border:0;border-bottom:1px solid var(--hair);border-radius:0;
+    padding:.95rem 1.1rem;
+    display:grid;grid-template-columns:1fr auto;column-gap:1rem;row-gap:.4rem;align-items:start;
+    transition:background .1s;
+  }}
+  .card:last-of-type{{border-bottom:0}}
+  .card:hover{{background:var(--row-hover)}}
   .card[data-hide]{{display:none}}
-  .card header{{display:flex;align-items:center;gap:.6rem}}
+  .card>header{{
+    grid-column:1/-1;display:flex;align-items:center;gap:.55rem;
+  }}
+  .dots{{display:inline-flex;gap:.3rem;flex:0 0 auto}}
+  .dot{{width:.5rem;height:.5rem;border-radius:50%;display:inline-block}}
   .who{{display:flex;flex-direction:column;gap:.1rem;min-width:0}}
-  .src{{color:var(--soft);text-decoration:none;font-size:.82rem;white-space:nowrap;
+  .src{{color:var(--soft);text-decoration:none;font-size:.8rem;white-space:nowrap;
     overflow:hidden;text-overflow:ellipsis}}
   a.src:hover{{color:var(--ink)}}
-  .when{{color:var(--faint);font-size:.75rem}}
+  .when{{color:var(--faint);font-size:.74rem}}
   .pill{{
     margin-left:auto;padding:.2rem .6rem .2rem .5rem;border-radius:2rem;font-size:.72rem;
     white-space:nowrap;background:var(--calmbg);color:var(--calm);
@@ -799,42 +834,57 @@ def _page(page: BoardPage) -> str:
     opacity:1;box-shadow:0 0 0 3px color-mix(in srgb, var(--wait) 25%, transparent);
   }}
   .pill.dead{{background:var(--deadbg);color:var(--dead)}}
-  .card h2{{
-    margin:0;font-size:1.02rem;font-weight:500;line-height:1.3;
+  .card>h2{{
+    grid-column:1;align-self:center;
+    margin:0;font-size:1rem;font-weight:600;line-height:1.3;color:var(--ink);
     display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;
   }}
+  .card>.rate{{grid-column:2;grid-row:2;justify-self:end;align-self:center}}
   .rate{{
-    font-family:Newsreader,Georgia,serif;font-variant-numeric:tabular-nums lining-nums;
-    display:flex;align-items:baseline;gap:.35rem;
+    font-variant-numeric:tabular-nums lining-nums;
+    display:flex;align-items:baseline;gap:.3rem;
   }}
-  .rate .amt{{font-size:1.9rem;line-height:1;letter-spacing:-.02em}}
-  .rate .cur,.rate .unit{{font-family:Archivo,sans-serif;font-size:.78rem;color:var(--soft)}}
-  .rate.none{{font-family:Archivo,sans-serif;font-size:.85rem;color:var(--faint);font-style:italic}}
-  .rates{{font-size:.78rem;color:var(--soft);margin-top:-.25rem}}
-  .chips{{display:flex;flex-wrap:wrap;gap:.3rem}}
+  .rate .amt{{
+    font-size:1.35rem;font-weight:700;line-height:1;letter-spacing:-.01em;color:var(--accent);
+  }}
+  .rate .cur,.rate .unit{{font-size:.76rem;color:var(--faint)}}
+  .rate.none{{font-size:.85rem;color:var(--faint);font-style:italic}}
+  .rate.none .amt{{display:none}}
+  .card>.rates{{grid-column:1/-1;text-align:right}}
+  .rates{{font-size:.76rem;color:var(--soft)}}
+  .card>.chips{{grid-column:1/-1}}
+  .chips{{display:flex;flex-wrap:wrap;gap:.35rem}}
   .chip{{
-    font-size:.72rem;padding:.12rem .45rem;border-radius:.25rem;
-    background:var(--calmbg);color:var(--calm);
+    font-size:.72rem;padding:.15rem .5rem;border-radius:.4rem;
+    background:var(--field);border:1px solid var(--rule);color:var(--soft);
   }}
-  .chip.soft{{background:transparent;border:1px solid var(--hair);color:var(--faint)}}
-  .sum{{margin:0;font-size:.86rem;color:var(--soft);
-    display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}}
+  .chip.soft{{background:transparent;border-color:var(--hair);color:var(--faint)}}
+  .card>.sum{{grid-column:1/-1}}
+  .sum{{margin:0;font-size:.85rem;color:var(--soft);
+    display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}}
   .sum.none{{font-style:italic;color:var(--faint)}}
+  .card>.flag{{grid-column:1/-1}}
   .flag{{font-size:.76rem;color:var(--wait)}}
+  .card>.listing{{grid-column:1/-1}}
   .listing summary{{font-size:.78rem;color:var(--faint);cursor:pointer}}
   .listing ul{{list-style:none;margin:.4rem 0 0;padding:0;font-size:.78rem}}
   .listing li{{display:flex;justify-content:space-between;gap:1rem;padding:.12rem 0;
     border-bottom:1px solid var(--hair)}}
   .listing li span{{color:var(--faint)}}
-  .card footer{{margin-top:auto;display:flex;align-items:center;gap:.6rem;padding-top:.3rem}}
+  .card>footer{{grid-column:1/-1;display:flex;align-items:center;gap:.6rem;padding-top:.15rem}}
   button.open,.panel button{{
-    border:1px solid var(--rule);border-radius:.3rem;background:var(--paper);color:var(--ink);
-    font:inherit;font-size:.82rem;padding:.3rem .7rem;cursor:pointer;transition:border-color .12s;
+    border:1px solid var(--rule);border-radius:.4rem;background:var(--field);color:var(--ink);
+    font:inherit;font-size:.82rem;padding:.32rem .75rem;cursor:pointer;transition:border-color .12s;
   }}
-  button.open:hover,.panel button:hover{{border-color:var(--ink)}}
-  .panel button.go{{background:var(--ink);color:var(--paper);border-color:var(--ink)}}
+  button.open:hover,.panel button:hover{{border-color:var(--soft)}}
+  .panel button.go{{
+    background:var(--accent);color:#04140e;border-color:var(--accent);font-weight:600;
+  }}
+  .panel button.go:hover{{filter:brightness(1.08);border-color:var(--accent)}}
   .msg{{font-size:.78rem;color:var(--soft)}}
-  .updated{{margin-left:auto;font-size:.72rem;color:var(--faint);white-space:nowrap}}
+  .card>footer .updated{{margin-left:auto}}
+  .updated{{font-size:.72rem;color:var(--faint);white-space:nowrap}}
+  .card>.panel{{grid-column:1/-1}}
   .panel{{border-top:1px solid var(--hair);padding-top:.6rem;display:flex;
     flex-direction:column;gap:.5rem}}
   .panel pre{{
@@ -843,8 +893,8 @@ def _page(page: BoardPage) -> str:
   }}
   .panel .acts{{display:flex;flex-wrap:wrap;gap:.35rem}}
   .panel input{{
-    padding:.35rem .6rem;border:1px solid var(--rule);border-radius:.3rem;
-    background:var(--paper);color:var(--ink);font:inherit;font-size:.82rem;
+    padding:.35rem .6rem;border:1px solid var(--rule);border-radius:.4rem;
+    background:var(--bg);color:var(--ink);font:inherit;font-size:.82rem;
   }}
   .empty{{color:var(--faint);padding:2rem 0}}
   .more{{display:inline-block;margin:1.5rem 0 0;color:var(--soft)}}
@@ -856,8 +906,10 @@ def _page(page: BoardPage) -> str:
   <header class="top">
     <h1>{_e(headline)}</h1>
     <nav>
+      <a class="on" href="/board">Board</a>
       <a href="/clips">Clips</a>
-      <a href="/dashboard">Money</a>
+      <a href="/dashboard">Earnings</a>
+      <a href="/accounts">Accounts</a>
       <a href="/status">Status</a>
       <a href="/board.json?bucket={_e(page.bucket)}">JSON</a>
     </nav>
