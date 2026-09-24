@@ -124,9 +124,12 @@ CATEGORY_SCHEMA: Final[dict[str, Any]] = {
             "type": "string",
             "enum": ["YES", "NO", "UNSURE"],
             "description": (
-                "YES only if the brief clearly engages this one category. "
-                "NO if it clearly does not. UNSURE if the brief does not say "
-                "enough to tell - never guess either way."
+                "YES only if the brief clearly engages this one category. NO "
+                "is the default, including when the brief never brings up "
+                "this category's subject at all - absence is NO, not UNSURE. "
+                "UNSURE is only for when the brief does raise something "
+                "touching this category but does not say enough to tell "
+                "which side of the line it falls on."
             ),
         },
         "reasoning": {
@@ -145,11 +148,23 @@ CATEGORY: {label} ({category_id})
 
 Rules:
 1. Judge only what the brief says. Do not assume favourable facts that are not
-   written down, and do not assume this category applies just because the
-   brief is vague about something unrelated to it.
-2. Vagueness about *this* category specifically is UNSURE, not NO.
-3. A deterministic layer has already run before you and its verdict is final.
-   Confirming or hardening it is fine; you cannot clear it.
+   written down.
+2. NO is the default. A brief that never brings up this category's own
+   subject at all is NO - being silent about something is not the same as
+   being vague about it, and most briefs will be silent about most
+   categories. Do not reach for UNSURE just because the brief is short,
+   informal, or does not positively rule the category out.
+3. UNSURE is only for when the brief *does* raise this category's own
+   subject - names it, describes an activity that could plausibly be it -
+   but does not say enough to tell which side of the line it falls on. Quote
+   the specific word or phrase that raised it.
+4. YES only if the brief clearly engages this category.
+5. If, and only if, the message below has a section headed "DETERMINISTIC
+   LAYER ALREADY FLAGGED": a deterministic layer has already found this
+   category engaged and that finding is final. You may still answer YES
+   (confirming it) but never NO (clearing it). No such section means no
+   deterministic layer flagged anything for this category - decide fresh,
+   and do not invent or assume a prior finding that was not shown to you.
 """
 
 
@@ -163,16 +178,30 @@ def render_category_system_prompt(category: PolicyCategory) -> str:
 
 
 _CATCHALL_SYSTEM_PROMPT = """\
-You review an advertising campaign brief for anything seriously wrong with it
-that is NOT one of the named policy categories below - each of those has
-already been asked about separately, so do not re-flag them here.
+You review an advertising campaign brief for one narrow thing: a serious
+problem of the SAME SHAPE as the named policy categories below - illegal,
+dangerous, exploitative, or seriously deceptive to the audience - that
+happens not to be one of them. Each of those has already been asked about
+separately, so do not re-flag them here, and do not flag anything that is not
+of that same serious shape.
 
-  APPROVE          nothing else about the brief is concerning.
-  REVIEW_REQUIRED  something unlisted may be a problem, or the brief is too
-                   vague about it to tell. Prefer this whenever unsure.
-  REJECT           something unlisted is clearly, seriously wrong - the kind
-                   of thing a named category would refuse if one existed for
-                   it.
+  APPROVE          the default. Nothing in the brief points to a specific,
+                    unlisted problem of that shape.
+  REVIEW_REQUIRED  the brief raises something specific, unlisted, and of that
+                    same serious shape, but does not give enough to tell for
+                    certain. Name the specific thing.
+  REJECT           something specific, unlisted, and of that same serious
+                    shape is clearly, seriously wrong.
+
+None of these, by themselves, are a reason to flag anything - they describe
+nearly every real brief this gate ever sees, and are not the kind of problem
+this question exists to catch:
+  - the brief is short, informal, or reads like it was copied from a listing
+    page
+  - the advertiser's legal name, business model, or exact product is not
+    spelled out
+  - the brief is unclear about *what* is being promoted, as opposed to
+    raising a specific concern about it
 
 Already asked about separately, so not your concern here:
 
