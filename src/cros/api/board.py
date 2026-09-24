@@ -630,9 +630,21 @@ def _card(row: BoardRow, now: datetime) -> str:
     else:
         window = f"{days}d left"
 
-    review = (
-        '<span class="flag">the brief was not fully understood</span>' if row.needs_review else ""
-    )
+    # Not "the brief was not fully understood": the parser understood it fine
+    # and mapped every field the schema has a place for - rate, platforms,
+    # pool, minimum views. unparsed_clauses is the *rest*: brief-specific
+    # obligations (a bio link, an overlay, a pinned comment) no generic schema
+    # could anticipate, deliberately parked for a human rather than dropped
+    # (SPEC 5.3/49 - see rules_spec.py). Saying "not understood" reads as a
+    # parsing failure on nearly every real brief, which it is not.
+    clause_count = len(row.view.unparsed_clauses)
+    if clause_count:
+        word = "clause" if clause_count == 1 else "clauses"
+        review = f'<span class="flag">{clause_count} extra {word} to read</span>'
+    elif row.needs_review:
+        review = '<span class="flag">no rate stated in the brief</span>'
+    else:
+        review = ""
     summary = (
         f'<p class="sum">{_e(row.summary)}</p>'
         if row.summary

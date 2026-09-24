@@ -38,7 +38,15 @@ def _row(**kwargs: object) -> BoardRow:
         "title": "A campaign",
         "state": "REVIEW_REQUIRED",
     }
-    for key in ("campaign_id", "title", "state", "url", "state_reason", "ends_at"):
+    for key in (
+        "campaign_id",
+        "title",
+        "state",
+        "url",
+        "state_reason",
+        "ends_at",
+        "unparsed_clauses",
+    ):
         if key in kwargs:
             view_fields[key] = kwargs.pop(key)  # type: ignore[assignment]
     return BoardRow(
@@ -148,9 +156,34 @@ def test_a_campaign_nobody_has_read_says_so_on_its_face() -> None:
     assert "Nobody has read this brief yet" in card
 
 
-def test_a_half_understood_brief_is_flagged_where_the_operator_will_see_it() -> None:
-    card = page._card(_row(parsed=True, needs_review=True, rate=Decimal("1")), NOW)
-    assert "not fully understood" in card
+def test_a_brief_with_extra_clauses_is_flagged_by_count_not_as_a_failure() -> None:
+    """Not "not fully understood" - the parser mapped every field it has a
+    schema slot for (rate included, right here) and is only naming what is
+    left over. Saying "not understood" would read as a parsing failure on
+    nearly every real brief, since almost all of them have at least one
+    clause outside the schema (a bio link, an overlay, a pinned comment)."""
+    card = page._card(
+        _row(parsed=True, needs_review=True, rate=Decimal("1"), unparsed_clauses=("a", "b")),
+        NOW,
+    )
+    assert "not fully understood" not in card
+    assert "2 extra clauses to read" in card
+
+
+def test_a_single_extra_clause_is_not_pluralised() -> None:
+    card = page._card(
+        _row(parsed=True, needs_review=True, rate=Decimal("1"), unparsed_clauses=("a",)),
+        NOW,
+    )
+    assert "1 extra clause to read" in card
+
+
+def test_needs_review_with_no_unparsed_clause_means_the_payout_itself_is_unclear() -> None:
+    """The other way ``requires_human_review()`` can be true: no leftover
+    clause, but the payout was never quantified - a different problem, so a
+    different sentence, not the same flag reused for two different facts."""
+    card = page._card(_row(parsed=True, needs_review=True), NOW)
+    assert "no rate stated in the brief" in card
 
 
 # =============================================================================

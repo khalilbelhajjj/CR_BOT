@@ -193,14 +193,22 @@ def _comprehension_factors(rules: RulesSpec) -> list[RiskFactor]:
     factors: list[RiskFactor] = []
 
     if rules.unparsed_clauses:
+        # Not "wasn't understood" - every field the schema has a slot for
+        # (rate, platforms, pool, minimum views...) was extracted; this is
+        # what is left over. Almost every real brief leaves something over -
+        # a bio link, an overlay, a pinned comment - so wording this as a
+        # comprehension failure made HIGH read as "the parser is broken" on
+        # nearly every campaign, when the honest sentence is "count these
+        # sentences before you release."
         factors.append(
             RiskFactor(
                 code="unparsed_clauses",
-                label="Part of the brief was not understood",
+                label="The brief has clauses outside the standard terms",
                 level=RiskLevel.HIGH,
                 detail=(
-                    f"{len(rules.unparsed_clauses)} clause(s) could not be mapped onto "
-                    "the rules schema. An unread clause is an unmet obligation."
+                    f"{len(rules.unparsed_clauses)} clause(s) do not map onto the rules "
+                    "schema - not a parsing failure, just terms no generic schema holds "
+                    "a field for. An unread one is still an unmet obligation."
                 ),
             )
         )
