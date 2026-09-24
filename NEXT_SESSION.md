@@ -1,5 +1,51 @@
 # Resume here
 
+**2026-09-24, twenty-third session: the ethical gate's "defers on almost
+everything" item, open since at least the twenty-second session, was a model
+question shaped wrong, not a policy decision.**
+
+`EthicalGate`'s `single` strategy hands a local model every policy category
+in one question and tells it to prefer `REVIEW_REQUIRED` whenever unsure - a
+local 8B model given a dozen categories at once is unsure of *something* on
+almost every brief. Confirmed against a music-clipping campaign that came
+back flagged for "may involve promoting speculative assets, such as
+cryptocurrency", which its brief never mentions anywhere. Same wall
+`sections.py` already documents for brief parsing: the size of the question,
+not the size of the model.
+
+Same fix as parsing got: a new `sectioned` strategy asks one closed
+yes/no/unsure question per policy category - each call seeing only that
+category's own name and rationale, never the other twelve - plus one
+catch-all question for whatever none of them cover. Severity for a `YES` is
+read off the category's own verdict in the policy file, never invented by the
+model. Routed the same way `CROS_LLM_PARSE_STRATEGY` is: `CROS_LLM_ETHICAL_STRATEGY`
+defaults to `auto`, giving `sectioned` to a local model and `single` to a
+hosted one, which needs neither the help nor the extra calls. Wired through
+`wiring.py`'s `_gate_for` and `campaign_tasks.configure_providers(gate=...)`.
+
+One category failing to parse, or failing outright, defers only that
+category - the rest are still asked - the same way a provider outage is
+already treated everywhere else in the gate. 29 new tests
+(`tests/unit/test_sectioned_ethical_gate.py`), full suite green (2306 tests,
+no failures, no skips outside integration which needs Postgres this session
+did not have running), ruff and mypy clean, 98% branch coverage on
+`cros.core.ethical`. Not yet confirmed against the running stack - Docker
+Desktop was not up this session - so the `ollama` container still needs
+rebuilding and a real campaign run through `sectioned` before calling this
+verified live rather than just tested.
+
+**Still open:**
+
+- The ethical gate's live behaviour is unverified: rebuild `worker`/`beat`
+  with this change and confirm a real local-model review comes back decisive
+  instead of deferred, then set `CROS_LLM_ETHICAL_STRATEGY` (or leave `auto`)
+  in the deployed environment.
+- Vyro: still waiting on a reply (sent 2026-09-21).
+- `cros_test` still holds ~3.5k leftover clips. The Drive token is still dead.
+- `beat` is still down, deliberately.
+
+---
+
 **2026-09-23, twenty-second session: `/board.json` was 500ing on every campaign
 with a computed expected value, and had been since the board shipped.**
 
