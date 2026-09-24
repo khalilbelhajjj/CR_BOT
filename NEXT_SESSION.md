@@ -83,11 +83,69 @@ after every prompt edit. `CROS_LLM_ETHICAL_STRATEGY` is still unset in `.env`
 left that way rather than pinning it, since `auto` is the intended steady
 state.
 
+**Same session, three more asks: the board's design, an earnings entry, a
+connected-accounts page** (`8e18930`, `a375c25`, `a441746`).
+
+First pass added `last_update` (off `Campaign.state_changed_at`) and
+client-side platform-filter chips to the board, plus a CSS refresh - shipped,
+then told directly it still looked wrong, specifically a grid of separately
+shadowed boxes ("les box sont en parallele"), and to look at a named
+reference: ClipRadar, the operator's own account, already signed in.
+Screenshotted both its marketing site and its real authenticated app (the
+campaign feed, `/dashboard/accounts`, `/dashboard/profit`) rather than
+guessing from "dark and green". Rebuilt the board around that: `.grid` went
+from a CSS grid of bordered/shadowed cards to one panel holding every row,
+hairline-separated - the direct fix for "en parallele" - near-black palette,
+one mint accent used only for the active state and the rate figure, small
+coloured dots per platform, title and rate sharing a line via CSS Grid
+placement with no markup change (`_card`, `_rate_cell`, `_pill`, `_chips`
+kept their exact output shape; all 24 existing tests never needed touching).
+
+"Earnings" turned out to already exist - `/dashboard` is CROS's ledger:
+renamed in every nav bar rather than built again, so there is one truth about
+the money, not two. "Connected accounts" did not exist: new `/accounts`,
+deliberately read-only (`cros.cli.accounts --add` and `--set-health` are how
+an account is actually linked and its health actually asserted, per SPEC 29 -
+a page with a "Connect YouTube" button that called nothing real would be
+exactly the "control that draws but does nothing" defect the README has a
+section about). Caught one live-only bug testing it against the one real
+account on file: the handle rendered `@@joker-e6t9b` because the stored
+handle already carries its own `@`; fixed, reverified.
+
+Then told the copy itself was still wrong, in the same message as a real
+data question ("earnings shows zero"). Checked both rather than assuming:
+the zero is real (`spent_actual` $2.90, `received` $0.00, 3 live posts,
+nothing credited by any platform yet - confirmed nothing in the CSS pass
+touched ledger computation). The flag was the real defect: 61 of 65 currently
+parsed campaigns carry `needs_review`, and the collapsed-card text said "the
+brief was not fully understood" for all of them. Traced it rather than just
+rewording: most of the time the parser is working exactly as designed
+(AiXFunded's 15 "unparsed clauses" are real brief-specific obligations - a
+bio link, an overlay, a pinned-comment format - while its `minimum_views` and
+`rate` came through correctly; `rules_spec.py` says outright that this is
+what `unparsed_clauses` is *for*, and `risk:unparsed_clauses` was already
+acknowledgeable with a board button - "I looked - this flag is a false
+positive" - already wired). On some older campaigns it is genuine scraper
+leakage - `raw_brief` holding page furniture, "Sign in", entire leaderboard
+tables - but simulating `ContentRewards.brief_from()` (`sites.py`) against
+the actual stored text showed the scrape-time fix already works; those rows
+just predate it, and fixing them needs a re-scrape or a re-parse, both a real
+cost this session did not spend without being asked. Either way the label was
+wrong, so it changed: `board.py`'s flag now reads "N extra clause(s) to read"
+off the real count, and the matching risk factor's label in `risk/engine.py`
+changed the same way - severity stays HIGH on purpose, only the sentence was
+dishonest.
+
 **Still open:**
 
 - Catch-all calibration on an 8B model is a soft, ongoing tuning question,
   not a fixed bug - revisit if it keeps landing on REVIEW_REQUIRED for
   reasons a human reviewer would wave through.
+- Older campaigns' `raw_brief`/`unparsed_clauses` still hold scraper
+  leftovers from before `ContentRewards.brief_from()` worked - the fix is
+  live for everything ingested from now on; cleaning the existing rows needs
+  a deliberate re-scrape or re-parse pass, not attempted this session because
+  it costs real money (hosted) or real hours (local model) per campaign.
 - Vyro: still waiting on a reply (sent 2026-09-21).
 - `cros_test` still holds ~3.5k leftover clips. The Drive token is still dead.
 - `beat` is still down, deliberately.
