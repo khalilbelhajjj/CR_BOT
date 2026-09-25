@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import re
 from typing import Final
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import urljoin, urlparse, urlsplit, urlunsplit
 
 _STYLE_OR_SCRIPT: Final[re.Pattern[str]] = re.compile(
     r"<(script|style)\b[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL
@@ -76,18 +76,96 @@ def strip_html(html: str) -> str:
     return _WHITESPACE.sub("\n", re.sub(r"[ \t]{2,}", " ", text)).strip()
 
 
-def page_title(html: str) -> str:
+def page_title(html: str, *, url: str = "") -> str:
     """The document's ``<title>``, or an empty string.
 
     Empty rather than a placeholder: a campaign whose title is unknown should
     reach a human looking unknown, not looking like a campaign called
     "Untitled".
+
+    Given the page's ``url``, the site's own name is trimmed off the end - see
+    :func:`without_site_name`. Optional so that a caller with only the bytes
+    still gets the raw title rather than an error.
     """
     found = _TITLE.search(html)
     if not found:
         return ""
-    title = strip_html(found.group(1))
-    return re.sub(r"\s+", " ", title).strip()
+    title = re.sub(r"\s+", " ", strip_html(found.group(1))).strip()
+    return without_site_name(title, url=url) if url else title
+
+
+#: One trailing ``<separator> <segment>`` at the end of a title. The separators
+#: are the ones sites actually use between a page's name and their own: pipe,
+#: en and em dash, middot, bullet, and the hyphen with spaces around it. A
+#: hyphen *without* spaces is left alone, because that one is inside words.
+#: The en dash and em dash here are deliberate and are what the lint rule below
+#: is waived for: this is a set of characters *sites actually type*, so the
+#: point of it is to hold the ones that look alike rather than to avoid them.
+_SEPARATORS: Final[str] = "|–—·•"  # noqa: RUF001 - en/em dash on purpose
+_TITLE_TAIL: Final[re.Pattern[str]] = re.compile(
+    rf"\s*[{_SEPARATORS}]\s*([^{_SEPARATORS}]+?)\s*$|\s+-\s+([^-]+?)\s*$"
+)
+
+#: How many trailing site names one title can be asked to shed. Two is what the
+#: defect needed and three is slack; a bound exists so that a pathological title
+#: cannot turn this into a loop that eats it one segment at a time.
+_MAX_SITE_NAME_TAILS: Final[int] = 3
+
+
+def without_site_name(title: str, *, url: str) -> str:
+    """A page title with the site's own name trimmed off the end.
+
+    Every clipping.net campaign reached the board as *"Join Drake Campaign |
+    CLIPPING | CLIPPING"* - the site's boilerplate, twice, on the line the
+    operator reads first. The site that a campaign came from is already on the
+    card, beside the title, so repeating it there says nothing and pushes the
+    part that distinguishes one campaign from another off to the left.
+
+    **Only the site's own name, and only at the end.** A trailing segment is
+    dropped when it matches the host's registrable name ignoring case, spaces
+    and punctuation, so "CLIPPING" goes and "Dear Van Gogh Clip" stays. Nothing
+    is dropped from the middle, and the last remaining segment is never taken -
+    a title that is *only* the site's name is a poor title but it is the one
+    the page gave, and inventing an empty one is worse.
+    """
+    site = _site_name(url)
+    if not site:
+        return title
+
+    trimmed = title
+    for _ in range(_MAX_SITE_NAME_TAILS):
+        found = _TITLE_TAIL.search(trimmed)
+        if not found:
+            break
+        tail = found.group(1) or found.group(2) or ""
+        if _squashed(tail) != site:
+            break
+        head = trimmed[: found.start()].strip()
+        if not head:
+            break
+        trimmed = head
+    return trimmed
+
+
+def _site_name(url: str) -> str:
+    """``clipping.net`` and ``www.clipping.net`` alike answer ``clipping``.
+
+    The label before the suffix, which is what a site calls itself in its own
+    title bar. Deliberately not a public-suffix lookup: this decides whether to
+    delete decoration from a display string, and being wrong about
+    ``example.co.uk`` costs a redundant word on a card rather than anything a
+    decision rests on.
+    """
+    host = urlparse(url if "//" in url else f"//{url}").hostname or ""
+    labels = [label for label in host.lower().removeprefix("www.").split(".") if label]
+    if len(labels) < 2:
+        return ""
+    return _squashed(labels[-2])
+
+
+def _squashed(text: str) -> str:
+    """Lowercase, letters and digits only - so "CLIPPING" matches "clipping"."""
+    return re.sub(r"[^a-z0-9]", "", text.lower())
 
 
 def links_in(html: str, *, base_url: str) -> tuple[str, ...]:

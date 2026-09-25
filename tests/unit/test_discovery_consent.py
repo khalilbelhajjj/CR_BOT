@@ -39,6 +39,7 @@ from cros.campaign.discovery.web_text import (
     locations_in,
     page_title,
     strip_html,
+    without_site_name,
 )
 from cros.core.clock import FrozenClock
 from cros.core.errors import UnsupportedCapabilityError
@@ -326,6 +327,51 @@ def test_a_page_with_no_title_says_so_by_being_empty() -> None:
     reach a human looking unknown, not looking like one called "Untitled"."""
     assert page_title("<html><body>no head</body></html>") == ""
     assert page_title("<title> Spring  campaign </title>") == "Spring campaign"
+
+
+class TestTheSiteNameInTheTitle:
+    """Every clipping.net campaign reached the board as "Join Drake Campaign |
+    CLIPPING | CLIPPING" - the site's own boilerplate, twice, on the line the
+    operator reads first and beside a card that already names the site."""
+
+    def test_the_sites_own_name_comes_off_the_end(self) -> None:
+        assert (
+            without_site_name(
+                "Join Drake Campaign | CLIPPING | CLIPPING", url="https://clipping.net/c/drake"
+            )
+            == "Join Drake Campaign"
+        )
+
+    def test_a_trailing_word_that_is_not_the_site_stays(self) -> None:
+        """The trim is "the site said its own name again", not "shorten this"."""
+        title = "Sky: Children of the Light - Dear Van Gogh Clip"
+
+        assert without_site_name(title, url="https://contentrewards.com/discover/x") == title
+
+    def test_a_title_that_is_only_the_site_name_is_left_alone(self) -> None:
+        """A poor title is still the one the page gave. An empty one is invented."""
+        assert without_site_name("CLIPPING", url="https://clipping.net/c/x") == "CLIPPING"
+        assert without_site_name("A | CLIPPING", url="https://clipping.net/c/x") == "A"
+
+    def test_a_dash_inside_a_word_is_not_a_separator(self) -> None:
+        assert (
+            without_site_name("Top-tier clips-whop", url="https://whop.com/discover/a")
+            == "Top-tier clips-whop"
+        )
+        assert (
+            without_site_name("Top-tier clips - Whop", url="https://whop.com/discover/a")
+            == "Top-tier clips"
+        )
+
+    def test_the_url_is_what_says_which_name_is_the_sites(self) -> None:
+        """Without one, nothing is trimmed - the function has no opinion about
+        which words are decoration, only about which one the host is called."""
+        title = "Join Drake Campaign | CLIPPING"
+
+        assert page_title(f"<title>{title}</title>") == title
+        assert page_title(f"<title>{title}</title>", url="https://clipping.net/c/d") == (
+            "Join Drake Campaign"
+        )
 
 
 # =============================================================================

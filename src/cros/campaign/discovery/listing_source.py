@@ -287,7 +287,7 @@ class ListingIngestSource:
             # human's dispatch either way, because it spends money.
             external_id=url,
             url=url,
-            title=page_title(html) or url,
+            title=page_title(html, url=url) or url,
             raw_brief=body,
             discovered_at=self._clock.now(),
             metadata={
