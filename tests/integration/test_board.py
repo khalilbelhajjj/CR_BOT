@@ -546,3 +546,112 @@ def test_an_empty_answer_is_refused_before_anything_is_claimed(client: TestClien
         headers={board_api.TOKEN_HEADER: board_api.board_token()},
     )
     assert outcome.status_code == 400
+
+
+# =============================================================================
+# The verdict on a campaign the scoring gate never reached
+# =============================================================================
+
+
+def test_a_parked_campaign_is_priced_even_though_no_score_was_ever_stored(
+    db_session: Session,
+) -> None:
+    """Only testable here: the fallback is "no row in campaign_scores", and a
+    fake cannot be wrong about that.
+
+    Reported as "y a pas tous des scores sur eux" on 2026-09-25, when 81 of the
+    82 campaigns at REVIEW_REQUIRED showed no number at all - the board read the
+    scoring gate's row and stopped, and a campaign parked before that gate has
+    none. The spec was on file the whole time and the engine is pure.
+    """
+    campaign_id = _campaign(db_session, state="REVIEW_REQUIRED")
+    campaign_rules_store.save(
+        db_session,
+        campaign_id=campaign_id,
+        result=ParseResult(
+            rules=RulesSpec(
+                summary="Clip the podcast.",
+                payout=PayoutTerms(
+                    model_type="PER_THOUSAND_VIEWS", rate="1.75", minimum_views=2000
+                ),
+                publication=PublicationRules(allowed_platforms=("tiktok",)),
+            ),
+            parser_version="test-1",
+            model_id="test",
+            content_hash=uuid.uuid4().hex,
+        ),
+    )
+    db_session.flush()
+
+    row = board_store.get(db_session, campaign_id)
+
+    assert row is not None
+    assert score_store.current(db_session, campaign_id) is None
+    assert row.view.score is not None
+    # The whole point of the flag: the figure is real, and it is not the gate's.
+    assert row.view.score_is_estimate is True
+
+
+def test_a_stored_score_is_preferred_to_an_estimate_and_is_not_flagged_as_one(
+    db_session: Session,
+) -> None:
+    """The gate's own verdict is the audited one, so it wins wherever it exists
+    - an estimate must never quietly displace it."""
+    campaign_id = _campaign(db_session, state="RECOMMENDED")
+    campaign_rules_store.save(
+        db_session,
+        campaign_id=campaign_id,
+        result=ParseResult(
+            rules=RulesSpec(
+                payout=PayoutTerms(model_type="PER_THOUSAND_VIEWS", rate="1.75"),
+                publication=PublicationRules(allowed_platforms=("tiktok",)),
+            ),
+            parser_version="test-1",
+            model_id="test",
+            content_hash=uuid.uuid4().hex,
+        ),
+    )
+    score_store.record(
+        db_session,
+        campaign_id=campaign_id,
+        rules_content_hash="b" * 64,
+        score=Score(
+            verdict=ScoreVerdict.VIABLE,
+            content_type=ContentType.CREATIVE_CLIP,
+            payout_model=PayoutModel.PER_THOUSAND_VIEWS,
+            currency="USD",
+            cost_per_clip=None,
+            revenue_per_unit=None,
+            margin_per_unit=None,
+            break_even_views=4242,
+            brief_minimum_views=None,
+            capacity_posts=None,
+            saturation=SaturationLevel.UNKNOWN,
+            confidence=ConfidenceLevel.NO_DATA,
+            observation_count=0,
+            expected_value=None,
+            factors=(),
+            policy_version="test+000000000000",
+            scored_at=NOW,
+        ),
+    )
+    db_session.flush()
+
+    row = board_store.get(db_session, campaign_id)
+
+    assert row is not None
+    assert row.view.score is not None
+    assert row.view.score.break_even_views == 4242
+    assert row.view.score_is_estimate is False
+
+
+def test_a_campaign_nobody_read_is_priced_by_nothing(db_session: Session) -> None:
+    """No spec, no estimate - and not an error either. The board already says
+    "not read yet" in the slot where the rate would be."""
+    campaign_id = _campaign(db_session, state="DISCOVERED")
+
+    row = board_store.get(db_session, campaign_id)
+
+    assert row is not None
+    assert row.view.score is None
+    assert row.view.score_is_estimate is False

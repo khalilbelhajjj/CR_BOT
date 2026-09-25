@@ -27,6 +27,7 @@ one: ``parsed=True`` with no rate is a brief that quantified nothing.
 from __future__ import annotations
 
 import uuid
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import Select, func, or_, select
@@ -35,10 +36,14 @@ from sqlalchemy.orm import Session
 from cros.campaign.discovery.site_source import listing_facts_of
 from cros.control.views import BoardPage, BoardRow, CampaignView
 from cros.core.domain.enums import Remedy
+from cros.core.economics import CampaignScore
+from cros.core.logging import get_logger
 from cros.infrastructure.postgres.attention import AWAITING_HUMAN
 from cros.infrastructure.postgres.campaign_rules import campaign_rules_store
 from cros.infrastructure.postgres.models import Campaign
 from cros.infrastructure.postgres.scores import score_store
+
+logger = get_logger(__name__)
 
 #: How much of a parser summary a row carries. The board shows it clamped to a
 #: few lines and offers the rest on the campaign's own page, so this is a
@@ -151,6 +156,9 @@ class BoardStore:
         rules_row = campaign_rules_store.current(session, campaign.id)
         spec = None if rules_row is None else campaign_rules_store.spec_of(rules_row)
         score_row = score_store.current(session, campaign.id)
+        estimate = (
+            None if score_row is not None or rules_row is None else _estimate(session, campaign.id)
+        )
         summary = (spec.summary or "").strip() if spec is not None else ""
 
         return BoardRow(
@@ -161,7 +169,8 @@ class BoardStore:
                 advertiser=campaign.advertiser or (spec.advertiser if spec else None),
                 url=campaign.url,
                 state_reason=campaign.state_reason,
-                score=None if score_row is None else score_store.score_of(score_row),
+                score=estimate if score_row is None else score_store.score_of(score_row),
+                score_is_estimate=score_row is None and estimate is not None,
                 ends_at=campaign.ends_at,
                 remedy=None if campaign.review_remedy is None else Remedy(campaign.review_remedy),
                 unparsed_clauses=() if spec is None else spec.unparsed_clauses,
@@ -220,6 +229,37 @@ class BoardStore:
     def get(self, session: Session, campaign_id: uuid.UUID) -> BoardRow | None:
         campaign = session.get(Campaign, campaign_id)
         return None if campaign is None else self.row(session, campaign)
+
+
+def _estimate(session: Session, campaign_id: uuid.UUID) -> CampaignScore | None:
+    """What this campaign is worth, for a row the scoring gate never reached.
+
+    **Why a board prices anything at all.** It used to read the scoring gate's
+    row and stop, so a campaign parked before that gate carried no number - and
+    on 2026-09-25 that was 81 of the 82 campaigns at ``REVIEW_REQUIRED``: a
+    board of blanks, on the screen where the operator picks what to look at. The
+    engine is pure and the spec is already on file, so the number was always
+    available; nobody was asking for it.
+
+    Borrows the caller's session and the cached policy, so a page of sixty rows
+    is sixty computations on one connection rather than sixty connections.
+
+    Two ways to get ``None``, both ordinary and both meaning "no price to show":
+    the estimator is not installed on this machine - the worker package pulls in
+    the whole pipeline and the API must import without it, the same posture
+    ``ControlPlane._preview`` takes - or there is nothing left to price. A board
+    with no estimates is a board that reads exactly as it did before.
+    """
+    try:
+        from cros.core.policies import load_economic_policy
+        from cros.infrastructure.workers.campaign_tasks import estimate_score
+
+        return estimate_score(
+            session, campaign_id, now=datetime.now(UTC), policy=load_economic_policy()
+        )
+    except Exception as exc:
+        logger.info("board.estimate_unavailable", campaign_id=str(campaign_id), error=str(exc))
+        return None
 
 
 def site_name_of(campaign: Campaign) -> str:

@@ -385,6 +385,13 @@ def campaign_card(view: CampaignView, now: datetime) -> str:
 
     if view.score is not None:
         lines.append("")
+        if view.score_is_estimate:
+            # Said before the figures, not after them. A campaign parked short
+            # of the scoring gate is priced on the spot so the operator has a
+            # number to triage on at all; reading those numbers as the gate's
+            # own verdict is the one wrong conclusion available here, and a
+            # caveat underneath a column of money arrives too late to stop it.
+            lines.append("Estimate - priced now, not scored through the gates:")
         lines.extend(score_lines(view.score))
     elif view.state_reason:
         lines.append("")

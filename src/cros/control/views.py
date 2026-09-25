@@ -36,9 +36,21 @@ class CampaignView:
     #: Why the campaign is where it is - the reason written by whatever moved
     #: it. For a parked campaign this is the whole message.
     state_reason: str | None = None
-    #: ``None`` when the campaign has never been scored, which is true of every
-    #: campaign parked before it reached the economic engine.
+    #: ``None`` only when there is no brief on file to price. A campaign parked
+    #: before it reached the economic engine has no *stored* score, and used to
+    #: show nothing at all here - which was 81 of 82 parked campaigns showing no
+    #: number on the one screen they are triaged from. It now carries the
+    #: estimate instead, with ``score_is_estimate`` set.
     score: CampaignScore | None = None
+    #: Whether ``score`` was priced on the spot rather than read off the row the
+    #: scoring gate wrote.
+    #:
+    #: **Load-bearing, not decoration.** A stored score is an audited artefact
+    #: pinned to the content hash it judged; an estimate is arithmetic on the
+    #: spec as it stands right now, for a campaign the gates have not passed.
+    #: They are worth the same when reading a rate and are not the same thing
+    #: when arguing about a decision later, so every renderer says which it has.
+    score_is_estimate: bool = False
     ends_at: datetime | None = None
     #: What a human would have to change for this campaign to move, when the
     #: gate that parked it knew (SPEC 17). Drives both a headline on the card

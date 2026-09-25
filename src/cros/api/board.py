@@ -233,6 +233,11 @@ def _score_json(row: BoardRow) -> dict[str, Any] | None:
         "expected_value": None if expected_value is None else _num(expected_value.amount),
         "break_even_views": getattr(score, "break_even_views", None),
         "confidence": None if confidence is None else str(confidence),
+        # Whether the scoring gate wrote this or the board priced it just now.
+        # On the JSON as well as on the page: a script reading the board is the
+        # reader most likely to treat a number as settled, and it has no caveat
+        # in front of it the way the card does.
+        "estimate": row.view.score_is_estimate,
     }
 
 
@@ -628,6 +633,47 @@ def _rate_cell(row: BoardRow) -> str:
     )
 
 
+#: What the engine concluded, in the words the board prints it in, and the class
+#: that colours it. Three verdicts, because ``ScoreVerdict`` has three and they
+#: must not read alike: "not worth it" is a decision and "cannot say" is the
+#: absence of one.
+_VERDICT_WORDS: Final[Mapping[str, tuple[str, str]]] = {
+    "VIABLE": ("worth doing", "good"),
+    "NOT_WORTHWHILE": ("not worth it", "bad"),
+    "UNSCOREABLE": ("cannot price it", "unsure"),
+}
+
+
+def _score_cell(row: BoardRow) -> str:
+    """The verdict and the threshold behind it, or nothing at all.
+
+    **An estimate says so on its face.** A campaign parked before the scoring
+    gate is priced on the spot now rather than left blank - that was the whole
+    of "not all of them have scores" - but a number computed while a campaign
+    sits in review is not the gate's verdict on it, and a board that printed
+    the two identically would be inviting exactly the wrong conclusion. Hence
+    the marker, and hence ``score_is_estimate`` travelling on the view rather
+    than being guessed here from the state.
+
+    Empty for a campaign nobody has read: there is no spec to price, and the
+    rate cell already says "not read yet" on the line above.
+    """
+    score = row.view.score
+    if score is None:
+        return ""
+
+    word, look = _VERDICT_WORDS.get(str(score.verdict), (str(score.verdict).lower(), "unsure"))
+    parts = [f'<span class="v {look}">{_e(word)}</span>']
+    if score.required_views is not None:
+        parts.append(f'<span class="be">{score.required_views:,} views to break even</span>')
+    if row.view.score_is_estimate:
+        parts.append(
+            '<span class="est" title="Priced from the brief as it stands. The scoring '
+            'gate has not run on this campaign.">estimate</span>'
+        )
+    return f'<div class="score">{"".join(parts)}</div>'
+
+
 def _pill(row: BoardRow) -> str:
     look = "wait" if row.state in _WAITING_LOOK else "dead" if row.state in _DEAD_LOOK else "calm"
     word = STATE_WORDS.get(row.state, row.state.replace("_", " ").lower())
@@ -742,6 +788,7 @@ def _card(row: BoardRow, now: datetime) -> str:
   </header>
   <h2>{_e(row.title)}</h2>
   {_rate_cell(row)}
+  {_score_cell(row)}
   <div class="chips">{_chips(row)}</div>
   {summary}
   {review}
@@ -934,6 +981,23 @@ def _page(page: BoardPage) -> str:
   .rate.none .amt{{display:none}}
   .card>.rates{{grid-column:1/-1;text-align:right}}
   .rates{{font-size:.76rem;color:var(--soft)}}
+  /* The verdict, right-aligned under the rate it was computed from, because
+     the money column is where the eye already is. One line: the arithmetic
+     behind it is on the campaign's own panel. */
+  .card>.score{{grid-column:1/-1;justify-self:end}}
+  .score{{display:flex;flex-wrap:wrap;align-items:baseline;gap:.45rem;margin:.05rem 0 .1rem}}
+  .score .v{{font-size:.78rem;font-weight:500}}
+  .score .v.good{{color:var(--accent)}}
+  .score .v.bad{{color:var(--debit)}}
+  .score .v.unsure{{color:var(--stated)}}
+  .score .be{{font-size:.74rem;color:var(--faint);font-variant-numeric:tabular-nums}}
+  /* Deliberately quiet and deliberately present. An estimate is worth reading
+     and is not the scoring gate's verdict, and both halves of that have to
+     survive a glance. */
+  .score .est{{
+    font-size:.64rem;text-transform:uppercase;letter-spacing:.08em;color:var(--faint);
+    border:1px solid var(--rule);border-radius:.2rem;padding:.02rem .25rem;cursor:help;
+  }}
   .card>.chips{{grid-column:1/-1}}
   .chips{{display:flex;flex-wrap:wrap;gap:.35rem}}
   .chip{{

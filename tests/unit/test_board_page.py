@@ -27,7 +27,16 @@ from decimal import Decimal
 from cros.api import board as page
 from cros.control.views import BoardPage, BoardRow, CampaignView
 from cros.control.web import WEB_CHAT_ID, WebNotifier
+from cros.core.domain.enums import (
+    ConfidenceLevel,
+    ContentType,
+    SaturationLevel,
+    ScoreVerdict,
+)
+from cros.core.domain.rules_spec import PayoutModel
+from cros.core.economics.models import CampaignScore
 from cros.core.ports.notification import ActionButton, DeliveredMessage, OutboundMessage
+from cros.core.ports.usage import Money
 
 NOW = datetime(2026, 9, 22, 12, 0, tzinfo=UTC)
 
@@ -46,6 +55,8 @@ def _row(**kwargs: object) -> BoardRow:
         "state_reason",
         "ends_at",
         "unparsed_clauses",
+        "score",
+        "score_is_estimate",
     ):
         if key in kwargs:
             view_fields[key] = kwargs.pop(key)  # type: ignore[assignment]
@@ -353,3 +364,102 @@ class TestTheNavigationIsTheSameEverywhere:
         assert 'class="raw" href="/status">status.json</a>' in bar
         assert 'class="raw" href="/board.json?bucket=open">board.json</a>' in bar
         assert ">Status</a>" not in bar
+
+
+# =============================================================================
+# The verdict on the card, and whether it is the gate's or an estimate
+# =============================================================================
+
+
+def _score(
+    *,
+    verdict: ScoreVerdict = ScoreVerdict.VIABLE,
+    break_even: int | None = 1167,
+) -> CampaignScore:
+    return CampaignScore(
+        verdict=verdict,
+        content_type=ContentType.CREATIVE_CLIP,
+        payout_model=PayoutModel.PER_THOUSAND_VIEWS,
+        currency="USD",
+        cost_per_clip=Money(Decimal("0.42"), "USD"),
+        revenue_per_unit=Money(Decimal("2.00"), "USD"),
+        margin_per_unit=None,
+        break_even_views=break_even,
+        brief_minimum_views=None,
+        capacity_posts=18,
+        saturation=SaturationLevel.UNKNOWN,
+        confidence=ConfidenceLevel.NO_DATA,
+        observation_count=0,
+        expected_value=None,
+        factors=(),
+        policy_version="test+000000000000",
+        scored_at=NOW,
+    )
+
+
+class TestTheVerdictOnTheCard:
+    """Reported 2026-09-25 as "y a pas tous des scores sur eux", and it was
+    true of 81 of the 82 campaigns then sitting at REVIEW_REQUIRED: the board
+    read the scoring gate's stored row, and a campaign parked before that gate
+    has none. The number was always computable from the spec already on file.
+    """
+
+    def test_a_campaign_nobody_has_read_shows_no_verdict(self) -> None:
+        """There is no spec to price, and the rate cell above already says so."""
+        assert page._score_cell(_row(parsed=False)) == ""
+
+    def test_the_verdict_is_words_and_a_threshold(self) -> None:
+        cell = page._score_cell(_row(parsed=True, score=_score()))
+
+        assert "worth doing" in cell
+        assert "1,167 views to break even" in cell
+        # Never the enum's own name, for the reason the rate's unit is not one.
+        assert "VIABLE" not in cell
+
+    def test_the_three_verdicts_do_not_read_alike(self) -> None:
+        """ "Decided against" and "could not decide" lead to different actions,
+        which is why ScoreVerdict keeps them apart - so the board must too."""
+        words = {
+            verdict: page._score_cell(_row(parsed=True, score=_score(verdict=verdict)))
+            for verdict in ScoreVerdict
+        }
+
+        assert "not worth it" in words[ScoreVerdict.NOT_WORTHWHILE]
+        assert "cannot price it" in words[ScoreVerdict.UNSCOREABLE]
+        assert len({w.split('class="v ')[1].split(">")[1] for w in words.values()}) == len(words)
+
+    def test_a_stored_score_is_not_labelled_an_estimate(self) -> None:
+        assert "estimate" not in page._score_cell(_row(parsed=True, score=_score()))
+
+    def test_an_estimate_says_so_on_its_face(self) -> None:
+        """The whole risk of pricing a parked campaign: the figure is real and
+        it is not the gate's verdict, and a board that printed both the same
+        way would invite exactly the wrong conclusion."""
+        cell = page._score_cell(_row(parsed=True, score=_score(), score_is_estimate=True))
+
+        assert "estimate" in cell
+        assert "worth doing" in cell
+
+    def test_a_score_with_no_threshold_still_shows_its_verdict(self) -> None:
+        cell = page._score_cell(_row(parsed=True, score=_score(break_even=None)))
+
+        assert "worth doing" in cell
+        assert "break even" not in cell
+
+    def test_the_verdict_reaches_the_rendered_card(self) -> None:
+        """Placement, not just the fragment: the cell is only useful if _card
+        actually draws it."""
+        card = page._card(_row(parsed=True, score=_score(), score_is_estimate=True), NOW)
+
+        assert "worth doing" in card
+        assert "estimate" in card
+
+
+def test_the_json_says_whether_a_score_was_stored_or_priced_just_now() -> None:
+    """A script reading the board is the reader most likely to treat a number as
+    settled: it never sees the caveat the card prints above the figures."""
+    stored = page._score_json(_row(parsed=True, score=_score()))
+    priced = page._score_json(_row(parsed=True, score=_score(), score_is_estimate=True))
+
+    assert stored is not None and stored["estimate"] is False
+    assert priced is not None and priced["estimate"] is True

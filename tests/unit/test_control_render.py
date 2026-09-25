@@ -1269,3 +1269,39 @@ class TestTheDigestSaysItToo:
         card = attention_card(Attention(runway=runway), NOW_LIVE)
 
         assert "out of credit" in card.lower()
+
+
+class TestAnEstimatedScoreOnACard:
+    """A campaign parked before the scoring gate is priced on the spot so the
+    operator has something to triage on. What must not happen is the two
+    reading alike: a stored score is an audited artefact pinned to the content
+    hash it judged, an estimate is arithmetic on the spec as it stands.
+    """
+
+    def test_the_caveat_comes_before_the_figures(self) -> None:
+        card = campaign_card(_view(score=_score(), score_is_estimate=True), NOW)
+
+        body = card.splitlines()
+        caveat = next(i for i, line in enumerate(body) if "Estimate" in line)
+        figures = next(i for i, line in enumerate(body) if "break even" in line)
+        assert caveat < figures
+
+    def test_a_stored_score_carries_no_caveat(self) -> None:
+        assert "Estimate" not in campaign_card(_view(score=_score()), NOW)
+
+    def test_a_parked_campaign_now_shows_both_its_price_and_why_it_is_parked(self) -> None:
+        """Before the estimate existed the reason was all a parked card had,
+        because the score branch could not fire. Both, now, and in that order."""
+        card = campaign_card(
+            _view(
+                state=CampaignState.REVIEW_REQUIRED,
+                score=_score(),
+                score_is_estimate=True,
+                state_reason="speculative_assets [REVIEW_REQUIRED] - Crypto",
+            ),
+            NOW,
+        )
+
+        assert "Estimate" in card
+        assert "break even" in card
+        assert "Why here: speculative_assets" in card

@@ -2320,8 +2320,7 @@ class ControlPlane:
             )
         return row
 
-    @staticmethod
-    def _view(session: Session, row: Campaign) -> CampaignView:
+    def _view(self, session: Session, row: Campaign) -> CampaignView:
         """Flatten a row into the value the renderer works from.
 
         The score is rehydrated into the domain object rather than read column
@@ -2333,10 +2332,20 @@ class ControlPlane:
         was the only thing the card wanted from it; a second lookup for the
         clauses would be the same row read twice per card and ten times per
         queue.
+
+        **No stored score falls back to pricing it now.** This read the scoring
+        gate's row and nothing else, so a campaign parked before that gate
+        showed an operator no number whatsoever - on 2026-09-25 that was 81 of
+        the 82 campaigns sitting at ``REVIEW_REQUIRED``, which is to say the
+        board was blank exactly where the triage happens. The estimate is the
+        same pure arithmetic on the same spec; what it is not is audited, so it
+        travels flagged as an estimate and every renderer says so. An instance
+        method rather than a static one for this reason alone.
         """
         score_row = score_store.current(session, row.id)
         rules_row = campaign_rules_store.current(session, row.id)
         spec = None if rules_row is None else campaign_rules_store.spec_of(rules_row)
+        estimate = None if score_row is not None or rules_row is None else self._preview(row.id)
         return CampaignView(
             campaign_id=row.id,
             title=row.title,
@@ -2344,7 +2353,8 @@ class ControlPlane:
             advertiser=row.advertiser,
             url=row.url,
             state_reason=row.state_reason,
-            score=None if score_row is None else score_store.score_of(score_row),
+            score=estimate if score_row is None else score_store.score_of(score_row),
+            score_is_estimate=score_row is None and estimate is not None,
             ends_at=row.ends_at or _spec_deadline(spec),
             remedy=None if row.review_remedy is None else Remedy(row.review_remedy),
             unparsed_clauses=() if spec is None else spec.unparsed_clauses,

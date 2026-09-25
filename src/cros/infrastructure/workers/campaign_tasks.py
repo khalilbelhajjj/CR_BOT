@@ -1599,6 +1599,28 @@ def score_campaign(
         }
 
 
+def estimate_score(
+    session: Session,
+    campaign_id: uuid.UUID,
+    *,
+    now: datetime,
+    policy: EconomicPolicy,
+) -> CampaignScore | None:
+    """Price a campaign on a session the caller already holds.
+
+    Same arithmetic as :func:`preview_score` and the same refusal to write
+    anything; what differs is that it borrows the open session and a policy
+    loaded once, because the caller is drawing a *page* of campaigns. Opening a
+    connection per row to answer a question about a row already in hand is the
+    kind of thing that turns a board into sixty round trips.
+
+    ``None`` for the two things pricing cannot proceed from - no spec on file,
+    or no production type left - exactly as the preview reports them.
+    """
+    scored = _score_rules(session, campaign_id, (), now, policy)
+    return None if scored is None else scored[1]
+
+
 def preview_score(
     campaign_id: uuid.UUID,
     content_types: tuple[ContentType, ...] = (),
