@@ -24,7 +24,7 @@ from fastapi import APIRouter
 from fastapi.responses import HTMLResponse
 
 from cros import __version__
-from cros.api.board import _BASE_CSS, _DEFAULT_DOT, _PLATFORM_DOT
+from cros.api.board import _BASE_CSS, _DEFAULT_DOT, _NAV_CSS, _PLATFORM_DOT, _nav
 from cros.core.domain.enums import AccountHealth
 from cros.infrastructure.postgres.accounts import AccountStore
 from cros.infrastructure.postgres.models import Account
@@ -144,7 +144,7 @@ def _page(rows: list[Account]) -> str:
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;500;600&amp;family=Newsreader:opsz,wght@6..72,300;6..72,400&amp;display=swap">
 <style>
-{_BASE_CSS}
+{_BASE_CSS}{_NAV_CSS}
   .sheet{{max-width:82rem;margin:0 auto;padding:0 1.25rem 5rem}}
   header.top{{
     display:flex;flex-wrap:wrap;gap:.6rem 1.5rem;align-items:baseline;
@@ -157,10 +157,7 @@ def _page(rows: list[Account]) -> str:
     font-family:Newsreader,Georgia,serif;font-weight:300;letter-spacing:-.02em;
     font-size:clamp(1.7rem,4.5vw,2.6rem);margin:0;color:var(--ink);
   }}
-  header.top nav{{margin-left:auto;display:flex;gap:1.1rem;font-size:.85rem}}
-  header.top nav a{{color:var(--soft);text-decoration:none;border-bottom:1px solid transparent}}
-  header.top nav a:hover{{color:var(--ink);border-color:var(--rule)}}
-  header.top nav a.on{{color:var(--accent)}}
+  nav.cros{{padding-top:1.4rem}}
   .cli{{margin:1.1rem 0 1.6rem;font-size:.82rem;color:var(--faint)}}
   .cli code{{
     background:var(--field);border:1px solid var(--rule);border-radius:.3rem;
@@ -213,16 +210,9 @@ def _page(rows: list[Account]) -> str:
 </style>
 </head><body>
 <div class="sheet">
+  {_nav("/accounts", ("/accounts.json", "accounts.json"))}
   <header class="top">
     <h1>{healthy} of {len(rows)} account{"" if len(rows) == 1 else "s"} healthy</h1>
-    <nav>
-      <a href="/board">Board</a>
-      <a href="/clips">Clips</a>
-      <a href="/dashboard">Earnings</a>
-      <a class="on" href="/accounts">Accounts</a>
-      <a href="/status">Status</a>
-      <a href="/accounts.json">JSON</a>
-    </nav>
   </header>
 
   <p class="cli">Linking and health are set from the CLI, not this page -

@@ -31,7 +31,7 @@ from fastapi import APIRouter, Query
 from fastapi.responses import HTMLResponse
 
 from cros import __version__
-from cros.api.board import _BASE_CSS, TOKEN_HEADER, _e, board_token, clip_queue
+from cros.api.board import _BASE_CSS, _NAV_CSS, TOKEN_HEADER, _e, _nav, board_token, clip_queue
 
 router = APIRouter(tags=["board"])
 
@@ -120,15 +120,13 @@ def _page(data: dict[str, Any]) -> str:
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;500;600&amp;family=Newsreader:opsz,wght@6..72,300;6..72,400&amp;display=swap">
 <style>
-{_BASE_CSS}
+{_BASE_CSS}{_NAV_CSS}
   .sheet{{max-width:64rem;margin:0 auto;padding:2.2rem 1.25rem 5rem}}
   header.top{{display:flex;flex-wrap:wrap;gap:.6rem 1.5rem;align-items:baseline;
     border-bottom:2px solid var(--ink);padding-bottom:1rem;margin-bottom:1.6rem}}
   header.top h1{{font-family:Newsreader,Georgia,serif;font-weight:300;letter-spacing:-.02em;
     font-size:clamp(1.7rem,4.5vw,2.6rem);margin:0}}
-  header.top nav{{margin-left:auto;display:flex;gap:1rem;font-size:.85rem}}
-  header.top nav a{{color:var(--soft);text-decoration:none}}
-  header.top nav a:hover{{color:var(--ink)}}
+  nav.cros{{padding-top:1.4rem}}
   .clip{{
     display:grid;gap:1.2rem;grid-template-columns:minmax(12rem,20rem) 1fr;
     background:var(--field);border:1px solid var(--hair);border-radius:.5rem;
@@ -159,13 +157,9 @@ def _page(data: dict[str, Any]) -> str:
 </style>
 </head><body>
 <div class="sheet">
+  {_nav("/clips", ("/board/clips", "clips.json"))}
   <header class="top">
     <h1>{_e(headline)}</h1>
-    <nav>
-      <a href="/board">Campaigns</a>
-      <a href="/dashboard">Money</a>
-      <a href="/board/clips">JSON</a>
-    </nav>
   </header>
   {cards}
   {more}

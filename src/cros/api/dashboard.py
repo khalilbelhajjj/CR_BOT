@@ -33,6 +33,7 @@ from fastapi import APIRouter
 from fastapi.responses import HTMLResponse
 
 from cros import __version__
+from cros.api.board import _NAV_CSS, _nav
 from cros.core.attention import Attention, Bucket
 from cros.core.economics.ledger import CampaignLedger, Ledger
 from cros.core.economics.runway import Runway
@@ -424,14 +425,7 @@ def _page(ledger: Ledger, attention: Attention) -> str:
     -webkit-font-smoothing:antialiased;
   }}
   .sheet{{max-width:70rem;margin:0 auto;padding:1.6rem 1.5rem 5rem}}
-  nav.top{{
-    display:flex;flex-wrap:wrap;gap:1.1rem;font-size:.85rem;
-    padding-bottom:1.2rem;margin-bottom:1.2rem;border-bottom:1px solid var(--hair);
-  }}
-  nav.top a{{color:var(--soft);text-decoration:none;border-bottom:1px solid transparent}}
-  nav.top a:hover{{color:var(--ink);border-color:var(--rule)}}
-  nav.top a.on{{color:var(--accent)}}
-
+{_NAV_CSS}
   /* --- The one large thing on the page ---------------------------------- */
   .verdict{{
     display:flex;flex-wrap:wrap;align-items:flex-end;gap:.5rem 2.5rem;
@@ -549,14 +543,7 @@ def _page(ledger: Ledger, attention: Attention) -> str:
 </style>
 </head><body>
 <div class="sheet">
-  <nav class="top">
-    <a href="/board">Board</a>
-    <a href="/clips">Clips</a>
-    <a class="on" href="/dashboard">Earnings</a>
-    <a href="/accounts">Accounts</a>
-    <a href="/status">Status</a>
-    <a href="/dashboard.json">JSON</a>
-  </nav>
+  {_nav("/dashboard", ("/dashboard.json", "dashboard.json"))}
 
   <header class="verdict {verdict}">
     <p class="amount">{_money(net)}</p>

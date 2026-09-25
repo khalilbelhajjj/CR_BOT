@@ -503,6 +503,59 @@ def parse_now(
 # =============================================================================
 
 
+#: The four pages, in the order every page lists them.
+#:
+#: **One tuple because there was one nav per page and they disagreed.** The
+#: clip queue offered "Campaigns / Money / JSON" - three links, its own names
+#: for two of the pages and no way to reach Accounts at all - while the board
+#: and the accounts page offered four and the ledger offered four somewhere
+#: else on the screen. Pressing Clips therefore replaced the navigation rather
+#: than moving within it, which is the one thing navigation must never do.
+#:
+#: Adding a page is adding a line here, and it appears on all of them at once.
+NAV_PAGES: Final[tuple[tuple[str, str], ...]] = (
+    ("/board", "Board"),
+    ("/clips", "Clips"),
+    ("/dashboard", "Earnings"),
+    ("/accounts", "Accounts"),
+)
+
+#: What every page's navigation looks like. Lives beside ``_BASE_CSS`` and is
+#: served by the same pages, so the bar cannot drift in style either.
+_NAV_CSS = """  nav.cros{
+    display:flex;align-items:baseline;gap:1.1rem;font-size:.85rem;
+    padding-bottom:1rem;margin-bottom:1.4rem;border-bottom:1px solid var(--hair);
+  }
+  nav.cros a{color:var(--soft);text-decoration:none;border-bottom:1px solid transparent}
+  nav.cros a:hover{color:var(--ink);border-color:var(--rule)}
+  nav.cros a.on{color:var(--accent)}
+  /* The raw endpoints, pushed to the far end and set in a monospace face so
+     the eye can tell a page from a document before clicking, not after. */
+  nav.cros a.raw{
+    font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:.78rem;opacity:.6;
+  }
+  nav.cros a:not(.raw) + a.raw{margin-left:auto}
+"""
+
+
+def _nav(current: str, *raw: tuple[str, str]) -> str:
+    """The navigation bar, identical on every page that draws it.
+
+    ``current`` is the path of the page drawing it, which is the only thing
+    that differs between them - that, and the page's own JSON endpoint, which
+    each one passes as ``raw`` because "the data behind *this* page" is the one
+    link that cannot be the same everywhere.
+    """
+    links = "".join(
+        '<a{on} href="{path}">{label}</a>'.format(
+            on=' class="on"' if path == current else "", path=path, label=_e(label)
+        )
+        for path, label in NAV_PAGES
+    )
+    extra = "".join(f'<a class="raw" href="{_e(href)}">{_e(label)}</a>' for href, label in raw)
+    return f'<nav class="cros">{links}<a class="raw" href="/status">status.json</a>{extra}</nav>'
+
+
 #: The palette, the type and the page frame, shared by every operator-facing
 #: page this module serves. One deliberate dark look, not a light one with a
 #: dark fallback: the operator asked this to read like a trading-terminal
@@ -778,7 +831,7 @@ def _page(page: BoardPage) -> str:
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;500;600&amp;family=Newsreader:opsz,wght@6..72,300;6..72,400&amp;display=swap">
 <style>
-{_BASE_CSS}
+{_BASE_CSS}{_NAV_CSS}
   .sheet{{max-width:82rem;margin:0 auto;padding:0 1.25rem 5rem}}
   header.top{{
     display:flex;flex-wrap:wrap;gap:.6rem 1.5rem;align-items:baseline;
@@ -791,10 +844,9 @@ def _page(page: BoardPage) -> str:
     font-family:Newsreader,Georgia,serif;font-weight:300;letter-spacing:-.02em;
     font-size:clamp(1.7rem,4.5vw,2.6rem);margin:0;color:var(--ink);
   }}
-  header.top nav{{margin-left:auto;display:flex;gap:1.1rem;font-size:.85rem}}
-  header.top nav a{{color:var(--soft);text-decoration:none;border-bottom:1px solid transparent}}
-  header.top nav a:hover{{color:var(--ink);border-color:var(--rule)}}
-  header.top nav a.on{{color:var(--accent)}}
+  /* The bar itself is in `_NAV_CSS`, with the other pages'. What is here is
+     only how this page's own sticky header sits under it. */
+  nav.cros{{padding-top:1.4rem}}
 
   .tabs{{display:flex;flex-wrap:wrap;gap:.35rem;margin:1.1rem 0 .4rem}}
   .tab{{
@@ -917,14 +969,6 @@ def _page(page: BoardPage) -> str:
   .card>.panel{{grid-column:1/-1}}
   .panel{{border-top:1px solid var(--hair);padding-top:.6rem;display:flex;
     flex-direction:column;gap:.5rem}}
-    <nav>
-      <a class="on" href="/board">Board</a>
-      <a href="/clips">Clips</a>
-      <a href="/dashboard">Earnings</a>
-      <a href="/accounts">Accounts</a>
-      <a href="/status">Status</a>
-      <a href="/board.json?bucket={_e(page.bucket)}">JSON</a>
-    </nav>
   .panel pre{{
     margin:0;white-space:pre-wrap;font:400 .8rem/1.45 Archivo,sans-serif;color:var(--soft);
     max-height:16rem;overflow:auto;
@@ -933,6 +977,7 @@ def _page(page: BoardPage) -> str:
   .panel input{{
     padding:.35rem .6rem;border:1px solid var(--rule);border-radius:.4rem;
     background:var(--bg);color:var(--ink);font:inherit;font-size:.82rem;
+  {_nav("/board", (f"/board.json?bucket={_e(page.bucket)}", "board.json"))}
   }}
   .empty{{color:var(--faint);padding:2rem 0}}
   .more{{display:inline-block;margin:1.5rem 0 0;color:var(--soft)}}

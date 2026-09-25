@@ -308,3 +308,48 @@ def test_a_press_that_asked_nothing_reports_no_question() -> None:
 
 def test_nothing_said_is_not_an_error() -> None:
     assert page._spoken(WebNotifier())["card"] is None
+
+
+# =============================================================================
+# One navigation bar, on every page
+# =============================================================================
+
+
+class TestTheNavigationIsTheSameEverywhere:
+    """Pressing a link in a nav must move you within the site, not hand you a
+    different site.
+
+    It did the second thing: the clip queue drew "Campaigns / Money / JSON" -
+    three links, its own names for two of the four pages, and no way at all to
+    reach Accounts - while the board and the accounts page drew four and the
+    ledger drew four somewhere else on the screen. Reported 2026-09-25 in
+    exactly those terms: pressing Clips gives you a new navbar.
+    """
+
+    def test_every_page_offers_the_same_pages_in_the_same_order(self) -> None:
+        bars = [page._nav(path) for path, _ in page.NAV_PAGES]
+
+        for bar in bars:
+            for path, label in page.NAV_PAGES:
+                assert f'href="{path}"' in bar
+                assert f">{label}</a>" in bar
+
+    def test_each_page_marks_itself_and_only_itself(self) -> None:
+        for path, _ in page.NAV_PAGES:
+            bar = page._nav(path)
+            assert bar.count('class="on"') == 1
+            assert f'<a class="on" href="{path}">' in bar
+
+    def test_a_page_that_is_not_in_the_bar_marks_nothing(self) -> None:
+        """A sub-page borrowing the bar should show no false "you are here"."""
+        assert 'class="on"' not in page._nav("/board/clips")
+
+    def test_the_raw_endpoints_are_named_for_the_documents_they_answer(self) -> None:
+        """ "Status" used to sit between "Accounts" and "JSON" reading exactly
+        like the pages beside it, and dropped whoever pressed it into a raw
+        document on a white background."""
+        bar = page._nav("/board", ("/board.json?bucket=open", "board.json"))
+
+        assert 'class="raw" href="/status">status.json</a>' in bar
+        assert 'class="raw" href="/board.json?bucket=open">board.json</a>' in bar
+        assert ">Status</a>" not in bar
