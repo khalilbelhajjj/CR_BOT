@@ -117,6 +117,10 @@ class PlatformRate(BaseModel):
     #: "IG Reels" and an account row says "instagram".
     platform: str = Field(min_length=1)
     rate: Annotated[Decimal, Field(ge=0, description="Amount per payout unit on this platform.")]
+    #: The view count this platform's rate was printed against. Provenance on
+    #: the same terms as :attr:`PayoutTerms.rate_basis_views` - ``rate`` above is
+    #: already per payout unit, and the division happened at the parser.
+    rate_basis_views: int | None = Field(default=None, gt=0)
     minimum_payout: Decimal | None = None
     per_creator_cap: Decimal | None = None
     minimum_views: int | None = None
@@ -142,6 +146,26 @@ class PayoutTerms(BaseModel):
     model_type: PayoutModel = PayoutModel.UNKNOWN
     currency: str = "USD"
     rate: Decimal | None = Field(default=None, description="Amount per payout unit.")
+    #: The view count the brief quoted ``rate`` against, exactly as printed:
+    #: 1000 for "$2 per 1,000 views", 100000 for "$80 per 100k views".
+    #:
+    #: **Provenance, not arithmetic.** ``rate`` is always per payout unit - per
+    #: thousand views, for ``PER_THOUSAND_VIEWS`` - by the time it reaches this
+    #: model; the division happens once, at the parser boundary, and never here.
+    #: Converting in a validator would divide a second time every time a stored
+    #: spec was loaded back, which is a worse bug than the one this field exists
+    #: to fix.
+    #:
+    #: Kept because a figure nobody can trace back to the words on the page is
+    #: a figure an operator has to re-read the brief to check. ``None`` where
+    #: the brief states no single rate - including when ``rate`` was filled from
+    #: ``platform_rates``, each of which carries its own unit and converts on
+    #: the same path - and on every spec parsed before 2026-09-25.
+    rate_basis_views: int | None = Field(
+        default=None,
+        gt=0,
+        description="Views the rate was printed against, e.g. 1000 or 100000.",
+    )
     #: Total budget across all creators; drives saturation (SPEC 18).
     pool_total: Decimal | None = None
     #: Maximum any single creator can earn.

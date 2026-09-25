@@ -42,7 +42,12 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from typing import Any, Final
+
+from cros.core.logging import get_logger
+
+logger = get_logger(__name__)
 
 #: Bumped independently of ``PARSER_VERSION``: a spec produced by these
 #: questions is not the same artefact as one produced by the monolithic prompt,
@@ -147,7 +152,18 @@ _PAYOUT_SCHEMA: dict[str, Any] = {
             "description": "How creators are paid. UNKNOWN if the page does not say.",
         },
         "currency": _nullable("string", "Three-letter code, e.g. USD. null if not stated."),
-        "rate": _nullable("number", "One rate for all platforms. null if it differs per platform."),
+        "rate": _nullable(
+            "number",
+            "The amount printed beside the rate, copied exactly as written and "
+            "NOT converted to any other unit. For 'earn up to $80 per 100k "
+            "views' this is 80. null if the rate differs per platform.",
+        ),
+        "rate_per_views": _nullable(
+            "integer",
+            "How many views that amount is printed against, exactly as written: "
+            "1000 for 'per 1,000 views', 100000 for 'per 100k views', 1000000 "
+            "for 'per 1M views'. null if the page states no rate.",
+        ),
         "platform_rates": {
             "type": "array",
             "description": "One entry per platform when the page prints a rate for each.",
@@ -164,7 +180,19 @@ _PAYOUT_SCHEMA: dict[str, Any] = {
                             "platform's figures onto another's name."
                         ),
                     },
-                    "rate": {"type": "number", "description": "Amount per 1000 views."},
+                    "rate": {
+                        "type": "number",
+                        "description": (
+                            "The amount printed for this platform, copied exactly "
+                            "as written and NOT converted to any other unit."
+                        ),
+                    },
+                    "rate_per_views": _nullable(
+                        "integer",
+                        "How many views this platform's amount is printed "
+                        "against: 1000 for 'per 1,000 views', 100000 for 'per "
+                        "100k'. null when the page prints no unit for it.",
+                    ),
                     "minimum_payout": _nullable("number", "Smallest amount paid out."),
                     "per_creator_cap": _nullable("number", "Most one creator can earn."),
                     "minimum_views": _nullable("integer", "Views below which nothing is paid."),
@@ -172,6 +200,7 @@ _PAYOUT_SCHEMA: dict[str, Any] = {
                 "required": [
                     "platform",
                     "rate",
+                    "rate_per_views",
                     "minimum_payout",
                     "per_creator_cap",
                     "minimum_views",
@@ -254,6 +283,69 @@ reading applies, answer UNKNOWN.
 """
 
 
+#: The most a clipping campaign plausibly pays for a thousand views. Real ones
+#: on file sit between 0.50 and 2.50; this is an order of magnitude above the
+#: top of that, so it refuses nothing a real brief has ever said.
+#:
+#: It exists because the failure it catches is silent and expensive: a rate left
+#: in "per 100k" units is a hundred times the truth, and it lands on the card
+#: where the operator's eye goes first. Refusing is the conservative direction -
+#: an unquantified payout parks the campaign for a human, which is what CROS
+#: already does with a brief that states no rate at all.
+_IMPLAUSIBLE_PER_THOUSAND: Final[Decimal] = Decimal("25")
+
+#: What a rate is quoted against when the page prints an amount and no unit.
+#: Assumed rather than refused, because it is what every brief parsed before
+#: 2026-09-25 meant and what the schema's own wording said - and because the
+#: ceiling above catches the case where the assumption is wrong by a hundred.
+_DEFAULT_BASIS_VIEWS: Final[int] = 1000
+
+
+def per_thousand(amount: object, basis: object) -> tuple[Decimal, int] | None:
+    """One rate, in views-per-thousand, with the unit it was printed against.
+
+    **The model reads the unit; this does the arithmetic.** Measured 2026-09-25
+    against clipping.net, whose pages all quote "earn up to $80 per 100k views":
+    llama3.1:8b converted that to 0.80 correctly on six campaigns out of eleven
+    and left 80, 60 and 50 standing on the other five - a hundred times the true
+    rate, on the figure every downstream number is built from. Not a prompt that
+    needed sharpening: dividing by a hundred is not a thing to ask a model to do
+    once per brief and trust each time.
+
+    So the schema now asks for the two facts printed on the page - the amount
+    and the views it is printed against - and the division happens here, once,
+    the same way for every brief. ``None`` when the answer cannot be used, which
+    leaves the payout unquantified and sends the campaign to a human.
+    """
+    if isinstance(amount, bool) or not isinstance(amount, int | float | Decimal | str):
+        return None
+    try:
+        quoted = Decimal(str(amount))
+    except (InvalidOperation, ValueError):
+        return None
+    if not quoted.is_finite() or quoted < 0:
+        return None
+
+    views = _DEFAULT_BASIS_VIEWS
+    if not isinstance(basis, bool) and isinstance(basis, int) and basis > 0:
+        views = basis
+
+    per_thousand = (quoted * 1000 / Decimal(views)).normalize()
+    if per_thousand > _IMPLAUSIBLE_PER_THOUSAND:
+        logger.warning(
+            "parse.rate_implausible",
+            quoted=str(quoted),
+            per_views=views,
+            per_thousand=str(per_thousand),
+            remediation=(
+                "the page's rate was not understood in the unit it was printed "
+                "in; the payout is left unquantified so a human reads the brief"
+            ),
+        )
+        return None
+    return per_thousand, views
+
+
 def _platform_rates(spec: dict[str, Any], value: object) -> list[dict[str, Any]]:
     """One entry per platform CROS publishes to, and nothing else.
 
@@ -291,6 +383,16 @@ def _platform_rates(spec: dict[str, Any], value: object) -> list[dict[str, Any]]
                 dropped.add(platform)
             continue
         cleaned = {k: v for k, v in entry.items() if v is not None}
+        # Same conversion as the single rate, for the same reason: a page that
+        # prints "$80 per 100k" per platform misleads exactly as badly as one
+        # that prints it once. An entry whose rate cannot be trusted is dropped
+        # rather than kept at face value - ``PlatformRate`` requires a rate, and
+        # a wrong one here would be taken as the campaign's own by
+        # ``_rate_from_platforms``.
+        converted = per_thousand(cleaned.get("rate"), cleaned.pop("rate_per_views", None))
+        if converted is None:
+            continue
+        cleaned["rate"], cleaned["rate_basis_views"] = converted
         seen = kept.get(platform)
         if seen is None:
             kept[platform] = cleaned
@@ -332,7 +434,9 @@ def _merge_payout(spec: dict[str, Any], answer: dict[str, Any], page: str) -> No
     if rates:
         payout["platform_rates"] = rates
     elif answer.get("rate") is not None:
-        payout["rate"] = answer["rate"]
+        converted = per_thousand(answer["rate"], answer.get("rate_per_views"))
+        if converted is not None:
+            payout["rate"], payout["rate_basis_views"] = converted
 
     for key in (
         "pool_total",

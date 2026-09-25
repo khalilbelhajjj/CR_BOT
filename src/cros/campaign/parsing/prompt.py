@@ -63,6 +63,15 @@ The single rule that matters: record only what the brief actually states.
   and copying those lines into `unparsed_clauses` - which is what there was no
   field for before - leaves the payout unquantified and parks a campaign whose
   terms were perfectly clear. Leave `payout.rate` empty when you fill this.
+- **Copy the rate as printed and say what it is printed against. Never convert
+  it.** A page reading "earn up to $80 per 100k views" is `payout.rate` 80 and
+  `payout.rate_basis_views` 100000 - not 0.80, and not 80 with the unit left
+  out. Measured 2026-09-25: asked to do that division itself, llama3.1:8b got
+  it right on six real campaigns out of eleven and left the other five at a
+  hundred times the true rate. The division is done in code, the same way every
+  time, from the two figures the page actually prints. Same rule inside
+  `payout.platform_rates`: each entry carries the amount as written and the
+  views it is written against.
 - `content.allowed_content_types` is only for types the brief explicitly
   permits. An empty list means the brief was silent, which downstream is read
   as "not permitted", so never populate it to be helpful.

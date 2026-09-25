@@ -127,13 +127,59 @@ class LLMBriefParser:
             )
 
         try:
-            return RulesSpec.model_validate(payload)
+            return RulesSpec.model_validate(_converted_rates(payload))
         except ValidationError as exc:
             raise ProviderError(
                 "The model's answer does not validate against RulesSpec",
                 external_id=campaign.external_id,
                 errors=exc.errors(include_url=False)[:5],
             ) from exc
+
+
+def _converted_rates(payload: dict[str, Any]) -> dict[str, Any]:
+    """Divide the quoted rates into rates per thousand views, before validating.
+
+    The other half of the fix in :func:`~cros.campaign.parsing.sections.
+    per_thousand`, on the monolithic path. This prompt asks for the same two
+    printed facts - the amount and the views it is printed against - so the
+    arithmetic has to happen on this path too, or a hosted model's "80 per 100k"
+    would validate as 80 per thousand.
+
+    A rate that cannot be converted is **removed** rather than passed through at
+    face value: an absent rate is an unquantified payout, which parks the
+    campaign for a human, and a wrong one is a card that reads a hundred times
+    the truth.
+    """
+    from cros.campaign.parsing.sections import per_thousand
+
+    payout = payload.get("payout")
+    if not isinstance(payout, dict):
+        return payload
+
+    payout = dict(payout)
+    if payout.get("rate") is not None:
+        converted = per_thousand(payout["rate"], payout.get("rate_basis_views"))
+        if converted is None:
+            payout.pop("rate", None)
+            payout.pop("rate_basis_views", None)
+        else:
+            payout["rate"], payout["rate_basis_views"] = converted
+
+    rates = payout.get("platform_rates")
+    if isinstance(rates, list):
+        kept: list[Any] = []
+        for entry in rates:
+            if not isinstance(entry, dict):
+                continue
+            converted = per_thousand(entry.get("rate"), entry.get("rate_basis_views"))
+            if converted is None:
+                continue
+            entry = dict(entry)
+            entry["rate"], entry["rate_basis_views"] = converted
+            kept.append(entry)
+        payout["platform_rates"] = kept
+
+    return {**payload, "payout": payout}
 
 
 def _payload_of(response: LLMResponse) -> dict[str, Any] | None:

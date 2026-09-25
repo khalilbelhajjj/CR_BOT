@@ -418,3 +418,81 @@ def test_other_never_reaches_the_allowed_platforms() -> None:
     )
 
     assert result.rules.publication.allowed_platforms == ("instagram", "tiktok")
+
+
+# =============================================================================
+# The rate's unit - measured 2026-09-25 against clipping.net
+# =============================================================================
+
+
+def test_a_rate_printed_per_100k_is_divided_into_a_rate_per_thousand() -> None:
+    """The defect this exists for. Every clipping.net page prints "earn up to
+    $80 per 100k views"; llama3.1:8b converted that correctly on six real
+    campaigns out of eleven and left 80, 60 and 50 standing on the other five -
+    a hundred times the true rate, on the figure every downstream number is
+    built from. The model now reports the two printed facts and the division
+    happens here, the same way every time."""
+    answer = _payout_answer(rate=80, rate_per_views=100000, platform_rates=[])
+
+    result = SectionedBriefParser(_client(payout=answer)).parse(_campaign()).result
+
+    assert result.rules.payout.rate == Decimal("0.8")
+    # The words on the page, kept so the figure can be traced back to them.
+    assert result.rules.payout.rate_basis_views == 100000
+
+
+def test_a_rate_printed_per_thousand_is_left_alone() -> None:
+    answer = _payout_answer(rate=1.5, rate_per_views=1000, platform_rates=[])
+
+    result = SectionedBriefParser(_client(payout=answer)).parse(_campaign()).result
+
+    assert result.rules.payout.rate == Decimal("1.5")
+
+
+def test_a_rate_with_no_stated_unit_is_read_as_per_thousand() -> None:
+    """What every brief parsed before this meant, and what the schema's own
+    wording said. The ceiling below is what catches the case where that
+    assumption is wrong by a hundred."""
+    answer = _payout_answer(rate=2.0, rate_per_views=None, platform_rates=[])
+
+    result = SectionedBriefParser(_client(payout=answer)).parse(_campaign()).result
+
+    assert result.rules.payout.rate == Decimal("2")
+
+
+def test_an_implausible_rate_leaves_the_payout_unquantified() -> None:
+    """The net under the conversion. $80 per *thousand* views is not a clipping
+    rate, it is a unit that was not understood - and an absent rate parks the
+    campaign for a human, which is what CROS already does with a brief that
+    states no rate at all. A wrong one would reach the card instead."""
+    answer = _payout_answer(rate=80, rate_per_views=1000, platform_rates=[])
+
+    result = SectionedBriefParser(_client(payout=answer)).parse(_campaign()).result
+
+    assert result.rules.payout.rate is None
+
+
+def test_each_platform_rate_carries_its_own_printed_unit() -> None:
+    """A page that prints "$80 per 100k" per platform misleads exactly as badly
+    as one that prints it once, and ``_rate_from_platforms`` would take the
+    wrong figure as the campaign's own."""
+    rates = [
+        {
+            "platform": platform,
+            "rate": 160,
+            "rate_per_views": 100000,
+            "minimum_payout": None,
+            "per_creator_cap": None,
+            "minimum_views": None,
+        }
+        for platform in ("tiktok", "youtube")
+    ]
+    answer = _payout_answer(rate=None, platform_rates=rates)
+
+    result = SectionedBriefParser(_client(payout=answer)).parse(_campaign()).result
+
+    assert [r.rate for r in result.rules.payout.platform_rates] == [
+        Decimal("1.6"),
+        Decimal("1.6"),
+    ]
+    assert result.rules.payout.rate == Decimal("1.6")
