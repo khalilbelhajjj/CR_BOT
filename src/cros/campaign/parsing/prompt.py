@@ -21,7 +21,11 @@ from cros.core.domain.rules_spec import RulesSpec
 #: keyed on (parser_version, content_hash), so a brief already read under
 #: the old prompt has to be read again rather than served a spec that
 #: could not have contained a ladder.
-PARSER_VERSION: Final[str] = "1.2"
+#:
+#: ``1.3`` (2026-09-25): the rate is copied as printed and converted in code,
+#: so a spec read under ``1.2`` from a page quoting "per 100k" can hold a rate
+#: a hundred times too high.
+PARSER_VERSION: Final[str] = "1.3"
 
 
 def rules_schema() -> dict[str, Any]:

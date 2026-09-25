@@ -52,7 +52,14 @@ logger = get_logger(__name__)
 #: Bumped independently of ``PARSER_VERSION``: a spec produced by these
 #: questions is not the same artefact as one produced by the monolithic prompt,
 #: and the parse cache is keyed on the version, so they must not collide.
-SECTIONED_PARSER_VERSION: Final[str] = "s1.0"
+#:
+#: ``s1.1`` (2026-09-25): the payout section asks for the rate's printed unit
+#: and the division happens in code. Every spec read under ``s1.0`` from a page
+#: quoting "per 100k" holds a rate a hundred times too high, and the cache is
+#: keyed on this string - so without the bump, re-reading such a brief would
+#: hand the wrong figure straight back and the fix would reach nothing already
+#: on file.
+SECTIONED_PARSER_VERSION: Final[str] = "s1.1"
 
 #: Prepended to every section. The rule models break is the rule that gets
 #: repeated in every single call rather than once at the top of a long one.
