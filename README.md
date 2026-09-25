@@ -416,8 +416,11 @@ would refuse.
 M5 also closed the gap that made its own buttons hollow: `workers/pipeline.py`
 walks a campaign through whatever steps its state calls for and stops at the
 interesting states — a terminal outcome, or a place where a human is owed a
-decision. It is not a scheduler; nothing calls it on a timer. It runs because a
-human pressed a button, which is still the only reason anything in CROS moves.
+decision. It is not a scheduler, and when it was written nothing called it on a
+timer: it ran because a human pressed a button, which was then the only reason
+anything in CROS moved. That last clause stopped being true on 2026-09-25 — the
+sweeper calls this same walk on a timer now, on a deployment whose model is
+free. What has not changed is where it stops, because it is the same walk.
 
 ### The board — a third transport, and the default one
 
