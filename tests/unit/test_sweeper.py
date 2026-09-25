@@ -29,6 +29,7 @@ from cros.core.ports.usage import Money
 from cros.core.services.sweeper import SweepCandidate, SweepPolicy, decide
 from cros.infrastructure.workers.celery_app import _beat_schedule
 from cros.infrastructure.workers.pipeline import CLIP_STEPS, STEPS
+from cros.infrastructure.workers.sweep_tasks import kinds_from
 
 pytestmark = pytest.mark.unit
 
@@ -209,6 +210,53 @@ class TestTheBatch:
 
         assert len(decisions) == 3
         assert all(decision.reason for decision in decisions)
+
+
+class TestWhatMayRunUnattended:
+    """Which machines a timer is allowed to walk, and the one that decides it.
+
+    ``campaign`` was left out of ``sweeper_kinds``' default on 2026-09-08,
+    after a timer walking campaign gates burned 1.80 USD in an hour. The
+    setting remembered that; it could not know that pointing ``llm_provider``
+    at a local model makes the same tick free, nor that pointing it back at a
+    hosted one makes it expensive again. The provider is what actually decides,
+    so it is what the code reads.
+    """
+
+    def test_a_local_model_sweeps_campaigns(self) -> None:
+        from cros.core.config import Settings
+
+        kinds = kinds_from(Settings(llm_provider="ollama", sweeper_kinds="campaign,asset,clip"))
+
+        assert [kind.name for kind in kinds] == ["campaign", "clip", "asset"]
+
+    def test_a_billed_model_does_not_sweep_campaigns_however_it_is_configured(self) -> None:
+        """The setting is what an operator wanted once; the provider is what a
+        tick would cost today, and only the second one is still true after
+        somebody edits ``.env`` months later."""
+        from cros.core.config import Settings
+
+        kinds = kinds_from(Settings(llm_provider="anthropic", sweeper_kinds="campaign,asset,clip"))
+
+        assert [kind.name for kind in kinds] == ["clip", "asset"]
+
+    def test_declining_to_choose_still_does_not_buy_anything(self) -> None:
+        """An empty setting means "all three" - which must not mean "and start
+        paying" on a deployment wired to a hosted model."""
+        from cros.core.config import Settings
+
+        billed = kinds_from(Settings(llm_provider="anthropic", sweeper_kinds=""))
+        free = kinds_from(Settings(llm_provider="ollama", sweeper_kinds=""))
+
+        assert [kind.name for kind in billed] == ["clip", "asset"]
+        assert "campaign" in [kind.name for kind in free]
+
+    def test_a_list_naming_nothing_known_still_sweeps_nothing(self) -> None:
+        """Unchanged, and the direction that matters: a typo must not fall back
+        to sweeping everything."""
+        from cros.core.config import Settings
+
+        assert kinds_from(Settings(llm_provider="ollama", sweeper_kinds="campaigns")) == ()
 
 
 class TestTheSchedule:

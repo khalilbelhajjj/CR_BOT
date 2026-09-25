@@ -39,6 +39,13 @@ class LogFormat(StrEnum):
 #: invoice. Adding a name here is adding an adapter under
 #: ``cros.infrastructure.providers``; see ``wiring.build_llm_client``.
 LLM_PROVIDERS: frozenset[str] = frozenset({"anthropic", "ollama"})
+#: Of those, the ones that run on this machine and bill nothing for an answer.
+#:
+#: Named rather than inferred, and a set rather than ``!= "anthropic"``: a
+#: provider added to the frozenset above must be *declared* free, because the
+#: question this answers is "may a timer call it without anybody watching the
+#: invoice", and defaulting a new adapter to yes is how that goes wrong once.
+LOCAL_LLM_PROVIDERS: frozenset[str] = frozenset({"ollama"})
 #: How the brief is asked for. See ``Settings.llm_parse_strategy``.
 LLM_PARSE_STRATEGIES: frozenset[str] = frozenset({"auto", "single", "sectioned"})
 #: How the EthicalGate's model layer is asked. See ``Settings.llm_ethical_strategy``.
@@ -294,6 +301,16 @@ class Settings(BaseSettings):
             )
         return strategy
 
+    def model_is_local(self) -> bool:
+        """Whether an answer from the configured model costs money.
+
+        The question three different things ask in three different words - which
+        parse strategy, which ethical strategy, and whether a timer may walk a
+        campaign gate at all - so it is answered once here rather than by each
+        of them comparing the provider to a string.
+        """
+        return self.llm_provider in LOCAL_LLM_PROVIDERS
+
     def parse_strategy(self) -> str:
         """``single`` or ``sectioned``, with ``auto`` resolved by provider.
 
@@ -303,14 +320,14 @@ class Settings(BaseSettings):
         """
         if self.llm_parse_strategy != "auto":
             return self.llm_parse_strategy
-        return "sectioned" if self.llm_provider == "ollama" else "single"
+        return "sectioned" if self.model_is_local() else "single"
 
     def ethical_strategy(self) -> str:
         """``single`` or ``sectioned`` for the EthicalGate, ``auto`` resolved
         the same way :meth:`parse_strategy` resolves it."""
         if self.llm_ethical_strategy != "auto":
             return self.llm_ethical_strategy
-        return "sectioned" if self.llm_provider == "ollama" else "single"
+        return "sectioned" if self.model_is_local() else "single"
 
     # --- Campaign discovery by email (M4+) ----------------------------------
     #: A dedicated mailbox, not a personal one: everything arriving there is
@@ -582,6 +599,14 @@ class Settings(BaseSettings):
     #:
     #: The default is the free half. A campaign still reaches a human, and
     #: everything after that human says yes happens without one.
+    #:
+    #: **Naming ``campaign`` here is safe against the thing it was excluded
+    #: for** (2026-09-25): :func:`cros.infrastructure.workers.sweep_tasks.
+    #: kinds_from` drops it whenever the configured model bills, so a
+    #: deployment running a local model sweeps campaigns for free and the same
+    #: setting stops sweeping them the moment somebody points
+    #: ``llm_provider`` back at a hosted API. What guards the money is the
+    #: provider, which is the fact, rather than this list, which is a memory.
     sweeper_kinds: str = "asset,clip"
     #: Minutes between ticks.
     sweeper_interval_minutes: Annotated[int, Field(ge=1, le=1440)] = 10

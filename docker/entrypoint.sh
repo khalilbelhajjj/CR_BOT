@@ -60,7 +60,20 @@ case "$ROLE" in
     beat)
         wait_for_postgres
         log "starting celery beat"
+        # The schedule file lives on a volume rather than in the container's
+        # own filesystem, and that is what makes a daily timer work on a
+        # machine that is not always on.
+        #
+        # PersistentScheduler writes down when each entry last ran. Having
+        # written it down, it fires a 24-hour job the moment the stack comes
+        # back from a night switched off - the run was due, so it is owed.
+        # Having forgotten, it starts the 24 hours again from boot, which on a
+        # laptop rebuilt most days is a daily job that never once runs.
+        # Measured 2026-09-25: `scrape_sites` had fired zero times since it was
+        # put on a timer on 2026-09-21.
+        mkdir -p /var/lib/cros
         exec celery -A cros.infrastructure.workers.celery_app:celery_app beat \
+            --schedule=/var/lib/cros/celerybeat-schedule \
             --loglevel=INFO "$@"
         ;;
 

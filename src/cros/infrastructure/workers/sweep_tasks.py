@@ -48,7 +48,7 @@ import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, Final
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -95,15 +95,46 @@ def kinds_from(settings: Settings) -> tuple[_Kind, ...]:
     the opposite of what anybody typing this setting is trying to do. Only an
     *empty* setting means "all", because that is somebody declining to choose
     rather than choosing wrongly.
+
+    And whatever the list says, **campaigns are dropped when the configured
+    model bills**. The setting is what an operator wanted; the provider is what
+    a tick would actually cost, and only the second one is still true after
+    somebody edits ``.env`` months later.
     """
     wanted = {part.strip().lower() for part in settings.sweeper_kinds.split(",") if part.strip()}
     if not wanted:
-        return KINDS
-    unknown = wanted - {kind.name for kind in KINDS}
-    if unknown:
+        wanted = {kind.name for kind in KINDS}
+    else:
+        unknown = wanted - {kind.name for kind in KINDS}
+        if unknown:
+            logger.warning(
+                "sweeper.unknown_kinds", named=sorted(unknown), known=[kind.name for kind in KINDS]
+            )
+
+    # **The campaign walker is allowed to run by itself only while an answer is
+    # free.** Its steps go through the parser and the ethical gate, and both
+    # call a model; on 2026-09-08 a timer doing exactly this burned 1.80 USD in
+    # an hour, and the fix then was to leave ``campaign`` out of the setting and
+    # remember why. A memory is the wrong guard - it holds until the day
+    # somebody points ``llm_provider`` back at a hosted API, which changes the
+    # cost of every tick and nothing in this list.
+    #
+    # So the fact decides instead. A local model is free to call, so the whole
+    # pipeline runs unattended on it; a billed one drops campaigns from the tick
+    # here, whatever the setting says, and the campaign waits for a person to
+    # ask - which is where CROS started.
+    if "campaign" in wanted and not settings.model_is_local():
         logger.warning(
-            "sweeper.unknown_kinds", named=sorted(unknown), known=[kind.name for kind in KINDS]
+            "sweeper.campaigns_not_swept",
+            provider=settings.llm_provider,
+            remediation=(
+                "the campaign gates call a model that bills, so a timer may not "
+                "walk them; run a local model (CROS_LLM_PROVIDER=ollama) to sweep "
+                "campaigns unattended, or advance them from /board or the CLI"
+            ),
         )
+        wanted.discard("campaign")
+
     return tuple(kind for kind in KINDS if kind.name in wanted)
 
 
@@ -607,6 +638,27 @@ def _log_skip(kind: _Kind, decision: SweepDecision) -> None:
     )
 
 
-@celery_app.task(name="cros.default.sweep")
+#: The sweep's own time limits, above the app-wide pair (30/35 minutes).
+#:
+#: Those defaults say "a task running this long is stuck rather than slow",
+#: which is true of a render and false of this one: a tick walks a whole
+#: campaign, and against a local 8B on CPU that is nineteen model calls - five
+#: to parse the brief, thirteen policy categories and a catch-all to review it
+#: - at roughly a minute each. Measured at 20-30 minutes per campaign on this
+#: machine, which sits close enough to the 30-minute soft limit that the
+#: default would kill perfectly healthy ticks partway through a gate.
+#:
+#: Still bounded, and bounded per *campaign* rather than per tick, because
+#: ``sweeper_batch_size`` is what decides how many a tick walks. Raised here
+#: rather than app-wide so a media task that hangs is still cut at 30 minutes.
+_SWEEP_SOFT_LIMIT_SECONDS: Final[int] = 3600
+_SWEEP_HARD_LIMIT_SECONDS: Final[int] = 3900
+
+
+@celery_app.task(
+    name="cros.default.sweep",
+    soft_time_limit=_SWEEP_SOFT_LIMIT_SECONDS,
+    time_limit=_SWEEP_HARD_LIMIT_SECONDS,
+)
 def sweep_task() -> dict[str, Any]:
     return sweep()

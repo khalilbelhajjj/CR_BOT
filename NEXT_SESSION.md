@@ -1,5 +1,119 @@
 # Resume here
 
+**2026-09-25, twenty-fourth session: the rate was being read in the wrong unit,
+and then the operator said the scraping still was not happening by itself. It
+was not. Nothing had ever scraped on a timer.**
+
+## 1. "$80 per 100k views" was reaching the board as 80 per thousand
+
+Every clipping.net page prints its rate that way. Asked to convert it itself,
+`llama3.1:8b` answered 0.80 on six real campaigns out of eleven and left 80, 60
+and 50 standing on the other five - a hundred times the true rate, on the figure
+every downstream number is built from and the one the operator's eye lands on
+first.
+
+Not a prompt that needed sharpening. The schema now asks for the two facts the
+page actually prints - the amount, and the views it is printed against - and
+`sections.per_thousand()` does the division once, the same way for every brief,
+on both parser paths (`_converted_rates` is the monolithic path's half).
+`PayoutTerms.rate_basis_views` keeps the printed unit on the spec so a figure
+can be traced back to the words on the page; it is provenance, never arithmetic,
+because converting in a validator would divide again every time a stored spec
+was loaded back. A rate coming out above 25 per thousand is refused rather than
+kept at face value - an unquantified payout parks the campaign for a human,
+which is what CROS already does with a brief that states no rate.
+
+Committed as `1979018`. 2809 tests green, ruff and mypy clean.
+
+## 2. "je veux que le scrapping sera fait auto sans ton intervention"
+
+Said mid-session, and it was right. **`scrape_sites` had fired zero times since
+it was put on a timer on 2026-09-21.** Four separate reasons, each hiding the
+next, and all four are fixed:
+
+1. **Beat's schedule file lived in the container.** `PersistentScheduler`
+   remembers when each entry last ran; forgetting, it starts the 24 hours again
+   from boot. On a laptop rebuilt most days that is a daily job that never once
+   runs. It is on a named volume now (`beat-schedule`), created in the Dockerfile
+   so the volume inherits `cros` ownership - a directory the entrypoint makes at
+   start-up gets a root-owned volume and beat dies with `Permission denied` on
+   its own schedule file, which is exactly what happened on the first attempt.
+2. **Docker Desktop did not start at login** (`AutoStart: false`), so a reboot
+   ended everything. A logon scheduled task starts it now - "CROS - start Docker
+   Desktop at logon"; the containers already carried `restart: unless-stopped`
+   and come back by themselves once the engine is up. Remove it with
+   `Unregister-ScheduledTask` if it is ever unwanted.
+3. **Discovered campaigns then sat at DISCOVERED for ever**, because
+   `CROS_SWEEPER_ENABLED=false` and `sweeper_kinds` excluded `campaign`. Both
+   changed - and the exclusion's *reason* was replaced rather than overridden.
+   Campaigns were left out because the parser and the ethical gate call a model
+   that bills; a timer doing that burned 1.80 USD in an hour on 2026-09-08. That
+   is a fact about the **provider**, not about a list somebody has to remember,
+   so `sweep_tasks.kinds_from` now drops campaigns whenever the configured model
+   bills, whatever `CROS_SWEEPER_KINDS` says. With `ollama` wired the whole
+   pipeline runs free and unattended; pointing `CROS_LLM_PROVIDER` back at
+   Anthropic stops campaign sweeping by itself, with a log line saying so.
+4. **Two platforms with written consent were read by nothing.** Three grants and
+   three crawl plans are on file - clipping.net, contentrewards.com, whop.com -
+   but the *site registry* (`site_catalog.py`) declares only contentrewards and
+   vyro, and the other path that covers the rest, `poll_listings`, was switched
+   off. So the 25 clipping.net campaigns on file had all been put there by hand.
+   `CROS_LISTING_DISCOVERY_ENABLED=true`, daily, to match the site sweep and the
+   operator's own words ("scrape every 24h, new campaigns only").
+
+Two smaller things the arithmetic forced: `CROS_SWEEPER_BATCH_SIZE=1`, because a
+campaign walk against the local 8B is nineteen model calls at roughly a minute
+each, and the sweep task carries its own 60-minute limit - the app-wide 30 is
+right for a render that has hung and wrong for a walk that is merely long.
+
+**Verified live, not from a plan.** One `scrape_sites` by hand: 11 new campaigns,
+39 duplicates recognised, 0 failures. One `poll_listings`: 25 ingested, 0
+failures - the first time anything automatic read clipping.net. Then beat
+dispatched `sweep` on its own at 16:40:35 and again at 16:50:35, the worker took
+each one and went straight into a model call. 90 campaigns on file before the
+sweep, 78 of them at `REVIEW_REQUIRED` waiting on a person.
+
+## 3. "pq y a encore des message vers le telegram bot???"
+
+Three senders, and the campaign alert everyone remembered turning off was not
+the one talking. `CROS_NUDGE_ENABLED` (backlog digest, every 30 minutes) and
+`CROS_ANNOUNCE_ENABLED` (says "a campaign was found", among other things) were
+both still true, and announcements are per campaign found - so turning the
+scraping on above would have meant thirty-six messages about work nobody has to
+do anything about yet. Both off.
+
+**The `control` container is deliberately still running.** It no longer sends
+anything, but the phone still answers `/queue`, `/waiting` and every command,
+and it still carries the kill switch - which is a safety surface, not a
+notification channel.
+
+## Still open
+
+- **The board is the only place the work is now visible.** Nothing pushes any
+  more, on purpose. If that turns out to be too quiet, the half worth
+  interrupting for - a payout landing, a post going live - is inside
+  `CROS_ANNOUNCE_ENABLED` with no separate switch of its own.
+- **`DEPLOY.md` predates the local model.** It describes a 4 EUR/month Hetzner
+  box and assumes Anthropic; on 2 ARM cores `llama3.1:8b` is not a runnable
+  option, so moving CROS to that box today means paying per brief again. The
+  laptop being on is what the automation costs instead. Worth a decision, not a
+  default.
+- **Whop and clipping.net are read through `poll_listings`, not the site
+  registry**, so they get generic listing treatment rather than a declared
+  scraper. `site_catalog.py` has two entries; three domains are permitted.
+- Older campaigns' `raw_brief`/`unparsed_clauses` still hold scraper leftovers
+  from before `ContentRewards.brief_from()` worked; cleaning them needs a
+  deliberate re-parse pass. **Every spec parsed before today also carries no
+  `rate_basis_views` and, for any page quoting per-100k, a rate that may be a
+  hundred times too high** - the same re-parse would fix both.
+- Catch-all calibration on an 8B model is a soft, ongoing tuning question.
+- Vyro: still waiting on a reply (sent 2026-09-21).
+- `cros_test` still holds ~3.5k leftover clips. The Drive token is still dead.
+- **`beat` is up.** That sentence has read "down, deliberately" for three
+  sessions; it is the thing this session changed.
+
+---
+
 **2026-09-24, twenty-third session: the ethical gate's "defers on almost
 everything" item, open since at least the twenty-second session, took two
 passes - the first landed on unit tests alone and did not actually work.**

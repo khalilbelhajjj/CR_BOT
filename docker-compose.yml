@@ -153,9 +153,15 @@ services:
       # Wait for the API so migrations have run before any task touches a table.
       api: {condition: service_started}
 
+  # The only thing in CROS that starts work nobody asked for. What it fires is
+  # `_beat_schedule` in `celery_app.py`, and every entry there is absent unless
+  # its own switch is on - so this service running is not the same claim as
+  # "something is scheduled". `celery inspect scheduled` answers that one.
   beat:
     <<: *app-base
     command: ["beat"]
+    volumes:
+      - beat-schedule:/var/lib/cros
     depends_on:
       postgres: {condition: service_healthy}
       redis: {condition: service_healthy}
@@ -255,6 +261,13 @@ volumes:
   postgres-data:
   redis-data:
   minio-data:
+  # When each scheduled job last ran. Small, and not a source of truth about
+  # anything - losing it costs one early tick per entry, never a duplicate
+  # decision, because every task it fires is idempotent. It is a volume rather
+  # than a file in the container because the alternative was measured: a daily
+  # scrape whose 24 hours restarted on every rebuild fired zero times in four
+  # days. See `docker/entrypoint.sh`, role `beat`.
+  beat-schedule:
   # `backup-data` was here. It is deliberately no longer declared: any dumps
   # still inside it survive `docker compose down -v`, which would otherwise
   # delete the backups along with everything else they exist to recover.

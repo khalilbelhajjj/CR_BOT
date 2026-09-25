@@ -107,9 +107,15 @@ COPY --chown=cros:cros scripts/ ./scripts/
 COPY --chown=cros:cros models/ ./models/
 COPY --chown=cros:cros docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 
+# `/var/lib/cros` is where beat keeps its schedule, and it is created here
+# rather than by the entrypoint so that the *named volume* mounted over it
+# inherits this ownership. Docker copies an image directory's contents and its
+# owner into an empty volume on first mount; a directory the container only
+# makes at start-up gets a root-owned volume instead, and beat - which runs as
+# `cros` - dies with `Permission denied` on its own schedule file.
 RUN chmod +x /usr/local/bin/entrypoint.sh /app/scripts/*.sh \
-    && mkdir -p /app/tmp /app/backups \
-    && chown -R cros:cros /app
+    && mkdir -p /app/tmp /app/backups /var/lib/cros \
+    && chown -R cros:cros /app /var/lib/cros
 
 USER cros
 

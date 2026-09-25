@@ -1125,7 +1125,23 @@ Three restraints beyond that:
   paid for, every tick for ever. Attempts are counted in the append-only audit
   log and run out;
 * **the kill switch**, inherited rather than re-implemented: every step in those
-  tables is already a guarded task.
+  tables is already a guarded task;
+* **a free model**, added 2026-09-25. The campaign walker goes through the
+  parser and the ethical gate and both call a model; the asset and clip walkers
+  are local compute on hardware already paid for. That difference used to live
+  in `CROS_SWEEPER_KINDS`, whose default left `campaign` out — a memory, which
+  held right up until somebody pointed `CROS_LLM_PROVIDER` at a hosted API and
+  changed what every tick costs without touching the list. Now the provider
+  decides: `sweep_tasks.kinds_from` drops campaigns whenever the configured
+  model bills, whatever the setting says. So a deployment running a local model
+  carries a brief from discovery to a score without being asked, and pointing
+  it back at a hosted API stops that by itself.
+
+The consequence on this machine is worth stating plainly, because it is the
+opposite of how the section above opens: **with `ollama` wired and the sweeper
+on, CROS discovers, parses, reviews and scores campaigns entirely by itself.**
+What it still cannot do is decide. Every automatic path ends at a state the
+`STEPS` table does not contain, which is where a person is owed an answer.
 
 And one choice, added 2026-08-27: **what a tick spends its batch on is the
 best-ranked work available, not the oldest.** Every tick chooses — the batch size
