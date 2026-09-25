@@ -40,10 +40,11 @@ import html
 import json
 import secrets
 import uuid
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from decimal import Decimal
 from functools import lru_cache
-from typing import Annotated, Any
+from typing import Annotated, Any, Final
 
 from fastapi import APIRouter, Body, Header, HTTPException, Query
 from fastapi.responses import HTMLResponse
@@ -530,6 +531,23 @@ def _e(text: object) -> str:
     return html.escape(str(text), quote=True)
 
 
+#: What the figure beside the rate is *per*, in the words a person would use.
+#:
+#: The card used to print `row.payout_model.lower()`, which put
+#: "per_thousand_views" on every clipping campaign - a constant's name, leaked
+#: onto the surface where the operator decides. An unmapped model still falls
+#: back to its own name with the underscores taken out, because a model nobody
+#: wrote a phrase for should read awkwardly rather than silently read as
+#: something it is not.
+_PAYOUT_UNITS: Final[Mapping[str, str]] = {
+    "PER_THOUSAND_VIEWS": "per 1k views",
+    "FLAT_PER_POST": "per post",
+    "PER_ACCEPTED_SUBMISSION": "per accepted clip",
+    "TIERED": "tiered",
+    "UNKNOWN": "unit not stated",
+}
+
+
 def _rate_cell(row: BoardRow) -> str:
     """What it pays, and the single most important absence on the board.
 
@@ -543,7 +561,7 @@ def _rate_cell(row: BoardRow) -> str:
         word = "not read yet" if not row.parsed else "no rate stated"
         return f'<div class="rate none">{word}</div>'
 
-    unit = "per 1k" if row.payout_model.upper().endswith("CPM") else row.payout_model.lower()
+    unit = _PAYOUT_UNITS.get(row.payout_model.upper(), row.payout_model.lower().replace("_", " "))
     extra = ""
     if len(row.platform_rates) > 1:
         pairs = " &middot; ".join(
@@ -899,6 +917,14 @@ def _page(page: BoardPage) -> str:
   .card>.panel{{grid-column:1/-1}}
   .panel{{border-top:1px solid var(--hair);padding-top:.6rem;display:flex;
     flex-direction:column;gap:.5rem}}
+    <nav>
+      <a class="on" href="/board">Board</a>
+      <a href="/clips">Clips</a>
+      <a href="/dashboard">Earnings</a>
+      <a href="/accounts">Accounts</a>
+      <a href="/status">Status</a>
+      <a href="/board.json?bucket={_e(page.bucket)}">JSON</a>
+    </nav>
   .panel pre{{
     margin:0;white-space:pre-wrap;font:400 .8rem/1.45 Archivo,sans-serif;color:var(--soft);
     max-height:16rem;overflow:auto;
@@ -917,14 +943,6 @@ def _page(page: BoardPage) -> str:
 <div class="sheet">
   <header class="top">
     <h1>{_e(headline)}</h1>
-    <nav>
-      <a class="on" href="/board">Board</a>
-      <a href="/clips">Clips</a>
-      <a href="/dashboard">Earnings</a>
-      <a href="/accounts">Accounts</a>
-      <a href="/status">Status</a>
-      <a href="/board.json?bucket={_e(page.bucket)}">JSON</a>
-    </nav>
   </header>
 
   <div class="tabs">{_tabs(page)}</div>

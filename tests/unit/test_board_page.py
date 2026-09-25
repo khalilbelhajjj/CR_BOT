@@ -82,6 +82,30 @@ def test_a_rate_is_printed_with_its_currency_and_its_unit() -> None:
     )
     assert "1.75" in cell
     assert "USD" in cell
+    # The unit is a phrase, not the constant's name. The card printed
+    # "per_thousand_views" on every clipping campaign until 2026-09-25.
+    assert "per 1k views" in cell
+    assert "per_thousand_views" not in cell
+
+
+def test_every_payout_model_has_words_of_its_own() -> None:
+    """Each one reaches the card, so each one has to read as something a person
+    would say. An unmapped model is the interesting case - see below."""
+    units = {
+        model: page._rate_cell(_row(parsed=True, rate=Decimal("2"), payout_model=model))
+        for model in ("PER_THOUSAND_VIEWS", "FLAT_PER_POST", "PER_ACCEPTED_SUBMISSION", "TIERED")
+    }
+
+    assert all("_" not in cell.split('class="unit">')[1].split("<")[0] for cell in units.values())
+    assert len({cell.split('class="unit">')[1] for cell in units.values()}) == len(units)
+
+
+def test_a_payout_model_nobody_wrote_a_phrase_for_reads_awkwardly_rather_than_wrongly() -> None:
+    """The fallback must not quietly borrow another model's words: a rate whose
+    unit is unknown is a rate an operator should look twice at."""
+    cell = page._rate_cell(_row(parsed=True, rate=Decimal("2"), payout_model="PER_FORTNIGHT"))
+
+    assert "per fortnight" in cell
 
 
 def test_per_platform_rates_are_shown_beside_the_one_the_card_leads_with() -> None:
