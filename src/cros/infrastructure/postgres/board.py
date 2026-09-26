@@ -41,6 +41,7 @@ from cros.core.logging import get_logger
 from cros.infrastructure.postgres.attention import AWAITING_HUMAN
 from cros.infrastructure.postgres.campaign_rules import campaign_rules_store
 from cros.infrastructure.postgres.models import Campaign
+from cros.infrastructure.postgres.presentation import site_name_of, summary_for_a_person
 from cros.infrastructure.postgres.scores import score_store
 
 logger = get_logger(__name__)
@@ -184,6 +185,7 @@ class BoardStore:
             None if score_row is not None or rules_row is None else _estimate(session, campaign.id)
         )
         summary = (spec.summary or "").strip() if spec is not None else ""
+        summary = summary_for_a_person(summary, url=campaign.url)
 
         return BoardRow(
             view=CampaignView(
@@ -284,21 +286,6 @@ def _estimate(session: Session, campaign_id: uuid.UUID) -> CampaignScore | None:
     except Exception as exc:
         logger.info("board.estimate_unavailable", campaign_id=str(campaign_id), error=str(exc))
         return None
-
-
-def site_name_of(campaign: Campaign) -> str:
-    """What to call the place a campaign came from, for a human.
-
-    The same fallback ladder the alert card uses - a recorded display name, or
-    the tail of the source string - and it lives here so the board and the
-    phone cannot disagree about what a campaign's origin is called.
-    """
-    extra = campaign.extra or {}
-    recorded = str(extra.get("site_name") or "").strip()
-    if recorded:
-        return recorded
-    source = campaign.source or "unknown"
-    return source.split(":", 1)[1] if ":" in source else source
 
 
 board_store = BoardStore()

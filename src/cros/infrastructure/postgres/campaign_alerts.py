@@ -55,6 +55,7 @@ from cros.core.notify import CampaignAlert
 from cros.infrastructure.postgres.campaign_rules import campaign_rules_store
 from cros.infrastructure.postgres.flags import flag_store
 from cros.infrastructure.postgres.models import Campaign, Event
+from cros.infrastructure.postgres.presentation import site_name_of, summary_for_a_person
 
 #: Key in ``system_flags``. Its own row - see the module docstring.
 CURSOR_FLAG: Final[str] = "campaign_alert_cursor"
@@ -274,10 +275,11 @@ class CampaignAlertStore:
 
         parsed = event_type == EventType.CAMPAIGN_PARSED.value
         summary = (spec.summary or "").strip() if spec is not None else ""
+        summary = summary_for_a_person(summary, url=campaign.url)
         return CampaignAlert(
             campaign_id=campaign_id,
             title=campaign.title,
-            site_name=_site_name_of(campaign),
+            site_name=site_name_of(campaign),
             summary=summary[:MAX_SUMMARY] or None,
             niches=tuple(spec.audience.niches) if spec is not None else (),
             rate=spec.payout.rate if spec is not None else None,
@@ -318,24 +320,6 @@ class CampaignAlertStore:
             reason="the last campaign alerted to the operator",
             actor="campaign_alerter",
         )
-
-
-def _site_name_of(campaign: Campaign) -> str:
-    """What to call the place this campaign came from, for a human.
-
-    The ingress records a display name on the row when it has one - the site
-    scraper does. Everything else falls back to the source string, which is
-    ``listing:whop.com`` or ``email`` and is still the true answer to "where did
-    this come from", just less pretty. Never guessed and never blank: a campaign
-    whose origin the operator cannot see is one they cannot sanity-check.
-    """
-    extra = campaign.extra or {}
-    recorded = str(extra.get("site_name") or "").strip()
-    if recorded:
-        return recorded
-    source = campaign.source or "unknown"
-    # ``site:whop`` and ``listing:whop.com`` both read better as their tail.
-    return source.split(":", 1)[1] if ":" in source else source
 
 
 campaign_alert_store = CampaignAlertStore()
