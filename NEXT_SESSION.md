@@ -1,5 +1,156 @@
 # Resume here
 
+**2026-09-26 into the 27th, twenty-sixth session: the re-parse pass that three
+sessions had deferred is running, and getting it to run turned up four things
+that were quietly not true - a worker image a day behind the fix it was supposed
+to carry, seventy-nine titles no fix would ever reach, seventeen integration
+tests asserting a vocabulary shipped away that morning, and a summary line
+re-acquiring the boilerplate as fast as the trim removed it.**
+
+## 1. The pass could not have worked, and the reason was the image
+
+`--reparse` did not exist inside the container: `cros-worker` and `cros-beat`
+were **29 hours old**, built before the parser version bump (`62e6332`). Only
+`cros-api` had been rebuilt. So the worker was still parsing as `s1.0` and a
+re-parse would have been handed the cached spec straight back - exactly what the
+bump was written to prevent. `cros-control` was three days old, which is why the
+phone was still printing `per_thousand_views` after that was fixed on the board.
+
+**The lesson is not "rebuild more".** It is that a version number in the tree and
+a version number in the running image are different facts, and only one of them
+decides what happens. `docker compose exec worker python -c "from
+cros.campaign.parsing.sections import SECTIONED_PARSER_VERSION; print(...)"` is
+the question worth asking before any pass that depends on a parser change.
+
+## 2. The pass itself (`8dea21d`, `528d434`)
+
+`scripts/reparse_backlog.sh`, one campaign at a time, clipping.net first and
+highest rate first - the specs that are *wrong* before the ones merely
+incomplete. Measured on the worst on file before writing the loop: **CSGORoll
+went from `150` per thousand views to `1.5`**, which is what `$150 per 100k`
+means, in 10m26s. The old row stays with `is_current=false`, so the correction is
+auditable rather than a number that changed.
+
+**Five calls per campaign, not nineteen**: the ethical review is a cache hit on
+`(content_hash, policy_version)`, so only the parse re-runs. At ~10-12 minutes
+each the 93 campaigns are an overnight job, and it is resumable by re-checking
+each campaign's version and state immediately before sending it.
+
+Two things the first hours taught it:
+
+- **Exit code 0 is not "the spec moved".** A refused step - ollama timing out, a
+  rate the plausibility check will not take at face value - is handled rather
+  than raised, so the walk returns cleanly with the row untouched. One campaign
+  reported `ok -> s1.0 rate=50`. Stalls are counted and named separately now, and
+  a stalled campaign is usually left at **DEDUPED**, which is outside this pass's
+  own filter: the sweeper picks those up, a re-run will not.
+- **`CROS_OLLAMA_TIMEOUT_SECONDS` was not in `.env` at all** (the missing-block
+  trap again - it is in `.env.example` only), so the default 300s applied. A
+  sectioned parse is five calls at 60-220s each and one went past 300 while a
+  test suite competed for the CPU, throwing away a twelve-minute walk. Local
+  `.env` now sets 900.
+- Two campaigns failed because *this session* rebuilt and restarted the worker
+  underneath the pass. Harmless - resumable - but worth knowing that a rebuild
+  kills whatever walk is in flight.
+
+## 3. Seventy-nine titles no fix was ever going to reach (`eda13a8`)
+
+`994c2f9` trimmed the site's name off titles arriving from a listing. Campaigns
+already stored kept theirs, and nothing was going to rewrite them: dedupe is on
+`content_hash`, so the next sweep recognises the page and moves on. **A re-parse
+does not do it either** - the title is taken by discovery, before `DEDUPED`.
+
+`python -m cros.cli.discover --retitle` shows, `--write` keeps, and the page's own
+title goes to `Campaign.extra.title_as_given` so the trim is reversible without a
+fetch. 77 trimmed, and then **the pass found a defect in the trim itself**: two
+titles came back unchanged because a spaced hyphen in the middle of a title
+matched before the trailing pipe did - the scan runs left to right - and offered
+everything after it as the "trailing segment". `Join Clix & Lacy - TapCap x
+Clipping Campaign | CLIPPING | CLIPPING` asked whether `TapCap x Clipping
+Campaign | CLIPPING | CLIPPING` was the site's name. Fixed, 2 more trimmed, and
+no clipping.net campaign on file still carries the word.
+
+## 4. The line under the title was growing it back (`3cf92a5`)
+
+Reading the board afterwards: two rows had a clean heading and, directly beneath,
+`Join CSGORoll x Clipping Campaign | CLIPPING | CLIPPING`. That is the *parser's
+summary*, and a clipping page's text opens with its own `<title>`, so on a thin
+page the model's summary is that title verbatim. **Every campaign the re-parse
+reaches would have grown one.**
+
+Trimmed where it is shown, not where it is stored: the prompt's version is the
+cache key for every spec on file, so touching the parser to fix a line of
+presentation would re-read 93 briefs at ten minutes each. `presentation.py` now
+holds both `site_name_of` and `summary_for_a_person`, and the board and the phone
+call the same two - the board store's own docstring claimed `site_name_of` lived
+there "so the board and the phone cannot disagree" while `campaign_alerts` kept a
+private twin of it.
+
+One case is left and it is not this one: a summary that reads `... | CLIPPING |
+CLIPPING Beta Clipping Product Blog Contact ...` - the site's navigation, scraped
+into the page text and summarised as if it were the brief. That is a scraping
+question, not a presentation one.
+
+## 5. Seventeen integration tests were asserting words that shipped away (`34a0d8d`)
+
+`c794a27` collapsed the card to Approve and Reject that morning and claimed a
+green suite. That was the **unit** suite, which runs in eighteen seconds; the
+integration suite takes fourteen minutes here and had not been run. Seventeen
+failures, and they were real: tests looking their buttons up by `RE-EVALUATE`,
+`Re-run gates`, `Re-parse the brief`, `Discard`.
+
+The fix is not renaming strings. A label no longer identifies a transition - that
+is the *point* of the change - so a test about which transition a press makes now
+reads the action off `telegram_actions`, the same row the press reads. Re-parsing
+is asserted as "not on the card, and still works when called". And
+`test_every_action_is_offered_from_the_state_it_declares` walks an `off_card`
+action as *must not be minted* rather than skipping it.
+
+**Four of the seventeen were leftover rows in `cros_test`** from a run that died
+that morning - one campaign, one account - so the channel tests counted three
+buttons where they seeded two, and `test_campaign_pipeline` failed 37 times on a
+duplicate `content_hash`. `tests/conftest.py` warns about this in writing: the
+integration fixtures are not read-only. **An aborted integration run leaves a
+mine behind**, and the symptom is a `UniqueViolation` far from the cause.
+
+**And one was a fixture that had stopped being true.**
+`test_the_parsed_spec_is_stored_and_current` asserted the stored spec is the
+model's answer verbatim. Since the per-100k fix it is the answer *plus the unit
+the rate was understood in*: an answer stating no unit is read as per-thousand and
+`rate_basis_views=1000` is written down. The test says that now, explicitly,
+because the other way to make it green is to stop recording the unit.
+
+## Still open
+
+- **The pass is running and wants checking, not watching.** Restarted at 00:31 on
+  the 27th with the raised timeout and the stall reporting, **84 campaigns still
+  behind** (nine had moved: seven by the first run, the rest by the sweeper).
+  `grep -E '^[0-9]{2}:' reparse_20260927.log` is the progress; `STALLED` lines are
+  the ones to read, and campaigns left at `DEDUPED` are the sweeper's now. A
+  `docker compose build` or a reboot kills the run - it is resumable, so relaunch
+  it rather than reasoning about where it stopped.
+- `rate_basis_views` is `None` at the top level whenever the rate came from
+  `platform_rates` - documented in `rules_spec.py`, and the per-platform entries
+  each carry their own. Worth knowing before reading a spec and concluding the
+  unit was not recorded.
+- The clipping.net summaries are page chrome on the thin pages. A scraper that
+  drops navigation before the parser sees it would fix the cause; the trim only
+  fixes the tail.
+- `site_catalog.py` still declares two sites where three domains are permitted;
+  clipping.net and whop still go through the generic `poll_listings`.
+- Everything the twenty-fifth session left open that is not above.
+
+---
+
+**Verified at the end of the session, not claimed**: 2377 unit tests and 455
+integration tests green against a real Postgres, with nothing else running
+against the machine - and that last clause is load-bearing. An earlier reading of
+"green" came from `pytest ... | tail`, whose exit status is `tail`'s and therefore
+always 0. This file has warned about that pipe for a month; it caught this session
+anyway. Redirect to a file, then read `$?`.
+
+---
+
 **2026-09-26, twenty-fifth session: seven commits, all of them about what a
 person actually reads. A rate printed as a constant's name, a title that said
 the site's name twice, a score on one parked campaign out of eighty-two, four
