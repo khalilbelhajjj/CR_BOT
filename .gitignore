@@ -45,6 +45,9 @@ build/
 # Pre-reset snapshots taken by hand before wiping a table, same nature as the
 # dumps above: a local record of what was there, never a project artefact.
 *_before_reset_*.json
+# What a long repair pass printed while it ran. The pass itself is in
+# scripts/, its result is in the database, and this is the transcript.
+*.log
 
 # OS / IDE
 .DS_Store
