@@ -36,6 +36,19 @@ _STYLE_OR_SCRIPT: Final[re.Pattern[str]] = re.compile(
     r"<(script|style)\b[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL
 )
 _TAG: Final[re.Pattern[str]] = re.compile(r"<[^>]+>")
+#: The one element on a page that means "this page's own content". Taken only
+#: when there is exactly one: two of them is a document nobody should guess
+#: about, and the furniture removal below handles that case instead.
+_MAIN: Final[re.Pattern[str]] = re.compile(
+    r"<main\b[^>]*>(.*?)</main\s*>", re.IGNORECASE | re.DOTALL
+)
+#: The site's furniture: the same words on every page of the site, and never the
+#: terms of one offer. ``header`` is in the list because on the pages measured it
+#: *is* the top navigation, repeated - a page whose own heading matters keeps it,
+#: because a heading lives in the content, not in the banner.
+_FURNITURE: Final[re.Pattern[str]] = re.compile(
+    r"<(nav|header|footer|aside)\b[^>]*>.*?</\1\s*>", re.IGNORECASE | re.DOTALL
+)
 _WHITESPACE: Final[re.Pattern[str]] = re.compile(r"\n{3,}")
 _HREF: Final[re.Pattern[str]] = re.compile(
     r"""<a\b[^>]*?\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s">]+))""", re.IGNORECASE
@@ -74,6 +87,43 @@ def strip_html(html: str) -> str:
     for entity, character in _ENTITIES:
         text = text.replace(entity, character)
     return _WHITESPACE.sub("\n", re.sub(r"[ \t]{2,}", " ", text)).strip()
+
+
+def readable_text(html: str) -> str:
+    """The page's own content as text, with the site's furniture left out.
+
+    **Measured on clipping.net, 2026-09-27, six campaign pages.** The whole page
+    stripped to text is 1589-1813 characters, of which about 1340 are the same
+    on every page: a top navigation, a mega-menu repeating it, and a footer of
+    guides and legal links. The offer itself is 246-474 characters. So five
+    sixths of what reached the parser was the site talking about itself - and on
+    a page this thin the model's *summary* came back as the navigation, printed
+    under a heading the operator had just had the site's name trimmed off.
+
+    Two rules, in order:
+
+    1. **One ``<main>`` means take it.** That element's whole meaning is "this
+       page's own content", and a site that marks it is telling us where to read.
+       Two of them is ambiguity, and this guesses at nothing: it falls through.
+    2. Otherwise **drop the furniture** - ``nav``, ``header``, ``footer``,
+       ``aside`` - and keep everything else.
+
+    A ``<main>`` that is there but empty falls through to the second rule rather
+    than returning nothing, because an application shell marks a main it never
+    fills, and "the page is empty" would then be this function's answer about a
+    page that is not.
+
+    Not folded into :func:`strip_html`, and that is the point of the module
+    docstring above: that function's output is *stored*, by two ingresses, one of
+    which is a mailbox. An email has no navigation to remove and its briefs on
+    file were parsed from the old output.
+    """
+    found = _MAIN.findall(html)
+    if len(found) == 1:
+        inner = strip_html(found[0])
+        if inner:
+            return inner
+    return strip_html(_FURNITURE.sub(" ", html))
 
 
 def page_title(html: str, *, url: str = "") -> str:

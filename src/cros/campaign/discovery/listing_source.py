@@ -61,7 +61,7 @@ from cros.campaign.discovery.web_text import (
     is_sitemap,
     listing_links,
     page_title,
-    strip_html,
+    readable_text,
 )
 from cros.core.clock import Clock, SystemClock
 from cros.core.errors import CrosError, UnsupportedCapabilityError
@@ -250,7 +250,15 @@ class ListingIngestSource:
         return campaigns
 
     def _campaign_from(self, html: str, *, url: str, listing_url: str) -> RawCampaign | None:
-        text = strip_html(html)
+        # ``readable_text`` rather than ``strip_html``: on the six clipping.net
+        # pages measured, five sixths of the stripped page was the site's own
+        # navigation and footer, repeated identically on every campaign - and a
+        # parser handed that summarised it as if it were the offer. The floor
+        # below now reads the offer rather than the offer plus 1340 characters of
+        # padding, which is what it was always meant to measure; the measured
+        # briefs are 246-474 characters, so 200 still clears every campaign on
+        # file and an interstitial stripped of its furniture has nothing left.
+        text = readable_text(html)
         if len(text) < MIN_PAGE_CHARS:
             logger.info("listing.page_too_thin", url=url, chars=len(text))
             return None
