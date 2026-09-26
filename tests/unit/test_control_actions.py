@@ -92,17 +92,66 @@ def test_recommended_offers_exactly_approve_and_reject() -> None:
     assert [spec.action for spec in offered] == [ControlAction.APPROVE, ControlAction.REJECT]
 
 
-def test_review_required_offers_a_way_to_re_parse() -> None:
-    """The gap M5 was meant to close.
+def test_re_parsing_a_brief_is_still_possible_and_is_no_longer_on_a_card() -> None:
+    """The gap M5 was meant to close, and it stays closed.
 
     A campaign parked for an incomplete spec that can only re-enter at
     ETHICAL_REVIEW is re-judged on the same cached spec and parks again. The
     re-parse action is the only one that can produce a different spec, so its
-    absence would be the difference between a holding state and a dead end.
+    absence would be the difference between a holding state and a dead end -
+    which is why what changed on 2026-09-25 was where it is offered, not
+    whether it exists. A card holds the two decisions and nothing else; this is
+    reached with ``cros.cli.review --reparse``.
+    """
+    reparse = spec_for(ControlAction.REPARSE)
+
+    assert reparse.target_state == CampaignState.DEDUPED
+    assert reparse.expected_state == CampaignState.REVIEW_REQUIRED
+    assert reparse.off_card is True
+    assert ControlAction.REPARSE not in {
+        spec.action for spec in actions_for("campaign", CampaignState.REVIEW_REQUIRED)
+    }
+
+
+def test_review_required_offers_exactly_two_things_and_they_are_the_decision() -> None:
+    """Reported on 2026-09-25 as the board's central defect: opening a parked
+    campaign offered four buttons with four different verbs, none of them the
+    word the operator was looking for. "je veux seulement ces deux la."
+
+    The pair is a release and a refusal, in that order, whatever the state is
+    called - and at REVIEW_REQUIRED a release is a release *back into the
+    gates*, because there is no transition from here to HUMAN_APPROVED and
+    SPEC 5.4 exists to make sure there never is.
     """
     offered = actions_for("campaign", CampaignState.REVIEW_REQUIRED)
-    reparse = next(spec for spec in offered if spec.action is ControlAction.REPARSE)
-    assert reparse.target_state == CampaignState.DEDUPED
+
+    assert [spec.label for spec in offered] == ["Approve", "Reject"]
+    assert [spec.action for spec in offered] == [ControlAction.RERUN_GATES, ControlAction.DISCARD]
+    assert offered[-1].terminal is True
+
+
+def test_the_two_buttons_read_the_same_in_every_state_a_campaign_waits_in() -> None:
+    """A verb that changes between two cards is a verb the operator has to
+    re-read. MANUAL_JOIN_REQUIRED is the exception and is meant to be: "did you
+    join?" is a question about a fact only the operator knows, not an approval.
+    """
+    for state in (CampaignState.RECOMMENDED, CampaignState.REVIEW_REQUIRED):
+        assert [spec.label for spec in actions_for("campaign", state)] == ["Approve", "Reject"]
+
+    assert [spec.label for spec in actions_for("campaign", CampaignState.MANUAL_JOIN_REQUIRED)] == [
+        "I joined",
+        "Did not join",
+    ]
+
+
+def test_a_missing_channel_gets_one_approve_and_not_two() -> None:
+    """RE_EVALUATE supersedes the bare release, so a remedy narrows the pair
+    rather than adding to it - it was always meant to, and now that both say the
+    same word a second one would read as a duplicate rather than as a choice."""
+    offered = actions_for("campaign", CampaignState.REVIEW_REQUIRED, remedy=Remedy.NEW_CHANNEL)
+
+    assert [spec.label for spec in offered] == ["Approve", "Reject"]
+    assert [spec.action for spec in offered] == [ControlAction.RE_EVALUATE, ControlAction.DISCARD]
 
 
 def test_destructive_actions_are_offered_last() -> None:

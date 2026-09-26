@@ -13,9 +13,10 @@ human rather than to proceed (SPEC 5.3, SPEC 49).
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from decimal import Decimal
 from enum import StrEnum
-from typing import Annotated
+from typing import Annotated, Final
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -28,6 +29,40 @@ class PayoutModel(StrEnum):
     PER_ACCEPTED_SUBMISSION = "PER_ACCEPTED_SUBMISSION"
     TIERED = "TIERED"
     UNKNOWN = "UNKNOWN"
+
+
+#: What the figure beside a rate is *per*, in the words a person would use.
+#:
+#: **One mapping because there were two, and one of them was no mapping at all.**
+#: The board's rate cell printed ``payout_model.lower()`` and the campaign card
+#: printed ``payout_model.value.lower()``, so both put "per_thousand_views" - a
+#: constant's name - on the surface where the operator decides, and on
+#: clipping campaigns that is every card. Fixed on the board first, on
+#: 2026-09-25, which left the phone and the board disagreeing about the same
+#: figure; this is the fix in the one place they can both read.
+_PAYOUT_UNIT_PHRASES: Final[Mapping[str, str]] = {
+    PayoutModel.PER_THOUSAND_VIEWS: "per 1k views",
+    PayoutModel.FLAT_PER_POST: "per post",
+    PayoutModel.PER_ACCEPTED_SUBMISSION: "per accepted clip",
+    PayoutModel.TIERED: "tiered",
+    PayoutModel.UNKNOWN: "unit not stated",
+}
+
+
+def payout_unit_phrase(model: PayoutModel | str) -> str:
+    """What a rate under ``model`` is paid per, for a person to read.
+
+    Takes a string as well as the enum because the board carries the model as
+    one - ``BoardRow`` is flat values, deliberately - and a caller holding
+    ``"PER_THOUSAND_VIEWS"`` is asking the identical question.
+
+    A model nobody has written a phrase for falls back to its own name with the
+    underscores taken out. That reads awkwardly, which is the point: a unit this
+    function does not know should look unfinished rather than silently borrow
+    the meaning of one it does.
+    """
+    key = str(model).upper()
+    return _PAYOUT_UNIT_PHRASES.get(key, key.lower().replace("_", " "))
 
 
 class TierBasis(StrEnum):

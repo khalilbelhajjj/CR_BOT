@@ -91,6 +91,7 @@ from cros.infrastructure.workers.campaign_tasks import (
     apply_campaign_action,
     clear_findings,
     clearable_findings,
+    reparse_brief,
     rerun_gates,
 )
 
@@ -105,6 +106,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _show(args.show)
         if args.rerun:
             return _rerun(args.rerun, reason=args.reason)
+        if args.reparse:
+            return _reparse(args.reparse, reason=args.reason)
         for campaign_id, action in (
             (args.approve, ControlAction.APPROVE),
             (args.joined, ControlAction.JOINED),
@@ -237,6 +240,21 @@ def _rerun(campaign_id: uuid.UUID, *, reason: str) -> int:
     return 0
 
 
+def _reparse(campaign_id: uuid.UUID, *, reason: str) -> int:
+    """Send the brief back to the parser and walk it from there.
+
+    The card does not offer this - it holds the two decisions and nothing else -
+    so this is how a spec gets read again. It is also the pass every campaign
+    parsed before 2026-09-25 needs: the parse cache is keyed on the parser
+    version, both of which moved that day.
+    """
+    _wire()
+    result = reparse_brief(campaign_id, reason=reason, actor=Actor.human("cli"))
+    print(f"{campaign_id} is back at {result['state']}; the brief is read again.")
+    _advance(campaign_id)
+    return 0
+
+
 def _advance(campaign_id: uuid.UUID) -> int:
     """Walk it from where the release left it, and say where it stopped.
 
@@ -340,6 +358,12 @@ def _parser() -> argparse.ArgumentParser:
         metavar="ID",
         help="run every gate again, releasing nothing",
     )
+    target.add_argument(
+        "--reparse",
+        type=uuid.UUID,
+        metavar="ID",
+        help="read the brief again from scratch, before any gate",
+    )
     target.add_argument("--clear", type=uuid.UUID, metavar="ID", help="release its findings")
     target.add_argument(
         "--approve", type=uuid.UUID, metavar="ID", help="approve a RECOMMENDED campaign"
@@ -353,7 +377,10 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--reason",
         default="",
-        help="what you checked. Mandatory with --rerun and --clear; it is the only record of why.",
+        help=(
+            "what you checked. Mandatory with --rerun, --reparse and --clear; "
+            "it is the only record of why."
+        ),
     )
     parser.add_argument(
         "--only",

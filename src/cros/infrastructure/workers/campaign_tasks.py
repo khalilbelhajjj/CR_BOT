@@ -1029,6 +1029,54 @@ def rerun_gates(campaign_id: uuid.UUID, *, reason: str, actor: Actor) -> dict[st
     return {"campaign_id": str(campaign_id), "state": CampaignState.ETHICAL_REVIEW.value}
 
 
+def reparse_brief(campaign_id: uuid.UUID, *, reason: str, actor: Actor) -> dict[str, Any]:
+    """REVIEW_REQUIRED -> DEDUPED, so the brief is read again from scratch.
+
+    The only action that can produce a *different* spec. Everything else out of
+    a park re-enters at ``ETHICAL_REVIEW`` and is therefore re-judged on the
+    same cached parse: a campaign stuck on what the parser made of its brief
+    would go round and land in the same place for ever.
+
+    Back to before the parser and not to the first gate, which is the whole
+    point - ``DEDUPED`` is the state the parse runs out of - and the parse cache
+    is keyed on ``(parser_version, content_hash)``, so this produces a new spec
+    only where the prompt has moved on since. That is exactly the situation on
+    file today: every brief read before 2026-09-25 was parsed under ``1.2`` or
+    ``s1.0``, carries no ``rate_basis_views``, and - where the page quoted a
+    per-100k rate - may carry a figure a hundred times too high.
+
+    Off the card on purpose (``ActionSpec.off_card``): a card is where a
+    campaign is approved or refused, and re-reading its brief is neither. This
+    is the route that keeps it reachable, and the reason is mandatory here for
+    the same reason it is on :func:`rerun_gates` - a human decided the spec on
+    file was not good enough, and that is worth a sentence.
+    """
+    if not reason.strip():
+        raise CrosError(
+            "Sending a brief back to the parser needs a reason",
+            remediation="Say what is wrong with the spec on file.",
+            entity_type="campaign",
+            entity_id=str(campaign_id),
+        )
+
+    with session_scope() as session:
+        campaign = _load(session, campaign_id)
+        _require_state(campaign, CampaignState.REVIEW_REQUIRED)
+        transition_service.transition(
+            session,
+            entity_type="campaign",
+            entity_id=campaign_id,
+            to_state=CampaignState.DEDUPED,
+            expected_from=CampaignState.REVIEW_REQUIRED,
+            actor=actor,
+            reason=reason,
+            event_type=EventType.STATE_TRANSITIONED,
+        )
+
+    logger.info("campaign.sent_for_reparse", campaign_id=str(campaign_id), actor=actor.render())
+    return {"campaign_id": str(campaign_id), "state": CampaignState.DEDUPED.value}
+
+
 def _acknowledged_factors(session: Session, campaign: Campaign) -> tuple[str, ...]:
     """Risk factor codes released for this brief, with the prefix stripped.
 

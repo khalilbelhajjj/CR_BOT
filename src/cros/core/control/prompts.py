@@ -104,6 +104,12 @@ class PromptSpec:
     #: Plain-language WHY for the audit log; the value answered is recorded
     #: separately.
     reason: str
+    #: An answer written in advance, for a question whose usual answer is one
+    #: sentence the operator would otherwise retype. Empty by default, and
+    #: deliberately empty for every question whose answer is a *fact* - a URL, a
+    #: view count, what went wrong - because a prefilled fact is a guess wearing
+    #: the operator's authority.
+    suggested_answer: str = ""
 
 
 #: Telegram's own limit on ``input_field_placeholder``.
@@ -224,13 +230,27 @@ PROMPT_SPECS: Final[Mapping[ControlAction, PromptSpec]] = {
             entity_type=CAMPAIGN_ENTITY,
             expected_state=CampaignState.REVIEW_REQUIRED,
             kind=ReplyKind.REASON,
-            label="I looked - this flag is a false positive",
+            # "Approve", like the bare release it supersedes on a card. The
+            # operator asked for two buttons and this is one of them: from
+            # REVIEW_REQUIRED, approving a campaign the gate flagged *is*
+            # releasing the flag and running every gate again. The question
+            # stays, because ``clear_findings`` refuses an empty reason on
+            # purpose - in six months the sentence is the only record of what
+            # was checked - and the board offers it prefilled rather than blank.
+            label="Approve",
             question=(
                 "Reply with what you checked, and the flag is released for this "
                 "brief only.\nEvery gate then runs again, including the model."
             ),
             placeholder="what you checked",
             reason="A deterministic ethical finding released by the operator after review.",
+            # The one question with a sensible default. It is offered because
+            # the operator asked for Approve to be a single press, and it is
+            # offered *in the box* rather than applied behind the button so that
+            # what lands in the audit trail is a sentence they saw and sent. A
+            # blank box was the alternative, and `clear_findings` will not take
+            # an empty one - correctly, since this is the only record of why.
+            suggested_answer="I looked at the brief and this flag does not fit it.",
         ),
         PromptSpec(
             action=ControlAction.OBSERVE_VIEWS,

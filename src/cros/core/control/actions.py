@@ -153,6 +153,18 @@ class ActionSpec:
     #: state alone, so the card that knows the missing fact issues it directly
     #: and :meth:`ActionStore.issue` refuses to mint it without them.
     requires_payload: tuple[str, ...] = ()
+    #: Legal from the state, deliberately not put on a card.
+    #:
+    #: The card is where a campaign is *decided*, and the operator asked on
+    #: 2026-09-25 for it to hold the decision and nothing else: "je veux
+    #: seulement ces deux la pas d'autre chose". An action that is neither
+    #: approving nor refusing the campaign - re-parsing its brief, say - is
+    #: still a legal transition and still worth having; it is simply not one of
+    #: the two things the card is for, and it is reached from the CLI.
+    #:
+    #: Distinct from ``requires_payload``, which cannot be offered from a state
+    #: at all. This one could be, and is not.
+    off_card: bool = False
 
     @property
     def target_states(self) -> tuple[str, ...]:
@@ -252,7 +264,14 @@ ACTION_SPECS: Final[Mapping[ControlAction, ActionSpec]] = {
             expected_state=CampaignState.REVIEW_REQUIRED,
             target_state=CampaignState.ETHICAL_REVIEW,
             event_type=EventType.STATE_TRANSITIONED,
-            label="Re-run gates",
+            # "Approve", not "Re-run gates", and the word is doing real work.
+            # A card offers the operator two things - take this campaign on, or
+            # drop it - and from REVIEW_REQUIRED "take it on" *means* releasing
+            # it back into the gates: there is no transition from here to
+            # HUMAN_APPROVED and there must not be one (SPEC 5.4). So the
+            # button says what the operator is deciding and the machine still
+            # re-runs every gate, which can park the campaign again.
+            label="Approve",
             reason=(
                 "Released from review by the operator; every gate runs again "
                 "against the spec already on file."
@@ -273,7 +292,11 @@ ACTION_SPECS: Final[Mapping[ControlAction, ActionSpec]] = {
             # re-checked against it on the way past.
             target_state=CampaignState.ETHICAL_REVIEW,
             event_type=EventType.STATE_TRANSITIONED,
-            label="RE-EVALUATE",
+            # The same word as the bare release above, for the same reason: it
+            # supersedes it, so only ever one of the two is on a card, and the
+            # operator is deciding the same thing either way. Which of them
+            # actually ran is in the audit trail, where the distinction matters.
+            label="Approve",
             reason=(
                 "The operator reports the missing channel is now linked; every "
                 "gate runs again and eligibility is re-checked against the "
@@ -302,6 +325,14 @@ ACTION_SPECS: Final[Mapping[ControlAction, ActionSpec]] = {
                 "Sent back for re-parsing by the operator; the brief is read "
                 "again before any gate runs."
             ),
+            # Not a decision about the campaign, so not on the card - the
+            # operator asked for the card to hold Approve and Reject and
+            # nothing else. Still the only action that can produce a different
+            # spec, and still needed: every brief parsed before 2026-09-25
+            # carries no `rate_basis_views`, and one quoting a per-100k rate may
+            # carry a figure a hundred times too high. Reached with
+            # `cros.cli.review --reparse`.
+            off_card=True,
         ),
         ActionSpec(
             action=ControlAction.DISCARD,
@@ -309,7 +340,12 @@ ACTION_SPECS: Final[Mapping[ControlAction, ActionSpec]] = {
             expected_state=CampaignState.REVIEW_REQUIRED,
             target_state=CampaignState.ABANDONED,
             event_type=EventType.CAMPAIGN_REJECTED,
-            label="Discard",
+            # "Reject", matching the word the same decision carries at
+            # RECOMMENDED. What it does is unchanged and is still terminal; what
+            # changed is that an operator reading two cards in two states is no
+            # longer asked to work out that "Discard" and "Reject" are the same
+            # answer to the same question.
+            label="Reject",
             reason="Discarded by the operator without resolving the review.",
             terminal=True,
         ),
@@ -396,6 +432,9 @@ def actions_for(
         # missing fact, never by state alone. Returning it here would hand a
         # generic presenter a button it cannot fill in.
         and not spec.requires_payload
+        # And one that is legal but is not a decision about the campaign is not
+        # what a card is for. See ``ActionSpec.off_card``.
+        and not spec.off_card
     ]
     superseded = {spec.supersedes for spec in matching if spec.supersedes is not None}
     offered = [spec for spec in matching if spec.action not in superseded]

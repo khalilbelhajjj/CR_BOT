@@ -34,7 +34,7 @@ import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Final
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -171,6 +171,16 @@ from cros.infrastructure.workers.guards import ensure_operations_allowed
 from cros.infrastructure.workers.sweep_tasks import work_done
 
 logger = get_logger(__name__)
+
+#: Releases that a clearance question stands in for when both would be offered.
+#:
+#: Both say "Approve" on a card, and where a finding is on file only the
+#: clearance actually moves the campaign anywhere: the ethical review is cached
+#: on (content_hash, policy_version), so releasing nothing and re-running meets
+#: the same verdict and parks it again. See :meth:`ControlPlane.present`.
+_SUPERSEDED_BY_CLEARANCE: Final[frozenset[ControlAction]] = frozenset(
+    {ControlAction.RERUN_GATES, ControlAction.RE_EVALUATE}
+)
 
 #: Campaign states from which no clip will ever be cut. Footage for one of
 #: these is bandwidth and object storage spent on material nobody can use, so
@@ -832,6 +842,21 @@ class ControlPlane:
         # "release the flag" button on a campaign parked for an unpriceable
         # payout would promise something it cannot do.
         questions = self._clearance_prompts(campaign_id, view.state)
+        if questions:
+            # **A clearance supersedes the bare release, so the card carries one
+            # Approve and not two.** Both now say "Approve" - approving a parked
+            # campaign is releasing it back into the gates - and where there is
+            # a finding on file, the clearance is the one that works: the ethical
+            # review is cached on (content_hash, policy_version), so a release
+            # that names nothing re-runs the gate, meets the identical verdict
+            # and parks the campaign again. That is the button the operator
+            # reported as not working on 2026-09-25, and it was not: it was
+            # looping.
+            #
+            # Expressed here rather than as ``ActionSpec.supersedes`` because
+            # this is the one place that unions the two vocabularies; the field
+            # only ever compares actions with actions.
+            specs = tuple(spec for spec in specs if spec.action not in _SUPERSEDED_BY_CLEARANCE)
 
         with session_scope() as session:
             buttons = tuple(
@@ -1747,6 +1772,7 @@ class ControlPlane:
                     text=question.spec.question,
                     force_reply=True,
                     input_placeholder=question.spec.placeholder,
+                    suggested_reply=question.spec.suggested_answer or None,
                 )
             )
         except Exception as exc:

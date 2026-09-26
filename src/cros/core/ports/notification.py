@@ -58,6 +58,16 @@ class OutboundMessage:
     #: Greyed-out hint inside the input box. Only meaningful with
     #: ``force_reply``.
     input_placeholder: str | None = None
+    #: An answer to put *in* the box, already written, for the operator to send
+    #: or edit. Only meaningful with ``force_reply``, and only some surfaces can
+    #: honour it - Telegram cannot prefill a reply, so it ignores this exactly
+    #: as it ignores anything else it has no widget for.
+    #:
+    #: Different in kind from ``input_placeholder``, which is a hint about the
+    #: *format* and is never submitted. This is a default answer, so it is only
+    #: ever offered where a default is honest and the operator can see it before
+    #: it is sent.
+    suggested_reply: str | None = None
     metadata: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:

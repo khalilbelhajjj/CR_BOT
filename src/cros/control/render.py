@@ -39,7 +39,7 @@ from cros.control.views import (
 from cros.core.attention import Attention, Broken, Waiting
 from cros.core.control import CLIP_ENTITY, POST_ENTITY, ActionSpec, PromptSpec
 from cros.core.domain.enums import ConfidenceLevel, PostState, Remedy, SaturationLevel
-from cros.core.domain.rules_spec import PayoutModel
+from cros.core.domain.rules_spec import PayoutModel, payout_unit_phrase
 from cros.core.economics import CampaignScore, rank_key
 from cros.core.economics.market import Reachability
 from cros.core.economics.runway import Runway
@@ -1425,7 +1425,7 @@ def score_lines(score: CampaignScore) -> list[str]:
         else:
             lines.append(
                 f"Pays {_amount(score.revenue_per_unit.amount)} {score.currency} "
-                f"per {score.payout_model.value.lower()} unit"
+                f"{payout_unit_phrase(score.payout_model)}"
             )
 
     if score.margin_per_unit is not None:

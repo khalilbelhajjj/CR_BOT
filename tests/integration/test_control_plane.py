@@ -33,6 +33,7 @@ from cros.control.dispatch import TaskClipDecider, TaskPostRecorder
 from cros.control.nudge import DIGEST_FLAG, Nudge
 from cros.core.clock import FrozenClock
 from cros.core.control import (
+    ACTION_SPECS,
     CAMPAIGN_ENTITY,
     CLIP_ENTITY,
     ControlAction,
@@ -2830,3 +2831,121 @@ class TestBeingTold:
         clock.advance(minutes=5)
 
         assert nudge.tick() == {"checked": False, "sent": 0}
+
+
+class TestTheCardOffersTwoButtonsAndOnlyTwo:
+    """Reported on 2026-09-25: "ca marche pas le bouton approuve or reject, je
+    veux seulement ces deux la pas d'autre chose."
+
+    Both halves were real. Approve and Reject existed only at RECOMMENDED -
+    three campaigns out of 124 - and a parked campaign got four buttons with
+    four other verbs instead. What it must never become is a third path past
+    the gates: the pair at REVIEW_REQUIRED is a release back into them and a
+    refusal, which is what SPEC 5.4 leaves available and all it leaves.
+    """
+
+    @staticmethod
+    def _actions_on(
+        factory: sessionmaker[Session], notifier: FakeNotificationProvider
+    ) -> dict[str, str]:
+        """Which action each button on the last card actually names, by label.
+
+        Read off the token rows rather than inferred from the labels, because
+        the whole risk in giving two different actions the same word is that the
+        card stops saying which one you are pressing.
+        """
+        session = factory()
+        try:
+            return {
+                button.label: session.get(TelegramAction, button.action_id).action  # type: ignore[union-attr]
+                for button in notifier.last.buttons
+            }
+        finally:
+            session.close()
+
+    def test_a_parked_campaign_with_a_finding_offers_one_approve_not_two(
+        self,
+        clearance_control: ControlPlane,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """The clearance and the bare release both say "Approve" now, so the
+        card would carry the word twice if the clearance did not supersede it."""
+        campaign_id = _campaign(factory, cleanup, state=CampaignState.REVIEW_REQUIRED)
+
+        clearance_control.present(campaign_id, to_user_id=OPERATOR)
+
+        assert [button.label for button in notifier.last.buttons] == ["Approve", "Reject"]
+
+    def test_the_approve_on_a_flagged_campaign_is_the_clearance(
+        self,
+        clearance_control: ControlPlane,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """Which of the two it is decides whether the button does anything: the
+        ethical review is cached on (content_hash, policy_version), so a release
+        that names no finding re-runs the gate, meets the identical verdict and
+        parks the campaign again. That was the button reported as not working."""
+        campaign_id = _campaign(factory, cleanup, state=CampaignState.REVIEW_REQUIRED)
+
+        clearance_control.present(campaign_id, to_user_id=OPERATOR)
+
+        by_label = self._actions_on(factory, notifier)
+        assert by_label["Approve"] == ControlAction.CLEAR_ETHICAL_FLAG.value
+        assert by_label["Reject"] == ControlAction.DISCARD.value
+
+    def test_a_parked_campaign_with_nothing_to_release_still_offers_the_same_two(
+        self,
+        wired: None,
+        clock: FrozenClock,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """An unpriceable payout has no finding to release, and the operator is
+        asked the same question in the same words - the bare release this time,
+        which is the right one when there is nothing on file to lift."""
+        control = ControlPlane(
+            notifier,
+            allowed_user_ids=frozenset({OPERATOR}),
+            action_ttl=timedelta(hours=1),
+            clock=clock,
+            actions=ActionStore(clock=clock),
+            transitions=TransitionService(clock=clock),
+            kill_switch=PostgresKillSwitch(clock=clock),
+            dispatcher=NullDispatcher(),
+            ethical_releaser=_StubReleaser(findings=()),
+        )
+        campaign_id = _campaign(factory, cleanup, state=CampaignState.REVIEW_REQUIRED)
+
+        control.present(campaign_id, to_user_id=OPERATOR)
+
+        assert [button.label for button in notifier.last.buttons] == ["Approve", "Reject"]
+        assert self._actions_on(factory, notifier)["Approve"] == (ControlAction.RERUN_GATES.value)
+
+    def test_no_card_offers_a_way_past_the_gates(
+        self,
+        clearance_control: ControlPlane,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """The one thing collapsing the vocabulary must not have done.
+
+        "Approve" on a parked campaign is a word about what the operator is
+        deciding, not a new transition: every token minted still names an action
+        whose target is a gate or an abandonment.
+        """
+        campaign_id = _campaign(factory, cleanup, state=CampaignState.REVIEW_REQUIRED)
+
+        clearance_control.present(campaign_id, to_user_id=OPERATOR)
+
+        for action in self._actions_on(factory, notifier).values():
+            spec = ACTION_SPECS.get(ControlAction(action))
+            if spec is None:  # the clearance, which is a question and not a move
+                continue
+            assert CampaignState.HUMAN_APPROVED not in spec.target_states
+            assert CampaignState.MANUAL_JOIN_REQUIRED not in spec.target_states

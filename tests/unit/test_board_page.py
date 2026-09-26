@@ -463,3 +463,39 @@ def test_the_json_says_whether_a_score_was_stored_or_priced_just_now() -> None:
 
     assert stored is not None and stored["estimate"] is False
     assert priced is not None and priced["estimate"] is True
+
+
+def test_a_question_with_a_default_answer_offers_it_prefilled() -> None:
+    """Approve on a flagged campaign asks one thing, and asks it with the
+    sentence already written: `clear_findings` refuses an empty reason on
+    purpose, and the operator asked for Approve to be a single press. In the box
+    rather than behind the button, so what reaches the audit trail is a sentence
+    they saw."""
+    notifier = WebNotifier()
+    notifier.send(
+        OutboundMessage(
+            text="Reply with what you checked.",
+            force_reply=True,
+            input_placeholder="what you checked",
+            suggested_reply="I looked at the brief and this flag does not fit it.",
+        )
+    )
+
+    question = page._question(notifier)
+
+    assert question is not None
+    assert question["prefill"] == "I looked at the brief and this flag does not fit it."
+
+
+def test_a_question_asking_for_a_fact_is_not_prefilled() -> None:
+    """A prefilled URL or view count is a guess wearing the operator's
+    authority. Only a question whose answer is a sentence gets a default."""
+    notifier = WebNotifier()
+    notifier.send(
+        OutboundMessage(text="Reply with the URL.", force_reply=True, input_placeholder="https://…")
+    )
+
+    question = page._question(notifier)
+
+    assert question is not None
+    assert question["prefill"] is None

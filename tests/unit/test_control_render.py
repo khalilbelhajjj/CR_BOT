@@ -1305,3 +1305,14 @@ class TestAnEstimatedScoreOnACard:
         assert "Estimate" in card
         assert "break even" in card
         assert "Why here: speculative_assets" in card
+
+
+def test_the_rate_on_a_card_says_what_it_is_per_in_words() -> None:
+    """The card printed "per per_thousand_views unit" - the enum's own name, on
+    the line the operator reads the money off. Fixed on the board first, which
+    left the phone and the board disagreeing about the same figure; both read
+    `payout_unit_phrase` now."""
+    lines = score_lines(_score())
+
+    assert any("per 1k views" in line for line in lines)
+    assert not any("per_thousand_views" in line for line in lines)

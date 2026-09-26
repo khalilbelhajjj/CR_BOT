@@ -53,6 +53,7 @@ from cros import __version__
 from cros.control.views import BoardPage, BoardRow, ClipView
 from cros.control.web import WebNotifier, board_control, board_user_id
 from cros.core.config import get_settings
+from cros.core.domain.rules_spec import payout_unit_phrase
 from cros.core.errors import CrosError, UnauthorisedError
 from cros.core.logging import get_logger
 from cros.core.ports.notification import ActionButton
@@ -408,6 +409,11 @@ def _question(notifier: WebNotifier) -> dict[str, Any] | None:
                 "message_id": delivered.message_id,
                 "text": message.text,
                 "placeholder": message.input_placeholder,
+                # A default answer where the question has one, so Approve is the
+                # one press the operator asked for. It arrives in the box, shown
+                # and editable, because the sentence it writes is the only record
+                # of why a flag was released.
+                "prefill": message.suggested_reply,
             }
     return None
 
@@ -589,23 +595,6 @@ def _e(text: object) -> str:
     return html.escape(str(text), quote=True)
 
 
-#: What the figure beside the rate is *per*, in the words a person would use.
-#:
-#: The card used to print `row.payout_model.lower()`, which put
-#: "per_thousand_views" on every clipping campaign - a constant's name, leaked
-#: onto the surface where the operator decides. An unmapped model still falls
-#: back to its own name with the underscores taken out, because a model nobody
-#: wrote a phrase for should read awkwardly rather than silently read as
-#: something it is not.
-_PAYOUT_UNITS: Final[Mapping[str, str]] = {
-    "PER_THOUSAND_VIEWS": "per 1k views",
-    "FLAT_PER_POST": "per post",
-    "PER_ACCEPTED_SUBMISSION": "per accepted clip",
-    "TIERED": "tiered",
-    "UNKNOWN": "unit not stated",
-}
-
-
 def _rate_cell(row: BoardRow) -> str:
     """What it pays, and the single most important absence on the board.
 
@@ -619,7 +608,7 @@ def _rate_cell(row: BoardRow) -> str:
         word = "not read yet" if not row.parsed else "no rate stated"
         return f'<div class="rate none">{word}</div>'
 
-    unit = _PAYOUT_UNITS.get(row.payout_model.upper(), row.payout_model.lower().replace("_", " "))
+    unit = payout_unit_phrase(row.payout_model)
     extra = ""
     if len(row.platform_rates) > 1:
         pairs = " &middot; ".join(
@@ -1149,6 +1138,13 @@ function ask(card, panel, question) {{
   p.textContent = question.text;
   const input = document.createElement('input');
   input.placeholder = question.placeholder || 'your answer';
+  // Prefilled where the question has a sensible default, selected so typing
+  // replaces it. The clearance is the case: `clear_findings` refuses an empty
+  // reason on purpose - in six months the sentence is the only record of what
+  // was checked - and the operator asked for Approve to be one press. A
+  // sentence they can see and edit before sending is theirs; one invented
+  // behind a button would not be.
+  if (question.prefill) {{ input.value = question.prefill; }}
   const send = document.createElement('button');
   send.className = 'go';
   send.textContent = 'Answer';
@@ -1165,6 +1161,7 @@ function ask(card, panel, question) {{
   input.onkeydown = (e) => {{ if (e.key === 'Enter') send.click(); }};
   panel.append(p, input, send);
   input.focus();
+  input.select();
 }}
 
 document.querySelectorAll('button.open').forEach(btn => {{
