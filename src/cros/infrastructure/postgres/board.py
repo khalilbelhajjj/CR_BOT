@@ -34,7 +34,7 @@ from sqlalchemy import Select, func, or_, select
 from sqlalchemy.orm import Session
 
 from cros.campaign.discovery.site_source import listing_facts_of
-from cros.control.views import BoardPage, BoardRow, CampaignView
+from cros.control.views import BoardPage, BoardPulse, BoardRow, CampaignView
 from cros.core.domain.enums import Remedy
 from cros.core.economics import CampaignScore
 from cros.core.logging import get_logger
@@ -145,6 +145,30 @@ class BoardStore:
             "open": total - closed,
             "unread": by_state.get("DISCOVERED", 0) + by_state.get("DEDUPED", 0),
         }
+
+    def pulse(self, session: Session) -> BoardPulse:
+        """Whether the board has changed, in three cheap values.
+
+        The question an open tab asks every twenty seconds, and it must stay
+        cheap enough to be asked that often: one group-by for the counts and one
+        row of two aggregates for the timestamps. No spec is loaded and nothing
+        is priced, which is the difference between this and :meth:`page` - the
+        page it would otherwise have to re-fetch to notice a new campaign is
+        sixty specs and sixty scores.
+
+        Both timestamps, because they answer different waits: ``newest_discovery``
+        moves when a scrape finds something, and ``latest_change`` moves when the
+        sweeper reads one - and an operator who pressed Refresh is waiting on the
+        first while an operator who left the tab open is waiting on the second.
+        """
+        newest, changed = session.execute(
+            select(func.max(Campaign.discovered_at), func.max(Campaign.state_changed_at))
+        ).one()
+        return BoardPulse(
+            counts=self.counts(session),
+            newest_discovery=newest,
+            latest_change=changed,
+        )
 
     def row(self, session: Session, campaign: Campaign) -> BoardRow:
         """One campaign, everything a board shows about it.

@@ -22,6 +22,7 @@ Delivery settings and why each one is what it is:
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
 
@@ -137,6 +138,105 @@ def create_celery_app() -> Celery:
     return app
 
 
+@dataclass(frozen=True, slots=True)
+class DiscoveryRun:
+    """One way a brief arrives, and whether this deployment reads it.
+
+    **One table, two callers, and that is the whole point.** Beat builds its
+    schedule from these (:func:`_beat_schedule`) and the board's Refresh button
+    dispatches them (``POST /board/refresh``), so a press does what the timer
+    does - just now rather than in twenty-four hours. Written after the operator
+    asked for the scraping to happen without being asked twice: a button with
+    its own list of sources would be a second answer to "what is being watched",
+    and the first of the two to go stale would be the one nobody reads.
+
+    ``off_because`` is not a log line, it is what the board prints. "Refresh
+    found nothing" and "nothing was looked at, because the mailbox is switched
+    off" are different facts, and an operator who cannot tell them apart will
+    press the button all afternoon.
+    """
+
+    #: Beat's own name for the entry, so the schedule and this table are
+    #: greppable as one thing.
+    key: str
+    #: The registered Celery task name. Dispatched by name rather than by
+    #: import, and asserted against the registry by a test - an unregistered
+    #: name is a message the worker answers with "unregistered task" and throws
+    #: away, which is this project's most expensive silence.
+    task: str
+    #: What is being read, in the words the board shows the operator.
+    label: str
+    interval_minutes: int
+    enabled: bool
+    #: Why it is not being read; empty when it is. Shown, not logged.
+    off_because: str = ""
+
+
+def discovery_runs(settings: Settings) -> tuple[DiscoveryRun, ...]:
+    """Every source of briefs, said once, with this deployment's answer.
+
+    Every entry is present whatever the settings say; ``enabled`` is what
+    varies. A disabled source that vanished from this list could not be
+    reported, and "the site sweep is off" is the answer to the question an
+    operator is really asking when a refresh brings nothing back.
+    """
+    has_mailbox = bool(settings.drive_folder_id or settings.imap_host)
+    return (
+        DiscoveryRun(
+            key="poll_briefs",
+            task="cros.critical.poll_source",
+            label="the brief mailbox and the Drive folder",
+            interval_minutes=settings.discovery_poll_interval_minutes,
+            # Gated on a source existing as well as on the switch. A timer that
+            # fires into "No campaign source is configured" every ten minutes is
+            # a fault report nobody reads, and saying so here is the honest way
+            # to report that nothing is being watched.
+            enabled=settings.discovery_poll_enabled and has_mailbox,
+            off_because=(
+                ""
+                if settings.discovery_poll_enabled and has_mailbox
+                else "CROS_DISCOVERY_POLL_ENABLED is off"
+                if not settings.discovery_poll_enabled
+                else "no mailbox and no Drive folder are configured"
+            ),
+        ),
+        DiscoveryRun(
+            key="poll_listings",
+            task="cros.critical.poll_listings",
+            label="the platforms' own listing pages",
+            interval_minutes=settings.listing_discovery_interval_minutes,
+            # **Gated on a switch and on a grant, and the grant is checked at
+            # run time rather than here.** Whether a platform's written consent
+            # is live is a row somebody edits, not a setting read at start-up,
+            # so this is enabled whenever the operator turned listing discovery
+            # on, and the task itself reads nothing when no consent covers
+            # anything. The alternative - deciding here - would pin the answer
+            # to whatever was true when the worker booted, which for a
+            # permission is the wrong moment to ask.
+            enabled=settings.listing_discovery_enabled,
+            off_because=(
+                ""
+                if settings.listing_discovery_enabled
+                else "CROS_LISTING_DISCOVERY_ENABLED is off"
+            ),
+        ),
+        DiscoveryRun(
+            key="scrape_sites",
+            task="cros.critical.scrape_sites",
+            label="the aggregator sites in the registry",
+            interval_minutes=settings.site_scrape_interval_minutes,
+            # The aggregator sweep, on the same terms as the entry above: on
+            # when the operator turned it on, and reading nothing at run time
+            # unless a live grant covers a registered site. Gated on the switch
+            # alone and not on the registry, because a site declared in code
+            # after the worker booted should be swept by the next tick rather
+            # than at the next deploy.
+            enabled=settings.site_scrape_enabled,
+            off_because=("" if settings.site_scrape_enabled else "CROS_SITE_SCRAPE_ENABLED is off"),
+        ),
+    )
+
+
 def _beat_schedule(settings: Settings) -> dict[str, dict[str, Any]]:
     """What beat fires, which is nothing unless the operator turned it on.
 
@@ -173,44 +273,17 @@ def _beat_schedule(settings: Settings) -> dict[str, dict[str, Any]]:
             "options": {"expires": minutes * 60},
         }
 
-    # Gated on a source existing as well as on the switch. A timer that fires
-    # into "No campaign source is configured" every ten minutes is a fault
-    # report nobody reads, and the absence of the entry is the honest way to
-    # say that nothing is being watched.
-    if settings.discovery_poll_enabled and (settings.drive_folder_id or settings.imap_host):
-        minutes = settings.discovery_poll_interval_minutes
-        schedule["poll_briefs"] = {
-            "task": "cros.critical.poll_source",
-            "schedule": timedelta(minutes=minutes),
-            "options": {"expires": minutes * 60},
-        }
-
-    # **Gated on a switch and on a grant, and the grant is checked at run time
-    # rather than here.** Whether a platform's written consent is live is a row
-    # somebody edits, not a setting read at start-up, so this entry is present
-    # whenever the operator turned listing discovery on and the task itself
-    # reads nothing when no consent covers anything. The alternative - deciding
-    # here - would keep a schedule pinned to whatever was true when the worker
-    # booted, which for a permission is the wrong moment to ask.
-    if settings.listing_discovery_enabled:
-        minutes = settings.listing_discovery_interval_minutes
-        schedule["poll_listings"] = {
-            "task": "cros.critical.poll_listings",
-            "schedule": timedelta(minutes=minutes),
-            "options": {"expires": minutes * 60},
-        }
-
-    # The aggregator sweep, on the same terms as the entry above: present when
-    # the operator turned it on, and reading nothing at run time unless a live
-    # grant covers a registered site. Gated on the switch alone and not on the
-    # registry, because a site declared in code after the worker booted should
-    # be swept by the next tick rather than at the next deploy.
-    if settings.site_scrape_enabled:
-        minutes = settings.site_scrape_interval_minutes
-        schedule["scrape_sites"] = {
-            "task": "cros.critical.scrape_sites",
-            "schedule": timedelta(minutes=minutes),
-            "options": {"expires": minutes * 60},
+    # The three ways a brief arrives, from the one table that decides which of
+    # them this deployment watches. See :func:`discovery_runs` - the board's
+    # Refresh button dispatches the same table, so "what the timer does" and
+    # "what the button does" cannot drift into two answers.
+    for run in discovery_runs(settings):
+        if not run.enabled:
+            continue
+        schedule[run.key] = {
+            "task": run.task,
+            "schedule": timedelta(minutes=run.interval_minutes),
+            "options": {"expires": run.interval_minutes * 60},
         }
     return schedule
 

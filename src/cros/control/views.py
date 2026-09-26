@@ -12,6 +12,7 @@ formatting a message, which turns "draw a card" into a query nobody can see.
 from __future__ import annotations
 
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
@@ -163,6 +164,54 @@ class BoardPage:
     def next_offset(self) -> int | None:
         seen = self.offset + len(self.rows)
         return seen if seen < self.total else None
+
+
+@dataclass(frozen=True, slots=True)
+class BoardPulse:
+    """Whether the board has changed, in the fewest values that can say so.
+
+    **Not a small BoardPage.** A page is sixty rows, each one a spec, a score
+    and a rules lookup; this is two aggregates and a group-by, and it exists to
+    be asked every twenty seconds by an open tab so that a campaign a sweep
+    found appears without anybody pressing anything. Answering that question
+    with a page would mean pricing sixty campaigns to find out whether a
+    sixty-first arrived.
+
+    ``fingerprint`` is the whole comparison, and it is a property here rather
+    than a string each caller assembles: the page bakes one in at render time
+    and the polling endpoint returns another, and the day those two are built
+    differently is the day the board either reloads for ever or never reloads
+    again.
+    """
+
+    #: Campaigns per bucket, the same counts a page carries.
+    counts: Mapping[str, int] = field(default_factory=dict)
+    #: The most recent campaign to arrive, or ``None`` on an empty board.
+    newest_discovery: datetime | None = None
+    #: The most recent state change on any campaign, which is what moves a
+    #: campaign between buckets. Separate from the above because discovery and
+    #: progress are the two different things an operator is waiting on.
+    latest_change: datetime | None = None
+
+    @property
+    def fingerprint(self) -> str:
+        """A value that differs whenever the board would look different.
+
+        Deliberately built from *both* timestamps and the counts. A count alone
+        misses a campaign that was read and re-parked - same bucket, same total,
+        new rate on the row - and a timestamp alone misses a campaign deleted or
+        retired out of the view.
+        """
+        return "|".join(
+            (
+                str(self.counts.get("all", 0)),
+                str(self.counts.get("open", 0)),
+                str(self.counts.get("waiting", 0)),
+                str(self.counts.get("unread", 0)),
+                "" if self.newest_discovery is None else self.newest_discovery.isoformat(),
+                "" if self.latest_change is None else self.latest_change.isoformat(),
+            )
+        )
 
 
 @dataclass(frozen=True, slots=True)

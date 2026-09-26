@@ -50,7 +50,7 @@ from fastapi import APIRouter, Body, Header, HTTPException, Query
 from fastapi.responses import HTMLResponse
 
 from cros import __version__
-from cros.control.views import BoardPage, BoardRow, ClipView
+from cros.control.views import BoardPage, BoardPulse, BoardRow, ClipView
 from cros.control.web import WebNotifier, board_control, board_user_id
 from cros.core.config import get_settings
 from cros.core.domain.rules_spec import payout_unit_phrase
@@ -494,6 +494,123 @@ def parse_now(
     return {"queued": True, "message": "Queued. The brief is being read; this takes minutes."}
 
 
+@router.get("/board/pulse")
+def pulse() -> dict[str, Any]:
+    """Whether the board has changed since a tab drew it.
+
+    **The endpoint that makes new campaigns appear without anybody asking.** An
+    open board polls this, compares the fingerprint with the one it was rendered
+    with, and reloads itself when they differ - so a campaign a sweep found at
+    04:00 is on screen at 04:00 rather than the next time somebody happens to
+    press F5.
+
+    Deliberately not ``/board.json``: that is sixty rows, each carrying a spec
+    lookup, a score lookup and an estimate priced on the spot, and asking it
+    every twenty seconds to find out whether a sixty-first campaign arrived
+    would price the whole board to answer a yes/no question. This is one
+    group-by and two aggregates.
+
+    A read, so no token: the same fence as ``/board.json``, which is the bind
+    address. It exposes counts and two timestamps and nothing about any campaign.
+    """
+    with session_scope() as session:
+        beat = board_store.pulse(session)
+    return {
+        "at": datetime.now(UTC).isoformat(),
+        "fingerprint": beat.fingerprint,
+        "counts": dict(beat.counts),
+        "newest_discovery": (
+            None if beat.newest_discovery is None else beat.newest_discovery.isoformat()
+        ),
+        "latest_change": (None if beat.latest_change is None else beat.latest_change.isoformat()),
+    }
+
+
+@router.post("/board/refresh")
+def refresh(token: Annotated[str | None, Header(alias=TOKEN_HEADER)] = None) -> dict[str, Any]:
+    """Go and look for campaigns now, on every source this deployment watches.
+
+    **Why a button, when everything here already runs on a timer.** The site
+    sweep and the listing sweep fire once a day, which is the right interval for
+    a machine and the wrong one for a person who has just been told about a
+    platform and wants to see it on the board. Until this existed the only way
+    to bring a sweep forward was a shell - which is to say, somebody else's
+    shell - and the operator asked for that to stop being a condition of finding
+    work.
+
+    It runs **what beat runs**, from beat's own table: :func:`discovery_runs` is
+    the single list of sources, and a press dispatches the enabled ones. A
+    source that is switched off is *reported* rather than quietly skipped,
+    because "nothing new" and "nothing was looked at" are different answers and
+    only one of them is worth pressing again.
+
+    The sweep tick afterwards is what *reads* what the scrape found: discovery
+    puts a campaign on the board unread, and the sweeper is what walks it into a
+    rate and a verdict. It is brought forward here for the same reason the
+    scrape is - nothing else about it changes, including the batch size, which
+    is one campaign a tick because a walk against the local model is nineteen
+    model calls at about a minute each.
+
+    It decides nothing, which is why it is here at all: ingest, dedupe, parse,
+    and stop where a human is owed a decision. No campaign is approved, rejected
+    or released by any of it.
+    """
+    _authorise(token)
+    from cros.infrastructure.workers.celery_app import celery_app, discovery_runs
+
+    runs = discovery_runs(get_settings())
+    looked: list[str] = []
+    skipped = [{"what": run.label, "why": run.off_because} for run in runs if not run.enabled]
+    try:
+        for run in (run for run in runs if run.enabled):
+            # By name, never by import: the API process has no reason to load
+            # the discovery stack to ask for it to be run, and the names are
+            # asserted against the registry by a test - an unregistered name is
+            # a message the worker discards, which is the one failure this
+            # project has paid for twice.
+            celery_app.send_task(run.task)
+            looked.append(run.label)
+        # And the step that reads what was found. Queued last so a scrape that
+        # ingests something is ahead of the sweep that would walk it, which
+        # saves the campaign a full sweeper interval on a good day and costs
+        # nothing on a bad one.
+        celery_app.send_task("cros.default.sweep")
+    except Exception as exc:  # pragma: no cover - broker down
+        logger.warning("board.refresh_dispatch_failed", error=str(exc))
+        return {
+            "queued": [],
+            "skipped": skipped,
+            "swept": False,
+            "message": f"The queue did not take it - the worker or Redis is not running. ({exc})",
+        }
+
+    logger.info("board.refresh", looked=looked, skipped=[item["what"] for item in skipped])
+    return {
+        "queued": looked,
+        "skipped": skipped,
+        "swept": True,
+        "message": _refresh_message(looked, skipped),
+    }
+
+
+def _refresh_message(looked: list[str], skipped: list[dict[str, str]]) -> str:
+    """One sentence saying what is being read and what is not.
+
+    Both halves, always. A refresh that looked at two sources out of three and
+    said only "looking now" is how an operator ends up waiting all afternoon for
+    a mailbox nobody is polling.
+    """
+    if not looked:
+        off = "; ".join(f"{item['what']} ({item['why']})" for item in skipped)
+        return f"Nothing is being watched, so nothing was looked at: {off}."
+    reading = ", ".join(looked)
+    sentence = f"Looking now at {reading}. New campaigns appear here by themselves."
+    if skipped:
+        off = "; ".join(f"{item['what']} ({item['why']})" for item in skipped)
+        sentence += f" Not looked at: {off}."
+    return sentence
+
+
 # =============================================================================
 # The page
 #
@@ -836,14 +953,21 @@ def board(
     """The page."""
     with session_scope() as session:
         page = board_store.page(session, bucket=bucket, search=search, limit=limit, offset=offset)
-    return HTMLResponse(_page(page))
+        # In the same session as the page, so the fingerprint the tab is given
+        # describes the board it was actually shown. Read after the page, which
+        # is the safe order: a campaign arriving between the two makes the
+        # fingerprint newer than the rows and the tab reloads once for nothing.
+        # The other order would hand the tab a fingerprint from before its own
+        # rows and hide the next change behind it.
+        beat = board_store.pulse(session)
+    return HTMLResponse(_page(page, beat))
 
 
-def _page(page: BoardPage) -> str:
+def _page(page: BoardPage, beat: BoardPulse) -> str:
     now = datetime.now(UTC)
     cards = "".join(_card(row, now) for row in page.rows) or (
-        '<p class="empty">No campaign matches. The sweeper finds them; '
-        "<code>python -m cros.cli.sites --sweep</code> runs one.</p>"
+        '<p class="empty">No campaign matches. Press Refresh to go and look now, '
+        "or wait for the daily sweep.</p>"
     )
     waiting = page.counts.get("waiting", 0)
     headline = (
@@ -883,6 +1007,19 @@ def _page(page: BoardPage) -> str:
   /* The bar itself is in `_NAV_CSS`, with the other pages'. What is here is
      only how this page's own sticky header sits under it. */
   nav.cros{{padding-top:1.4rem}}
+
+  /* Refresh, and whatever it has to say, at the far end of the headline. The
+     one control on this page that is not about a single campaign, so it sits
+     with the headline rather than in the card column. */
+  .live{{margin-left:auto;display:flex;align-items:center;gap:.7rem;flex-wrap:wrap}}
+  button.look{{
+    padding:.4rem .95rem;border:1px solid var(--accent);border-radius:.4rem;
+    background:var(--accentbg);color:var(--accent);font:inherit;font-size:.85rem;
+    cursor:pointer;transition:filter .12s;white-space:nowrap;
+  }}
+  button.look:hover{{filter:brightness(1.12)}}
+  button.look[disabled]{{opacity:.55;cursor:default;filter:none}}
+  .live .msg{{max-width:34rem}}
 
   .tabs{{display:flex;flex-wrap:wrap;gap:.35rem;margin:1.1rem 0 .4rem}}
   .tab{{
@@ -1030,7 +1167,6 @@ def _page(page: BoardPage) -> str:
   .panel input{{
     padding:.35rem .6rem;border:1px solid var(--rule);border-radius:.4rem;
     background:var(--bg);color:var(--ink);font:inherit;font-size:.82rem;
-  {_nav("/board", (f"/board.json?bucket={_e(page.bucket)}", "board.json"))}
   }}
   .empty{{color:var(--faint);padding:2rem 0}}
   .more{{display:inline-block;margin:1.5rem 0 0;color:var(--soft)}}
@@ -1039,8 +1175,13 @@ def _page(page: BoardPage) -> str:
 </style>
 </head><body>
 <div class="sheet">
+  {_nav("/board", (f"/board.json?bucket={_e(page.bucket)}", "board.json"))}
   <header class="top">
     <h1>{_e(headline)}</h1>
+    <div class="live">
+      <button type="button" class="look" id="look">Refresh</button>
+      <span class="msg" id="pulse"></span>
+    </div>
   </header>
 
   <div class="tabs">{_tabs(page)}</div>
@@ -1061,6 +1202,9 @@ def _page(page: BoardPage) -> str:
 </div>
 <script>
 const TOKEN = {json.dumps(board_token())};
+// What the board looked like when this tab was served. Compared against
+// /board/pulse below; when they differ, this page is out of date.
+const SEEN = {json.dumps(beat.fingerprint)};
 
 async function call(url, body) {{
   const opts = body === undefined
@@ -1195,6 +1339,77 @@ function paintUpdated() {{
 }}
 paintUpdated();
 setInterval(paintUpdated, 60000);
+
+// ===========================================================================
+// New campaigns, appearing without anybody pressing anything
+//
+// Two halves of one behaviour, and the operator asked for both. **Refresh**
+// tells the worker to go and look now: the site sweep and the listing sweep
+// are on a 24-hour timer, which is the right interval for a machine and the
+// wrong one for a person who has just heard about a platform. **The poll** is
+// what then makes the result show up - the tab compares a fingerprint of the
+// board against the one it was served with and reloads itself when they
+// differ, so a campaign a sweep found at 04:00 is on screen at 04:00 instead
+// of whenever somebody next presses F5.
+//
+// It reloads rather than patching rows in, deliberately. Every row here is
+// rendered on the server - the rate and its unit, the pill, the estimate
+// caveat, the buttons a state allows - and a client that re-derived any of
+// that would be a second renderer, which is the one thing this page has
+// never had.
+// ===========================================================================
+const PULSE_IDLE_MS = 15000;
+// Faster for a while after a press: that is the one moment somebody is
+// actually sitting watching the header.
+const PULSE_EAGER_MS = 4000;
+let eagerUntil = 0;
+
+function note(text) {{ document.getElementById('pulse').textContent = text || ''; }}
+
+// An open card, or something half-typed, is work in progress - and one of
+// those inputs is a clearance reason, which is the only record of why a flag
+// was released. Reloading out from under it would throw away a sentence
+// somebody is in the middle of writing, so the board says so and waits.
+function busy() {{
+  if (document.querySelector('.card > .panel:not([hidden])')) return true;
+  const el = document.activeElement;
+  return !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA');
+}}
+
+async function watch() {{
+  try {{
+    const beat = await call('/board/pulse');
+    if (beat.fingerprint !== SEEN) {{
+      if (!busy()) {{ location.reload(); return; }}
+      note('The board has changed — it redraws when you close the open card.');
+    }}
+  }} catch (err) {{
+    // The API restarting, or a laptop that slept. Nothing to say about it:
+    // the next tick either works or runs this line again.
+  }}
+  setTimeout(watch, Date.now() < eagerUntil ? PULSE_EAGER_MS : PULSE_IDLE_MS);
+}}
+setTimeout(watch, PULSE_IDLE_MS);
+
+const look = document.getElementById('look');
+look.onclick = async () => {{
+  look.disabled = true;
+  note('Looking…');
+  try {{
+    const out = await call('/board/refresh', {{}});
+    note(out.message);
+    // A scrape is a page fetch per site and an ingest per campaign - tens of
+    // seconds, and then a walk per campaign that is minutes. Poll eagerly for
+    // ten minutes, which covers a slow sweep of three platforms.
+    eagerUntil = Date.now() + 600000;
+  }} catch (err) {{
+    note(String(err.message || err));
+  }}
+  // Pressing again while the same three tasks are already queued only queues
+  // them behind themselves. Long enough to mean it, short enough that a
+  // refusal can be retried once it has been read.
+  setTimeout(() => {{ look.disabled = false; }}, 20000);
+}};
 
 // Platform filter: client-side show/hide over whatever is already on the
 // page, since platform is not a queryable column - see _platform_filters.

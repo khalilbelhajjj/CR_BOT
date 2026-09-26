@@ -20,12 +20,13 @@ honestly tested against a fake.
 
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 from cros.api import board as page
-from cros.control.views import BoardPage, BoardRow, CampaignView
+from cros.control.views import BoardPage, BoardPulse, BoardRow, CampaignView
 from cros.control.web import WEB_CHAT_ID, WebNotifier
 from cros.core.domain.enums import (
     ConfidenceLevel,
@@ -228,25 +229,137 @@ def test_needs_review_with_no_unparsed_clause_means_the_payout_itself_is_unclear
 
 def test_the_headline_counts_what_is_waiting_on_the_operator() -> None:
     html = page._page(
-        BoardPage(rows=(_row(),), total=1, counts={"waiting": 4, "open": 9, "all": 9})
+        BoardPage(rows=(_row(),), total=1, counts={"waiting": 4, "open": 9, "all": 9}),
+        BoardPulse(),
     )
     assert "4 campaigns waiting on you" in html
 
 
 def test_one_waiting_campaign_is_not_called_campaigns() -> None:
-    html = page._page(BoardPage(rows=(_row(),), total=1, counts={"waiting": 1}))
+    html = page._page(BoardPage(rows=(_row(),), total=1, counts={"waiting": 1}), BoardPulse())
     assert "1 campaign waiting on you" in html
 
 
 def test_an_empty_board_says_what_fills_it() -> None:
-    html = page._page(BoardPage(rows=(), total=0, counts={}))
+    html = page._page(BoardPage(rows=(), total=0, counts={}), BoardPulse())
     assert "No campaign matches" in html
-    assert "--sweep" in html
+    assert "Refresh" in html
 
 
 def test_the_token_reaches_the_page_so_the_page_can_act() -> None:
-    html = page._page(BoardPage(rows=(), total=0, counts={}))
+    html = page._page(BoardPage(rows=(), total=0, counts={}), BoardPulse())
     assert page.board_token() in html
+
+
+# =============================================================================
+# New campaigns, appearing without anybody pressing anything
+#
+# The operator asked for a button that goes and looks, and for what it finds to
+# turn up on its own. The button is half of that; the other half is the tab
+# knowing it has gone stale, which is what the fingerprint is for.
+# =============================================================================
+
+
+def test_the_page_carries_a_button_that_goes_and_looks_now() -> None:
+    html = page._page(BoardPage(rows=(), total=0, counts={}), BoardPulse())
+
+    assert 'id="look"' in html
+    assert "/board/refresh" in html
+
+
+def test_the_page_is_served_with_the_fingerprint_of_the_board_it_shows() -> None:
+    """The comparison the reload rests on. A page rendered without it would
+    either reload for ever or never notice a campaign arriving."""
+    beat = BoardPulse(
+        counts={"all": 3, "open": 3},
+        newest_discovery=NOW,
+        latest_change=NOW - timedelta(hours=1),
+    )
+
+    html = page._page(BoardPage(rows=(), total=0, counts={}), beat)
+
+    assert f"const SEEN = {json.dumps(beat.fingerprint)}" in html
+    assert "/board/pulse" in html
+
+
+def test_the_tab_does_not_reload_out_from_under_an_open_card() -> None:
+    """One of those inputs is a clearance reason, which is the only record of
+    why a flag was released. The board waits rather than discarding a sentence
+    somebody is in the middle of writing."""
+    html = page._page(BoardPage(rows=(), total=0, counts={}), BoardPulse())
+
+    assert "function busy()" in html
+    assert "if (!busy()) { location.reload(); return; }" in html
+
+
+class TestTheBoardsFingerprint:
+    """What "the board changed" means, in one place both the page and the
+    polling endpoint read."""
+
+    def test_a_campaign_arriving_changes_it(self) -> None:
+        before = BoardPulse(counts={"all": 2, "unread": 0}, newest_discovery=NOW)
+        after = BoardPulse(
+            counts={"all": 3, "unread": 1}, newest_discovery=NOW + timedelta(minutes=1)
+        )
+
+        assert before.fingerprint != after.fingerprint
+
+    def test_a_campaign_being_read_changes_it_without_the_count_moving(self) -> None:
+        """The case a count alone misses: the sweeper parsed a campaign and the
+        gate parked it again. Same total, same bucket, a rate on the row where
+        there was none - which is the whole reason the operator is watching."""
+        before = BoardPulse(counts={"all": 3, "waiting": 1}, latest_change=NOW)
+        after = BoardPulse(
+            counts={"all": 3, "waiting": 1}, latest_change=NOW + timedelta(minutes=2)
+        )
+
+        assert before.fingerprint != after.fingerprint
+
+    def test_an_unchanged_board_has_an_unchanged_fingerprint(self) -> None:
+        """The other half: a fingerprint that moved on its own would reload the
+        page every fifteen seconds for ever."""
+        counts = {"all": 3, "open": 2, "waiting": 1, "unread": 0}
+
+        assert (
+            BoardPulse(counts=counts, newest_discovery=NOW, latest_change=NOW).fingerprint
+            == BoardPulse(counts=counts, newest_discovery=NOW, latest_change=NOW).fingerprint
+        )
+
+    def test_an_empty_board_has_one_too(self) -> None:
+        assert BoardPulse().fingerprint
+
+
+class TestWhatARefreshSays:
+    """A press reports both halves - what is being read and what is not.
+
+    "Refresh found nothing" and "nothing was looked at, because the mailbox is
+    switched off" are different facts, and an operator who cannot tell them
+    apart presses the button all afternoon.
+    """
+
+    def test_it_names_what_is_being_read(self) -> None:
+        message = page._refresh_message(["the listing pages"], [])
+
+        assert "the listing pages" in message
+        assert "by themselves" in message
+
+    def test_it_names_what_is_switched_off_as_well(self) -> None:
+        message = page._refresh_message(
+            ["the listing pages"],
+            [{"what": "the brief mailbox", "why": "CROS_DISCOVERY_POLL_ENABLED is off"}],
+        )
+
+        assert "the listing pages" in message
+        assert "the brief mailbox" in message
+        assert "CROS_DISCOVERY_POLL_ENABLED is off" in message
+
+    def test_a_deployment_watching_nothing_says_so_rather_than_looking_busy(self) -> None:
+        message = page._refresh_message(
+            [], [{"what": "the aggregator sites", "why": "CROS_SITE_SCRAPE_ENABLED is off"}]
+        )
+
+        assert "Nothing is being watched" in message
+        assert "CROS_SITE_SCRAPE_ENABLED is off" in message
 
 
 # =============================================================================
@@ -354,6 +467,53 @@ class TestTheNavigationIsTheSameEverywhere:
     def test_a_page_that_is_not_in_the_bar_marks_nothing(self) -> None:
         """A sub-page borrowing the bar should show no false "you are here"."""
         assert 'class="on"' not in page._nav("/board/clips")
+
+    @staticmethod
+    def _rendered() -> dict[str, str]:
+        """Every page that draws the bar, rendered, with no database in sight.
+
+        All four ``_page`` functions are pure - they take what the route already
+        read - which is what makes this assertable here rather than against a
+        live board.
+        """
+        from datetime import UTC
+        from datetime import datetime as dt
+
+        from cros.api import accounts, clips, dashboard
+        from cros.core.attention import Attention
+        from cros.core.economics.ledger import Ledger
+
+        return {
+            "/board": page._page(BoardPage(rows=(), total=0, counts={}), BoardPulse()),
+            "/clips": clips._page({"total": 0, "clips": [], "offset": 0, "next_offset": None}),
+            "/dashboard": dashboard._page(Ledger(at=dt.now(UTC)), Attention()),
+            "/accounts": accounts._page([]),
+        }
+
+    def test_every_page_draws_the_bar_in_the_document_and_not_in_its_stylesheet(self) -> None:
+        """The failure this catches was invisible to every test above, because
+        every test above called ``_nav`` directly.
+
+        The board interpolated it *inside* its ``<style>`` block - one line too
+        early, in the middle of a CSS rule - so the page that matters most drew
+        no navigation at all while the other three drew theirs, and the rule it
+        landed in stopped applying. Asserting the bar is in the body is the only
+        version of "the nav is on every page" that could have noticed.
+        """
+        for path, html in self._rendered().items():
+            assert '<nav class="cros">' in html, f"{path} draws no navigation bar"
+            body = html.split("</style>", 1)[-1]
+            assert '<nav class="cros">' in body, (
+                f"{path} has its navigation bar inside the stylesheet, where a "
+                "browser draws nothing"
+            )
+
+    def test_each_page_marks_its_own_entry_when_rendered(self) -> None:
+        """And it is *its own* bar, not a copy of somebody else's - the second
+        half of the same defect, where a page draws a bar that says you are
+        somewhere you are not."""
+        for path, html in self._rendered().items():
+            assert f'<a class="on" href="{path}">' in html
 
     def test_the_raw_endpoints_are_named_for_the_documents_they_answer(self) -> None:
         """ "Status" used to sit between "Accounts" and "JSON" reading exactly

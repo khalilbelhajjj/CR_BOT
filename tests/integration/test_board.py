@@ -488,7 +488,12 @@ def test_a_press_with_the_header_moves_the_campaign_through_the_control_plane(
     cleanup.append(campaign_id)
 
     buttons = client.get(f"/board/campaign/{campaign_id}").json()["buttons"]
-    rerun = next(button for button in buttons if "Re-run" in button["label"])
+    # "Approve" since 2026-09-26, and from REVIEW_REQUIRED that is the release
+    # back into the gates - there is no transition from here to HUMAN_APPROVED
+    # and there must not be one. Found by label because that is what the
+    # operator presses; which action it is, is asserted in the control-plane
+    # suite.
+    rerun = next(button for button in buttons if button["label"] == "Approve")
     outcome = client.post(
         "/board/press",
         json={"action_id": rerun["action_id"]},
@@ -517,7 +522,7 @@ def test_a_button_pressed_twice_is_spent_the_second_time(
     cleanup.append(campaign_id)
 
     buttons = client.get(f"/board/campaign/{campaign_id}").json()["buttons"]
-    rerun = next(button for button in buttons if "Re-run" in button["label"])
+    rerun = next(button for button in buttons if button["label"] == "Approve")
     headers = {board_api.TOKEN_HEADER: board_api.board_token()}
     first = client.post("/board/press", json={"action_id": rerun["action_id"]}, headers=headers)
     second = client.post("/board/press", json={"action_id": rerun["action_id"]}, headers=headers)
@@ -551,6 +556,174 @@ def test_an_empty_answer_is_refused_before_anything_is_claimed(client: TestClien
 # =============================================================================
 # The verdict on a campaign the scoring gate never reached
 # =============================================================================
+
+
+# =============================================================================
+# Going and looking now, and the board noticing on its own
+#
+# The operator asked for both on 2026-09-26: a button that refreshes, and new
+# campaigns appearing without anybody being asked to run anything. The button is
+# `POST /board/refresh` and "appearing" is `GET /board/pulse`, which an open tab
+# compares against the fingerprint it was served with.
+# =============================================================================
+
+
+def _headers() -> dict[str, str]:
+    """The header the page is served with, which every mutating route demands."""
+    return {board_api.TOKEN_HEADER: board_api.board_token()}
+
+
+class TestThePulse:
+    def test_the_fingerprint_changes_when_a_campaign_arrives(
+        self, client: TestClient, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        """What the reload rests on. A board that gained a campaign and reports
+        the same fingerprint is a tab that never redraws."""
+        before = client.get("/board/pulse").json()
+
+        session = factory()
+        try:
+            cleanup.append(_campaign(session, state="DISCOVERED"))
+            session.commit()
+        finally:
+            session.close()
+
+        after = client.get("/board/pulse").json()
+
+        assert after["fingerprint"] != before["fingerprint"]
+        assert after["counts"]["unread"] == before["counts"]["unread"] + 1
+
+    def test_asking_twice_over_an_unchanged_board_answers_the_same_thing(
+        self, client: TestClient, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        """The other half: a fingerprint that moved on its own would reload the
+        page every fifteen seconds for ever."""
+        session = factory()
+        try:
+            cleanup.append(_campaign(session, state="REVIEW_REQUIRED"))
+            session.commit()
+        finally:
+            session.close()
+
+        first = client.get("/board/pulse").json()
+        second = client.get("/board/pulse").json()
+
+        assert first["fingerprint"] == second["fingerprint"]
+        assert first["at"] != second["at"], "the timestamp is not part of the comparison"
+
+    def test_it_is_a_read_and_needs_no_token(self, client: TestClient) -> None:
+        """Same fence as /board.json - the bind address. It carries counts and
+        two timestamps and nothing about any campaign."""
+        response = client.get("/board/pulse")
+
+        assert response.status_code == 200
+        assert set(response.json()) == {
+            "at",
+            "fingerprint",
+            "counts",
+            "newest_discovery",
+            "latest_change",
+        }
+
+
+class TestGoingAndLookingNow:
+    @staticmethod
+    def _capture(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+        """Every task name the route publishes, without a broker in sight."""
+        from cros.infrastructure.workers.celery_app import celery_app
+
+        sent: list[str] = []
+
+        def send(name: str, *_args: object, **_kwargs: object) -> None:
+            sent.append(name)
+
+        monkeypatch.setattr(celery_app, "send_task", send)
+        return sent
+
+    @staticmethod
+    def _watching(monkeypatch: pytest.MonkeyPatch, **switches: object) -> None:
+        """What this deployment watches, decided by the test rather than by the
+        developer's .env - which is the difference between asserting behaviour
+        and asserting a local configuration."""
+        from cros.core.config import get_settings
+
+        settings = get_settings().model_copy(update=switches)
+        monkeypatch.setattr(board_api, "get_settings", lambda: settings)
+
+    def test_a_press_dispatches_the_sources_this_deployment_watches(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sent = self._capture(monkeypatch)
+        self._watching(
+            monkeypatch,
+            listing_discovery_enabled=True,
+            site_scrape_enabled=True,
+            discovery_poll_enabled=False,
+        )
+
+        outcome = client.post("/board/refresh", json={}, headers=_headers()).json()
+
+        assert sent == [
+            "cros.critical.poll_listings",
+            "cros.critical.scrape_sites",
+            # The step that *reads* what the two scrapes found, brought forward
+            # with them. Last, so an ingest is ahead of the walk that wants it.
+            "cros.default.sweep",
+        ]
+        assert outcome["swept"] is True
+        assert "by themselves" in outcome["message"]
+
+    def test_a_source_that_is_switched_off_is_reported_not_silently_skipped(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """ "Refresh found nothing" and "nothing was looked at" are different
+        answers, and only one of them is worth pressing again."""
+        self._capture(monkeypatch)
+        self._watching(
+            monkeypatch,
+            listing_discovery_enabled=True,
+            site_scrape_enabled=False,
+            discovery_poll_enabled=False,
+        )
+
+        outcome = client.post("/board/refresh", json={}, headers=_headers()).json()
+
+        off = {item["what"]: item["why"] for item in outcome["skipped"]}
+        assert "CROS_SITE_SCRAPE_ENABLED is off" in " ".join(off.values())
+        assert any("aggregator" in what for what in off)
+        assert "Not looked at" in outcome["message"]
+
+    def test_a_deployment_watching_nothing_says_so(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sent = self._capture(monkeypatch)
+        self._watching(
+            monkeypatch,
+            listing_discovery_enabled=False,
+            site_scrape_enabled=False,
+            discovery_poll_enabled=False,
+        )
+
+        outcome = client.post("/board/refresh", json={}, headers=_headers()).json()
+
+        assert outcome["queued"] == []
+        assert "Nothing is being watched" in outcome["message"]
+        # The sweep still runs: what is already on the board can still be read,
+        # and a deployment that watches no source is the one most likely to have
+        # a backlog nobody has walked.
+        assert sent == ["cros.default.sweep"]
+
+    def test_a_press_without_the_header_looks_at_nothing(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """It spends - a scrape fetches pages and the sweep walks a campaign
+        through a model - so it is refused exactly as a decision is."""
+        sent = self._capture(monkeypatch)
+
+        refused = client.post("/board/refresh", json={})
+
+        assert refused.status_code == 403
+        assert sent == []
 
 
 def test_a_parked_campaign_is_priced_even_though_no_score_was_ever_stored(

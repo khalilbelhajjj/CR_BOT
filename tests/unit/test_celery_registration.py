@@ -31,6 +31,7 @@ from cros.infrastructure.workers.celery_app import (
     TASK_MODULES,
     _beat_schedule,
     celery_app,
+    discovery_runs,
 )
 
 pytestmark = pytest.mark.unit
@@ -167,6 +168,21 @@ class TestTheBeatSchedule:
 
         assert "poll_briefs" in schedule
 
+    def test_it_is_built_from_the_one_table_the_refresh_button_also_reads(self) -> None:
+        """Beat and the board's Refresh button dispatch the same sources, which
+        is only true while the schedule is *derived* from ``discovery_runs``
+        rather than written out beside it."""
+        settings = Settings(  # type: ignore[call-arg]
+            discovery_poll_enabled=True,
+            drive_folder_id="FOLDER123",
+            listing_discovery_enabled=True,
+            site_scrape_enabled=True,
+        )
+        schedule = _beat_schedule(settings)
+
+        for run in discovery_runs(settings):
+            assert schedule[run.key]["task"] == run.task
+
     def test_a_tick_expires_before_the_next_one(self) -> None:
         """A tick that overruns should be skipped, not queued behind the one
         still running."""
@@ -178,3 +194,59 @@ class TestTheBeatSchedule:
         )
 
         assert schedule["poll_briefs"]["options"]["expires"] == 7 * 60
+
+
+# =============================================================================
+# What the board's Refresh button sends, which is the same failure again
+# =============================================================================
+
+
+class TestWhatARefreshDispatches:
+    """``POST /board/refresh`` publishes by *name*, so a name nobody registered
+    is a message the worker answers with "unregistered task" and discards - a
+    button that reports "looking now" and looks at nothing. Exactly the failure
+    this file was written for, reached from the board instead of from beat.
+    """
+
+    def test_every_source_it_can_dispatch_is_a_registered_task(self) -> None:
+        celery_app.loader.import_default_modules()
+        declared = _declared()
+        settings = Settings(  # type: ignore[call-arg]
+            discovery_poll_enabled=True,
+            drive_folder_id="FOLDER123",
+            listing_discovery_enabled=True,
+            site_scrape_enabled=True,
+        )
+
+        runs = discovery_runs(settings)
+
+        assert runs, "the guard is worthless if there are no sources"
+        for run in runs:
+            assert run.enabled, f"{run.key} is off with every switch on"
+            assert run.task in declared, f"{run.key} names {run.task!r}, which no task declares"
+
+    def test_the_sweep_it_brings_forward_is_registered_too(self) -> None:
+        """The step that *reads* what a scrape found. A refresh that discovers
+        eleven campaigns and never walks one of them leaves eleven rows saying
+        "found, unread"."""
+        celery_app.loader.import_default_modules()
+
+        assert "cros.default.sweep" in _declared()
+
+    def test_a_source_this_deployment_does_not_watch_says_why(self) -> None:
+        """The board prints this. "Refresh found nothing" and "nothing was
+        looked at" are different facts, and only one is worth pressing again."""
+        for run in discovery_runs(Settings()):  # type: ignore[call-arg]
+            assert not run.enabled
+            assert run.off_because, f"{run.key} is off and does not say why"
+
+    def test_polling_needs_a_source_as_well_as_the_switch(self) -> None:
+        """The same rule the schedule follows: a poll into "No campaign source
+        is configured" is a fault report nobody reads."""
+        runs = {
+            run.key: run
+            for run in discovery_runs(Settings(discovery_poll_enabled=True))  # type: ignore[call-arg]
+        }
+
+        assert not runs["poll_briefs"].enabled
+        assert "no mailbox" in runs["poll_briefs"].off_because
