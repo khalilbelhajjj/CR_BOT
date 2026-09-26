@@ -7,6 +7,31 @@ to carry, seventy-nine titles no fix would ever reach, seventeen integration
 tests asserting a vocabulary shipped away that morning, and a summary line
 re-acquiring the boilerplate as fast as the trim removed it.**
 
+## Where it stands, 00:50 on the 27th - read this first
+
+- **The re-parse pass is running** and should be left running: `4/84` when the
+  session ended, ~5 minutes a campaign now that nothing competes for the machine,
+  so it finishes in the small hours. `grep -E '^[0-9]{2}:' reparse_20260927.log`
+  is the progress and `STALLED` lines are the ones to read. If it died with the
+  shell, relaunch it - it is resumable and skips what is done:
+  `REPARSE_LOG=reparse_20260927.log nohup bash scripts/reparse_backlog.sh &`
+- **The stack is up, and must be left up** (see §7 of the twenty-fifth session:
+  a session-end `docker compose stop` is what kept the automation dark for twelve
+  hours). Nothing to do at the end of a session; just do not stop it.
+- **A rebuild is owed and was deliberately not done.** `readable_text` (`30e39dc`)
+  is in the tree and not in any image, so the running containers still hand the
+  parser the site's navigation. Rebuilding kills whatever walk is in flight, so
+  the order tomorrow is: let the pass finish, **then** `docker compose build api
+  worker beat control && docker compose up -d`, then re-run the pass once for the
+  stalled ones. Checking the image against the tree before trusting a pass is the
+  lesson of §1.
+- **First thing tomorrow, in this order**: finish the pass, rebuild, then the
+  full suite (`pytest tests/unit` and `pytest tests/integration` - redirected to a
+  file, never piped to `tail`) to confirm the tree is clean on a quiet machine.
+- **Then the open list below**, of which the cheapest is `site_catalog.py`
+  declaring clipping.net and whop as real scrapers instead of the generic
+  `poll_listings` path.
+
 ## 1. The pass could not have worked, and the reason was the image
 
 `--reparse` did not exist inside the container: `cros-worker` and `cros-beat`
