@@ -102,8 +102,16 @@ def page_title(html: str, *, url: str = "") -> str:
 #: is waived for: this is a set of characters *sites actually type*, so the
 #: point of it is to hold the ones that look alike rather than to avoid them.
 _SEPARATORS: Final[str] = "|–—·•"  # noqa: RUF001 - en/em dash on purpose
+#: The spaced hyphen's segment excludes the other separators as well as further
+#: hyphens, and that is not tidiness. Without it, a hyphen in the *middle* of a
+#: title matched first - the scan runs left to right - and swallowed everything
+#: after it, pipes included: "Join Clix & Lacy - TapCap x Clipping Campaign |
+#: CLIPPING | CLIPPING" offered "TapCap x Clipping Campaign | CLIPPING |
+#: CLIPPING" as its trailing segment, which is not the site's name, so the trim
+#: stopped and the boilerplate stayed. Found on the two titles of seventy-nine
+#: that the repair pass left alone.
 _TITLE_TAIL: Final[re.Pattern[str]] = re.compile(
-    rf"\s*[{_SEPARATORS}]\s*([^{_SEPARATORS}]+?)\s*$|\s+-\s+([^-]+?)\s*$"
+    rf"\s*[{_SEPARATORS}]\s*([^{_SEPARATORS}]+?)\s*$|\s+-\s+([^-{_SEPARATORS}]+?)\s*$"
 )
 
 #: How many trailing site names one title can be asked to shed. Two is what the

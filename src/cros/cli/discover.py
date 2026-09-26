@@ -7,6 +7,8 @@
     python -m cros.cli.discover --unplan URL
     python -m cros.cli.discover --check                what a sweep would fetch, fetching nothing
     python -m cros.cli.discover --sweep                read the listings, ingest what is there
+    python -m cros.cli.discover --retitle              trim site names off titles on file
+    python -m cros.cli.discover --retitle --write      ... and keep the trimmed titles
 
 **Start with ``--show``.** With no grant on file, every other command that
 reaches the network refuses, and ``--show`` is what says so in one screen rather
@@ -35,13 +37,17 @@ from collections.abc import Sequence
 from datetime import date
 from urllib.parse import urlsplit
 
+from sqlalchemy import select
+
 from cros.campaign.discovery import ListingIngestSource, PageReader, may_fetch
+from cros.campaign.discovery.retitle import TITLE_AS_GIVEN, pending_retitlings
 from cros.campaign.discovery.web_text import listing_links
 from cros.core.clock import SystemClock
 from cros.core.errors import CrosError
 from cros.infrastructure.media.http_fetcher import HttpMediaFetcher
 from cros.infrastructure.media.page_reader import HttpPageReader
 from cros.infrastructure.postgres.consent import consent_store
+from cros.infrastructure.postgres.models import Campaign
 from cros.infrastructure.postgres.session import session_scope
 from cros.infrastructure.workers.tasks import ingest_campaign
 
@@ -61,6 +67,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _unplan(args.unplan)
         if args.check:
             return _check()
+        if args.retitle:
+            return _retitle(write=args.write)
         return _sweep()
     except CrosError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -82,6 +90,11 @@ def _parser() -> argparse.ArgumentParser:
         "--check", action="store_true", help="show what a sweep would follow, ingesting nothing"
     )
     action.add_argument("--sweep", action="store_true", help="read the listings and ingest")
+    action.add_argument(
+        "--retitle",
+        action="store_true",
+        help="trim the site's own name off titles already on file; shows unless --write",
+    )
 
     grant = parser.add_argument_group("recording a grant (--grant)")
     grant.add_argument("--by", help="who granted it: a name, a role, an address")
@@ -107,6 +120,13 @@ def _parser() -> argparse.ArgumentParser:
     plan.add_argument("--listing", help="the page that lists campaigns")
     plan.add_argument("--pattern", help="regex matched against a link's path")
     plan.add_argument("--max", type=int, default=25, help="most campaign pages per sweep")
+
+    repair = parser.add_argument_group("repairing titles (--retitle)")
+    repair.add_argument(
+        "--write",
+        action="store_true",
+        help="apply the trims instead of only printing them",
+    )
     return parser
 
 
@@ -338,6 +358,51 @@ def _sweep() -> int:
     print()
     print(f"{len(campaigns)} page(s) read, {ingested} new campaign(s).")
     print("Each one is at DISCOVERED: the gates, the scoring and you all still happen.")
+    return 0
+
+
+# =============================================================================
+# Repairing what is already on file
+# =============================================================================
+
+
+def _retitle(*, write: bool) -> int:
+    """Trim the site's own name off the titles already stored.
+
+    Shows by default and writes only when asked, the same way ``--check`` stands
+    in front of ``--sweep``: this rewrites the line the operator identifies a
+    campaign by, on every row at once, and a regex that trims one segment too
+    many should be read on a screen before it is kept.
+
+    The title the page gave is put on ``Campaign.extra`` under
+    ``title_as_given`` when it is overwritten, so the trim can be undone without
+    fetching the page again.
+    """
+    with session_scope() as session:
+        rows = session.execute(select(Campaign.id, Campaign.title, Campaign.url)).all()
+        repairs = pending_retitlings((row.id, row.title, row.url) for row in rows)
+        if not repairs:
+            print(f"{len(rows)} campaign(s) on file, none carrying a site name in the title.")
+            return 0
+
+        for repair in repairs:
+            print(f"  {repair.was}")
+            print(f"-> {repair.now}")
+        print()
+
+        if not write:
+            print(f"{len(repairs)} title(s) would be trimmed. Nothing was written: add --write.")
+            return 0
+
+        by_id = {repair.campaign_id: repair for repair in repairs}
+        for campaign in session.execute(select(Campaign).where(Campaign.id.in_(by_id))).scalars():
+            repair = by_id[campaign.id]
+            extra = dict(campaign.extra)
+            extra.setdefault(TITLE_AS_GIVEN, repair.was)
+            campaign.title = repair.now
+            campaign.extra = extra
+
+    print(f"{len(repairs)} title(s) trimmed. The page's own title is on extra.title_as_given.")
     return 0
 
 

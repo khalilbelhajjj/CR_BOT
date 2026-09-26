@@ -363,6 +363,24 @@ class TestTheSiteNameInTheTitle:
             == "Top-tier clips"
         )
 
+    def test_a_dash_in_the_middle_does_not_shield_the_site_name_at_the_end(self) -> None:
+        """Two titles of seventy-nine survived the repair pass, and this was why:
+        the scan runs left to right, so a spaced hyphen inside the title matched
+        before the trailing pipe did and offered everything after it - pipes
+        included - as the "trailing segment". That is not the site's name, so the
+        trim stopped one separator too early and the boilerplate stayed."""
+        for title, expected in (
+            (
+                "Join Clix & Lacy - TapCap x Clipping Campaign | CLIPPING | CLIPPING",
+                "Join Clix & Lacy - TapCap x Clipping Campaign",
+            ),
+            (
+                "Join JT - TikTok x Clipping Campaign | CLIPPING | CLIPPING",
+                "Join JT - TikTok x Clipping Campaign",
+            ),
+        ):
+            assert without_site_name(title, url="https://clipping.net/c/x") == expected
+
     def test_the_url_is_what_says_which_name_is_the_sites(self) -> None:
         """Without one, nothing is trimmed - the function has no opinion about
         which words are decoration, only about which one the host is called."""
