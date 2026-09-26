@@ -371,7 +371,17 @@ class TestFullPipeline:
             )
             assert len(rows) == 1
             assert rows[0].is_current
-            assert RulesSpec.model_validate(rows[0].rules_spec) == PARSED_SPEC
+            # Not the answer verbatim: since the per-100k fix, the parser records
+            # the unit a rate is in beside it, and an answer that states no unit
+            # is read as per-thousand - which this fixture's rate is. So the
+            # stored spec is the answer *plus* the unit it was understood in, and
+            # asserting the round trip is identity would assert that the unit is
+            # never written down.
+            stored = RulesSpec.model_validate(rows[0].rules_spec)
+            assert stored.payout.rate_basis_views == 1000
+            assert stored == PARSED_SPEC.model_copy(
+                update={"payout": PARSED_SPEC.payout.model_copy(update={"rate_basis_views": 1000})}
+            )
         finally:
             session.close()
 

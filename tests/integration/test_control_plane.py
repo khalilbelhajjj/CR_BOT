@@ -76,7 +76,12 @@ from cros.infrastructure.postgres.models import (
 )
 from cros.infrastructure.postgres.transitions import TransitionService
 from cros.infrastructure.publishing import AssistedPublisher
-from cros.infrastructure.workers import guards, measurement_tasks, publish_tasks
+from cros.infrastructure.workers import (
+    campaign_tasks,
+    guards,
+    measurement_tasks,
+    publish_tasks,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -500,6 +505,42 @@ def _events(factory: sessionmaker[Session], campaign_id: uuid.UUID) -> list[str]
 
 def _button_ids(notifier: FakeNotificationProvider) -> list[uuid.UUID]:
     return [button.action_id for button in notifier.last.buttons]
+
+
+def _actions_offered(
+    factory: sessionmaker[Session], notifier: FakeNotificationProvider
+) -> dict[str, uuid.UUID]:
+    """The actions behind the buttons just drawn, by action name.
+
+    **A label no longer identifies a transition.** Since the card's vocabulary
+    collapsed to two words, "Approve" is the clearance, the bare release or the
+    re-evaluation depending on what the campaign is parked for - which is the
+    point of it, and which means a test asking "does the card offer the
+    re-evaluation?" has to ask the row the press itself reads.
+    """
+    ids = _button_ids(notifier)
+    if not ids:
+        return {}
+    session = factory()
+    try:
+        return {
+            row.action: row.id
+            for row in session.execute(
+                select(TelegramAction).where(TelegramAction.id.in_(ids))
+            ).scalars()
+        }
+    finally:
+        session.close()
+
+
+def _button_carrying(
+    factory: sessionmaker[Session],
+    notifier: FakeNotificationProvider,
+    action: ControlAction,
+) -> uuid.UUID:
+    offered = _actions_offered(factory, notifier)
+    assert action.value in offered, f"no button carries {action.value}; offered {sorted(offered)}"
+    return offered[action.value]
 
 
 def _remedy_of(factory: sessionmaker[Session], campaign_id: uuid.UUID) -> str | None:
@@ -985,10 +1026,12 @@ class TestRemedyDrivenButtons:
         )
         control.present(campaign_id, to_user_id=OPERATOR)
 
-        labels = [button.label for button in notifier.last.buttons]
-        assert "RE-EVALUATE" in labels
-        # Superseded, not shown beside it: one decision, one button.
-        assert "Re-run gates" not in labels
+        offered = _actions_offered(factory, notifier)
+        assert ControlAction.RE_EVALUATE.value in offered
+        # Superseded, not shown beside it: one decision, one button - and since
+        # both wear the word "Approve", superseded has to be read off the row.
+        assert ControlAction.RERUN_GATES.value not in offered
+        assert [button.label for button in notifier.last.buttons] == ["Approve", "Reject"]
         assert "This campaign requires a new dedicated channel." in notifier.last.text
 
     def test_an_unrelated_parking_gets_the_ordinary_buttons(
@@ -1002,9 +1045,13 @@ class TestRemedyDrivenButtons:
         campaign_id = _campaign(factory, cleanup, state=CampaignState.REVIEW_REQUIRED)
         control.present(campaign_id, to_user_id=OPERATOR)
 
-        labels = [button.label for button in notifier.last.buttons]
-        assert "Re-run gates" in labels
-        assert "RE-EVALUATE" not in labels
+        offered = _actions_offered(factory, notifier)
+        assert ControlAction.RERUN_GATES.value in offered
+        assert ControlAction.RE_EVALUATE.value not in offered
+        # The same two words as the card above: what differs is the transition
+        # behind them, which is exactly what the operator should not have to
+        # work out from a verb.
+        assert [button.label for button in notifier.last.buttons] == ["Approve", "Reject"]
         assert "channel" not in notifier.last.text
 
     def test_re_evaluating_re_enters_at_the_first_gate(
@@ -1022,9 +1069,9 @@ class TestRemedyDrivenButtons:
             remedy=Remedy.NEW_CHANNEL,
         )
         control.present(campaign_id, to_user_id=OPERATOR)
-        button = next(b for b in notifier.last.buttons if b.label == "RE-EVALUATE")
+        button = _button_carrying(factory, notifier, ControlAction.RE_EVALUATE)
 
-        outcome = control.press(button.action_id, by_user_id=OPERATOR)
+        outcome = control.press(button, by_user_id=OPERATOR)
 
         assert outcome.applied
         assert outcome.to_state == CampaignState.ETHICAL_REVIEW
@@ -1053,8 +1100,8 @@ class TestRemedyDrivenButtons:
         assert _remedy_of(factory, campaign_id) == Remedy.NEW_CHANNEL.value
 
         control.present(campaign_id, to_user_id=OPERATOR)
-        button = next(b for b in notifier.last.buttons if b.label == "RE-EVALUATE")
-        control.press(button.action_id, by_user_id=OPERATOR)
+        button = _button_carrying(factory, notifier, ControlAction.RE_EVALUATE)
+        control.press(button, by_user_id=OPERATOR)
 
         assert _remedy_of(factory, campaign_id) is None
 
@@ -1077,9 +1124,9 @@ class TestRemedyDrivenButtons:
             remedy=Remedy.NEW_CHANNEL,
         )
         control.present(campaign_id, to_user_id=OPERATOR)
-        button = next(b for b in notifier.last.buttons if b.label == "RE-EVALUATE")
+        button = _button_carrying(factory, notifier, ControlAction.RE_EVALUATE)
 
-        control.press(button.action_id, by_user_id=OPERATOR)  # first press moves it
+        control.press(button, by_user_id=OPERATOR)  # first press moves it
         control.present(campaign_id, to_user_id=OPERATOR)
         second = _campaign(
             factory,
@@ -1088,11 +1135,11 @@ class TestRemedyDrivenButtons:
             remedy=Remedy.NEW_CHANNEL,
         )
         control.present(second, to_user_id=OPERATOR)
-        stale = next(b for b in notifier.last.buttons if b.label == "RE-EVALUATE")
-        control.press(stale.action_id, by_user_id=OPERATOR)
+        stale = _button_carrying(factory, notifier, ControlAction.RE_EVALUATE)
+        control.press(stale, by_user_id=OPERATOR)
 
         with pytest.raises(ActionAlreadyConsumedError):
-            control.press(stale.action_id, by_user_id=OPERATOR)
+            control.press(stale, by_user_id=OPERATOR)
 
 
 # =============================================================================
@@ -1521,7 +1568,7 @@ class TestKillSwitch:
 
 
 class TestReleasingAParkedCampaign:
-    def test_re_parse_sends_the_campaign_back_before_the_parser(
+    def test_re_parsing_is_not_on_the_card_and_still_goes_back_before_the_parser(
         self,
         control: ControlPlane,
         notifier: FakeNotificationProvider,
@@ -1533,16 +1580,23 @@ class TestReleasingAParkedCampaign:
         Re-entering at ETHICAL_REVIEW re-judges the same cached parse and parks
         it again, for ever. DEDUPED is before the parser, so the brief is read
         again - and it is still before the ethical gate, so nothing is skipped.
+
+        The card no longer offers it: re-reading a brief is not one of the two
+        decisions a card is for, so it is `off_card` and reached from the
+        terminal. Both halves are asserted here, because "not on the card" is
+        only acceptable while the transition itself still works.
         """
         campaign_id = _campaign(factory, cleanup, state=CampaignState.REVIEW_REQUIRED)
         control.present(campaign_id, to_user_id=OPERATOR)
 
-        labels = [button.label for button in notifier.last.buttons]
-        reparse = notifier.last.buttons[labels.index("Re-parse the brief")]
+        assert ControlAction.REPARSE.value not in _actions_offered(factory, notifier)
 
-        outcome = control.press(reparse.action_id, by_user_id=OPERATOR)
+        campaign_tasks.reparse_brief(
+            campaign_id,
+            reason="The rate was read in the wrong unit.",
+            actor=Actor.human("tests"),
+        )
 
-        assert outcome.applied
         assert _state_of(factory, campaign_id) == CampaignState.DEDUPED
 
     def test_re_running_the_gates_lands_inside_the_ethical_gate(
@@ -1555,10 +1609,9 @@ class TestReleasingAParkedCampaign:
         campaign_id = _campaign(factory, cleanup, state=CampaignState.REVIEW_REQUIRED)
         control.present(campaign_id, to_user_id=OPERATOR)
 
-        labels = [button.label for button in notifier.last.buttons]
-        rerun = notifier.last.buttons[labels.index("Re-run gates")]
+        rerun = _button_carrying(factory, notifier, ControlAction.RERUN_GATES)
 
-        control.press(rerun.action_id, by_user_id=OPERATOR)
+        control.press(rerun, by_user_id=OPERATOR)
         assert _state_of(factory, campaign_id) == CampaignState.ETHICAL_REVIEW
 
     def test_the_destructive_choice_is_offered_last(
@@ -1570,7 +1623,12 @@ class TestReleasingAParkedCampaign:
     ) -> None:
         campaign_id = _campaign(factory, cleanup, state=CampaignState.REVIEW_REQUIRED)
         control.present(campaign_id, to_user_id=OPERATOR)
-        assert notifier.last.buttons[-1].label == "Discard"
+        # The word is "Reject" now - the same word the same decision carries at
+        # RECOMMENDED - and what this holds down is the position, not the verb.
+        assert notifier.last.buttons[-1].label == "Reject"
+        assert _actions_offered(factory, notifier)[ControlAction.DISCARD.value] == (
+            notifier.last.buttons[-1].action_id
+        )
 
 
 # =============================================================================
@@ -2418,9 +2476,9 @@ class TestReleasingAFlagFromTheCard:
 
         plane.present(campaign_id, to_user_id=OPERATOR)
 
-        spec = prompt_for(ControlAction.CLEAR_ETHICAL_FLAG)
-        assert spec is not None
-        assert spec.label not in {button.label for button in notifier.last.buttons}
+        # Read off the row rather than off the label: the clearance and the bare
+        # release both say "Approve", so the word cannot say which one was drawn.
+        assert ControlAction.CLEAR_ETHICAL_FLAG.value not in _actions_offered(factory, notifier)
 
     def test_an_unwired_plane_offers_nothing_rather_than_a_button_that_raises(
         self,
@@ -2433,9 +2491,7 @@ class TestReleasingAFlagFromTheCard:
 
         control.present(campaign_id, to_user_id=OPERATOR)
 
-        spec = prompt_for(ControlAction.CLEAR_ETHICAL_FLAG)
-        assert spec is not None
-        assert spec.label not in {button.label for button in notifier.last.buttons}
+        assert ControlAction.CLEAR_ETHICAL_FLAG.value not in _actions_offered(factory, notifier)
 
     def test_the_answer_reaches_the_gate_with_the_operator_on_it(
         self,
@@ -2540,6 +2596,14 @@ def test_every_action_is_offered_from_the_state_it_declares(
             continue
 
         spec = spec_for(action)
+        if spec.off_card:
+            # Legal, and not a decision a card makes. Walked as "must not be
+            # minted" rather than skipped, so the flag cannot quietly take an
+            # action off the card that belongs on one.
+            entity_id = _campaign(factory, cleanup, state=spec.expected_state)
+            control.present(entity_id, to_user_id=OPERATOR)
+            _assert_never_offered(factory, entity_id, action)
+            continue
         if spec.requires_payload:
             # Not offerable from a state, so it is minted by the card that
             # holds the missing fact. Walked here anyway: the point of going
@@ -2560,6 +2624,28 @@ def test_every_action_is_offered_from_the_state_it_declares(
             control.present(entity_id, to_user_id=OPERATOR)
 
         _assert_offered_once(factory, entity_id, action, spec.expected_state)
+
+
+def _assert_never_offered(
+    factory: sessionmaker[Session],
+    entity_id: uuid.UUID,
+    action: ControlAction,
+) -> None:
+    session = factory()
+    try:
+        stored = (
+            session.execute(
+                select(TelegramAction).where(
+                    TelegramAction.entity_id == entity_id,
+                    TelegramAction.action == action.value,
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert stored == [], f"{action} is off the card and was minted anyway"
+    finally:
+        session.close()
 
 
 def _assert_offered_once(
