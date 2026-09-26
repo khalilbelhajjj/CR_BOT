@@ -1,5 +1,185 @@
 # Resume here
 
+**2026-09-26, twenty-fifth session: seven commits, all of them about what a
+person actually reads. A rate printed as a constant's name, a title that said
+the site's name twice, a score on one parked campaign out of eighty-two, four
+verbs on a card where the operator wanted two - and then the board was given a
+button that goes and looks, and eyes to notice what it found.**
+
+## 1. The card's own words (`8db4c0d`, `994c2f9`)
+
+`_rate_cell` knew one phrase - "per 1k" for anything ending in CPM - and fell
+back to `payout_model.lower()` for every other model the enum holds, so the
+clipping campaigns printed **`per_thousand_views`** at the operator, beside the
+figure that gives it meaning. `_PAYOUT_UNITS` now names each model in the words
+a person would use; an unmapped model reads as its own name with the underscores
+removed, deliberately awkward rather than quietly borrowing a neighbour's unit.
+`payout_unit_phrase` sits beside `PayoutModel` rather than in the board, because
+the first version of this fix landed on the board only and left the phone
+printing the constant for the same number (`c794a27` moved it).
+
+Titles: every clipping.net campaign read `... | CLIPPING | CLIPPING`, the site's
+boilerplate twice, on the line read first, next to a card that already names the
+site. `without_site_name` drops a *trailing* segment only when it matches the
+host's own name ignoring case, spacing and punctuation - "CLIPPING" goes, "Dear
+Van Gogh Clip" stays, nothing in the middle is touched, a title that is only the
+site's name is left alone because a poor title is still the one the page gave,
+and a hyphen without spaces is not a separator.
+
+## 2. One navigation bar on four pages (`ea28378`)
+
+The clip queue offered "Campaigns / Money / JSON" - its own names for two of the
+four pages, no route to Accounts at all - while the board and accounts page drew
+four links in a sticky header and the ledger drew four somewhere else. A link
+was replacing the navigation instead of moving within it. `NAV_PAGES` is the
+list, `_nav` draws it, `_NAV_CSS` styles it, four pages call the one function,
+and adding a page is adding a line. Raw endpoints sit at the far end in a
+monospace face, and "Status" is `status.json` now, because it read like the pages
+beside it and dropped whoever pressed it into JSON on a white background.
+
+## 3. The parse cache had to be told the fix existed (`62e6332`)
+
+The per-100k division from `1979018` reached **nothing already on file**: the
+cache is keyed on the parser version string, so any brief read before it was
+handed its old spec straight back - the rate a hundred times too high included,
+and a `rate_basis_views` that could not have been there. `1.2` -> `1.3`
+monolithic, `s1.0` -> `s1.1` sectioned, bumped independently because they answer
+different questions and must not collide in that cache.
+
+## 4. "y a pas tous des scores sur eux" - 81 of 82 (`58ba180`)
+
+True, and not the engine's fault: `_view` and `board.row()` both read the row the
+*scoring gate* writes, and a campaign parked before that gate has none. All 82 at
+`REVIEW_REQUIRED` had a parsed spec the whole time, and `preview_score` - pure,
+writing nothing - had existed since the CLI needed it. The board was never
+asking. It asks now on both surfaces: **5 scores became 92 of 122 rows**, the
+remaining 30 being campaigns nobody has read, which have no spec to price and
+say so where the rate would be. `estimate_score` is the session-sharing half, so
+sixty rows are sixty computations on one connection. `score_is_estimate` travels
+on the view, because a stored score is an audited artefact pinned to the content
+hash it judged and an estimate is arithmetic on the spec as it stands - the same
+when reading a rate, not the same when arguing about a decision six months later.
+
+## 5. "je veux seulement ces deux la" (`c794a27`)
+
+Approve and Reject existed only at `RECOMMENDED` - 3 campaigns of 124 - and the
+82 parked ones were offered "Re-run gates", "RE-EVALUATE", "Send back for
+re-parsing" and "Discard". **The one that looked like approval also did
+nothing**: the ethical review is cached on (content_hash, policy_version), so a
+release naming no finding re-ran the gate, met the identical verdict and parked
+the campaign again. It was not broken, it was looping.
+
+The vocabulary is two words now. From `REVIEW_REQUIRED`, "Approve" is the
+clearance where a finding is on file and the bare release where there is none -
+the clearance supersedes, so the word appears once - and "Reject" is what
+"Discard" was. What it must never have become is a third path past the gates:
+every minted token still names a transition whose target is a gate or an
+abandonment, asserted by `test_no_card_offers_a_way_past_the_gates`. The
+clearance still asks its question, because `clear_findings` refuses an empty
+reason on purpose - in six months that sentence is the only record of what was
+checked - so the sentence arrives prefilled in the box rather than applied behind
+the button, and what reaches the audit trail is something the operator saw and
+sent. `suggested_reply` is offered for exactly that one question; every other
+reply is a *fact*, and a prefilled fact is a guess wearing the operator's
+authority. Re-parsing left the card and stayed reachable: `ActionSpec.off_card`
+marks a transition that is legal but is not a decision about the campaign, and
+`cros.cli.review --reparse` is how it is reached.
+
+## 6. Refresh, and noticing (`7d8b6da`)
+
+The scraping has run by itself since `79e1fe8`, once a day - right for a machine,
+wrong for a person who has just heard of a platform. Bringing a sweep forward
+meant somebody else's shell, and learning what it found meant pressing F5 on the
+chance that it had.
+
+- **`POST /board/refresh` runs what beat runs.** `discovery_runs` is the single
+  table of sources: beat derives its schedule from it and a press dispatches the
+  enabled ones, so "what the timer does" and "what the button does" cannot drift
+  into two answers. A switched-off source is *reported*, not silently skipped -
+  "found nothing" and "nothing was looked at, because the mailbox is off" are
+  different facts. Dispatch is by name and the names are asserted against the
+  registry, because an unregistered name is a message the worker discards: a
+  button that says "looking now" and looks at nothing. It decides nothing -
+  ingest, dedupe, parse, stop where a human is owed a decision.
+- **`GET /board/pulse` is one group-by and two aggregates** against a fingerprint
+  baked into the page at render time. Deliberately not `/board.json`, which is
+  sixty rows each carrying a spec lookup, a score lookup and an estimate priced
+  on the spot - asking that every fifteen seconds to learn whether a sixty-first
+  campaign arrived would price the whole board to answer yes/no. The tab reloads
+  rather than patching rows in, because every row is rendered on the server and a
+  client re-deriving any of it would be a second renderer. It waits while a card
+  is open or a field is half-typed: one of those inputs is a clearance reason.
+- The bug that fell out of reading the page: the board interpolated its own
+  `<nav>` *inside* the `<style>` block, mid-rule, so the page that matters most
+  drew no navigation while the other three drew theirs. Every existing test
+  called `_nav` directly and so saw nothing; the new one asserts the bar is in
+  the body of all four rendered pages.
+
+Verified live: a press named both sources read and the one that is not, the
+worker took all three tasks with no "unregistered", `poll_listings` ingested 25
+and `scrape_sites` 2 with 48 duplicates and 0 failures, and the board went
+126 -> 153 with the fingerprint moving - an open tab reloading itself. 3308
+tests, 29 of them the board against a real Postgres; ruff and mypy clean.
+
+## 7. Then the stack sat dark for twelve hours, and this is the trap
+
+Picked up the evening of the 26th and found **one container running: `control`.**
+`api`, `worker`, `beat`, `postgres`, `redis` and `minio` had all exited around
+10:40 - the minute of the last commit - and had not come back, through a reboot
+that brought Docker Desktop and `control` up by themselves.
+
+The twenty-fourth session's note says the containers "come back by themselves
+once the engine is up". That is true of a crash and of an engine restart, and
+**false after a session-end `docker compose stop`**: a manual stop marks the
+container stopped, and `unless-stopped` means exactly what it says. `control` was
+the one left running on purpose, so `control` is the one that returned - the
+evidence looked like a restart policy working while the automation it exists to
+watch over was switched off.
+
+So the discovery that runs on a timer did not run today after 10:40. Nothing was
+lost - the schedule is on the `beat-schedule` volume and the next window is
+tomorrow morning - but the shape is the project's recurring one: no error
+anywhere, and the thing simply did not happen. **End a session with
+`docker compose up -d`, or with nothing at all; never with `stop`**, and when a
+session opens read `docker compose ps -a` rather than `ps`, because the services
+that matter are the ones `ps` does not list.
+
+Brought the stack back up this evening and confirmed it from outside: all nine
+services up, the four health checks green, `/ready` 200 with postgres, redis and
+storage all ok, `/board` 200, `/board/pulse` serving a fingerprint over 153
+campaigns - 96 waiting, 149 open, 51 unread - and `ollama` answering on the host
+with `llama3.1` loaded.
+
+## Still open
+
+- **The re-parse pass is the biggest concrete loose end, and the one blocking
+  honest numbers.** Every spec parsed before `1979018` carries no
+  `rate_basis_views` and, where the page quoted per-100k, a rate that may be a
+  hundred times too high; the version bump in `62e6332` means a re-parse will now
+  actually produce a new spec rather than the cached one. `cros.cli.review
+  --reparse` is the route. It is ~19 model calls per campaign at roughly a minute
+  each against the local 8B, so 150 campaigns is not an afternoon - it wants
+  batching and a decision about which campaigns are worth the hours.
+- Older campaigns' `raw_brief`/`unparsed_clauses` still hold scraper leftovers
+  from before `ContentRewards.brief_from()` worked; the same pass would clear it.
+- The catch-all's calibration on an 8B model remains a soft, ongoing question,
+  and the twenty-third session's residual stands: it can land on
+  `REVIEW_REQUIRED` grounded in a real fact from the brief, which is what that
+  state is for.
+- `DEPLOY.md` still predates the local model - 2 ARM cores cannot run
+  `llama3.1:8b`, so moving to the Hetzner box means paying per brief again. The
+  laptop being on is what the automation costs instead.
+- Whop and clipping.net are still read through `poll_listings` rather than a
+  declared scraper; `site_catalog.py` has two entries and three domains are
+  permitted.
+- Vyro: still no reply (sent 2026-09-21). `cros_test` still holds ~3.5k leftover
+  clips; the Drive token is still dead.
+- Email ingestion (see "The three upgrades") is still the next thing to build,
+  and `discovery_runs` now has the row shape for it - the mailbox is the source
+  `/board/refresh` already reports as switched off.
+
+---
+
 **2026-09-25, twenty-fourth session: the rate was being read in the wrong unit,
 and then the operator said the scraping still was not happening by itself. It
 was not. Nothing had ever scraped on a timer.**
