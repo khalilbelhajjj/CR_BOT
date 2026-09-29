@@ -46,20 +46,46 @@ done, in its order, and it turned up two more things that were not true.
    verification did not fail, it lied. Documented in `.env.example`; **count what
    ran, not whether it passed.**
 
-### The next thing, and it is a decision rather than a task
+### The next thing, and it is now built rather than a decision
 
-**Tonight's pass cannot clean the briefs, only the specs.** `--reparse` sends a
-campaign to `DEDUPED` and the parse runs off the *stored* `raw_brief`
-(`campaign_tasks.py:489`); nothing re-fetches. So `readable_text` reaches only
+**Tonight's pass cleans the specs and cannot clean the briefs.** `--reparse`
+sends a campaign to `DEDUPED` and the parse runs off the *stored* `raw_brief`
+(`campaign_tasks.py`); nothing re-fetches. So `readable_text` reaches only
 campaigns discovered after the rebuild, and the 82 clipping.net briefs on file
 still average 1635 characters where the same page now reads as 355 - about 78% of
 every stored brief is navigation. The pass is still worth its twelve hours: it is
 what fixes `rate_basis_views` and the per-100k rate. It just does not fix this.
 
-There is no re-fetch pass, and the one existing mechanism that would re-fetch is
-also the decision: **declaring clipping.net in `site_catalog.py`**. The research
-is done and the block is not written, because writing it has a data consequence
-the operator should choose rather than inherit.
+`cros.cli.review --refetch ID` and `--refetch-all` (`8c7827f`) are what does.
+Dry unless `--write`, parked campaigns only, consent read again rather than
+inherited from discovery. **`--refetch-all` is one process on purpose**: the rate
+a grant promises is kept by a budget living on one `GuardedReader` *instance*, so
+a shell loop around the single-campaign form would start a fresh budget per
+campaign and keep no promise at all across 82 of them. `reparse_backlog.sh` is a
+shell loop safely because re-parsing makes no request; this cannot be.
+
+Nothing has been run against the real campaigns. Start with
+`--refetch-all --host clipping.net --limit 2` and read the summary before
+widening it, and run it **after** tonight's re-parse finishes rather than beside
+it - both walk the same campaigns.
+
+#### A correction, because this file said the opposite last night
+
+The entry here claimed that declaring clipping.net in `site_catalog.py` would
+re-discover the platform's whole inventory as new campaigns, on the grounds that
+`content_hash` could not dedupe text `readable_text` had made different. **The
+content-hash half is true and the conclusion is wrong**, and the thing that makes
+it wrong is the check written for exactly this case: `_same_page` matches on the
+*canonical URL*, across sources, and abandons the newcomer before it is parsed -
+"a different brief for the same page", the defect that burned 1.80 USD in an hour
+on 2026-09-08. `test_a_second_route_to_one_page_is_abandoned_before_it_is_parsed`
+pins it.
+
+So declaring clipping.net would duplicate nothing - and, for the same reason,
+would clean nothing either: every fresh read would be abandoned against the
+campaign already on file. It is inert for the furniture problem, which is why
+`--refetch` exists and is not an alternative to it. The research still stands and
+is still worth doing on its own merits, for discovery rather than repair:
 
 - **The board is the sitemap, not `/campaigns`.** `/campaigns` is a marketing
   page - its streamed payload is `(marketing)/campaigns` and `CampaignsHero`,
@@ -67,16 +93,11 @@ the operator should choose rather than inherit.
   **81 are `/c/<slug>` campaigns**, and `/sitemap.xml` is already inside the
   recorded grant's scope. `locations_in()` already reads that shape.
 - **No facts and no title from the listing.** A sitemap carries neither. Leaving
-  `SiteEntry.title` empty is correct rather than lazy: `site_source.py:234` falls
+  `SiteEntry.title` empty is correct rather than lazy: `site_source.py` falls
   back to the detail page's own `<title>`, so nothing needs inventing from a slug.
-- **The consequence to decide.** `site_id` lands in `campaigns.source` as
-  `site:<id>`, and the 82 on file are `listing:clipping.net`. Those 81 campaigns
-  would arrive as *new* - and `content_hash` will not dedupe them, because
-  `readable_text` makes the brief genuinely different text. So it re-fetches
-  every clipping.net brief clean, and it duplicates the platform's whole
-  inventory. **Either a deliberate migration or a mess, depending on whether
-  anybody decided it.** The alternative is a re-fetch pass that rewrites
-  `raw_brief` in place, which is more code and no duplicates.
+- **What it would actually buy** is the 81st campaign and every one after it
+  arriving on a timer instead of by hand, which is what `poll_listings` does for
+  the platform today at a generic quality. Worth doing, and not urgent.
 ## 1. The pass could not have worked, and the reason was the image
 
 `--reparse` did not exist inside the container: `cros-worker` and `cros-beat`
