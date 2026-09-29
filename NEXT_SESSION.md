@@ -70,6 +70,45 @@ done, in its order, and it turned up three more things that were not true.
    could have found it, because both were speaking the vocabulary the code
    already agreed on. Worth remembering the next time a feature looks finished
    because the suite is green.
+### When the pass says 72/72, that is not the same as "none left behind"
+
+`scripts/reparse_backlog.sh` selects `state = 'REVIEW_REQUIRED'`, and
+`--reparse` refuses anything else - so a campaign a stall leaves sitting in
+`DEDUPED` is not in the next run's list either. The script's "resumable: kill it
+and run it again" is true of the campaigns that *succeeded* and not of the ones
+that did not, which is the wrong way round.
+
+One stalled this way at 02:11 on the 29th: ollama was unreachable for one campaign
+(`Temporary failure in name resolution` on `host.docker.internal` - transient, the
+next campaign was fine), and it stayed at `DEDUPED`/`s1.0`. So **check by version
+and not by the pass's own count** when it finishes:
+
+```sql
+select c.state, r.parser_version, count(*)
+from campaigns c join campaign_rules r on r.campaign_id = c.id and r.is_current
+where r.parser_version not in ('1.3','s1.1')
+group by 1, 2 order by 3 desc;
+```
+
+**They are not lost, and the recovery is the sweeper rather than the pass.**
+`DEDUPED` is a key of the pipeline's own `STEPS` table, so it is a machine state
+and therefore sweepable, and advancing one re-parses it at the current version.
+It is just slow: the sweeper's candidate window is `batch_size * 4` = 4 rows,
+oldest `state_changed_at` first, one swept per tick.
+
+Which is also why there is a backlog in front of them that is nothing to do with
+this pass: 6 campaigns at `DISCOVERED` and 6 at `DEDUPED`, all from **2026-09-26
+21:38-23:27**, i.e. from before the twelve-hour outage. They have not moved
+because the stack was down for two days and, since it came back, ollama has been
+saturated by the re-parse. Expect them to clear on their own once it finishes -
+and if they have not, that is the thing to look at, not a re-run of the pass.
+
+Fixing the selection means editing `reparse_backlog.sh` to take
+`REVIEW_REQUIRED` *and* `DEDUPED` behind the version, dispatching the second
+group by advancing rather than by `--reparse`. **Not done, deliberately: bash
+reads a script as it runs it, so editing that file while the pass is walking
+would corrupt the run in flight.** After it finishes.
+
 ### The next thing, and it is now built rather than a decision
 
 **Tonight's pass cleans the specs and cannot clean the briefs.** `--reparse`
