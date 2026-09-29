@@ -1128,6 +1128,8 @@ def refetch_brief(
         )
 
     from cros.campaign.discovery.listing_source import MIN_PAGE_CHARS
+    from cros.campaign.discovery.site_source import MATERIALS
+    from cros.campaign.discovery.web_text import material_links
     from cros.infrastructure.media.http_fetcher import HttpMediaFetcher
     from cros.infrastructure.media.page_reader import HttpPageReader
     from cros.infrastructure.postgres.consent import consent_store
@@ -1170,6 +1172,11 @@ def refetch_brief(
         }
 
     text = _brief_text_of(html, source=source)
+    # Off the same fetch, and off the HTML rather than the text: a campaign's
+    # reference folder is the brand's brief for the clip itself, and turning
+    # the page into text is exactly what drops its address. 80 of the 168
+    # campaigns on file mention reference material and 3 still carry a URL.
+    materials = material_links(html, base_url=url)
     if len(text) < MIN_PAGE_CHARS:
         # The ingresses' own floor, read the same way: a page with nothing left
         # once its furniture is gone is an interstitial, a consent wall or a
@@ -1191,6 +1198,7 @@ def refetch_brief(
         "was_chars": len(stored),
         "now_chars": len(text),
         "removed_chars": len(stored) - len(text),
+        "materials": len(materials),
     }
 
     with session_scope() as session:
@@ -1216,6 +1224,14 @@ def refetch_brief(
             return answer | {"outcome": "changed_under_us"}
         campaign.raw_brief = text
         campaign.content_hash = digest
+        # Replaced rather than merged, and only the one key: this is what the
+        # page says *now*, and a folder the brand has taken down is not a link
+        # to keep offering. A fresh dict because assigning is what marks a
+        # ``jsonb`` column dirty.
+        campaign.extra = {
+            **(campaign.extra or {}),
+            MATERIALS: [[label, href] for label, href in materials],
+        }
 
     logger.info("refetch.stored", **answer)
     # Only now, and by the ordinary route. Both caches miss by construction: the
@@ -1293,6 +1309,7 @@ def refetch_parked(
 
     outcomes: dict[str, int] = {}
     removed = 0
+    materials_found = 0
     for campaign_id in ids:
         try:
             result = refetch_brief(
@@ -1309,11 +1326,13 @@ def refetch_parked(
         outcome = str(result["outcome"])
         outcomes[outcome] = outcomes.get(outcome, 0) + 1
         removed += int(result.get("removed_chars", 0) or 0)
+        materials_found += int(result.get("materials", 0) or 0)
 
     summary = {
         "considered": len(ids),
         "written": write,
         "removed_chars": removed,
+        "materials": materials_found,
         "outcomes": outcomes,
     }
     logger.info("refetch_pass.done", **summary)

@@ -272,6 +272,136 @@ def links_in(html: str, *, base_url: str) -> tuple[str, ...]:
     return tuple(seen)
 
 
+#: Where a brand actually puts the footage and the rules. An allowlist rather
+#: than "every link that leaves the site", and the difference matters: a
+#: campaign page also links to the platform's own pages, the brand's Instagram
+#: and a cookie policy, and putting those on a card would bury the one link the
+#: operator needs under six they do not. A host missing from this list costs a
+#: link nobody sees - visible on the page, one line to fix - while "every
+#: outbound link" costs the card.
+#:
+#: Matched on the registrable tail, so ``drive.google.com`` and
+#: ``www.dropbox.com`` both count and ``drive.google.com.evil.test`` does not.
+_MATERIAL_HOSTS: Final[tuple[str, ...]] = (
+    "drive.google.com",
+    "docs.google.com",
+    "dropbox.com",
+    "wetransfer.com",
+    "we.tl",
+    "notion.so",
+    "notion.site",
+    "mega.nz",
+    "onedrive.live.com",
+    "1drv.ms",
+    "frame.io",
+)
+
+#: An anchor and the words inside it. ``.*?`` across newlines because a link
+#: whose label sits on its own line is the normal shape of formatted markup.
+_ANCHOR: Final[re.Pattern[str]] = re.compile(r"<a\b([^>]*)>(.*?)</a\s*>", re.IGNORECASE | re.DOTALL)
+
+#: The same alternation as :data:`_HREF` without its ``<a`` prefix, for reading
+#: an attribute list that has already been cut out of its tag.
+_HREF_ATTR: Final[re.Pattern[str]] = re.compile(
+    r"""\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s">]+))""", re.IGNORECASE
+)
+
+#: A bare material URL anywhere in the document, for the pages that never put
+#: one in an anchor. Bounded by the quote and bracket characters that end a URL
+#: inside JSON, and by whitespace and ``<`` for the rest.
+_BARE_URL: Final[re.Pattern[str]] = re.compile(r"""https?://[^\s"'<>\\)\]}]+""", re.IGNORECASE)
+
+#: A label long enough to be a paragraph is not a label. The whole anchor is
+#: kept as the link; only what is *printed on the card* is bounded.
+_MAX_LABEL_CHARS: Final[int] = 80
+
+
+def material_links(html: str, *, base_url: str) -> tuple[tuple[str, str], ...]:
+    """The campaign's reference material, as ``(label, url)`` in page order.
+
+    **The one thing text extraction destroys and nobody can reconstruct.** A
+    campaign page says *"Reference materials: Google Drive"* and the words
+    survive into the brief; the ``href`` does not, because every ingress here
+    stores text. Measured on the campaigns on file 2026-09-29: 80 of 168 briefs
+    mention reference material, 31 name Google Drive, and **3** still carry a
+    URL - the other 28 kept the words and lost the address. That folder is where
+    the brand puts the footage to clip and the rules for clipping it, so losing
+    it means the operator has approved a campaign they cannot start.
+
+    Read from the HTML before it becomes text, for that reason, and handed
+    around the way ``SiteEntry.facts`` is: **it decides nothing.** No rate, no
+    score, no gate reads this. It reaches a human's eyes, labelled as the
+    page's own claim about where its materials are.
+
+    **Never fetched by CROS, and that is not an omission.** Consent is recorded
+    per host, and a grant to read ``clipping.net`` is not a grant to read a
+    Google Drive folder somebody linked from it - nor is the folder's owner the
+    platform that gave permission. These links are shown so a person can open
+    them. Following one automatically would be the whole consent subsystem
+    walked around by way of somebody else's anchor tag.
+
+    Only ``http`` and ``https`` survive, as in :func:`links_in`: the label comes
+    off a page nobody here controls, and a ``javascript:`` href rendered into an
+    operator's browser is the one way a scraped page could reach back.
+    """
+    found: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    for match in _ANCHOR.finditer(html):
+        raw = _HREF_ATTR.search(match.group(1))
+        if raw is None:
+            continue
+        href = next((group for group in raw.groups() if group is not None), "").strip()
+        if not href:
+            continue
+        for entity, character in _ENTITIES:
+            href = href.replace(entity, character)
+
+        parts = urlsplit(urljoin(base_url, href))
+        if parts.scheme not in ("http", "https"):
+            continue
+        host = (parts.hostname or "").lower()
+        if not any(host == known or host.endswith(f".{known}") for known in _MATERIAL_HOSTS):
+            continue
+
+        url = urlunsplit((parts.scheme, parts.netloc, parts.path, parts.query, ""))
+        if url in seen:
+            continue
+        seen.add(url)
+        # Or the host when the anchor is an image: a brand that links its
+        # folder from a thumbnail has still linked it.
+        # The anchor's own words, whitespace collapsed - not ``_squashed``,
+        # which lowercases and drops everything but letters and digits because
+        # it exists to *compare* site names. Put through it, "Google Drive"
+        # reaches the operator as "googledrive".
+        label = " ".join(strip_html(match.group(2)).split())[:_MAX_LABEL_CHARS] or host
+        found.append((label, url))
+
+    # Then the rest of the document, for the sites that never render an anchor.
+    # A React page streams its own data as JSON inside ``<script>``, and on
+    # contentrewards.com the campaign's asset folder is in there as a
+    # ``brandAsset`` - on a page whose *anchors* a fetch can also see, but the
+    # two are not the same set and the one that matters is whichever the site
+    # happens to use. There is no label to take here, so the host stands in.
+    for match in _BARE_URL.finditer(html):
+        candidate = match.group(0)
+        for entity, character in _ENTITIES:
+            candidate = candidate.replace(entity, character)
+        parts = urlsplit(candidate)
+        if parts.scheme not in ("http", "https"):
+            continue
+        host = (parts.hostname or "").lower()
+        if not any(host == known or host.endswith(f".{known}") for known in _MATERIAL_HOSTS):
+            continue
+        url = urlunsplit((parts.scheme, parts.netloc, parts.path, parts.query, ""))
+        if url in seen:
+            continue
+        seen.add(url)
+        found.append((host, url))
+
+    return tuple(found)
+
+
 def listing_links(document: str, *, base_url: str) -> tuple[str, ...]:
     """What a listing points at, whichever kind of listing it is.
 

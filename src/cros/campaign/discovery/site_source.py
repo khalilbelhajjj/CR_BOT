@@ -46,7 +46,7 @@ from cros.campaign.discovery.sites import (
     site,
 )
 from cros.campaign.discovery.trust import TrustLevel, truncate
-from cros.campaign.discovery.web_text import page_title, readable_text
+from cros.campaign.discovery.web_text import material_links, page_title, readable_text
 from cros.core.clock import Clock, SystemClock
 from cros.core.errors import CrosError, UnsupportedCapabilityError
 from cros.core.logging import get_logger
@@ -68,6 +68,17 @@ LISTING_FACTS: Final[str] = "listing_facts"
 #: the format; the site's own :attr:`~cros.campaign.discovery.sites.
 #: ClippingSiteScraper.fact_labels` is what puts the order back.
 LISTING_PREFIX: Final[str] = "listing."
+
+#: Key on ``Campaign.extra`` holding where the campaign's own page says its
+#: footage and its rules are: ``[[label, url], ...]``, in page order.
+#:
+#: Beside the facts above and read the same way - **by a person, and by nothing
+#: that decides.** The difference is that a fact is a claim and this is an
+#: address: the operator cannot start a campaign without it, because that folder
+#: is the brand's brief for the clip itself. Text extraction destroys it (the
+#: words "Google Drive" survive, the ``href`` does not), which is why it is read
+#: off the HTML and carried here rather than left in the brief.
+MATERIALS: Final[str] = "materials"
 
 #: A brief shorter than this is not a brief. The same floor the listing ingress
 #: uses and for the same reason: sites serve interstitials, consent walls and
@@ -249,6 +260,7 @@ class SiteScrapeSource:
             # terms of the offer, and a parser handed them records them as
             # clauses it could not parse, which is a human tap spent on a
             # scoreboard. See ``ClippingSiteScraper.brief_ends_at``.
+            materials = material_links(html, base_url=entry.url)
             text = scraper.brief_from(readable_text(html))
             title = entry.title or page_title(html) or entry.url
         elif scraper.reads_detail_pages:
@@ -266,6 +278,8 @@ class SiteScrapeSource:
             # carries the rate and the platform.
             text = f"{entry.title}\n\n{entry.description}".strip()
             title = entry.title
+            # No page was read, so there is no page to have linked anything.
+            materials = ()
 
         if len(text) < MIN_BRIEF_CHARS:
             logger.info(
@@ -339,8 +353,33 @@ class SiteScrapeSource:
                 # with the rate on purpose, and that ordering is information.
                 # A JSON array keeps it.
                 LISTING_FACTS: [[label, value] for label, value in entry.facts.items()],
+                # Where the brand put the footage and the rules for it. A list
+                # of pairs for the same ordering reason as the facts above, and
+                # read off ``html`` rather than ``text`` because stripping tags
+                # is exactly what loses an address.
+                MATERIALS: [[label, url] for label, url in materials],
             },
         )
+
+
+def materials_of(extra: Mapping[str, object] | None) -> tuple[tuple[str, str], ...]:
+    """Where a campaign's page said its footage and rules are, for a reader.
+
+    Pairs of ``(label, url)``. Only ``http`` and ``https`` survive here as well
+    as at extraction, because a row can be older than the extractor that wrote
+    it and this is what a browser is handed.
+    """
+    extra = extra or {}
+    found = extra.get(MATERIALS)
+    if not isinstance(found, list):
+        return ()
+    return tuple(
+        (str(pair[0]), str(pair[1]))
+        for pair in found
+        if isinstance(pair, (list, tuple))
+        and len(pair) == 2
+        and str(pair[1]).strip().lower().startswith(("http://", "https://"))
+    )
 
 
 def listing_facts_of(extra: Mapping[str, object] | None) -> tuple[tuple[str, str], ...]:

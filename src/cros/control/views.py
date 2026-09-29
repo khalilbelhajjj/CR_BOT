@@ -128,6 +128,13 @@ class BoardRow:
     #: What the listing claimed, in the site's own words, in the site's own
     #: order. Strings, never numbers, and read by nothing that decides.
     listing_facts: tuple[tuple[str, str], ...] = ()
+    #: ``(label, url)`` for the footage and the rules the campaign's own page
+    #: links to - a Drive folder, usually. Read by nothing that decides, and
+    #: never fetched: consent is recorded per host, and permission to read a
+    #: clipping site is not permission to read somebody's Drive. It is here so
+    #: the operator can open it, because a campaign approved without it is one
+    #: they cannot start.
+    materials: tuple[tuple[str, str], ...] = ()
 
     @property
     def campaign_id(self) -> uuid.UUID:

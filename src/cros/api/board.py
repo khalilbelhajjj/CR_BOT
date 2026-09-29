@@ -213,6 +213,7 @@ def _row_json(row: BoardRow) -> dict[str, Any]:
         ],
         "unparsed_clauses": list(row.view.unparsed_clauses),
         "listing_facts": [{"label": label, "value": value} for label, value in row.listing_facts],
+        "materials": [{"label": label, "url": url} for label, url in row.materials],
         "score": _score_json(row),
     }
 
@@ -717,9 +718,21 @@ def _rate_cell(row: BoardRow) -> str:
 
     A brief that quantified nothing gets the word, not a zero: "unread" and
     "pays nothing" are opposite facts and only one of them is a reason to skip
-    a campaign. The per-platform rates go under it, because a clipping campaign
-    that pays three different numbers has no single rate and the one on the
-    card is the lowest of them by ``PayoutTerms``' own rule.
+    a campaign.
+
+    **A campaign that pays three different numbers is shown as a range.**
+    ``row.rate`` is the *lowest* of the platform rates, by ``PayoutTerms``' own
+    rule, and that rule is right where it is used: a gate must price the worst
+    case. It is wrong as a headline. Measured on the campaigns on file
+    2026-09-29: 118 carry more than one platform rate, **16 of those pay
+    different amounts on different platforms, the widest by a factor of ten** -
+    so a card read "0.10" for a campaign paying 1.00 on Instagram, in the
+    largest type on the page, with the 1.00 in small grey text underneath. An
+    operator scanning 135 campaigns skips that one, and skipping it is the
+    decision this board exists to inform.
+
+    The lowest figure still decides everything; it is only the *display* that
+    stops claiming to be the rate when there is no single rate.
     """
     if row.rate is None:
         word = "not read yet" if not row.parsed else "no rate stated"
@@ -727,13 +740,20 @@ def _rate_cell(row: BoardRow) -> str:
 
     unit = payout_unit_phrase(row.payout_model)
     extra = ""
+    amount = f"{row.rate:,.2f}"
     if len(row.platform_rates) > 1:
         pairs = " &middot; ".join(
             f"{_e(platform)} {rate:,.2f}" for platform, rate in row.platform_rates
         )
         extra = f'<div class="rates">{pairs}</div>'
+        rates = [rate for _platform, rate in row.platform_rates]
+        low, high = min(rates), max(rates)
+        if high > low:
+            # An en dash, not a hyphen: this is a range, and "0.10-1.00" beside
+            # a currency reads as arithmetic.
+            amount = f"{low:,.2f}&ndash;{high:,.2f}"
     return (
-        f'<div class="rate"><span class="amt">{row.rate:,.2f}</span>'
+        f'<div class="rate"><span class="amt">{amount}</span>'
         f'<span class="cur">{_e(row.currency)}</span>'
         f'<span class="unit">{_e(unit)}</span></div>{extra}'
     )
@@ -844,6 +864,27 @@ def _listing(row: BoardRow) -> str:
     )
 
 
+def _materials(row: BoardRow) -> str:
+    """Where the footage and the rules are, as links a person can open.
+
+    Not behind a ``<details>`` like the listing's figures above: those are worth
+    a glance and this is the thing without which the campaign cannot be started.
+    A card that hides it has hidden the work.
+
+    ``rel="noopener noreferrer"`` and ``target="_blank"`` because these
+    addresses come off a page nobody here controls - the scheme is already
+    restricted to http and https at extraction and again at read, and this is
+    the rest of that same care.
+    """
+    if not row.materials:
+        return ""
+    items = "".join(
+        f'<a class="mat" href="{_e(url)}" target="_blank" rel="noopener noreferrer">{_e(label)}</a>'
+        for label, url in row.materials
+    )
+    return f'<p class="mats"><span>materials</span>{items}</p>'
+
+
 def _card(row: BoardRow, now: datetime) -> str:
     days = row.view.days_left(now)
     if days is None:
@@ -898,6 +939,7 @@ def _card(row: BoardRow, now: datetime) -> str:
   <div class="chips">{_chips(row)}</div>
   {summary}
   {review}
+  {_materials(row)}
   {_listing(row)}
   <footer>
     <button class="open" data-id="{row.campaign_id}">Decide</button>
@@ -1138,6 +1180,12 @@ def _page(page: BoardPage, beat: BoardPulse) -> str:
   .card>.flag{{grid-column:1/-1}}
   .flag{{font-size:.76rem;color:var(--wait)}}
   .card>.listing{{grid-column:1/-1}}
+  .mats{{display:flex;flex-wrap:wrap;gap:.4rem;align-items:center;margin:.5rem 0 0}}
+  .mats>span{{font-size:.72rem;letter-spacing:.04em;text-transform:uppercase;color:var(--faint)}}
+  .mat{{font-size:.78rem;padding:.2rem .55rem;border:1px solid var(--line);border-radius:999px;
+    color:var(--ink);text-decoration:none;max-width:22rem;overflow:hidden;text-overflow:ellipsis;
+    white-space:nowrap}}
+  .mat:hover{{border-color:var(--accent);color:var(--accent)}}
   .listing summary{{font-size:.78rem;color:var(--faint);cursor:pointer}}
   .listing ul{{list-style:none;margin:.4rem 0 0;padding:0;font-size:.78rem}}
   .listing li{{display:flex;justify-content:space-between;gap:1rem;padding:.12rem 0;

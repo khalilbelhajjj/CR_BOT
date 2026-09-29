@@ -56,10 +56,12 @@ from typing import Final
 
 from cros.campaign.discovery.consent import FetchGrant
 from cros.campaign.discovery.guarded_read import GuardedReader, PageReader, host_of, path_of
+from cros.campaign.discovery.site_source import MATERIALS
 from cros.campaign.discovery.trust import TrustLevel, truncate
 from cros.campaign.discovery.web_text import (
     is_sitemap,
     listing_links,
+    material_links,
     page_title,
     readable_text,
 )
@@ -310,6 +312,11 @@ class ListingIngestSource:
                 ),
                 "listing_url": listing_url,
                 "content_sha256": digest,
+                # Where the page said its footage and its rules are. Read off
+                # the HTML, because turning the page into text is precisely
+                # what drops an address: the words "Google Drive" reach the
+                # brief and the folder they linked to does not.
+                MATERIALS: [[label, href] for label, href in material_links(html, base_url=url)],
             },
         )
 

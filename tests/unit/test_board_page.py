@@ -100,6 +100,62 @@ def test_a_rate_is_printed_with_its_currency_and_its_unit() -> None:
     assert "per_thousand_views" not in cell
 
 
+def test_a_campaign_paying_different_amounts_is_shown_as_a_range() -> None:
+    """``row.rate`` is the lowest platform rate by ``PayoutTerms``' own rule,
+    which is right for a gate pricing the worst case and wrong as a headline.
+
+    Measured on the campaigns on file 2026-09-29: 118 carry more than one
+    platform rate and 16 of those differ, the widest by a factor of ten - so the
+    card read "0.10" in its largest type for a campaign paying 1.00 on
+    Instagram, and an operator scanning the board skips it.
+    """
+    cell = page._rate_cell(
+        _row(
+            parsed=True,
+            rate=Decimal("0.10"),
+            payout_model="PER_THOUSAND_VIEWS",
+            platform_rates=(
+                ("tiktok", Decimal("0.30")),
+                ("instagram", Decimal("1.00")),
+                ("youtube", Decimal("0.10")),
+            ),
+        )
+    )
+
+    assert "0.10&ndash;1.00" in cell
+    # And the platforms still stand underneath, because the range says how far
+    # apart they are and not which platform is which.
+    assert "instagram 1.00" in cell
+
+
+def test_platforms_that_all_pay_the_same_keep_the_single_figure() -> None:
+    """A range where both ends are equal is a worse way of printing one number."""
+    cell = page._rate_cell(
+        _row(
+            parsed=True,
+            rate=Decimal("1.50"),
+            payout_model="PER_THOUSAND_VIEWS",
+            platform_rates=(("tiktok", Decimal("1.50")), ("youtube", Decimal("1.50"))),
+        )
+    )
+
+    assert "&ndash;" not in cell
+    assert "1.50" in cell
+
+
+def test_one_platform_is_not_a_range_either() -> None:
+    cell = page._rate_cell(
+        _row(
+            parsed=True,
+            rate=Decimal("2.00"),
+            payout_model="PER_THOUSAND_VIEWS",
+            platform_rates=(("tiktok", Decimal("2.00")),),
+        )
+    )
+
+    assert "&ndash;" not in cell
+
+
 def test_every_payout_model_has_words_of_its_own() -> None:
     """Each one reaches the card, so each one has to read as something a person
     would say. An unmapped model is the interesting case - see below."""

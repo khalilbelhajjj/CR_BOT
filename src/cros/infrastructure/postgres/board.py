@@ -33,7 +33,7 @@ from typing import Any
 from sqlalchemy import Select, func, or_, select
 from sqlalchemy.orm import Session
 
-from cros.campaign.discovery.site_source import listing_facts_of
+from cros.campaign.discovery.site_source import listing_facts_of, materials_of
 from cros.control.views import BoardPage, BoardPulse, BoardRow, CampaignView
 from cros.core.domain.enums import Remedy
 from cros.core.economics import CampaignScore
@@ -226,6 +226,7 @@ class BoardStore:
             ),
             needs_review=spec.requires_human_review() if spec is not None else False,
             listing_facts=listing_facts_of(campaign.extra),
+            materials=materials_of(campaign.extra),
         )
 
     def _filtered(self, *, bucket: str, search: str | None) -> Select[Any]:

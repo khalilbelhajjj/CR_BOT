@@ -275,17 +275,24 @@ def _refetch(campaign_id: uuid.UUID, *, reason: str, write: bool) -> int:
     result = refetch_brief(campaign_id, reason=reason, actor=Actor.human("cli"), write=write)
     outcome = result["outcome"]
 
-    if outcome == "would_change":
-        print(
-            f"{campaign_id} would change: {result['was_chars']} -> {result['now_chars']} "
-            f"characters ({result['removed_chars']} removed). "
-            f"Nothing was written - pass --write to store it."
-        )
-        return 0
-    if outcome == "refetched":
+    if outcome in ("would_change", "refetched"):
+        # The material count is named even when it is zero. "0 materials" is a
+        # fact about the page - this campaign links no folder - and leaving the
+        # line out would make it indistinguishable from a version of this
+        # command that never looked.
+        found = int(result.get("materials", 0))
+        materials = f"{found} reference material link(s)"
+        if outcome == "would_change":
+            print(
+                f"{campaign_id} would change: {result['was_chars']} -> {result['now_chars']} "
+                f"characters ({result['removed_chars']} removed), {materials}. "
+                f"Nothing was written - pass --write to store it."
+            )
+            return 0
         print(
             f"{campaign_id} re-read: {result['was_chars']} -> {result['now_chars']} "
-            f"characters ({result['removed_chars']} removed), now at {result['reparse']}."
+            f"characters ({result['removed_chars']} removed), {materials}, "
+            f"now at {result['reparse']}."
         )
         _advance(campaign_id)
         return 0
@@ -331,6 +338,9 @@ def _refetch_pass(*, reason: str, write: bool, limit: int, host: str) -> int:
     if summary["removed_chars"]:
         verb = "removed" if write else "would remove"
         print(f"  {verb} {summary['removed_chars']} characters in total")
+    if summary.get("materials"):
+        verb = "captured" if write else "would capture"
+        print(f"  {verb} {summary['materials']} reference material link(s)")
     if not write:
         print("Nothing was written - pass --write to store it.")
     return 0
