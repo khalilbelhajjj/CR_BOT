@@ -7,13 +7,29 @@ to carry, seventy-nine titles no fix would ever reach, seventeen integration
 tests asserting a vocabulary shipped away that morning, and a summary line
 re-acquiring the boilerplate as fast as the trim removed it.**
 
-## Where it stands, 15:55 on the 29th - read this first
+## Where it stands, 00:30 on the 30th - read this first
 
-**Twenty-eighth session, the 29th's afternoon: the second pass died the same
-way the first did, and the machine has now taken three of them. The code was
-not involved in any of the three.** Everything below §1 is the twenty-sixth
-session's entry and still worth reading; it explains most of the traps named
-here.
+**Twenty-ninth session, past midnight into the 30th: the third pass is the
+first one to survive a sleep, and the card is down to two buttons.** Two
+things, and the first is the one to check on waking.
+
+- **The pass is alive at `[24/41]`**, 00:24, and has not lost a campaign:
+  eighteen `ok`, five skipped at DEDUPED as possibly-in-flight, nothing
+  `FAILED`. `reparse_20260929c.log` as before.
+- **`[21/41]` reads `ok in 22611s`** - six and a quarter hours for a campaign
+  that normally takes four to ten minutes. That is a sleep, and the campaign
+  finished across it instead of dying in it: the walk resumed against
+  containers that came back and the pass never noticed. **This is the first
+  evidence that a sleep now costs time rather than the run.** It does not
+  retire the paragraph below - the machine should still be left open - but it
+  lowers what a sleep costs from a pass to an hour.
+- **The third button is gone from the card**, with its route and with tests
+  either side of it. See the section below.
+
+Everything below §1 is the twenty-sixth session's entry and still worth
+reading; it explains most of the traps named here.
+
+### The 29th's afternoon, and why the machine is the suspect and not the code
 
 The 11:45 block below described a pass that was running. **It died at `10/41`
 when the machine slept at 12:00:13**, and this time the sleep took Docker
@@ -139,6 +155,56 @@ exported - counted, not trusted, per §2 below. The `api` container was rebuilt
 and restarted alone (`up -d --no-deps api`) so the pass's worker was not
 touched; **`worker` and `beat` are still on the pre-removal image** and owe a
 rebuild once the pass finishes.
+
+### Two buttons on the card, and the materials above them
+
+**Asked for on the 25th - "je veux seulement ces deux la pas d'autre chose" -
+and the card still had three on the 29th.** The third was "Read the brief",
+drawn by the page whenever `row.parsed` was false, and it dispatched
+`POST /board/campaign/{id}/parse`. Both are gone: the button, the route, and
+`parse_now` with them. The panel now draws `data.buttons` and nothing it
+invents itself, which at `REVIEW_REQUIRED` and `RECOMMENDED` is Approve and
+Reject.
+
+**Nothing is stranded by its going.** `campaign` is one of the sweeper's
+kinds, so an unread brief is read on a timer rather than by being asked for -
+which is how the campaigns the twelve-hour outage left unread cleared without
+anybody pressing anything.
+
+**The materials are printed once, in the card body**, above "What the site
+said" and reachable without opening the card. A first attempt also drew them
+in the panel directly over the buttons, on the reasoning that approving is a
+claim to have read what the campaign asks for; that put the same link on
+screen twice and was removed. The operator chose the card-body copy: the link
+is worth seeing while scanning the grid, not only after pressing Decide.
+
+**Tests**, and they are split by what each layer can actually see:
+
+- `tests/unit/test_board_page.py` holds the *placement*, because it can read
+  the markup: the link is there with nothing opened, it comes before the
+  listing figures and before `<footer>`, it carries `target="_blank"` and
+  `rel="noopener noreferrer"`, a hostile URL cannot leave the attribute, and a
+  campaign with nothing attached prints no `materials` heading over the void.
+- `tests/integration/test_board.py` holds the *contract*: the labels are
+  exactly `["Approve", "Reject"]`, materials survive the trip to JSON as a
+  label and a URL, an empty set is `[]` rather than a missing key, and
+  `/board/campaign/{id}/parse` is a 404.
+
+**Verified**: full suite **3178 passed, 1 skipped**, exit 0; `mypy` clean on
+247 files; `ruff check src tests migrations` down to **one** pre-existing error
+(`test_material_links.py`) - the other one, an import order in
+`test_board_page.py`, was fixed because this change edits that file and the
+error would otherwise have read as this change's.
+
+**What `api` is actually serving, checked inside the container rather than
+read off a build log** (§2's lesson): `parse_now` is already gone from it -
+the 29th's rebuild for the Telegram removal took its build context from the
+working tree, and the button's removal was sitting uncommitted in that tree at
+the time, so it shipped early by accident. **The two-buttons half is live.**
+What that same image still carries is the panel copy of the materials, so the
+served board prints the link twice. One `up -d --build --no-deps api` fixes
+it; `worker` and `beat` are untouched by any of this and still owe the rebuild
+named above.
 
 ### What to run when it finishes
 

@@ -486,34 +486,6 @@ def answer(
     }
 
 
-@router.post("/board/campaign/{campaign_id}/parse")
-def parse_now(
-    campaign_id: uuid.UUID,
-    token: Annotated[str | None, Header(alias=TOKEN_HEADER)] = None,
-) -> dict[str, Any]:
-    """Ask for this campaign's brief to be read, and say so.
-
-    The board's one addition to the vocabulary, and it adds no *decision*: a
-    campaign a sweep found sits at ``DISCOVERED`` until somebody dispatches the
-    parse, which under this operator's standing rule is a human's call because
-    it is the step that spends. Pressing it queues the same walk the phone's
-    ``/parse`` queues and the same walk the CLI runs; nothing here decides
-    whether the campaign is any good.
-    """
-    _authorise(token)
-    from cros.infrastructure.workers.pipeline import advance_campaign_task
-
-    try:
-        advance_campaign_task.delay(str(campaign_id))
-    except Exception as exc:  # pragma: no cover - broker down
-        logger.warning("board.parse_dispatch_failed", campaign_id=str(campaign_id), error=str(exc))
-        return {
-            "queued": False,
-            "message": (f"The queue did not take it - the worker or Redis is not running. ({exc})"),
-        }
-    return {"queued": True, "message": "Queued. The brief is being read; this takes minutes."}
-
-
 @router.get("/board/pulse")
 def pulse() -> dict[str, Any]:
     """Whether the board has changed since a tab drew it.
@@ -1378,22 +1350,23 @@ function render(card, panel, data) {{
 
   const acts = document.createElement('div');
   acts.className = 'acts';
+  // Whatever the control plane offers, and nothing this page invents. At
+  // REVIEW_REQUIRED and RECOMMENDED that is Approve and Reject. The card also
+  // held a third button, "Read the brief", which dispatched a parse; it was
+  // removed on 2026-09-29 because the operator asked for two buttons on
+  // 2026-09-25 and it was still there. Nothing is stranded by its going: the
+  // sweeper reads briefs on a timer, which is how the campaigns left unread by
+  // the twelve-hour outage cleared without anybody pressing anything.
+  //
+  // The materials are not repeated here either. `_materials` already prints
+  // them in the card body, above "What the site said", where they can be read
+  // without opening anything - drawing them again over the buttons put the
+  // same link on screen twice.
   for (const b of data.buttons || []) {{
     const btn = document.createElement('button');
     btn.textContent = b.label;
     btn.className = 'go';
     btn.onclick = () => press(card, panel, b.action_id);
-    acts.appendChild(btn);
-  }}
-  if ((data.row || {{}}).parsed === false) {{
-    const btn = document.createElement('button');
-    btn.textContent = 'Read the brief';
-    btn.onclick = async () => {{
-      btn.disabled = true;
-      try {{ const r = await call('/board/campaign/' + card.dataset.id + '/parse', {{}});
-             say(card, r.message); }}
-      catch (err) {{ say(card, String(err.message || err)); }}
-    }};
     acts.appendChild(btn);
   }}
   panel.appendChild(acts);

@@ -128,6 +128,16 @@ def client(wired: None, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]
         yield test_client
 
 
+def _extra(site_name: str | None, materials: list[list[str]] | None) -> dict[str, Any]:
+    """What discovery hangs off a campaign, as the stores actually write it."""
+    extra: dict[str, Any] = {}
+    if site_name:
+        extra["site_name"] = site_name
+    if materials:
+        extra["materials"] = materials
+    return extra
+
+
 def _campaign(
     session: Session,
     *,
@@ -135,6 +145,7 @@ def _campaign(
     title: str = "a campaign",
     source: str = "listing:contentrewards.com",
     site_name: str | None = "Content Rewards",
+    materials: list[list[str]] | None = None,
 ) -> uuid.UUID:
     row = Campaign(
         source=source,
@@ -146,7 +157,7 @@ def _campaign(
         state=state,
         discovered_at=NOW - timedelta(hours=2),
         state_changed_at=NOW - timedelta(hours=1),
-        extra={"site_name": site_name} if site_name else {},
+        extra=_extra(site_name, materials),
     )
     session.add(row)
     session.flush()
@@ -919,3 +930,98 @@ class TestTheSwitchIsReachableFromTheBoard:
             assert self._switch().reason == "first"
         finally:
             self._release(client)
+
+
+# =============================================================================
+# Two buttons, and the materials the operator needs to press them
+#
+# Asked for on 2026-09-25 - "je veux seulement ces deux la pas d'autre chose" -
+# and asked for again on 2026-09-29, because the card still held a third
+# button. These are on the payload the panel is drawn from, which is the only
+# thing a test can reach from here: the panel itself is built in the page's own
+# script. The materials' *placement* - in the card body, above "What the site
+# said" - is held down in tests/unit/test_board_page.py, which can read the
+# markup.
+# =============================================================================
+
+
+class TestTheCardIsTwoButtonsAndWhatYouNeedToPressThem:
+    def test_a_parked_campaign_offers_approve_and_reject_and_nothing_else(
+        self, client: TestClient, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        """Not "at most two" - exactly these two, by name."""
+        session = factory()
+        try:
+            campaign_id = _campaign(session, state="REVIEW_REQUIRED")
+            session.commit()
+        finally:
+            session.close()
+        cleanup.append(campaign_id)
+
+        card = client.get(f"/board/campaign/{campaign_id}").json()
+        labels = [b["label"] for b in card["buttons"]]
+
+        assert labels == ["Approve", "Reject"]
+
+    def test_the_materials_are_on_the_payload_a_decision_is_drawn_from(
+        self, client: TestClient, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        """Approving is a claim to have read what the campaign asks for, and
+        what it asks for is behind this link. What this pins is that it
+        survives the round trip to JSON as a label and a URL, because a link
+        that reaches the page malformed is a link the operator has to go and
+        find by hand."""
+        session = factory()
+        try:
+            campaign_id = _campaign(
+                session,
+                state="REVIEW_REQUIRED",
+                materials=[["Google Drive", "https://drive.google.com/drive/folders/ABC123"]],
+            )
+            session.commit()
+        finally:
+            session.close()
+        cleanup.append(campaign_id)
+
+        row = client.get(f"/board/campaign/{campaign_id}").json()["row"]
+
+        assert row["materials"] == [
+            {"label": "Google Drive", "url": "https://drive.google.com/drive/folders/ABC123"}
+        ]
+
+    def test_a_campaign_with_no_materials_carries_an_empty_list_not_a_missing_key(
+        self, client: TestClient, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        """Anything reading `row.materials` off this payload iterates it, so
+        "absent" and "empty" must not be two different shapes to it."""
+        session = factory()
+        try:
+            campaign_id = _campaign(session, state="REVIEW_REQUIRED")
+            session.commit()
+        finally:
+            session.close()
+        cleanup.append(campaign_id)
+
+        row = client.get(f"/board/campaign/{campaign_id}").json()["row"]
+
+        assert row["materials"] == []
+
+    def test_the_board_cannot_dispatch_a_parse_any_more(
+        self, client: TestClient, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        """The third button's route, removed with it on 2026-09-29.
+
+        Nothing is stranded: `campaign` is one of the sweeper's kinds, so an
+        unread brief is read on a timer rather than by being asked for.
+        """
+        session = factory()
+        try:
+            campaign_id = _campaign(session, state="DISCOVERED")
+            session.commit()
+        finally:
+            session.close()
+        cleanup.append(campaign_id)
+
+        gone = client.post(f"/board/campaign/{campaign_id}/parse", headers=_headers())
+
+        assert gone.status_code == 404
