@@ -85,6 +85,29 @@ class HttpMediaFetcher:
         owns_client = self._client is None
         try:
             media, addresses = self._fetch_with_redirects(client, request)
+        except httpx.HTTPError as exc:
+            # **The transport's exceptions are not this port's vocabulary.**
+            # Everything above raises ``ProviderError``, and every caller is
+            # written to that: ``GuardedReader.read`` catches ``CrosError`` and
+            # answers ``None``, which its docstring promises covers "every
+            # refusal and every failure". A raw ``httpx`` error walked straight
+            # past that promise - so a connection a platform reset mid-sweep
+            # did not cost one page, it ended the sweep.
+            #
+            # Found on 2026-09-29 by a re-fetch pass over real campaigns:
+            # clipping.net reset the connection on the first page and the
+            # traceback came out of the CLI. The same hole was under
+            # ``scrape_sites`` and ``poll_listings``, which walk far more pages
+            # than they have ever had resets.
+            raise ProviderError(
+                "The connection failed before a response was read",
+                url=request.url,
+                error=type(exc).__name__,
+                remediation=(
+                    "transient in most cases - a reset, a refused connection or a "
+                    "DNS failure. The page is not read and the caller moves on."
+                ),
+            ) from exc
         finally:
             if owns_client:
                 client.close()
