@@ -233,7 +233,26 @@ def _score_json(row: BoardRow) -> dict[str, Any] | None:
         # board_store has already reduced to plain numbers at the query. This
         # is the one place _row_json touches the domain CampaignScore itself.
         "expected_value": None if expected_value is None else _num(expected_value.amount),
+        # **Three numbers, because one of them is the answer and it is not the
+        # first.** ``break_even_views`` is what covers the cost of making the
+        # clip; ``brief_minimum_views`` is what the campaign pays nothing below.
+        # The page has always printed the harder of the two and this block sent
+        # only the softer - so a campaign whose brief pays nothing under 100,000
+        # views went out as "break_even_views: 22", and a reader who believed it
+        # would think a clip needed twenty-two views to be worth making.
+        #
+        # The same reasoning as ``estimate`` below, which this file already
+        # states: a script reading the board is the reader most likely to treat
+        # a number as settled, and it has no caveat in front of it the way the
+        # card does. ``break_even_views`` stays, because it is a real figure and
+        # removing it would break a reader that wanted the cost recovery on its
+        # own; ``required_views`` is the one to act on.
         "break_even_views": getattr(score, "break_even_views", None),
+        "brief_minimum_views": getattr(score, "brief_minimum_views", None),
+        "required_views": getattr(score, "required_views", None),
+        # Which of the two floors dominates, so a reader does not have to
+        # recompute the comparison to find out what it is looking at.
+        "binding_floor": getattr(score, "binding_floor", None),
         "confidence": None if confidence is None else str(confidence),
         # Whether the scoring gate wrote this or the board priced it just now.
         # On the JSON as well as on the page: a script reading the board is the

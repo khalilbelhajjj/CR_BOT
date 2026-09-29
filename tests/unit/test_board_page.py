@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import uuid
 from datetime import UTC, datetime, timedelta
+from dataclasses import replace
 from decimal import Decimal
 
 from cros.api import board as page
@@ -715,3 +716,37 @@ def test_a_question_asking_for_a_fact_is_not_prefilled() -> None:
 
     assert question is not None
     assert question["prefill"] is None
+
+
+class TestTheJsonCarriesTheFloorThePageShows:
+    """``/board.json`` is not a lesser view of the board, and this is the field
+    where it had become one.
+
+    The page prints ``required_views`` - the harder of covering the cost and
+    clearing whatever the brief pays nothing below. The JSON sent only
+    ``break_even_views``, so a campaign paying nothing under 100,000 views went
+    out as ``break_even_views: 22`` and a script reading it would conclude a
+    clip needed twenty-two views to be worth making.
+    """
+
+    def test_the_binding_floor_is_the_one_the_page_prints(self) -> None:
+        score = _score(break_even=22)
+        score = replace(score, brief_minimum_views=100_000)
+        row = _row(parsed=True, score=score)
+
+        sent = page._row_json(row)["score"]
+
+        assert sent["break_even_views"] == 22
+        assert sent["brief_minimum_views"] == 100_000
+        assert sent["required_views"] == 100_000
+        assert sent["binding_floor"] == "brief_minimum"
+        # And the page and the JSON agree, which is the actual property.
+        assert f"{score.required_views:,}" in page._score_cell(row)
+
+    def test_a_campaign_with_no_brief_threshold_is_bounded_by_its_cost(self) -> None:
+        row = _row(parsed=True, score=_score(break_even=1167))
+
+        sent = page._row_json(row)["score"]
+
+        assert sent["required_views"] == 1167
+        assert sent["binding_floor"] == "break_even"
