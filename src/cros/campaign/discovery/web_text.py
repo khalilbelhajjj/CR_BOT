@@ -46,8 +46,25 @@ _MAIN: Final[re.Pattern[str]] = re.compile(
 #: terms of one offer. ``header`` is in the list because on the pages measured it
 #: *is* the top navigation, repeated - a page whose own heading matters keeps it,
 #: because a heading lives in the content, not in the banner.
+#:
+#: ``head`` is here to make the two rules of :func:`readable_text` agree.
+#: Rule 1 takes the inside of ``<main>``, which can never contain the document
+#: title; rule 2 dropped only the four visible elements, so the same page read
+#: by the other branch began with its ``<title>`` - measured on a Content
+#: Rewards campaign on 2026-09-29: *"Clips Hablando ... by Carlos Esparraga
+#: Clipping | Content Rewards"*, 89 characters of document metadata ending in
+#: the site's own name. That is the boilerplate three commits in September were
+#: spent trimming off titles, arriving at the parser through the other door -
+#: and it is not lost by removing it here, because ``page_title`` reads the
+#: title from the raw document and is what the title field is built from.
+#:
+#: **Ordered ``header`` before ``head``**, and the ``\b`` matters: without it
+#: the shorter alternative would claim ``<header>`` and the backreference would
+#: then hunt for a ``</head>`` that closes nothing. A page that omits its
+#: optional ``</head>`` matches nothing here and keeps its title, which is the
+#: old behaviour - noise returning, never content lost.
 _FURNITURE: Final[re.Pattern[str]] = re.compile(
-    r"<(nav|header|footer|aside)\b[^>]*>.*?</\1\s*>", re.IGNORECASE | re.DOTALL
+    r"<(nav|header|head|footer|aside)\b[^>]*>.*?</\1\s*>", re.IGNORECASE | re.DOTALL
 )
 _WHITESPACE: Final[re.Pattern[str]] = re.compile(r"\n{3,}")
 _HREF: Final[re.Pattern[str]] = re.compile(

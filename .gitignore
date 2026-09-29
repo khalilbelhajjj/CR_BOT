@@ -62,3 +62,5 @@ Thumbs.db
 # can run the integration suite; the committed stack deliberately publishes
 # nothing but the API, and that must stay true for anyone who clones this.
 docker-compose.override.yml
+reparse_20260929.stderr.txt
+scripts/_run_reparse_*.sh

@@ -89,9 +89,7 @@ class TestWithoutAMain:
 
 class TestTheCrudeThingsItStillDoes:
     def test_script_and_style_never_reach_the_text(self) -> None:
-        page = PAGE.replace(
-            "<main>", "<main><script>var a=1;</script><style>.x{color:red}</style>"
-        )
+        page = PAGE.replace("<main>", "<main><script>var a=1;</script><style>.x{color:red}</style>")
 
         text = readable_text(page)
 
@@ -104,3 +102,59 @@ class TestTheCrudeThingsItStillDoes:
 
     def test_nothing_in_means_nothing_out(self) -> None:
         assert readable_text("") == ""
+
+
+class TestTheDocumentTitleIsNotTheBrief:
+    """The two rules used to disagree about ``<title>``, and one of them leaked.
+
+    Rule 1 takes the inside of ``<main>``, which cannot contain a title. Rule 2
+    dropped only the visible furniture, so the *same page* read by the other
+    branch began with its own ``<title>`` - on a real Content Rewards campaign
+    on 2026-09-29, 89 characters ending "| Content Rewards", which is the
+    boilerplate three September commits were spent trimming off titles arriving
+    through the other door. Nothing is lost by dropping it: ``page_title``
+    reads the title from the raw document, and that is what the title is built
+    from.
+    """
+
+    def test_the_title_reaches_neither_branch(self) -> None:
+        with_main = readable_text(PAGE)
+        without_main = readable_text(
+            PAGE.replace("<main>", "<section>").replace("</main>", "</section>")
+        )
+
+        assert "Join Stake Clips Campaign" not in with_main
+        assert "Join Stake Clips Campaign" not in without_main
+        assert OFFER in with_main
+        assert OFFER in without_main
+
+    def test_the_site_name_does_not_arrive_with_it(self) -> None:
+        """The specific thing that made this worth fixing: the title carries
+        the site's own name, and the parser summarised it as the offer."""
+        page = PAGE.replace("<main>", "<section>").replace("</main>", "</section>")
+
+        assert "| CLIPPING" not in readable_text(page)
+
+    def test_a_header_is_still_furniture_and_not_a_head(self) -> None:
+        """``head`` and ``header`` share five letters, and the pattern lists
+        both. Were the shorter one to claim ``<header>``, the backreference
+        would hunt for a ``</head>`` that closes nothing and the navigation
+        would survive - so this asserts the navigation still goes."""
+        page = PAGE.replace("<main>", "<section>").replace("</main>", "</section>")
+
+        text = readable_text(page)
+
+        assert "Blog" not in text
+        assert "Beta" not in text
+        assert OFFER in text
+
+    def test_a_page_that_omits_its_closing_head_tag_keeps_its_title(self) -> None:
+        """``</head>`` is optional in HTML. Unclosed, the pattern matches
+        nothing and the title stays - noise returning, never content lost,
+        which is the failure direction the whole module chooses.
+        """
+        page = PAGE.replace("</head>", "")
+
+        text = readable_text(page.replace("<main>", "<section>").replace("</main>", "</section>"))
+
+        assert OFFER in text
