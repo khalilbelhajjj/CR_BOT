@@ -104,7 +104,7 @@ they look like they do:
 | ~~`CROS_ANTHROPIC_API_KEY`~~ | **Supplied 2026-08-25.** Briefs are parsed for real, the prices are measured rather than estimated, and the container image installs the SDK — before that it did not, so a containerised CROS started, wired publishing, and then refused every brief. |
 | ~~One real channel, with real KPIs, declared `HEALTHY`~~ | **Done 2026-08-25**: a YouTube channel, read from the live API rather than typed in. Eligibility decides against something real. |
 | TikTok / Instagram developer access (Q2, Q4) | Their automatic adapters only. YouTube needed no audit and is done. **Staying assisted forever is a legitimate answer** — nothing else in the system depends on the automatic path existing. |
-| Rotating the Telegram bot token | Hygiene: `httpx` was logging it at INFO before that was fixed. The old token still authenticated on 2026-08-24, so it has not been rotated. |
+| ~~Rotating the Telegram bot token~~ | **Moot 2026-09-29**: Telegram was removed and the token deleted from `.env`. Revoke it at BotFather if it was ever real — it authenticated as recently as 2026-08-24 and nothing here revokes it for you. |
 
 Everything else needs nothing from outside:
 
@@ -293,10 +293,14 @@ the operator believes they would have been told. What stops that turning into
 untouched backlog changes when `2d` becomes `3d`, so the reminder escalates by
 itself, at most once a day, without ever repeating a sentence.
 
-It goes to `CROS_TELEGRAM_ALLOWED_USER_IDS` — the same allowlist the commands
-are checked against — because a second list of destinations is a list that
-drifts from the first, and the drift shows up as CROS telling somebody
-something it would refuse to answer them about.
+**Removed 2026-09-29 with the transport it was written for.** The digest, the
+announcer and the per-campaign alert were all push, and push went with the
+phone. The section is kept because the reasoning is the specification for
+building it again on the board: what is true now lives in
+`cros.core.attention`, which `/dashboard` already reads, and the rules that
+made it usable — never repeat a sentence, escalate by ageing rather than by
+repeating, send to whoever may command it and nobody else — are the hard part
+and are unchanged by the change of transport.
 
 `/sweep` is the only read-only command here that carries no buttons, and that is
 deliberate: the decision it informs — whether to leave the sweeper running, and
@@ -422,7 +426,7 @@ anything in CROS moved. That last clause stopped being true on 2026-09-25 — th
 sweeper calls this same walk on a timer now, on a deployment whose model is
 free. What has not changed is where it stops, because it is the same walk.
 
-### The board — a third transport, and the default one
+### The board — the operator's whole interface
 
 One message per campaign is the right shape for news and the wrong shape for a
 market: judging fifty-plus campaigns at once means comparing them, which a chat
@@ -457,18 +461,26 @@ the phone's card are the same string for that reason.
   the page changes state. Every mutating route wants `X-CROS-Board`, minted
   per process and served with the page, which no cross-origin script can read.
 
-Who the board acts as is `CROS_TELEGRAM_ALLOWED_USER_IDS`' lowest id — the same
-allowlist Telegram commands are checked against, deliberately, so there is one
-answer to "who may decide things" regardless of which transport asked.
+Who the board acts as is `CROS_CONTROL_OPERATOR_IDS`' lowest id. It is not a
+password — the fence is the bind address — it is a name, so that "who approved
+this" always has an answer. Empty authorises nobody and every mutating route
+refuses, which is the same fail-closed rule it has always had.
 
-**Telegram is not gone, only optional.** `control` moved behind
-`profiles: [telegram]` in `docker-compose.yml` and is not part of the default
-stack; per-campaign chat alerts (`CROS_CAMPAIGN_ALERT_ENABLED`) and the nudge
-digest (`CROS_NUDGE_ENABLED`) both live inside that one process, so stopping it
-stops both. The board is pull, not push — nothing here notifies anybody, which
-is the one property Telegram had that the board does not replace. Bring it back
-with `docker compose --profile telegram up -d control` if a push channel is
-ever wanted again; nothing else in CROS depends on it running.
+**Telegram is gone, deleted on 2026-09-29.** The adapter, the `control`
+service, the bot CLI and the three push channels that lived inside it — the
+nudge digest, the announcer and the per-campaign alert — were removed, not
+disabled. What made that a small change rather than a rewrite is the rule the
+architecture test enforces: a transport decides nothing, so every gate, token,
+audit row and refusal is the code the phone ran, unchanged, and none of it was
+ever the phone's.
+
+**What went with it: push.** The board is pull. Nothing in CROS now tells the
+operator that something is waiting; `/board` and `/dashboard` answer on demand
+and answer completely, and until somebody opens them nobody is told. The logic
+for "what is true now and who needs to know" survives in `cros.core.attention`,
+which is what the dashboard already reads — so a notification the operator does
+not have to ask for is a feature to build on the board, and it is the one thing
+the removal actually cost.
 
 ### What M3 added
 
@@ -572,17 +584,17 @@ python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().d
 Put the result in `CROS_CREDENTIAL_ENCRYPTION_KEY`. Nothing uses it yet, but the
 value must exist before M6 stores any platform token.
 
-For the control plane, get a bot token from [@BotFather](https://t.me/botfather)
-and your own numeric user id from [@userinfobot](https://t.me/userinfobot):
+For the control plane, name whoever is allowed to decide things:
 
 ```bash
-CROS_TELEGRAM_BOT_TOKEN=<from BotFather>
-CROS_TELEGRAM_ALLOWED_USER_IDS=<your numeric id>
+CROS_CONTROL_OPERATOR_IDS=<your numeric id>
 ```
 
-Leaving the allowlist empty is a valid choice and means nobody is authorised —
-the `control` service then refuses to start rather than accepting commands from
-whoever finds the bot.
+This is not a password — the fence is the bind address, and the `api` service
+listens on loopback. It is the name an audit row is stamped with, so that "who
+approved this" always has an answer. Leaving it empty is a valid choice and
+means nobody is authorised: the board still shows everything and every route
+that changes something refuses.
 
 ### 2. Start
 
@@ -591,16 +603,9 @@ docker compose up -d
 ```
 
 Services: `postgres`, `redis`, `minio`, `minio-init`, `api`, `worker`, `beat`,
-`backup`. Decisions are taken from `/board` (served by `api`, see "The board"
-below), which is why `control` — the Telegram transport — is not part of the
-default stack: `profiles: [telegram]` in `docker-compose.yml`. It still exists
-and still answers every command the board does; bring it up on its own with
-`docker compose --profile telegram up -d control` if Telegram is wanted again.
-
-`control` long-polls Telegram, so it publishes no port and needs no inbound
-path: nothing reaches in, it reaches out. It is the one service allowed to exit
-rather than restart forever — a control plane misconfigured badly enough to be
-unauthenticated should be visible in `docker compose ps`, not looping quietly.
+`backup`. That is the whole stack — there is no separate control-plane process
+any more. Every decision is taken from `/board` and `/dashboard`, served by
+`api` on `127.0.0.1:8000` (see "The board" below).
 
 Migrations run automatically, in the `api` container only — if every role ran
 them, several containers would race `alembic upgrade head` on startup.
@@ -997,7 +1002,6 @@ cros/
 │   ├── postgres/            ← models, migrations glue, audit, transitions,
 │   │                          kill switch, idempotency store, action tokens,
 │   │                          assets, transcripts, moments
-│   ├── telegram/            ← Bot API client, notification provider, poll loop
 │   ├── media/               ← HTTPS fetcher, pinned to the validated address
 │   ├── providers/           ← real AI adapters: faster-whisper transcription,
 │   │                          the Anthropic client, and `wiring.py` — the one
@@ -1019,8 +1023,9 @@ cros/
 
 The control plane is three layers on purpose. `core/control` holds what an
 action *means*; `control/` holds what happens when one is taken; and
-`infrastructure/telegram` is one transport in front of that. Neither the CLI nor
-Telegram decides anything — a transport that could decide would be a second
+`api/board.py` is the transport in front of that, and `infrastructure/telegram`
+was another until 2026-09-29. Neither the CLI nor a transport decides anything —
+a transport that could decide would be a second
 place where the rules live.
 
 **The dependency arrow points inward only.** `cros.core` must never import
@@ -1871,8 +1876,11 @@ Checked at **execution** time by every critical task — work queued before the
 switch was thrown still refuses to run. Release is always an explicit human act;
 nothing re-enables the system on a timer or on recovery.
 
-This is the `/kill` Telegram command, and `/resume` to release it. Both require
-a reason, which is recorded against the operator who gave it.
+`POST /board/switch` throws it and releases it, with `{"active": ..., "reason":
+...}`. Both directions require a reason, which is recorded against the operator
+who gave it. It was `/kill` and `/resume` on Telegram until 2026-09-29; the
+route replaced the commands the same day they were deleted, because a switch
+`/status` can read and nothing can throw is not an emergency stop.
 
 ### Backups
 
@@ -2060,9 +2068,8 @@ ever hardcoded. Secrets are typed `SecretStr`, so an accidental `repr()` renders
 | `CROS_S3_ENDPOINT` / `_ACCESS_KEY` / `_SECRET_KEY` / `_BUCKET` | Object storage |
 | `CROS_S3_PUBLIC_ENDPOINT` | The address **operator-facing** presigned links are signed against, when it differs from the one above. In the container stack it does. |
 | `CROS_CREDENTIAL_ENCRYPTION_KEY` | Fernet key for stored OAuth tokens |
-| `CROS_TELEGRAM_BOT_TOKEN` | Control plane. The `control` service refuses to start without it. |
-| `CROS_TELEGRAM_ALLOWED_USER_IDS` | Comma-separated. **Empty = nobody authorised.** |
-| `CROS_TELEGRAM_ACTION_TTL_SECONDS` | How long a button stays pressable. Default 3600. |
+| `CROS_CONTROL_OPERATOR_IDS` | Who may decide things, and the name an audit row carries. Comma-separated. **Empty = nobody authorised.** |
+| `CROS_CONTROL_ACTION_TTL_SECONDS` | How long a button stays pressable. Default 3600. |
 | `CROS_LOG_LEVEL` / `CROS_LOG_FORMAT` | `INFO`, `json` \| `console` |
 
 ---

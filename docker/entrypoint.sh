@@ -77,15 +77,6 @@ case "$ROLE" in
             --loglevel=INFO "$@"
         ;;
 
-    control)
-        wait_for_postgres
-        log "starting telegram control plane"
-        # No migrations and no broker wait: the control plane reads and writes
-        # Postgres directly and only queues work when a button asks it to. It
-        # refuses to start without a bot token and a non-empty allowlist.
-        exec python -m cros.cli.control "$@"
-        ;;
-
     migrate)
         wait_for_postgres
         log "running migrations only"
@@ -98,7 +89,7 @@ case "$ROLE" in
 
     *)
         log "unknown role"
-        echo "Usage: entrypoint.sh {api|worker|beat|control|migrate|shell}" >&2
+        echo "Usage: entrypoint.sh {api|worker|beat|migrate|shell}" >&2
         exit 64
         ;;
 esac

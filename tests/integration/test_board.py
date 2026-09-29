@@ -24,6 +24,7 @@ import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from typing import Any
 
 import pytest
 from fastapi import FastAPI
@@ -105,10 +106,10 @@ def client(wired: None, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]
     from cros.core.config import get_settings
 
     # The board acts as somebody the *control plane* authorises, not as
-    # somebody the board invented: the allowlist is the same one the phone
-    # uses, so the test has to be on it for the press to be a real press.
+    # somebody the board invented, so the test has to be on that list for the
+    # press to be a real press.
     settings = get_settings().model_copy(
-        update={"telegram_allowed_user_ids": frozenset({OPERATOR})}
+        update={"control_operator_ids": frozenset({OPERATOR})}
     )
     monkeypatch.setattr(board_api, "board_user_id", lambda *_a, **_k: OPERATOR)
     monkeypatch.setattr(
@@ -828,3 +829,93 @@ def test_a_campaign_nobody_read_is_priced_by_nothing(db_session: Session) -> Non
     assert row is not None
     assert row.view.score is None
     assert row.view.score_is_estimate is False
+
+
+# =============================================================================
+# The kill switch
+#
+# Added 2026-09-29, with the removal of Telegram. `/kill` was a chat command,
+# so deleting that transport would have left CROS with a switch `/status` can
+# read and nothing able to throw it. These tests are on the route because the
+# decision underneath is already covered where it lives: what is under test
+# here is that the board reaches it, refuses without the header, and insists
+# on a reason.
+# =============================================================================
+
+
+class TestTheSwitchIsReachableFromTheBoard:
+    @staticmethod
+    def _switch() -> Any:
+        """The switch's own state, read through the control plane the routes
+        use. Not through ``/status``: that route lives on the health app and
+        this client only mounts the board."""
+        control, _ = board_api.board_control()
+        return control.kill_switch_state()
+
+    @staticmethod
+    def _release(client: TestClient) -> None:
+        """Put the switch back. It is deployment-wide, like the digest flag."""
+        client.post(
+            "/board/switch",
+            json={"active": False, "reason": "test teardown"},
+            headers=_headers(),
+        )
+
+    def test_a_switch_without_the_header_changes_nothing(self, client: TestClient) -> None:
+        """The same fence every mutating route has, on the one route whose
+        misuse stops the whole system."""
+        refused = client.post("/board/switch", json={"active": True, "reason": "no"})
+
+        assert refused.status_code == 403
+        assert self._switch().active is False
+
+    def test_a_switch_without_a_reason_is_refused(self, client: TestClient) -> None:
+        """In both directions. The audit row answers "why", and it has to have
+        something to answer with."""
+        refused = client.post(
+            "/board/switch", json={"active": True, "reason": "   "}, headers=_headers()
+        )
+
+        assert refused.status_code == 400
+        assert self._switch().active is False
+
+    def test_the_switch_can_be_thrown_and_released(self, client: TestClient) -> None:
+        try:
+            thrown = client.post(
+                "/board/switch",
+                json={"active": True, "reason": "a clip went out wrong"},
+                headers=_headers(),
+            ).json()
+
+            assert thrown["applied"] is True
+            assert thrown["active"] is True
+            state = self._switch()
+            assert state.active is True
+            assert state.reason == "a clip went out wrong"
+        finally:
+            self._release(client)
+
+        assert self._switch().active is False
+
+    def test_throwing_a_switch_already_thrown_is_reported_not_repeated(
+        self, client: TestClient
+    ) -> None:
+        """Two operators each believing they stopped it is the confusion the
+        audit log exists to settle, so the second press says so."""
+        try:
+            client.post(
+                "/board/switch",
+                json={"active": True, "reason": "first"},
+                headers=_headers(),
+            )
+            again = client.post(
+                "/board/switch",
+                json={"active": True, "reason": "second"},
+                headers=_headers(),
+            ).json()
+
+            assert again["applied"] is False
+            assert again["active"] is True
+            assert self._switch().reason == "first"
+        finally:
+            self._release(client)

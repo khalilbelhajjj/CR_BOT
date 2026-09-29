@@ -346,16 +346,18 @@ class TestTheCardTellsTheOperatorWhatToDo:
     def test_the_instruction_names_how_to_link_a_channel(self) -> None:
         """An instruction whose next step is undocumented is not an instruction.
 
-        Both routes, and the phone one first. This card is read on a phone far
-        more often than at a terminal, and for a long time it named only the
-        shell command - the one thing the reader could not run from where they
-        were standing.
+        Both routes, and the dashboard one first. This card is read in a
+        browser far more often than at a terminal, and for a long time it
+        named only the shell command - the one thing the reader could not run
+        from where they were standing. It named a Telegram command until
+        2026-09-29, which was the same mistake pointed the other way once the
+        phone was gone.
         """
         card = self._parked(Remedy.NEW_CHANNEL)
 
-        assert "/link <platform> <handle>" in card
+        assert "Accounts -> Add channel" in card
         assert "python -m cros.cli.accounts --add" in card
-        assert card.index("/link") < card.index("python -m")
+        assert card.index("Accounts ->") < card.index("python -m")
 
     def test_the_headline_survives_a_clipped_reason(self) -> None:
         """The instruction is a constant; the detail is the part that may clip.

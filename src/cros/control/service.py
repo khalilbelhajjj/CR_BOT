@@ -2156,14 +2156,14 @@ class ControlPlane:
     def kill(self, *, reason: str, by_user_id: int) -> KillSwitchState:
         """Stop all critical work. Never automatic, never on a timer."""
         self.authorise(by_user_id)
-        state = self._kill_switch.activate(reason=reason, actor=f"telegram:{by_user_id}")
+        state = self._kill_switch.activate(reason=reason, actor=f"operator:{by_user_id}")
         logger.warning("control.kill_switch_activated", user_id=by_user_id, reason=reason)
         return state
 
     def resume(self, *, reason: str, by_user_id: int) -> KillSwitchState:
         """Release the switch. An explicit human act, and only ever that."""
         self.authorise(by_user_id)
-        state = self._kill_switch.deactivate(reason=reason, actor=f"telegram:{by_user_id}")
+        state = self._kill_switch.deactivate(reason=reason, actor=f"operator:{by_user_id}")
         logger.warning("control.kill_switch_deactivated", user_id=by_user_id, reason=reason)
         return state
 

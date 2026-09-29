@@ -16,7 +16,6 @@ from __future__ import annotations
 import hashlib
 import io
 import itertools
-import json
 import uuid
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -28,6 +27,7 @@ import httpx
 import pytest
 
 from cros.campaign.parsing import LLMBriefParser
+from cros.control.web import WebNotifier
 from cros.core.domain.enums import ContentType, CostCategory, PublishMode
 from cros.core.domain.rules_spec import RulesSpec
 from cros.core.errors import (
@@ -73,7 +73,6 @@ from cros.infrastructure.measurement import ManualMetricsProvider, ManualPayoutP
 from cros.infrastructure.media import HttpMediaFetcher
 from cros.infrastructure.providers import WhisperTranscriber
 from cros.infrastructure.publishing import AssistedPublisher
-from cros.infrastructure.telegram import BotApi, TelegramNotificationProvider
 
 pytestmark = pytest.mark.contract
 
@@ -731,64 +730,40 @@ class TestRealMeasurementProviders:
 # NotificationProvider
 #
 # The case this module's docstring anticipates: a real adapter joins the
-# parameter list and must pass the assertions the fake always has. Telegram is
-# driven through an httpx MockTransport, so nothing here reaches the network -
-# the transport has nowhere to go.
+# parameter list and must pass the assertions the fake always has. The real one
+# is now ``WebNotifier``, the board's own provider - a shipped adapter rather
+# than a second fake, and the only transport left after Telegram was removed on
+# 2026-09-29. Nothing here reaches the network, because nothing it does would.
 # =============================================================================
-
-
-class _RecordingTransport(httpx.MockTransport):
-    """Answers like the Bot API and keeps what it was asked."""
-
-    def __init__(self, *, fail_with: Exception | None = None) -> None:
-        self.calls: list[tuple[str, dict[str, Any]]] = []
-        self._next_message_id = itertools.count(500)
-        self._fail_with = fail_with
-        super().__init__(self._handle)
-
-    def _handle(self, request: httpx.Request) -> httpx.Response:
-        if self._fail_with is not None:
-            raise self._fail_with
-        method = request.url.path.rsplit("/", 1)[-1]
-        payload = json.loads(request.content or b"{}")
-        self.calls.append((method, payload))
-        return httpx.Response(
-            200,
-            json={
-                "ok": True,
-                "result": {
-                    "message_id": next(self._next_message_id),
-                    "chat": {"id": payload.get("chat_id", 0)},
-                },
-            },
-        )
-
-
-def _telegram_provider(*, fail_with: Exception | None = None) -> Any:
-    transport = _RecordingTransport(fail_with=fail_with)
-    api = BotApi("123456:test-token", client=httpx.Client(transport=transport))
-    provider = TelegramNotificationProvider(api, chat_id=42)
-    # Hung on the provider so a test can inspect what was sent without every
-    # builder having to return a tuple its callers unpack.
-    provider.transport = transport  # type: ignore[attr-defined]
-    return provider
 
 
 def _fake_notifier(*, fail_with: Exception | None = None) -> Any:
     return FakeNotificationProvider(chat_id=42, fail_with=fail_with)
 
 
+def _web_notifier(*, fail_with: Exception | None = None) -> Any:
+    """The board's provider, which is the one that ships.
+
+    ``fail_with`` has nowhere to go here and that is the point: a page has no
+    send to fail. The failure case below is parametrised over the builders
+    that *can* fail, so this one is absent from it rather than given a fake
+    breakage it would never have in production.
+    """
+    assert fail_with is None, "WebNotifier has no transport to break"
+    return WebNotifier()
+
+
 NOTIFIER_BUILDERS = [
     pytest.param(_fake_notifier, id="fake"),
-    pytest.param(_telegram_provider, id="telegram"),
+    pytest.param(_web_notifier, id="web"),
 ]
 
-#: How each transport fails. The fake raises the exception it was given; the
-#: real one has to be broken at the socket, because a provider that could be
-#: told to fail is not being tested for what happens when it does.
+#: How each transport fails, for the ones that can. The fake raises what it
+#: was given. ``WebNotifier`` is absent on purpose: it appends to a list and
+#: returns, so there is no failure to simulate - and inventing one would be
+#: testing a fake rather than the adapter.
 NOTIFIER_FAILURES = {
     _fake_notifier: ProviderUnavailableError("transport is down"),
-    _telegram_provider: httpx.ConnectError("connection refused"),
 }
 
 
@@ -796,10 +771,22 @@ NOTIFIER_FAILURES = {
 class TestNotificationContract:
     def test_send_reports_where_the_message_landed(self, build: Any) -> None:
         """The coordinates are not decoration: they are how a card's buttons
-        get stripped once one of them has been pressed."""
-        delivered = build().send(OutboundMessage(text="hello"))
-        assert delivered.chat_id == 42
-        assert delivered.message_id > 0
+        get stripped once one of them has been pressed, and how an answer finds
+        the question it answers.
+
+        The chat id is the transport's own and is not asserted to be any
+        particular number - the fake's 42 and the board's sentinel are both
+        correct. What the contract requires is that the pair comes back whole
+        and that a second send is a *different* message, because a provider
+        reusing one id would have every edit land on the same card.
+        """
+        provider = build()
+        first = provider.send(OutboundMessage(text="hello"))
+        second = provider.send(OutboundMessage(text="again"))
+
+        assert first.chat_id == second.chat_id
+        assert first.message_id > 0
+        assert second.message_id != first.message_id
 
     def test_edit_keeps_the_message_in_place(self, build: Any) -> None:
         provider = build()
@@ -819,162 +806,17 @@ class TestNotificationContract:
         A provider that returned a falsy value here would let a caller read
         "the operator never saw it" as "the operator did not approve it",
         which is true, and then as "so carry on", which is not.
+
+        Skipped for a transport with no delivery to fail - see
+        :data:`NOTIFIER_FAILURES`. Skipped rather than quietly passing, so a
+        transport that grows a network later is not silently exempt from the
+        rule it would then be able to break.
         """
+        if build not in NOTIFIER_FAILURES:
+            pytest.skip("this transport has no delivery that can fail")
         provider = build(fail_with=NOTIFIER_FAILURES[build])
         with pytest.raises(ProviderUnavailableError):
             provider.send(OutboundMessage(text="anything"))
-
-
-class TestTelegramCallbackData:
-    """The rule the whole control plane rests on (SPEC 4, SPEC 15)."""
-
-    def test_callback_data_is_the_action_id_and_nothing_else(self) -> None:
-        """Callback data is unsigned, replayable and 64 bytes.
-
-        Anything meaningful in it is forgeable by whoever holds the chat and
-        truncated by the limit. So the payload is one opaque id pointing at a
-        row that holds the entity, the action and the state it was rendered
-        against - and this test is what stops a convenience field being added
-        to it later.
-        """
-        provider = _telegram_provider()
-        action_id = uuid.uuid4()
-        provider.send(
-            OutboundMessage(
-                text="Approve this campaign?",
-                buttons=(ActionButton(action_id=action_id, label="Approve"),),
-            )
-        )
-
-        _, payload = provider.transport.calls[-1]
-        data = payload["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
-        assert data == str(action_id)
-        assert len(data.encode()) <= 64
-
-    def test_each_button_gets_its_own_row(self) -> None:
-        """Approve and Reject must not end up under the same thumb."""
-        provider = _telegram_provider()
-        provider.send(
-            OutboundMessage(
-                text="decide",
-                buttons=(
-                    ActionButton(action_id=uuid.uuid4(), label="Approve"),
-                    ActionButton(action_id=uuid.uuid4(), label="Reject"),
-                ),
-            )
-        )
-        keyboard = provider.transport.calls[-1][1]["reply_markup"]["inline_keyboard"]
-        assert [len(row) for row in keyboard] == [1, 1]
-
-    def test_a_question_aims_the_keyboard_at_itself(self) -> None:
-        """``force_reply`` is the whole routing mechanism for a typed answer.
-
-        With it, Telegram puts ``reply_to_message`` on what the operator sends
-        and the control plane finds the pending question by that message id.
-        Without it the answer arrives as a bare line of text tied to nothing,
-        and the only way back would be a conversation state kept somewhere -
-        which is the thing there is no good way to get right.
-        """
-        provider = _telegram_provider()
-        provider.send(
-            OutboundMessage(
-                text="Reply with the URL.",
-                force_reply=True,
-                input_placeholder="https://…",
-            )
-        )
-
-        markup = provider.transport.calls[-1][1]["reply_markup"]
-        assert markup["force_reply"] is True
-        assert markup["input_field_placeholder"] == "https://…"
-
-    def test_an_over_long_placeholder_is_cut_rather_than_refused(self) -> None:
-        """64 is the documented ceiling, and it is honoured whether or not it bites.
-
-        Probing the live API shows a longer one is not currently refused. That is
-        a tolerance, not a promise, and the day it tightens the failure would be
-        a 400 on the *question* - leaving a card already stripped of its buttons
-        and nothing on screen to answer.
-        """
-        provider = _telegram_provider()
-        provider.send(OutboundMessage(text="?", force_reply=True, input_placeholder="x" * 200))
-
-        markup = provider.transport.calls[-1][1]["reply_markup"]
-        assert len(markup["input_field_placeholder"]) == 64
-
-    def test_a_message_cannot_both_offer_buttons_and_ask_a_question(self) -> None:
-        """One message carries one ``reply_markup``.
-
-        A message asking for both would silently lose one of them, and which
-        half survived would decide whether the operator could answer at all. So
-        the port refuses the combination rather than letting the transport pick.
-        """
-        with pytest.raises(ValueError):
-            OutboundMessage(
-                text="decide",
-                buttons=(ActionButton(action_id=uuid.uuid4(), label="Approve"),),
-                force_reply=True,
-            )
-
-    def test_over_long_text_is_truncated_rather_than_refused(self) -> None:
-        """Telegram rejects a message over 4096 characters.
-
-        An operator losing a card to a 400 they never see is worse than an
-        operator reading a card that says it was cut short.
-        """
-        provider = _telegram_provider()
-        provider.send(OutboundMessage(text="x" * 5000))
-        text = provider.transport.calls[-1][1]["text"]
-        assert len(text) <= 4096
-        assert text.endswith("truncated]")
-
-    def test_a_refusal_is_not_reported_as_unavailability(self) -> None:
-        """400 and 429 mean different things to a caller.
-
-        One says "this request was wrong", the other says "try later". A
-        control plane that retried the first would repeat a refusal for ever.
-        """
-
-        def refuse(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(400, json={"ok": False, "description": "chat not found"})
-
-        api = BotApi("123:t", client=httpx.Client(transport=httpx.MockTransport(refuse)))
-        with pytest.raises(ProviderError) as caught:
-            TelegramNotificationProvider(api, chat_id=42).send(OutboundMessage(text="hi"))
-        assert not isinstance(caught.value, ProviderUnavailableError)
-
-    def test_rate_limiting_is_reported_as_unavailability(self) -> None:
-        def throttle(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(
-                429,
-                json={
-                    "ok": False,
-                    "description": "Too Many Requests",
-                    "parameters": {"retry_after": 7},
-                },
-            )
-
-        api = BotApi("123:t", client=httpx.Client(transport=httpx.MockTransport(throttle)))
-        with pytest.raises(ProviderUnavailableError) as caught:
-            TelegramNotificationProvider(api, chat_id=42).send(OutboundMessage(text="hi"))
-        assert caught.value.context["retry_after"] == 7
-
-    def test_the_bot_token_never_reaches_an_exception(self) -> None:
-        """The token lives in the request URL, and httpx puts the URL in its
-        error messages. Every one of those is caught and replaced, because an
-        exception string is a log line and a log line leaves the building."""
-        token = "123456:AAHveryverysecretvalue00000000000000"
-
-        def explode(request: httpx.Request) -> httpx.Response:
-            raise httpx.ConnectError("connection refused", request=request)
-
-        api = BotApi(token, client=httpx.Client(transport=httpx.MockTransport(explode)))
-        with pytest.raises(ProviderUnavailableError) as caught:
-            api.call("getMe")
-
-        rendered = str(caught.value) + repr(caught.value.context)
-        assert token not in rendered
-        assert "AAHvery" not in rendered
 
 
 # =============================================================================

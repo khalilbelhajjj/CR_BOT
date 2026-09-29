@@ -113,5 +113,5 @@ def system_status() -> dict[str, Any]:
         "version": __version__,
         "environment": settings.env.value,
         "kill_switch": kill_switch,
-        "control_plane": "telegram" if settings.telegram_allowed_user_ids else "unconfigured",
+        "control_plane": "board" if settings.control_operator_ids else "unconfigured",
     }

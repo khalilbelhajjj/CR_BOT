@@ -63,7 +63,7 @@ from cros.infrastructure.postgres.audit import AuditLog, audit_log
 from cros.infrastructure.postgres.models import TelegramAction
 
 #: Default lifetime of an issued button. Overridden per call from
-#: ``Settings.telegram_action_ttl_seconds``.
+#: ``Settings.control_action_ttl_seconds``.
 DEFAULT_TTL = timedelta(hours=1)
 
 

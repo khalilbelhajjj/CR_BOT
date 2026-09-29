@@ -2,8 +2,9 @@
 
 The rule that keeps CROS replaceable: **the domain never imports
 infrastructure.** ``cros.core`` must not know that persistence is SQLAlchemy,
-that the queue is Celery, that storage is S3 or that the control plane is
-Telegram.
+that the queue is Celery, that storage is S3 or that the control plane is a
+web app. It did not know the last one was Telegram either, which is why
+Telegram could be deleted.
 
 That rule is easy to state, easy to believe you are following, and easy to
 break with one convenient import at 2am. So it is a test. The AST of every

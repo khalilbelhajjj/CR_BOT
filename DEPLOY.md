@@ -17,7 +17,6 @@ is still running afterwards.
 |---|---|---|
 | Postgres, Redis, MinIO | server | state, and it has to survive the laptop being shut |
 | Brief polling, gates, scoring | server | this is the part that must not wait for you |
-| Telegram control plane, the nudge | server | a notification from a machine that is off is not a notification |
 | Measurement, reconciliation | server | view counts are read on a schedule or not at all |
 | Dashboard | server | reachable from the phone over Tailscale |
 | Rendering (FFmpeg) | server | two ARM cores cut a 60-second vertical clip in well under a minute |
@@ -92,7 +91,7 @@ grant has to be redone anyway, because Google is already refusing it.
 
 | Secret | Where | Note |
 |---|---|---|
-| `CROS_TELEGRAM_BOT_TOKEN` | BotFather → `/revoke` then `/token` | `httpx` logged this at INFO before that was fixed, and it was never rotated |
+| ~~`CROS_TELEGRAM_BOT_TOKEN`~~ | BotFather → `/revoke` | **Gone 2026-09-29.** Not a secret to move, a secret to revoke: `httpx` logged it at INFO before that was fixed, and nothing here revokes it for you |
 | `CROS_IMAP_PASSWORD` | Google account → App passwords | revoke the old one after |
 | `CROS_DRIVE_REFRESH_TOKEN` | `python -m cros.cli.drive --authorize` | already dead — Google answers 400. Take the `drive.file` scope at the same time if you want CROS writing to Drive |
 | `CROS_YOUTUBE_REFRESH_TOKEN` | `python -m cros.cli.youtube --authorize` | same OAuth client as Drive; one consent covers both, and the client is not per-host — copy it |
@@ -142,19 +141,14 @@ account; the URL just works.
 
 ## 4. The laptop, after the move
 
-Two things, and the first one breaks Telegram silently if it is skipped.
+**Leave the laptop stack down**, except when you are running the test suite.
 
-**Stop the laptop's `control` container.** Two long-polls on one bot token steal
-each other's updates: roughly half your button presses reach the server and the
-other half reach a laptop that may be asleep, and nothing anywhere reports an
-error.
-
-```powershell
-docker compose stop control
-```
-
-**Leave the rest of the laptop stack down too**, except when you are running the
-test suite. The server is the system now; the laptop is a transcription worker
+This used to open with a warning about two `control` containers long-polling
+one bot token and stealing each other's updates - half the presses reaching the
+server, half reaching a sleeping laptop, nothing reporting an error anywhere.
+That failure is gone with the transport: the board is pull, so a second stack
+running is a second stack idling, not a split brain. Two of them writing to two
+*databases* is still two systems, which is the reason below. The server is the system now; the laptop is a transcription worker
 and a development machine.
 
 ---

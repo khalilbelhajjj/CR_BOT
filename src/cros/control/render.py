@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import Decimal
 from typing import Final
 
 from cros.control.views import (
@@ -50,9 +50,6 @@ from cros.core.errors import (
     CrosError,
     KillSwitchActiveError,
 )
-from cros.core.notify import Batch, CampaignAlert
-from cros.core.notify import label as announcement_label
-from cros.core.ports.usage import DISPLAY_QUANT
 from cros.core.services.sweep_report import SweepWorkReport
 
 #: Kept short: Telegram truncates a message at 4096 characters, and a card that
@@ -106,10 +103,10 @@ _REMEDY_HEADLINES: dict[Remedy, str] = {
 #: follow at 2am.
 _LINK_HINT = "  or at a terminal:  python -m cros.cli.accounts --add"
 
-#: The same instruction for somebody holding a phone. The card that asks
-#: for a channel is read on a phone far more often than at the terminal
-#: the shell command assumes.
-_LINK_TELEGRAM_HINT = "Link one with:  /link <platform> <handle>"
+#: The same instruction for somebody reading the card in a browser, which is
+#: where every card is read now. It names the page rather than a command,
+#: because the reader of a web card has a mouse and not a prompt.
+_LINK_BOARD_HINT = "Link one on the dashboard:  Accounts -> Add channel"
 
 #: Said when the card has no video attached to it.
 #:
@@ -119,7 +116,7 @@ _LINK_TELEGRAM_HINT = "Link one with:  /link <platform> <handle>"
 #: Telegram cannot reach it - and the honest answer is a card that says so.
 #: The alternative, making the bucket reachable to suit the transport, is the
 #: one thing the provider refuses to do.
-_NO_VIDEO = "No video is attached: the store is not reachable from Telegram."
+_NO_VIDEO = "No video is attached: the object store is not reachable from here."
 _WATCH_HINT = "Watch it with:  python -m cros.cli.clips --show"
 
 #: What a prepared post is actually asking for. Assisted publication means a
@@ -174,119 +171,6 @@ _REACHABILITY: Final[dict[Reachability, str]] = {
 }
 
 
-def campaign_alert_card(alert: CampaignAlert) -> str:
-    """One newly parsed campaign, as the operator asked to be told about it.
-
-    The one card in this module whose labels are French, because it is the one
-    the operator dictated word for word and it is their phone. Everything else
-    here answers a command they typed; this arrives unasked, and the format they
-    recognise at a glance is the format they wrote.
-
-    **Emoji and no markup, which is not a compromise.** This module's rule is
-    plain text with ``parse_mode`` unset, because every value interpolated here
-    is attacker-adjacent - a campaign title from a scraped page. Emoji are
-    characters, not markup: they survive an unescaped ``<`` in a title, where
-    bold would break the message or, worse, change what the operator reads.
-
-    **Three fields can be absent and each says so differently.** A missing rate
-    is the loud one: an unquantified payout is the single best reason to skip a
-    campaign, and printing "0.00" for it would invert that. A missing niche
-    means the brief named no audience, which is normal. A missing summary means
-    the parser could not read the brief at all, which is not.
-
-    **And one card is two cards.** A campaign a sweep just found has no brief
-    read and no spec, so four of those five lines would be "nobody could read
-    it" - which is false and, worse, is the exact sentence a genuinely failed
-    parse prints. So an unparsed campaign gets its own shorter card, built out
-    of what the *listing* claimed, and it says plainly that nothing has been
-    read yet. See :func:`_unparsed_alert_card`.
-
-    **The listing's figures stay on the card after the parse.** A brief states
-    the terms; it does not state that 96% of the pool is already spent and $83
-    is left, and that is decisive for the question this card asks. So what the
-    board claimed rides along under the terms, still labelled as the board's
-    word and still read by nothing that decides.
-    """
-    if not alert.parsed:
-        return _unparsed_alert_card(alert)
-
-    site = alert.site_name or "source inconnue"
-    lines = [
-        f"🚀 Nouvelle Campagne ({site})",
-        f"Titre : {alert.title}",
-        f"📝 Résumé : {_summary_of(alert)}",
-        f"🎯 Niche : {_niches_of(alert)}",
-        f"💰 CPM : {_payout_of(alert)}",
-    ]
-    if alert.url:
-        lines.append(f"🔗 Lien : {alert.url}")
-
-    if alert.listing_facts:
-        lines.append("")
-        lines.append("📋 Ce que le site annonçait (non vérifié) :")
-        lines.extend(_listing_lines(alert.listing_facts))
-
-    if alert.needs_review:
-        lines.append("")
-        lines.append(
-            "⚠ À lire à la main : le brief n'a pas été compris en entier, "
-            "donc rien ne part automatiquement."
-        )
-
-    lines.append("")
-    lines.append(f"id {alert.campaign_id}")
-    return "\n".join(lines)
-
-
-def _unparsed_alert_card(alert: CampaignAlert) -> str:
-    """A campaign a sweep found, before anybody has paid to read its brief.
-
-    **The question this card asks is not the other one's.** The parsed card
-    asks "cut this or not"; this one asks "is this worth reading", and the only
-    honest material for that is what the board itself printed. So every figure
-    here is labelled as the site's claim, once, at the top - not per line,
-    which would be a wall - and none of it has been through the parser, the
-    score or the payout model. A rate here is a rate *the site says*.
-
-    **All of them, and not one per line.** Rendered against the real sweep on
-    2026-09-21 a contentrewards campaign carries eleven figures, and eight of
-    those cards arrive in one pass: one label per line is ninety lines to
-    scroll past on a phone. Dropping some of them is the other wrong answer -
-    which eleven is a judgement about a site this module has no business
-    making. So they are packed, in the site's own order. See
-    :func:`_listing_lines`.
-
-    **Why it does not borrow the CPM line.** The parsed card's CPM line is a
-    figure CROS read and checked the unit of. The listing's "rate per 1k" is a
-    string off a page, and printing it on that line would make the two
-    indistinguishable on a phone - which is the one place they must not be.
-    """
-    site = alert.site_name or "source inconnue"
-    lines = [
-        f"🔎 Campagne repérée ({site})",
-        f"Titre : {alert.title}",
-        "",
-    ]
-    if alert.listing_facts:
-        lines.append("📋 Ce que le site annonce (non vérifié) :")
-        lines.extend(_listing_lines(alert.listing_facts))
-    else:
-        # A listing that printed nothing beside the campaign. Said out loud,
-        # because the alternative is a card with a title and a link on it that
-        # reads like the sweeper losing half its work.
-        lines.append("📋 Le site n'annonce aucun chiffre à côté de cette campagne.")
-
-    if alert.url:
-        lines.append("")
-        lines.append(f"🔗 Lien : {alert.url}")
-
-    lines.append("")
-    lines.append("⏸ Brief pas encore lu - personne n'a payé pour le parser.")
-    lines.append("")
-    lines.append(f"id {alert.campaign_id}")
-    return "\n".join(lines)
-
-
 def _listing_lines(facts: tuple[tuple[str, str], ...]) -> list[str]:
     """A board's figures packed onto as few lines as a phone can read.
 
@@ -314,18 +198,6 @@ def _listing_lines(facts: tuple[tuple[str, str], ...]) -> list[str]:
     return lines
 
 
-def _summary_of(alert: CampaignAlert) -> str:
-    if alert.summary:
-        return _clip(alert.summary)
-    return "le parseur n'a rien pu lire du brief"
-
-
-def _niches_of(alert: CampaignAlert) -> str:
-    if alert.niches:
-        return ", ".join(alert.niches)
-    return "aucune précisée dans le brief"
-
-
 #: What each payout model's rate is a rate *of*, in the words the operator
 #: uses. The CPM line on the alert card is only honest for the first one, and
 #: this table is why the others cannot quietly borrow its label: a flat fee per
@@ -338,32 +210,6 @@ _PAYOUT_UNITS: Final[dict[PayoutModel, str]] = {
     PayoutModel.PER_ACCEPTED_SUBMISSION: "par clip accepté (pas un CPM)",
     PayoutModel.TIERED: "/ 1k vues au premier palier (paliers : voir le brief)",
 }
-
-
-def _payout_of(alert: CampaignAlert) -> str:
-    """The rate, with its unit and its caveat - never a bare number.
-
-    The module's standing rule, applied to the one line of this card the
-    operator decides on. ``CPM`` is the label they asked for and it is right
-    for the usual clipping campaign; for every other payout model the unit is
-    named instead. See :data:`_PAYOUT_UNITS`.
-    """
-    if alert.rate is None:
-        return "non chiffré dans le brief (à vérifier avant de couper)"
-
-    amount = alert.rate.quantize(DISPLAY_QUANT, ROUND_HALF_UP)
-    try:
-        model = PayoutModel(str(alert.payout_model))
-    except ValueError:  # pragma: no cover - a model added without a unit here
-        model = PayoutModel.UNKNOWN
-
-    unit = _PAYOUT_UNITS.get(model)
-    if unit is None:
-        # A rate whose model nobody read is a number with no unit. Said plainly
-        # rather than assumed to be a CPM, because that assumption is what turns
-        # a flat 50 USD campaign into an apparently excellent one.
-        return f"{amount} {alert.currency} (unité non lue dans le brief)"
-    return f"{amount} {alert.currency} {unit}"
 
 
 def campaign_card(view: CampaignView, now: datetime) -> str:
@@ -733,7 +579,7 @@ def accounts_card(views: list[AccountView]) -> str:
     if not views:
         return (
             "No channels are linked, so every campaign fails eligibility before "
-            "its requirements are read.\n" + _LINK_TELEGRAM_HINT
+            "its requirements are read.\n" + _LINK_BOARD_HINT
         )
 
     lines = [f"{len(views)} linked channel(s):"]
@@ -1060,38 +906,6 @@ def runway_card(runway: Runway | None) -> str:
     return "\n".join(["Top up before it stops:", *lines])
 
 
-def announcement_card(batch: Batch, now: datetime) -> str:
-    """What just happened, as one message.
-
-    Counts rather than one line per event: ten clips finishing is "10 clips
-    ready to watch", because ten identical lines is the shape a phone learns to
-    swipe away. The loud ones lead - money and safety - whatever order they
-    arrived in.
-
-    A single event of a kind carries its own reason, because "1 campaign
-    refused by a gate" without saying which is a message that forces a second
-    command. Several of a kind do not: five reasons is a wall.
-    """
-    lines: list[str] = ["Since the last message:"]
-    detail_by_type = {a.event_type: a.detail for a in batch.announcements}
-
-    for event_type, count in batch.ordered():
-        line = f"- {announcement_label(event_type, count)}"
-        detail = detail_by_type.get(event_type, "")
-        if count == 1 and detail:
-            line = f"{line}: {detail}"
-        lines.append(line)
-
-    if batch.overflow:
-        lines.append("")
-        lines.append(
-            f"({batch.overflow} more not listed - they are still on file and "
-            "come in the next message.)"
-        )
-
-    return "\n".join(lines)
-
-
 def credits_card(runway: Runway) -> str:
     """Every paid provider, whether or not it needs anything.
 
@@ -1387,10 +1201,10 @@ def remedy_lines(remedy: Remedy | None) -> list[str]:
         return []
     lines = ["", headline]
     if remedy is Remedy.NEW_CHANNEL:
-        # Both, deliberately. The card is read on a phone and at a terminal,
+        # Both, deliberately. The card is read in a browser and at a terminal,
         # and an instruction naming only the other one is an instruction the
         # reader cannot follow from where they are.
-        lines.append(_LINK_TELEGRAM_HINT)
+        lines.append(_LINK_BOARD_HINT)
         lines.append(_LINK_HINT)
     return lines
 

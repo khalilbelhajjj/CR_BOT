@@ -613,6 +613,76 @@ def refresh(token: Annotated[str | None, Header(alias=TOKEN_HEADER)] = None) -> 
     }
 
 
+@router.post("/board/switch")
+def switch(
+    payload: Annotated[dict[str, Any], Body()],
+    token: Annotated[str | None, Header(alias=TOKEN_HEADER)] = None,
+) -> dict[str, Any]:
+    """Throw the kill switch, or release it.
+
+    **Why this route exists.** Until 2026-09-29 the only way to stop CROS was
+    ``/kill`` on Telegram, so deleting that transport would have left the
+    system with a switch it could read on ``/status`` and no way to throw -
+    an emergency stop reachable only from a shell is not an emergency stop.
+    The decision itself is unchanged and is not taken here: this calls
+    :meth:`~cros.control.service.ControlPlane.kill`, the same method the phone
+    called, which authorises the operator, writes the audit row and refuses
+    exactly as it always did. A transport decides nothing.
+
+    **A reason is required in both directions**, which is the rule the switch
+    has always had. Releasing needs one for the same reason throwing does: the
+    audit row answers "why is this running again", and "no reason given" is not
+    an answer anybody can act on later.
+
+    Not idempotent-by-silence: throwing a switch already thrown is reported as
+    such rather than pretended into a fresh event, because two operators each
+    believing they stopped it is exactly the confusion the audit log exists to
+    settle.
+    """
+    user_id = _authorise(token)
+    active = bool(payload.get("active"))
+    reason = str(payload.get("reason", "")).strip()
+    if not reason:
+        raise HTTPException(
+            status_code=400,
+            detail="A reason is required, in both directions - it is what the audit row carries.",
+        )
+
+    control, _ = board_control()
+    already = control.kill_switch_state()
+    if already.active == active:
+        return {
+            "applied": False,
+            "active": already.active,
+            "message": (
+                "The switch is already thrown - nothing changed."
+                if active
+                else "The switch is already released - nothing changed."
+            ),
+        }
+
+    try:
+        state = (
+            control.kill(reason=reason, by_user_id=user_id)
+            if active
+            else control.resume(reason=reason, by_user_id=user_id)
+        )
+    except UnauthorisedError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except CrosError as exc:
+        return {"applied": False, "active": already.active, "message": str(exc)}
+
+    return {
+        "applied": True,
+        "active": state.active,
+        "message": (
+            "Stopped. Nothing critical will run until this is released."
+            if state.active
+            else "Released. Critical work may run again."
+        ),
+    }
+
+
 def _refresh_message(looked: list[str], skipped: list[dict[str, str]]) -> str:
     """One sentence saying what is being read and what is not.
 

@@ -23,65 +23,48 @@ _ENV_EXAMPLE = pathlib.Path(__file__).resolve().parents[2] / ".env.example"
 
 class TestSettings:
     def test_secrets_do_not_leak_in_repr(self) -> None:
-        """SPEC 39: an accidental repr() in a log must not print the token."""
-        settings = Settings(telegram_bot_token="123456:SECRET-TOKEN-VALUE")
-        assert "SECRET-TOKEN-VALUE" not in repr(settings)
-        assert "SECRET-TOKEN-VALUE" not in str(settings.telegram_bot_token)
-        assert settings.telegram_bot_token.get_secret_value() == "123456:SECRET-TOKEN-VALUE"
+        """SPEC 39: an accidental repr() in a log must not print the secret."""
+        settings = Settings(credential_encryption_key="SECRET-KEY-VALUE")
+        assert "SECRET-KEY-VALUE" not in repr(settings)
+        assert "SECRET-KEY-VALUE" not in str(settings.credential_encryption_key)
+        assert settings.credential_encryption_key.get_secret_value() == "SECRET-KEY-VALUE"
 
-    def test_allowed_user_ids_parse_from_csv(self) -> None:
-        settings = Settings(telegram_allowed_user_ids="111, 222 ,333")
-        assert settings.telegram_allowed_user_ids == frozenset({111, 222, 333})
+    def test_operator_ids_parse_from_csv(self) -> None:
+        settings = Settings(control_operator_ids="111, 222 ,333")
+        assert settings.control_operator_ids == frozenset({111, 222, 333})
 
-    def test_empty_allowlist_means_nobody(self) -> None:
+    def test_an_empty_operator_list_means_nobody(self) -> None:
         """An unconfigured control plane is closed, not open (SPEC 49)."""
-        assert Settings(telegram_allowed_user_ids="").telegram_allowed_user_ids == frozenset()
+        assert Settings(control_operator_ids="").control_operator_ids == frozenset()
 
-    def test_empty_allowlist_means_nobody_from_a_dotenv_file(self, tmp_path: Path) -> None:
+    def test_an_empty_operator_list_means_nobody_from_a_dotenv_file(
+        self, tmp_path: Path
+    ) -> None:
         """The value ``.env.example`` ships must not kill the process.
 
         Every other test here passes the field as a kwarg, which pydantic
         takes through the init source and hands straight to the validator.
         The env and dotenv sources do not: a collection is a "complex" type
-        and they JSON-decode it first, so an empty allowlist raised
-        SettingsError at import instead of parsing to "nobody". Fail-closed
-        turned into fail-to-start, and only a real file reproduces it.
+        and they JSON-decode it first, so an empty list raised SettingsError
+        at import instead of parsing to "nobody". Fail-closed turned into
+        fail-to-start, and only a real file reproduces it.
         """
         env_file = tmp_path / ".env"
-        env_file.write_text(
-            "CROS_TELEGRAM_BOT_TOKEN=123:abc\nCROS_TELEGRAM_ALLOWED_USER_IDS=\n",
-            encoding="utf-8",
-        )
+        env_file.write_text("CROS_CONTROL_OPERATOR_IDS=", encoding="utf-8")
         settings = Settings(_env_file=env_file)  # type: ignore[call-arg]
-        assert settings.telegram_allowed_user_ids == frozenset()
+        assert settings.control_operator_ids == frozenset()
 
-    def test_allowlist_parses_from_csv_in_the_environment(
+    def test_operator_ids_parse_from_csv_in_the_environment(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """The environment source decodes too, so CSV must survive it."""
-        monkeypatch.setenv("CROS_TELEGRAM_ALLOWED_USER_IDS", "111, 222")
+        monkeypatch.setenv("CROS_CONTROL_OPERATOR_IDS", "111, 222")
         settings = Settings(_env_file=tmp_path / "absent.env")  # type: ignore[call-arg]
-        assert settings.telegram_allowed_user_ids == frozenset({111, 222})
+        assert settings.control_operator_ids == frozenset({111, 222})
 
-    def test_non_numeric_user_id_is_rejected(self) -> None:
+    def test_a_non_numeric_operator_id_is_rejected(self) -> None:
         with pytest.raises(ValueError):
-            Settings(telegram_allowed_user_ids="111,not-a-number")
-
-    def test_telegram_refuses_to_start_without_an_allowlist(self) -> None:
-        settings = Settings(telegram_bot_token="123:abc", telegram_allowed_user_ids="")
-        with pytest.raises(ConfigurationError, match="ALLOWED_USER_IDS"):
-            settings.require_telegram()
-
-    def test_telegram_refuses_to_start_without_a_token(self) -> None:
-        settings = Settings(telegram_bot_token="", telegram_allowed_user_ids="111")
-        with pytest.raises(ConfigurationError, match="BOT_TOKEN"):
-            settings.require_telegram()
-
-    def test_telegram_ready_when_both_present(self) -> None:
-        settings = Settings(telegram_bot_token="123:abc", telegram_allowed_user_ids="111")
-        token, allowed = settings.require_telegram()
-        assert token == "123:abc"
-        assert allowed == frozenset({111})
+            Settings(control_operator_ids="111,not-a-number")
 
     def test_credential_key_is_required_before_touching_credentials(self) -> None:
         with pytest.raises(ConfigurationError, match="ENCRYPTION_KEY"):

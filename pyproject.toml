@@ -23,11 +23,10 @@ dependencies = [
     "boto3>=1.34,<2.0",
     "cryptography>=42.0",
     "PyYAML>=6.0,<7.0",
-    # The Telegram control plane (M5). Deliberately not python-telegram-bot:
-    # the Bot API is JSON over HTTPS and CROS uses six of its methods, so the
-    # adapter is smaller than the framework's configuration would be - and an
-    # async framework inside a synchronous worker is a second event loop
-    # nobody asked for.
+    # Every outbound HTTP call CROS makes: the brief and listing fetches, the
+    # measurement providers, Drive, and the local model. Synchronous, because
+    # the worker is - an async client inside a Celery task is a second event
+    # loop nobody asked for.
     "httpx>=0.27,<1.0",
     # CSS selectors over a fetched listing page, for the site aggregator
     # (campaign/discovery/sites.py). A hard dependency rather than an extra

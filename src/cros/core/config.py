@@ -1,7 +1,7 @@
 """Configuration, loaded exclusively from the environment (SPEC 38, SPEC 40).
 
 No secret is ever hardcoded. Every secret is typed ``SecretStr`` so that an
-accidental ``repr()`` in a log line, an exception or a Telegram message renders
+accidental ``repr()`` in a log line, an exception or a rendered card renders
 ``**********`` instead of the value (SPEC 39).
 
 Settings are validated at import of ``get_settings()``: the process refuses to
@@ -346,10 +346,10 @@ class Settings(BaseSettings):
     @field_validator("email_allowed_senders", "drive_allowed_contributors", mode="before")
     @classmethod
     def _parse_allowlist(cls, value: object) -> object:
-        """Accept ``"@a.example,b@c.example"``. Same ``NoDecode`` reason as the
-        Telegram allowlist: a collection field is JSON-decoded before any
-        validator runs, so an empty value would fail to start rather than mean
-        "nobody".
+        """Accept ``"@a.example,b@c.example"``. ``NoDecode`` is load-bearing:
+        a collection field is a "complex" type to pydantic-settings, which
+        JSON-decodes it in the env and dotenv sources *before* any validator
+        runs, so an empty value would fail to start rather than mean "nobody".
 
         Shared by both ingresses because it is the same question - which
         addresses and domains is a brief allowed to come from - asked of a
@@ -678,56 +678,33 @@ class Settings(BaseSettings):
     # --- Credential encryption ---------------------------------------------
     credential_encryption_key: SecretStr = SecretStr("")
 
-    # --- Telling the operator something is waiting ---------------------------
-    #: **Off by default**, for the third time and the same reason: nothing in
-    #: CROS wakes up and acts unasked. This one is the least reversible of the
-    #: three - the sweeper moves a row and the collector reads a counter, while
-    #: this one puts a message in front of a person - so if anything deserves
-    #: to be opted into, it is this.
-    nudge_enabled: bool = False
-    #: Minutes between looks. Not minutes between messages: the digest is sent
-    #: only when what it would say has changed, so this bounds how *late* a
-    #: change can be reported, not how often the phone buzzes.
-    nudge_interval_minutes: Annotated[int, Field(ge=1, le=1440)] = 30
-
-    #: **Announcements: what happened, rather than what is still true.**
+    # --- Control plane ------------------------------------------------------
+    #: **Who may decide things, and whose name an audit row carries.**
     #:
-    #: Its own switch rather than riding on ``nudge_enabled``, because the two
-    #: are different appetites. An operator may want to be told the moment a
-    #: payout lands and not want a standing reminder about a backlog, or the
-    #: reverse. See :mod:`cros.control.announce`.
-    announce_enabled: bool = False
-    #: Minutes between drains. Shorter than the nudge's default on purpose:
-    #: this one never repeats itself, so a short interval makes it prompt
-    #: rather than noisy.
-    announce_interval_minutes: Annotated[int, Field(ge=1, le=1440)] = 5
-
-    #: **Campaign alerts: one rich card per newly parsed campaign.**
+    #: Until 2026-09-29 this was ``telegram_allowed_user_ids`` and it
+    #: authorised both the phone and the board, deliberately: one answer to
+    #: "who may decide things" rather than two that can disagree. The phone is
+    #: gone and the property is worth keeping, so the list outlived the
+    #: transport under a name that does not claim one.
     #:
-    #: A third switch beside the two above, because it is a third appetite and
-    #: the noisiest of them by construction - one message per campaign, where
-    #: the digest sends one per batch. An operator who wants to judge every
-    #: campaign as it lands wants this; one who wants a morning summary does
-    #: not, and neither is wrong. See :mod:`cros.control.alert`.
-    campaign_alert_enabled: bool = False
-    #: Minutes between looks. Short by default because this channel cannot
-    #: repeat itself - every campaign is sent once - so frequency buys
-    #: promptness and costs nothing in noise.
-    campaign_alert_interval_minutes: Annotated[int, Field(ge=1, le=1440)] = 2
-    #: The most cards one pass sends. A sweep that finds forty campaigns
-    #: arrives as several quick batches instead of forty notifications at once;
-    #: the remainder is not dropped, it is the next pass's batch.
-    campaign_alert_per_pass: Annotated[int, Field(ge=1, le=25)] = 8
-    # --- Control plane (M5; inert in M0) ------------------------------------
-    telegram_bot_token: SecretStr = SecretStr("")
+    #: **Empty means nobody** (fail closed, SPEC 49), which is why the board's
+    #: mutating routes refuse when it is unset rather than acting as an
+    #: anonymous somebody. The ids are the same ones already stamped on every
+    #: audit row written before the rename; changing one does not rewrite
+    #: history, it starts a second identity beside it.
+    #:
     #: ``NoDecode`` is load-bearing. A collection field is a "complex" type to
-    #: pydantic-settings, and it JSON-decodes those in the env and dotenv
-    #: sources *before* any validator runs - so ``CROS_TELEGRAM_ALLOWED_USER_IDS=``
-    #: raised a SettingsError instead of reaching ``_parse_user_ids`` and
-    #: meaning "nobody". Fail-closed became fail-to-start, and the whole
-    #: process died at import for the value ``.env.example`` ships.
-    telegram_allowed_user_ids: Annotated[frozenset[int], NoDecode] = frozenset()
-    telegram_action_ttl_seconds: Annotated[int, Field(ge=60, le=86_400)] = 3_600
+    #: pydantic-settings, which JSON-decodes it in the env and dotenv sources
+    #: *before* any validator runs - so an empty value raised a SettingsError
+    #: instead of meaning "nobody", and fail-closed became fail-to-start.
+    control_operator_ids: Annotated[frozenset[int], NoDecode] = frozenset()
+    #: How long a minted action token stays pressable. The board is the only
+    #: transport that mints them now, and the token is what makes a press
+    #: unforgeable and unreplayable: it names the row, the expected state and
+    #: the moment it stops counting. An hour is long enough for an operator to
+    #: leave the page open over a coffee, and short enough that a tab left open
+    #: overnight cannot act on a campaign that has moved since.
+    control_action_ttl_seconds: Annotated[int, Field(ge=60, le=86_400)] = 3_600
     #: **The board's anti-CSRF token, not a password.** The campaign board at
     #: ``/board`` changes state, so a page in another tab must not be able to
     #: POST to it; every mutating route wants this value in a header, which a
@@ -768,9 +745,9 @@ class Settings(BaseSettings):
 
     # --- Validators ---------------------------------------------------------
 
-    @field_validator("telegram_allowed_user_ids", mode="before")
+    @field_validator("control_operator_ids", mode="before")
     @classmethod
-    def _parse_user_ids(cls, value: object) -> object:
+    def _parse_operator_ids(cls, value: object) -> object:
         """Accept ``"111,222"`` from the environment.
 
         An empty value yields an empty set, meaning *nobody* is authorised.
@@ -784,7 +761,7 @@ class Settings(BaseSettings):
             try:
                 return frozenset(int(p) for p in parts)
             except ValueError as exc:
-                raise ValueError(f"telegram_allowed_user_ids must be integers: {value!r}") from exc
+                raise ValueError(f"control_operator_ids must be integers: {value!r}") from exc
         return value
 
     @field_validator("log_level")
@@ -829,18 +806,6 @@ class Settings(BaseSettings):
                 ),
             )
         return key
-
-    def require_telegram(self) -> tuple[str, frozenset[int]]:
-        """Return the bot token and allowlist, or refuse (SPEC 4, SPEC 49)."""
-        token = self.telegram_bot_token.get_secret_value()
-        if not token:
-            raise ConfigurationError("CROS_TELEGRAM_BOT_TOKEN is not set")
-        if not self.telegram_allowed_user_ids:
-            raise ConfigurationError(
-                "CROS_TELEGRAM_ALLOWED_USER_IDS is empty; refusing to start an "
-                "unrestricted control plane"
-            )
-        return token, self.telegram_allowed_user_ids
 
 
 @lru_cache(maxsize=1)

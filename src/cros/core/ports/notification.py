@@ -1,14 +1,18 @@
 """Notification / control-plane port (SPEC 4, SPEC 23).
 
-Telegram is the control plane, but the domain does not know that. It knows it
-can present a message with a set of one-shot actions and receive back which one
-a human chose.
+The dashboard is the control plane, and the domain does not know that either.
+It knows it can present a message with a set of one-shot actions and receive
+back which one a human chose. That indifference is what let the transport be
+replaced without the pipeline noticing: Telegram was the first implementation
+of this port and was removed on 2026-09-29, and nothing below this line
+changed.
 
 The critical contract detail: :class:`ActionButton` carries only an opaque
 ``action_id``. The transport must never encode entity ids, states or intents in
-the callback payload. Telegram callback data is unsigned, replayable, and
-64 bytes - anything meaningful put there is both forgeable and truncated. The
-id points at a row in ``telegram_actions`` that holds the expected state and is
+the payload that comes back. A press arrives over a channel the domain does not
+control, so anything meaningful carried in it is forgeable. The id points at a
+row in ``telegram_actions`` - still the table's name, because renaming a table
+is a migration and not a rename - which holds the expected state and is
 consumed atomically (SPEC 4, SPEC 15).
 """
 

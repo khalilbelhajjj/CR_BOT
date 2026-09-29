@@ -1,7 +1,10 @@
-"""The browser as a third transport in front of the control plane.
+"""The browser in front of the control plane, and now the only thing there.
 
-Telegram was the first and the CLI was the second, and the rule both obey is
-the one this module exists to keep: **a transport decides nothing.** It renders
+Telegram was the first transport and the CLI the second, and the rule all three
+obeyed is the one this module exists to keep: **a transport decides nothing.**
+That rule is what let the phone be deleted on 2026-09-29 without the pipeline
+noticing: every gate, token, audit row and refusal underneath is the code the
+phone ran, unchanged, because none of it was ever the phone's. It renders
 what :class:`~cros.control.service.ControlPlane` hands it and hands back which
 button a human pressed. Every gate, every token, every audit row and every
 refusal is the same code the phone runs - which is why a board that shows
@@ -57,9 +60,9 @@ logger = get_logger(__name__)
 
 #: The chat every web message is delivered to. Not a real chat id and never
 #: sent anywhere: it exists so a prompt routed by ``(chat_id, message_id)`` can
-#: tell a browser's question from a phone's. Negative because Telegram's own
-#: chat ids for private chats are positive, so the two spaces cannot collide
-#: even if a row from one were ever matched against the other.
+#: tell one transport's question from another's. Negative because the chat ids
+#: the phone used were positive, so a prompt row minted before 2026-09-29
+#: cannot be matched against a browser's even by accident.
 WEB_CHAT_ID: int = -777
 
 
@@ -77,11 +80,12 @@ class WebNotifier:
     #: Messages in the order they were produced, newest last.
     sent: list[tuple[DeliveredMessage, OutboundMessage]] = field(default_factory=list)
 
-    #: **A browser fetches its own media.** Telegram could not - the object
-    #: store is on loopback and Telegram is not - so a clip card uploads bytes.
-    #: The operator's browser is on this machine, so a presigned link resolves
-    #: for it, and shipping a 20 MB video through the control plane to hand it
-    #: back over HTTP would be paying twice to arrive at the same frame.
+    #: **A browser fetches its own media.** The phone could not - the object
+    #: store is on loopback and its servers were not - so a clip card had to
+    #: upload the bytes. The operator's browser is on this machine, so a
+    #: presigned link resolves for it, and shipping a 20 MB video through the
+    #: control plane to hand it back over HTTP would be paying twice to arrive
+    #: at the same frame.
     fetches_media_urls: bool = True
 
     _ids: itertools.count[int] = field(default_factory=lambda: itertools.count(1), repr=False)
@@ -118,11 +122,12 @@ class WebNotifier:
 def board_user_id(settings: Settings | None = None) -> int | None:
     """Who the board acts as, or ``None`` when nobody is configured.
 
-    The board has no login of its own and deliberately does not grow one: the
-    allowlist that authorises the phone is the same allowlist that authorises
-    this, so there is one answer to "who may decide things" rather than two
-    that can disagree. An empty allowlist authorises nobody here exactly as it
-    does there, and the routes that change something refuse.
+    The board has no login of its own and deliberately does not grow one. The
+    fence is the bind address - this service listens on loopback and on the
+    tailnet - and ``control_operator_ids`` is not a password but a name: it is
+    who an audit row gets stamped with. Empty authorises nobody and the routes
+    that change something refuse, which is the same fail-closed rule the list
+    enforced back when it also guarded a phone.
 
     Where several ids are listed the lowest is used, which is arbitrary and
     only matters for what an audit row is stamped with. It is recorded in that
@@ -131,7 +136,7 @@ def board_user_id(settings: Settings | None = None) -> int | None:
     deployment has one operator.
     """
     settings = settings or get_settings()
-    allowed = sorted(settings.telegram_allowed_user_ids)
+    allowed = sorted(settings.control_operator_ids)
     return allowed[0] if allowed else None
 
 
@@ -170,8 +175,8 @@ def board_control(
 
     control = ControlPlane(
         notifier,
-        allowed_user_ids=settings.telegram_allowed_user_ids,
-        action_ttl=timedelta(seconds=settings.telegram_action_ttl_seconds),
+        allowed_user_ids=settings.control_operator_ids,
+        action_ttl=timedelta(seconds=settings.control_action_ttl_seconds),
         dispatcher=dispatcher or CeleryDispatcher(),
         clip_decider=TaskClipDecider(),
         post_recorder=TaskPostRecorder(),

@@ -122,8 +122,9 @@ services:
     <<: *app-base
     command: ["api"]
     ports:
-      # Bound to loopback only. The API is an operational surface, not a
-      # public one; the control plane is Telegram.
+      # Bound to loopback only. This is the whole operator surface now - the
+      # dashboard and the board are served from here - so it is reachable from
+      # this machine and from the tailnet override, and from nowhere else.
       - "127.0.0.1:8000:8000"
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
@@ -167,28 +168,6 @@ services:
       redis: {condition: service_healthy}
       minio: {condition: service_healthy}
       api: {condition: service_started}
-
-  # The operator's interface (M5). Long-polls Telegram, so it publishes no
-  # port and needs no inbound path: nothing reaches in, it reaches out.
-  #
-  # It refuses to start without CROS_TELEGRAM_BOT_TOKEN and a non-empty
-  # CROS_TELEGRAM_ALLOWED_USER_IDS, which is why it is the one service allowed
-  # to exit rather than restart forever - a misconfigured control plane should
-  # be visible in `docker compose ps`, not looping quietly.
-  #
-  # Opt-in (`profiles`), not part of the default stack: 2026-09-23, decisions
-  # moved to /board and nudges stopped going anywhere. Left in the file rather
-  # than deleted - the phone still answers every command the board does, if
-  # Telegram is ever wanted back. `docker compose --profile telegram up -d control`.
-  control:
-    <<: *app-base
-    command: ["control"]
-    profiles: ["telegram"]
-    depends_on:
-      postgres: {condition: service_healthy}
-      redis: {condition: service_healthy}
-      api: {condition: service_started}
-    restart: on-failure:3
 
   # ---------------------------------------------------------------------------
   # Scheduled backups (SPEC 32). Uses the postgres image for a version-matched

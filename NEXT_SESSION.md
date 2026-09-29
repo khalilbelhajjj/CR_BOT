@@ -61,15 +61,84 @@ not.
 - **`scripts/_keep_awake.ps1` is running** against `.reparse_running` again. It
   costs nothing and closes the one path it closes; read the paragraph above
   before trusting it with a twelve-hour walk.
-- **`cros-control` is still not running.** Behind the `telegram` profile, image
-  built and current, so the phone is getting nothing. `docker compose --profile
-  telegram up -d control` starts it, and it is the operator's call because it
-  starts talking to a phone.
-- **The suite is still owed and was still not run**, for the same reason as
-  last session: a full run competes with the pass for the CPU, and that is what
-  threw away a twelve-minute walk on the 26th. `make lint types test` plus the
-  integration suite (with `CROS_TEST_DATABASE_URL` exported - **count what
-  ran**, §2 below) once the machine is quiet.
+- **There is no `cros-control` any more, and no phone.** Telegram was deleted
+  this afternoon - see the section below. Do not offer to start it, do not list
+  it as an open decision; the dashboard is the whole operator interface.
+- **The suite was run after all, and it ran rather than skipping.** `ruff`,
+  `mypy` on 247 files, and **3169 passed, 1 skipped** with
+  `CROS_TEST_DATABASE_URL` exported - counted, not trusted, per §2 below. It
+  cost the pass nothing measurable: it is postgres-bound and the pass is
+  ollama-bound, and the campaign walking during it finished in its usual range.
+  Two pre-existing `ruff` errors remain, in `test_board_page.py` and
+  `test_material_links.py`, neither touched here.
+
+### Telegram is gone, and the dashboard is the whole interface
+
+**Asked for again on the 29th's afternoon, after having been asked for
+repeatedly before:** "je t ai dit 100 fois oublie le telephone je veux tout ce
+passe dans le dashboard ... supprime telegram definitivement, le role de
+telegram sera fait par le dashboard." The previous entry in this file had it
+standing as an *open decision* - "starting `cros-control` is the operator's
+call" - which is what made asking a hundred and first time necessary. It is
+not a decision. It is done, and it does not come back.
+
+**Deleted, not disabled**: `infrastructure/telegram/` (the Bot API client, the
+provider, the offsets, the 1822-line poll loop), `cli/control.py`, the
+`control` service and its `telegram` profile, the entrypoint's `control` case,
+and the three push channels that only that process drove -
+`control/alert.py`, `control/announce.py`, `control/nudge.py`, with
+`core/notify.py` and the two stores under them. Settings, `.env` keys and
+tests with them. **The bot token is out of `.env`** (backup at
+`.env.bak.20260929_telegram_removal`, gitignored) - revoke it at BotFather,
+because nothing here does that for you.
+
+**It was a small change because the architecture test was right.** A transport
+decides nothing, so every gate, token, audit row and refusal is the code the
+phone ran, unchanged. `docker compose config` stayed valid throughout, which
+mattered: the pass was walking through `docker compose exec` the whole time.
+
+#### Three things it would have broken quietly, found by looking
+
+1. **The board's authorisation was the Telegram allowlist.**
+   `board_user_id()` read `settings.telegram_allowed_user_ids`, so deleting the
+   setting would have left `/board` raising `AttributeError` on every press -
+   and it would not have shown up until somebody pressed something, because it
+   is a runtime attribute read and every module still imported fine. The list
+   outlived the transport as `control_operator_ids`, **with the same id**
+   (`5166068132`), so audit history stays continuous. `/status` now reports
+   `"control_plane": "board"`.
+2. **The kill switch had no other way to be thrown.** `/kill` and `/resume`
+   were chat commands; the board could read the switch on `/status` and not
+   touch it. A switch nothing can throw is not an emergency stop, so
+   `POST /board/switch` was added - it calls the same `ControlPlane.kill()`,
+   requires a reason in both directions, and reports "already thrown" rather
+   than writing a second event. Four integration tests on it.
+3. **The card told operators to type `/link`**, a command at a bot that no
+   longer exists. Now "Accounts -> Add channel". The audit actor prefix
+   `telegram:<id>` became `operator:<id>` for the same reason.
+
+#### What the removal actually cost: push
+
+The board is pull. **Nothing now tells the operator that something is
+waiting** - `/board` and `/dashboard` answer on demand and answer completely,
+and until somebody opens them nobody is told. That is the one property the
+phone had that the board does not.
+
+It is a feature to build, not a thing to restore. The logic survives where it
+always lived: `cros.core.attention` answers "what is true now and who needs to
+know", and `/dashboard` already reads it. What was deleted was the delivery and
+the three appetites around it, and README's "Telling you something is waiting"
+section is kept precisely because the rules there - never repeat a sentence,
+escalate by ageing rather than by repeating - are the hard part and survive any
+transport.
+
+**Verified**: `ruff` (2 pre-existing errors in `test_board_page.py` and
+`test_material_links.py`, neither touched here), `mypy` clean on 247 files,
+and the full suite **3169 passed, 1 skipped** with `CROS_TEST_DATABASE_URL`
+exported - counted, not trusted, per §2 below. The `api` container was rebuilt
+and restarted alone (`up -d --no-deps api`) so the pass's worker was not
+touched; **`worker` and `beat` are still on the pre-removal image** and owe a
+rebuild once the pass finishes.
 
 ### What to run when it finishes
 
@@ -77,9 +146,12 @@ not.
    below. At 15:55 it read 35 `REVIEW_REQUIRED` + 6 `DEDUPED` at `s1.0`, which
    is the 41; the rows at `REJECTED_ETHICAL`, `ACTIVE`, `ABANDONED` and
    `RECOMMENDED` are behind the bump too and this pass does not move them.
-2. **Then run `reparse_backlog.sh` again** - the real file this time, not the
-   copy. The second run is what picks up whatever the sweeper was holding and
-   whatever this run stalls on; the rebuild it used to need is done.
+2. **Rebuild `worker` and `beat` first.** They are still on the pre-removal
+   image, deliberately - recreating the worker would have killed the pass - and
+   that is the easiest thing in this file to forget. Then **run
+   `reparse_backlog.sh` again**, the real file this time and not the copy: the
+   second run is what picks up whatever the sweeper was holding and whatever
+   this run stalls on.
 3. **Then the re-fetch pass**, unchanged and still the only thing that reaches
    the furniture in the 82 stored briefs: `--refetch-all --host clipping.net
    --limit 2` first, read the summary, then widen. It walks the same campaigns

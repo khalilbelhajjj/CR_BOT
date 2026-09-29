@@ -13,8 +13,8 @@ Four failure modes, one mechanism, all four asserted here:
     expiry              a card pressed a day later
 
 Everything is asserted through the store and the state machine rather than
-through Telegram: the transport is a fake, because what is under test is the
-transaction, not the HTTP.
+through a transport: the notifier is a fake, because what is under test is the
+transaction, not the delivery.
 """
 
 from __future__ import annotations
@@ -30,7 +30,6 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from cros.control import ControlPlane, NullDispatcher
 from cros.control.dispatch import TaskClipDecider, TaskPostRecorder
-from cros.control.nudge import DIGEST_FLAG, Nudge
 from cros.core.clock import FrozenClock
 from cros.core.control import (
     ACTION_SPECS,
@@ -71,7 +70,6 @@ from cros.infrastructure.postgres.models import (
     Event,
     Metric,
     Post,
-    SystemFlag,
     TelegramAction,
 )
 from cros.infrastructure.postgres.transitions import TransitionService
@@ -2772,151 +2770,6 @@ class TestWhatIsWaiting:
 
         assert waiting.clips.since is not None
         assert waiting.clips.days_waiting(control.now()) is not None
-
-
-@pytest.fixture
-def forget_digest(factory: sessionmaker[Session]) -> Iterator[None]:
-    """The digest flag is deployment-wide, so a test has to put it back.
-
-    It is not in ``cleanup``: that fixture deletes rows a test *created*, keyed
-    on ids, and a system flag has neither an id nor an owner. It is one row and
-    it is shared, which is exactly what makes it worth clearing explicitly.
-    """
-    yield
-    session = factory()
-    try:
-        session.execute(delete(SystemFlag).where(SystemFlag.key == DIGEST_FLAG))
-        session.commit()
-    finally:
-        session.close()
-
-
-@pytest.mark.usefixtures("wired", "forget_digest")
-class TestBeingTold:
-    def _nudge(
-        self,
-        notifier: FakeNotificationProvider,
-        clock: FrozenClock,
-        *,
-        interval: timedelta = timedelta(minutes=30),
-        faults_only: bool = False,
-    ) -> Nudge:
-        """Queues on, unlike production's default.
-
-        Every test here asserts about what is *waiting*, and since the digest
-        stopped reciting the backlog by default (f2f116b) a nudge built with
-        the default never mentions a queue at all - so these tests were reading
-        the faults half, and passed only while the test database held no failed
-        clip for that half to report.
-        """
-
-        def control_for(_user_id: int) -> ControlPlane:
-            return ControlPlane(
-                notifier,
-                allowed_user_ids=frozenset({OPERATOR}),
-                clock=clock,
-                actions=ActionStore(clock=clock),
-                transitions=TransitionService(clock=clock),
-                kill_switch=PostgresKillSwitch(clock=clock),
-                dispatcher=NullDispatcher(),
-            )
-
-        return Nudge(
-            control_for,
-            recipients=[OPERATOR],
-            interval=interval,
-            clock=clock,
-            faults_only=faults_only,
-        )
-
-    def test_it_says_what_is_waiting(
-        self,
-        notifier: FakeNotificationProvider,
-        clock: FrozenClock,
-        factory: sessionmaker[Session],
-        cleanup: list[uuid.UUID],
-    ) -> None:
-        _clip_row(factory, cleanup, state=ClipState.VIDEO_REVIEW_REQUIRED)
-
-        result = self._nudge(notifier, clock).tick()
-
-        assert result["sent"] == 1
-        assert "clip(s) to watch" in notifier.sent[-1].text
-
-    def test_it_does_not_say_it_twice(
-        self,
-        notifier: FakeNotificationProvider,
-        clock: FrozenClock,
-        factory: sessionmaker[Session],
-        cleanup: list[uuid.UUID],
-    ) -> None:
-        """The property the whole design turns on. A reminder that arrives
-        every half hour saying the same eighteen clips is a reminder that gets
-        muted, and a muted channel is worse than no channel."""
-        _clip_row(factory, cleanup, state=ClipState.VIDEO_REVIEW_REQUIRED)
-        nudge = self._nudge(notifier, clock)
-        nudge.tick()
-        before = len(notifier.sent)
-
-        clock.advance(hours=1)
-        second = nudge.tick()
-
-        assert second["sent"] == 0
-        assert len(notifier.sent) == before
-
-    def test_a_day_passing_is_something_new_to_say(
-        self,
-        notifier: FakeNotificationProvider,
-        clock: FrozenClock,
-        factory: sessionmaker[Session],
-        cleanup: list[uuid.UUID],
-    ) -> None:
-        """What stops "never repeat" turning into "said once, then silence"."""
-        _clip_row(factory, cleanup, state=ClipState.VIDEO_REVIEW_REQUIRED)
-        # The row's ``state_changed_at`` comes from the database's clock, not
-        # this test's frozen one, so the test clock has to be moved past it
-        # before "a day later" means anything.
-        clock.set(datetime.now(UTC))
-        nudge = self._nudge(notifier, clock)
-        nudge.tick()
-
-        clock.advance(days=1)
-
-        assert nudge.tick()["sent"] == 1
-
-    def test_more_work_arriving_is_something_new_to_say(
-        self,
-        notifier: FakeNotificationProvider,
-        clock: FrozenClock,
-        factory: sessionmaker[Session],
-        cleanup: list[uuid.UUID],
-    ) -> None:
-        _clip_row(factory, cleanup, state=ClipState.VIDEO_REVIEW_REQUIRED)
-        nudge = self._nudge(notifier, clock)
-        nudge.tick()
-
-        _clip_row(factory, cleanup, state=ClipState.VIDEO_REVIEW_REQUIRED)
-        clock.advance(hours=1)
-
-        assert nudge.tick()["sent"] == 1
-
-    def test_it_does_not_look_before_the_interval_has_passed(
-        self,
-        notifier: FakeNotificationProvider,
-        clock: FrozenClock,
-        factory: sessionmaker[Session],
-        cleanup: list[uuid.UUID],
-    ) -> None:
-        """Two throttles answering different questions: this one bounds how
-        often the database is asked, the fingerprint bounds how often the
-        operator is."""
-        _clip_row(factory, cleanup, state=ClipState.VIDEO_REVIEW_REQUIRED)
-        nudge = self._nudge(notifier, clock)
-        nudge.tick()
-
-        clock.advance(minutes=5)
-
-        assert nudge.tick() == {"checked": False, "sent": 0}
 
 
 class TestTheCardOffersTwoButtonsAndOnlyTwo:
