@@ -12,7 +12,7 @@ re-acquiring the boilerplate as fast as the trim removed it.**
 The block that stood here planned the 27th's morning. None of it happened: the
 stack went down at some point on the 27th, which took the pass with it at
 `11/84`, and the machine sat idle for two days. What that plan asked for is now
-done, in its order, and it turned up two more things that were not true.
+done, in its order, and it turned up three more things that were not true.
 
 - **The re-parse pass is running again**, detached, from the rebuilt image:
   `reparse_20260929.log`, 72 campaigns, about 10-14 minutes each against a cold
@@ -25,13 +25,21 @@ done, in its order, and it turned up two more things that were not true.
 - **The stack is up and the rebuild is done** - all four images carry
   `readable_text`, checked by importing it inside the worker rather than trusting
   the build log, which is §1's lesson.
-- **A rebuild is owed again**, for `719e606` (below). Nothing is waiting on it:
-  it changes the *declared scraper* path, which the running pass does not use.
-  Build it when the pass is finished, not before.
-- **The full suite is green on a quiet machine**: 2884 unit/contract/security/
-  architecture and 456 integration, zero failures, zero skips.
+- **A rebuild is owed again**, now for four commits: `719e606`, `8c7827f`,
+  `3d0e92f` and whatever follows. Nothing is waiting on it - they change the
+  declared-scraper path, a CLI and the fetcher's error vocabulary, none of which
+  the running pass uses, and the CLI runs from the host venv anyway. Build when
+  the pass is finished, not before; rebuilding mid-pass is what cost the 27th.
+- **The full suite is green**: 2893 unit/contract/security/architecture and 473
+  integration, zero failures, **zero skips** - the count is the thing to read,
+  not the colour, for the reason in point 2 below.
+- **The re-fetch pass has been run dry against two real clipping.net campaigns**
+  and nothing else: `--refetch-all --host clipping.net --limit 2`, which answered
+  2693 characters it would remove across the two and wrote nothing. Widening it
+  is the operator's call, and it wants a quiet machine - it walks the same
+  campaigns the re-parse is walking.
 
-### The two things that were not true
+### The three things that were not true
 
 1. **The `readable_text` fix had reached one of the two ingresses.** It was in
    `listing_source.py` and not in `site_source.py`, so a declared site still
@@ -46,6 +54,22 @@ done, in its order, and it turned up two more things that were not true.
    verification did not fail, it lied. Documented in `.env.example`; **count what
    ran, not whether it passed.**
 
+3. **A dropped connection ended the pass that was reading the page** (`3d0e92f`).
+   `GuardedReader.read` promises `None` for "every refusal and every failure" and
+   keeps it with `except CrosError` - but the *transport* does not raise in that
+   vocabulary, so a reset, a refused connection or a DNS failure came out as a
+   raw `httpx` exception and surfaced wherever the pages were being walked. One
+   page a platform dropped did not cost one page; it ended the walk. The hole sat
+   under `scrape_sites` and `poll_listings` too, which walk far more pages than
+   they have ever had resets - presumably why nobody had met it. Wrapped at the
+   port boundary so all three callers get it.
+
+   **It was found by running the thing, not by reading it.** The re-fetch pass
+   was written, reviewed, unit-tested and committed, and the first real page it
+   asked for was reset by clipping.net. Neither the seventeen tests nor mypy
+   could have found it, because both were speaking the vocabulary the code
+   already agreed on. Worth remembering the next time a feature looks finished
+   because the suite is green.
 ### The next thing, and it is now built rather than a decision
 
 **Tonight's pass cleans the specs and cannot clean the briefs.** `--reparse`
