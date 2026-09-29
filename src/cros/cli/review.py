@@ -91,6 +91,8 @@ from cros.infrastructure.workers.campaign_tasks import (
     apply_campaign_action,
     clear_findings,
     clearable_findings,
+    refetch_brief,
+    refetch_parked,
     reparse_brief,
     rerun_gates,
 )
@@ -108,6 +110,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _rerun(args.rerun, reason=args.reason)
         if args.reparse:
             return _reparse(args.reparse, reason=args.reason)
+        if args.refetch:
+            return _refetch(args.refetch, reason=args.reason, write=args.write)
+        if args.refetch_all:
+            return _refetch_pass(
+                reason=args.reason, write=args.write, limit=args.limit, host=args.host
+            )
         for campaign_id, action in (
             (args.approve, ControlAction.APPROVE),
             (args.joined, ControlAction.JOINED),
@@ -255,6 +263,79 @@ def _reparse(campaign_id: uuid.UUID, *, reason: str) -> int:
     return 0
 
 
+def _refetch(campaign_id: uuid.UUID, *, reason: str, write: bool) -> int:
+    """Read the campaign's page again, and say what that would change.
+
+    Dry unless ``--write`` is given, because this replaces the record of what a
+    platform said. What it fixes is the gap ``--reparse`` cannot reach: the
+    parser runs off the stored brief, so an extraction fix never reaches a
+    campaign already on file.
+    """
+    _wire()
+    result = refetch_brief(campaign_id, reason=reason, actor=Actor.human("cli"), write=write)
+    outcome = result["outcome"]
+
+    if outcome == "would_change":
+        print(
+            f"{campaign_id} would change: {result['was_chars']} -> {result['now_chars']} "
+            f"characters ({result['removed_chars']} removed). "
+            f"Nothing was written - pass --write to store it."
+        )
+        return 0
+    if outcome == "refetched":
+        print(
+            f"{campaign_id} re-read: {result['was_chars']} -> {result['now_chars']} "
+            f"characters ({result['removed_chars']} removed), now at {result['reparse']}."
+        )
+        _advance(campaign_id)
+        return 0
+    if outcome == "unchanged":
+        print(f"{campaign_id}: the page reads exactly as the brief on file ({result['chars']}).")
+        return 0
+    if outcome == "collides_with":
+        # Not an error: two pages that read alike once their furniture is gone is
+        # a real thing about the platform, and the operator is the one to rule on
+        # it. Named rather than hidden behind a constraint violation.
+        print(
+            f"{campaign_id}: the re-read brief is identical to campaign "
+            f"{result['detail']}, whose content hash it would take. Nothing written.",
+            file=sys.stderr,
+        )
+        return 1
+
+    detail = result.get("detail") or result.get("chars")
+    print(f"{campaign_id}: {outcome} ({detail}). Nothing written.", file=sys.stderr)
+    return 1
+
+
+def _refetch_pass(*, reason: str, write: bool, limit: int, host: str) -> int:
+    """Every parked campaign's page, read again in one process.
+
+    One process is the requirement rather than a convenience: the rate a grant
+    promises is kept by a budget living on one reader, so a shell loop calling
+    ``--refetch`` per campaign would start a fresh budget each time and keep no
+    promise at all. See :func:`refetch_parked`.
+    """
+    _wire()
+    summary = refetch_parked(
+        reason=reason,
+        actor=Actor.human("cli"),
+        write=write,
+        limit=limit,
+        host=host,
+    )
+    outcomes = summary["outcomes"]
+    print(f"{summary['considered']} parked campaign(s) with a page:")
+    for outcome in sorted(outcomes):
+        print(f"  {outcome:16} {outcomes[outcome]}")
+    if summary["removed_chars"]:
+        verb = "removed" if write else "would remove"
+        print(f"  {verb} {summary['removed_chars']} characters in total")
+    if not write:
+        print("Nothing was written - pass --write to store it.")
+    return 0
+
+
 def _advance(campaign_id: uuid.UUID) -> int:
     """Walk it from where the release left it, and say where it stopped.
 
@@ -364,6 +445,23 @@ def _parser() -> argparse.ArgumentParser:
         metavar="ID",
         help="read the brief again from scratch, before any gate",
     )
+    target.add_argument(
+        "--refetch",
+        type=uuid.UUID,
+        metavar="ID",
+        help=(
+            "read the campaign's page again and replace the brief on file with it; "
+            "dry unless --write"
+        ),
+    )
+    target.add_argument(
+        "--refetch-all",
+        action="store_true",
+        help=(
+            "read every parked campaign's page again, in one process so the "
+            "promised rate is kept across the pass; dry unless --write"
+        ),
+    )
     target.add_argument("--clear", type=uuid.UUID, metavar="ID", help="release its findings")
     target.add_argument(
         "--approve", type=uuid.UUID, metavar="ID", help="approve a RECOMMENDED campaign"
@@ -378,8 +476,28 @@ def _parser() -> argparse.ArgumentParser:
         "--reason",
         default="",
         help=(
-            "what you checked. Mandatory with --rerun, --reparse and --clear; "
+            "what you checked. Mandatory with --rerun, --reparse, --refetch and "
+            "--clear; "
             "it is the only record of why."
+        ),
+    )
+    parser.add_argument(
+        "--host",
+        default="",
+        help="with --refetch-all, only campaigns whose page is on this host",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=0,
+        help="with --refetch-all, stop after this many campaigns. 0 is all of them.",
+    )
+    parser.add_argument(
+        "--write",
+        action="store_true",
+        help=(
+            "with --refetch, actually store the re-read brief. Without it nothing "
+            "is written and the change is only described."
         ),
     )
     parser.add_argument(

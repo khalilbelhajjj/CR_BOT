@@ -41,6 +41,7 @@ from typing import Any, Final
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from cros.campaign.discovery.guarded_read import GuardedReader, PageReader
 from cros.campaign.discovery.screenshot import ScreenshotReader
 from cros.campaign.eligibility import AccountKPI, EligibilityResult
 from cros.campaign.eligibility import check as check_accounts
@@ -1075,6 +1076,269 @@ def reparse_brief(campaign_id: uuid.UUID, *, reason: str, actor: Actor) -> dict[
 
     logger.info("campaign.sent_for_reparse", campaign_id=str(campaign_id), actor=actor.render())
     return {"campaign_id": str(campaign_id), "state": CampaignState.DEDUPED.value}
+
+
+def refetch_brief(
+    campaign_id: uuid.UUID,
+    *,
+    reason: str,
+    actor: Actor,
+    write: bool = False,
+    reader: PageReader | None = None,
+    guard: GuardedReader | None = None,
+) -> dict[str, Any]:
+    """Read a parked campaign's page again and put that text on file.
+
+    **The one thing :func:`reparse_brief` cannot do.** That action sends a
+    campaign back to ``DEDUPED`` so the parser runs again - but the parser runs
+    off the ``raw_brief`` already stored, and nothing re-reads the page. So an
+    extraction fix reaches campaigns discovered *after* it and no others: on
+    2026-09-29 the 82 clipping.net briefs on file averaged 1635 characters where
+    the same pages, read through ``readable_text``, come to 355. About four
+    fifths of every stored brief was the site's own navigation, and twelve hours
+    of re-parsing could not remove a word of it.
+
+    **Dry by default.** Without ``write`` nothing is stored and nothing is
+    dispatched; the answer says what *would* change and by how much. This
+    rewrites the record of what a platform said, which is the one input an
+    operator cannot reconstruct if it goes wrong - the same reason the publisher
+    spike is a script wired to nothing.
+
+    **Parked only.** ``REVIEW_REQUIRED`` is where a campaign waits for a human,
+    and the only state where replacing the brief costs nothing already decided:
+    a campaign mid-walk would have its text changed under the gate reading it,
+    and an approved one was approved *on* those words.
+
+    **Consent is re-read, not assumed.** The grants are loaded now and the page
+    goes through :class:`GuardedReader` exactly as a sweep would, so a
+    permission withdrawn since discovery refuses this too, and the platform's
+    promised rate limit is honoured. A campaign nobody may read any more keeps
+    the brief it has.
+
+    The new text is extracted the way that campaign's own ingress would extract
+    it today, dispatched on the stored ``source`` - so this never becomes a third
+    extraction rule drifting from the two in service.
+    """
+    if not reason.strip():
+        raise CrosError(
+            "Re-reading a campaign's page needs a reason",
+            remediation="Say what is wrong with the brief on file.",
+            entity_type="campaign",
+            entity_id=str(campaign_id),
+        )
+
+    from cros.campaign.discovery.listing_source import MIN_PAGE_CHARS
+    from cros.infrastructure.media.http_fetcher import HttpMediaFetcher
+    from cros.infrastructure.media.page_reader import HttpPageReader
+    from cros.infrastructure.postgres.consent import consent_store
+
+    with session_scope() as session:
+        campaign = _load(session, campaign_id)
+        _require_state(campaign, CampaignState.REVIEW_REQUIRED)
+        url, source, stored = campaign.url, campaign.source, campaign.raw_brief
+        grants = () if guard is not None else consent_store.grants(session)
+
+    if not url:
+        return {
+            "campaign_id": str(campaign_id),
+            "outcome": "no_url",
+            "detail": "this campaign has no page to read - a brief that was pasted or mailed in",
+        }
+
+    # Injected in tests and built here otherwise, for the reason SPEC 36 gives:
+    # the one thing a unit test cannot have is the network, and everything else
+    # about this - the grants, the guard, the extraction, the floor - is real.
+    #
+    # ``guard`` is the other caller: :func:`refetch_parked` builds one and hands
+    # it to every campaign in the pass, because the promised rate lives on the
+    # instance and a per-campaign guard would keep no promise across a batch.
+    reading = guard or GuardedReader(
+        grants=grants,
+        reader=reader or PageReader(HttpPageReader(HttpMediaFetcher())),
+    )
+    refusal = reading.refusal(url)
+    if refusal:
+        logger.info("refetch.refused", campaign_id=str(campaign_id), url=url, refusal=refusal)
+        return {"campaign_id": str(campaign_id), "outcome": "refused", "detail": refusal}
+
+    html = reading.read(url, log_prefix="refetch")
+    if html is None:
+        return {
+            "campaign_id": str(campaign_id),
+            "outcome": "unreadable",
+            "detail": "the page was declined, timed out or is off the granted scope",
+        }
+
+    text = _brief_text_of(html, source=source)
+    if len(text) < MIN_PAGE_CHARS:
+        # The ingresses' own floor, read the same way: a page with nothing left
+        # once its furniture is gone is an interstitial, a consent wall or a
+        # campaign taken down - never a brief worth replacing a stored one with.
+        return {
+            "campaign_id": str(campaign_id),
+            "outcome": "too_thin",
+            "chars": len(text),
+            "floor": MIN_PAGE_CHARS,
+        }
+
+    if text == stored:
+        return {"campaign_id": str(campaign_id), "outcome": "unchanged", "chars": len(text)}
+
+    digest = hash_brief(text)
+    answer: dict[str, Any] = {
+        "campaign_id": str(campaign_id),
+        "url": url,
+        "was_chars": len(stored),
+        "now_chars": len(text),
+        "removed_chars": len(stored) - len(text),
+    }
+
+    with session_scope() as session:
+        # ``campaigns.content_hash`` is unique, and trimming furniture is exactly
+        # the operation that can make two thin pages read alike. Asked here so
+        # the answer names a campaign instead of surfacing an IntegrityError.
+        clash = session.execute(
+            select(Campaign).where(Campaign.content_hash == digest, Campaign.id != campaign_id)
+        ).scalar_one_or_none()
+        clash_id = None if clash is None else str(clash.id)
+
+    if clash_id is not None:
+        return answer | {"outcome": "collides_with", "detail": clash_id}
+
+    if not write:
+        return answer | {"outcome": "would_change"}
+
+    with session_scope() as session:
+        campaign = _load(session, campaign_id)
+        if campaign.raw_brief != stored:
+            # Changed between the read and the write. Refusing is right: the text
+            # this decision was taken about is no longer the text on file.
+            return answer | {"outcome": "changed_under_us"}
+        campaign.raw_brief = text
+        campaign.content_hash = digest
+
+    logger.info("refetch.stored", **answer)
+    # Only now, and by the ordinary route. Both caches miss by construction: the
+    # parse cache is keyed on ``(parser_version, content_hash)``, and
+    # ``ethical_reviews`` keeps the hash it judged precisely so that a past
+    # verdict is never returned about different words.
+    return answer | {
+        "outcome": "refetched",
+        "reparse": reparse_brief(campaign_id, reason=reason, actor=actor)["state"],
+    }
+
+
+def refetch_parked(
+    *,
+    reason: str,
+    actor: Actor,
+    write: bool = False,
+    limit: int = 0,
+    host: str = "",
+    reader: PageReader | None = None,
+) -> dict[str, Any]:
+    """Re-read every parked campaign that has a page, through one shared guard.
+
+    **One guard for the whole pass, and that is the design rather than a
+    convenience.** The rate in a grant is a promise this project made in writing,
+    and the budget that keeps it lives on a :class:`GuardedReader` *instance* -
+    its own docstring says one per host and per instance. A shell loop around the
+    single-campaign action would start a fresh process, a fresh reader and a
+    fresh budget for every campaign, so eighty-two campaigns would spend
+    eighty-two unpaced pairs of requests and break the promise with nothing
+    anywhere reporting it. ``reparse_backlog.sh`` is a shell loop safely because
+    re-parsing makes no request at all; this cannot be.
+
+    Dry unless ``write``, and the summary counts every outcome, so the pass can
+    be read before it is run. One campaign's failure does not end the pass: the
+    ones behind it are not answerable for it, and a pass that stops on the first
+    refusal is a pass nobody can finish.
+
+    ``host`` narrows it to one platform - the usual case, since an extraction fix
+    is usually about one site's furniture - and ``limit`` stops after that many
+    campaigns, for a first look at two before committing to eighty.
+    """
+    if not reason.strip():
+        raise CrosError(
+            "Re-reading pages needs a reason",
+            remediation="Say what is wrong with the briefs on file.",
+            entity_type="campaign",
+        )
+
+    from cros.campaign.discovery.guarded_read import GuardedReader
+    from cros.infrastructure.media.http_fetcher import HttpMediaFetcher
+    from cros.infrastructure.media.page_reader import HttpPageReader
+    from cros.infrastructure.postgres.consent import consent_store
+
+    with session_scope() as session:
+        # Read once for the pass, not once per campaign: consent withdrawn
+        # mid-pass is the same case ``scrape_sites`` handles by building its
+        # source per run, and a pass is one run.
+        grants = consent_store.grants(session)
+        query = select(Campaign.id).where(
+            Campaign.state == CampaignState.REVIEW_REQUIRED.value,
+            Campaign.url.isnot(None),
+        )
+        if host:
+            query = query.where(Campaign.url.ilike(f"%{host}%"))
+        ids = list(session.execute(query.order_by(Campaign.created_at)).scalars())
+
+    if limit > 0:
+        ids = ids[:limit]
+
+    guard = GuardedReader(
+        grants=grants,
+        reader=reader or PageReader(HttpPageReader(HttpMediaFetcher())),
+    )
+
+    outcomes: dict[str, int] = {}
+    removed = 0
+    for campaign_id in ids:
+        try:
+            result = refetch_brief(
+                campaign_id, reason=reason, actor=actor, write=write, guard=guard
+            )
+        except CrosError as exc:
+            # A campaign that moved out of REVIEW_REQUIRED while the pass ran, or
+            # any other refusal about that one campaign. Counted and stepped over.
+            logger.info(
+                "refetch_pass.campaign_failed", campaign_id=str(campaign_id), error=str(exc)
+            )
+            outcomes["failed"] = outcomes.get("failed", 0) + 1
+            continue
+        outcome = str(result["outcome"])
+        outcomes[outcome] = outcomes.get(outcome, 0) + 1
+        removed += int(result.get("removed_chars", 0) or 0)
+
+    summary = {
+        "considered": len(ids),
+        "written": write,
+        "removed_chars": removed,
+        "outcomes": outcomes,
+    }
+    logger.info("refetch_pass.done", **summary)
+    return summary
+
+
+def _brief_text_of(html: str, *, source: str) -> str:
+    """One page as the brief its own ingress would store for it today.
+
+    A ``site:`` campaign whose declaration has since been removed falls through
+    to the generic path, which is what its platform would get anyway.
+    """
+    from cros.campaign.discovery.site_source import SOURCE_PREFIX as SITE_SOURCE_ID
+    from cros.campaign.discovery.sites import site
+    from cros.campaign.discovery.trust import truncate
+    from cros.campaign.discovery.web_text import readable_text
+
+    if source.startswith(f"{SITE_SOURCE_ID}:"):
+        try:
+            scraper = site(source.split(":", 1)[1])
+        except CrosError:
+            pass
+        else:
+            return truncate(scraper.brief_from(readable_text(html)))
+    return truncate(readable_text(html))
 
 
 def _acknowledged_factors(session: Session, campaign: Campaign) -> tuple[str, ...]:
