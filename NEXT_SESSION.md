@@ -7,37 +7,75 @@ to carry, seventy-nine titles no fix would ever reach, seventeen integration
 tests asserting a vocabulary shipped away that morning, and a summary line
 re-acquiring the boilerplate as fast as the trim removed it.**
 
-## Where it stands, 01:45 on the 29th - read this first
+## Where it stands, 11:45 on the 29th - read this first
 
-The block that stood here planned the 27th's morning. None of it happened: the
-stack went down at some point on the 27th, which took the pass with it at
-`11/84`, and the machine sat idle for two days. What that plan asked for is now
-done, in its order, and it turned up three more things that were not true.
+**Twenty-seventh session, the 29th's morning: the pass was dead before this
+session opened, and the two hours it had been dead were the window three
+sessions had been waiting for.** Everything below §1 is the twenty-sixth
+session's entry and still worth reading; it explains most of the traps named
+here.
 
-- **The re-parse pass is running again**, detached, from the rebuilt image:
-  `reparse_20260929.log`, 72 campaigns, about 10-14 minutes each against a cold
-  ollama, so roughly twelve hours. `grep -E '^[0-9]{2}:' reparse_20260929.log` is
-  the progress; `STALLED` lines are the ones to read. **`nohup ... &` is not how
-  to relaunch it on this machine** - `setsid` does not exist in Git Bash and the
-  launch dies silently. `scripts/_run_reparse_20260929.sh` is the wrapper that
-  works, started with PowerShell `Start-Process`, and `Start-Process` must be
-  handed *a script path* rather than a quoted `bash -c` string, which it mangles.
-- **The stack is up and the rebuild is done** - all four images carry
-  `readable_text`, checked by importing it inside the worker rather than trusting
-  the build log, which is §1's lesson.
-- **A rebuild is owed again**, now for four commits: `719e606`, `8c7827f`,
-  `3d0e92f` and whatever follows. Nothing is waiting on it - they change the
-  declared-scraper path, a CLI and the fetcher's error vocabulary, none of which
-  the running pass uses, and the CLI runs from the host venv anyway. Build when
-  the pass is finished, not before; rebuilding mid-pass is what cost the 27th.
-- **The full suite is green**: 2893 unit/contract/security/architecture and 473
-  integration, zero failures, **zero skips** - the count is the thing to read,
-  not the colour, for the reason in point 2 below.
-- **The re-fetch pass has been run dry against two real clipping.net campaigns**
-  and nothing else: `--refetch-all --host clipping.net --limit 2`, which answered
-  2693 characters it would remove across the two and wrote nothing. Widening it
-  is the operator's call, and it wants a quiet machine - it walks the same
-  campaigns the re-parse is walking.
+The 01:45 block below described a pass that was running. **It died at `32/72`
+when the machine slept at 09:11**, which is the second pass lost to the machine
+rather than to the code: the 27th's went at `11/84` when the stack went down.
+Nothing in the log says so - the last line is a normal `llm.completed` at
+09:10:26 and then the file stops; the System log has the sleep, and every
+container reports `Up 43 seconds` on the other side of it.
+
+- **The pass is running again**, from 11:33, 39 campaigns behind
+  `('1.3','s1.1')`: `reparse_20260929b.log`, launcher
+  `scripts/_run_reparse_20260929b.sh`, started the way the 01:45 block
+  describes (PowerShell `Start-Process`, handed *a script path*). About 4-10
+  minutes each against a warm ollama, so expect it to finish mid-afternoon.
+  `grep -E '^[0-9]{2}:' reparse_20260929b.log` is the progress.
+- **It walks a frozen copy of the loop** (`scripts/_reparse_pass_20260929b.sh`),
+  which is what bought the edit below: bash re-reads a script as it runs it, so
+  `reparse_backlog.sh` was uneditable for three sessions while a pass was in
+  flight. The copy is the old selection. Do not edit the copy.
+- **`scripts/_keep_awake.ps1` is holding the machine awake** for as long as
+  `.reparse_running` exists, which the launcher removes on its way out. It stops
+  an *idle* sleep only: a closed lid or a chosen Sleep still takes the pass, and
+  the sleep that happened was recorded as `Application API` rather than a policy
+  timeout, so this may not be the sleep it would have prevented. AC standby is
+  already `never` here. `powercfg /requests` needs an elevated prompt.
+- **The rebuild that was owed is done** - all four images, and `control` too,
+  checked by importing `material_links`, `MATERIALS`, the `httpx.HTTPError`
+  handler and the board's floor *inside* the containers rather than trusting the
+  build log, which is §1's lesson. The parser is still `s1.1`, so nothing the
+  pass has already done is invalidated.
+- **A rebuild is owed again, and this one blocks something.** `3d12d0c` changes
+  `cros.cli.review`, which the pass runs *inside the worker container* - so
+  until the images are rebuilt, `reparse_backlog.sh`'s new DEDUPED branch will be
+  refused by the old code and reported as `FAILED`. Rebuild after this pass
+  finishes and **before** running `reparse_backlog.sh` again.
+- **`cros-control` is not running.** It is behind the `telegram` profile and was
+  not up when this session started, so the phone is getting nothing. The image is
+  built and current; starting it is `docker compose --profile telegram up -d
+  control`, and it is the operator's call because it starts talking to a phone.
+- **The suite was not re-run this session, deliberately.** Only the touched
+  files: `ruff`, `mypy`, and the two new tests. A full run competes with the pass
+  for the CPU, and that is exactly what threw away a twelve-minute walk on the
+  26th when the timeout was still 300s. `make lint types test` plus the
+  integration suite (with `CROS_TEST_DATABASE_URL` exported - **count what ran**,
+  §2 below) is owed once the machine is quiet.
+
+### What the pass cannot do, and what to run when it finishes
+
+1. **Check by version, not by the pass's own count** - the query in the section
+   below. `39` at 11:33 against `38 + 1` behind the bump is the same number read
+   two ways; a stall changes that.
+2. **Then rebuild** (the point above), **then run `reparse_backlog.sh` again.**
+   It now takes `DEDUPED` as well as `REVIEW_REQUIRED` once a campaign has sat
+   there 30 minutes (`STALE_MINUTES`), so the second run is what picks up the
+   stalls - six are waiting, two of them this pass's own. That was the fix the
+   file kept describing and could not make while a pass held the script open.
+3. **Then the re-fetch pass**, unchanged and still the only thing that reaches
+   the furniture in the 82 stored briefs: `--refetch-all --host clipping.net
+   --limit 2` first, read the summary, then widen. It walks the same campaigns
+   the re-parse walks, so not beside it.
+4. The 12 campaigns sitting at `DISCOVERED`/`DEDUPED` from before the outage
+   (now 9 and 12) should clear on their own once ollama is free. If they have
+   not, that is the thing to look at.
 
 ### The three things that were not true
 
