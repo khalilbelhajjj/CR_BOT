@@ -201,10 +201,12 @@ read off a build log** (§2's lesson): `parse_now` is already gone from it -
 the 29th's rebuild for the Telegram removal took its build context from the
 working tree, and the button's removal was sitting uncommitted in that tree at
 the time, so it shipped early by accident. **The two-buttons half is live.**
-What that same image still carries is the panel copy of the materials, so the
-served board prints the link twice. One `up -d --build --no-deps api` fixes
-it; `worker` and `beat` are untouched by any of this and still owe the rebuild
-named above.
+That same image still carried the panel copy of the materials, so the served
+board printed the link twice; **`up -d --build --no-deps api` at 00:36 fixed
+it** and the served page now reads 60 cards, five `class="mats"` rows, and no
+`const mats` in the script. The pass walked `[24/41]` to `ok` straight through
+the rebuild and `worker` and `beat` are still nine hours up - they are
+untouched by any of this and still owe the rebuild named above.
 
 ### What to run when it finishes
 
