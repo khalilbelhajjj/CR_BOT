@@ -255,8 +255,34 @@ def _reparse(campaign_id: uuid.UUID, *, reason: str) -> int:
     so this is how a spec gets read again. It is also the pass every campaign
     parsed before 2026-09-25 needs: the parse cache is keyed on the parser
     version, both of which moved that day.
+
+    **Idempotent at DEDUPED, which is what makes the backlog pass resumable.**
+    A walk that stops inside the parse - ollama unreachable for one campaign, a
+    step refused - leaves the campaign at ``DEDUPED``, which is precisely where
+    this action was taking it. ``reparse_brief`` refuses it there, correctly:
+    its transition is ``REVIEW_REQUIRED -> DEDUPED`` and there is no such edge
+    to take. But the refusal read as "this campaign cannot be re-parsed", so
+    ``scripts/reparse_backlog.sh``, whose list is ``REVIEW_REQUIRED`` only,
+    could not retry its own casualties: one stall dropped a campaign out of
+    every future run of the pass and left it to the sweeper's four-row window.
+    The transition has already happened; resuming the walk is the whole of what
+    is left to do.
+
+    A campaign that reached ``DEDUPED`` *moments* ago may be one something else
+    is walking right now, and this would walk it a second time - five more
+    calls to the local model, and the loser of the race stopping on a
+    transition whose ``expected_from`` no longer holds. Nothing is corrupted by
+    it, but it is ten minutes wasted, which is why the pass only picks up a
+    ``DEDUPED`` campaign that has sat there long enough to be abandoned rather
+    than in flight.
     """
     _wire()
+    if pipeline.current_state(campaign_id) == CampaignState.DEDUPED.value:
+        # No transition, so no reason is recorded: nothing here is a decision a
+        # human made that the interrupted walk's own reason did not already say.
+        print(f"{campaign_id} is already at DEDUPED; the walk a stall left there is resumed.")
+        return _advance(campaign_id)
+
     result = reparse_brief(campaign_id, reason=reason, actor=Actor.human("cli"))
     print(f"{campaign_id} is back at {result['state']}; the brief is read again.")
     _advance(campaign_id)

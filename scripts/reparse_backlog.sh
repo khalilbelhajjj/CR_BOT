@@ -10,6 +10,20 @@
 # merely incomplete. A campaign already carrying a current parser version is
 # skipped, so the pass is resumable: kill it and run it again.
 #
+# **Two states, because a stall leaves the campaign in the other one.** A walk
+# that stops inside the parse - ollama unreachable, a step refused - leaves the
+# campaign at DEDUPED, and a list of REVIEW_REQUIRED cannot see it. So for
+# three sessions "resumable" was true of the campaigns that succeeded and false
+# of the ones that did not, which is the wrong way round: every stall dropped a
+# campaign out of the pass that would have retried it, onto the sweeper's
+# four-row window. DEDUPED is taken too, and `--reparse` resumes rather than
+# refuses there.
+#
+# A DEDUPED campaign is only taken once it has sat for $STALE_MINUTES. Before
+# that it may be one the sweeper or another pass is walking this minute, and
+# walking it twice costs five more calls to the local model and ends with the
+# loser stopping on a transition that no longer applies.
+#
 # Usage: scripts/reparse_backlog.sh [max_campaigns]
 set -uo pipefail
 
@@ -19,18 +33,26 @@ LIMIT="${1:-0}"
 LOG="${REPARSE_LOG:-reparse_$(date +%Y%m%d_%H%M%S).log}"
 PSQL=(docker compose exec -T postgres psql -U cros -d cros -tAc)
 CURRENT_VERSIONS="('1.3','s1.1')"
+#: How long a campaign has to have been sitting at DEDUPED before this pass
+#: treats it as abandoned rather than in flight. A sectioned parse is five calls
+#: at 60-220s each, so a walk in progress is minutes old, never half an hour.
+STALE_MINUTES="${STALE_MINUTES:-30}"
 
 say() { printf '%s %s\n' "$(date +%H:%M:%S)" "$*" | tee -a "$LOG"; }
 
-# Parked, current spec, parser version behind the bump. clipping.net first
-# (it quotes per 100k), then the highest rate, which is the tell for a figure
-# that was never divided.
+# Parked or stalled, current spec, parser version behind the bump. clipping.net
+# first (it quotes per 100k), then the highest rate, which is the tell for a
+# figure that was never divided.
 ids=$("${PSQL[@]}" "
   select c.id
   from campaign_rules r join campaigns c on c.id = r.campaign_id
-  where c.state = 'REVIEW_REQUIRED'
-    and r.is_current
+  where r.is_current
     and r.parser_version not in $CURRENT_VERSIONS
+    and (
+      c.state = 'REVIEW_REQUIRED'
+      or (c.state = 'DEDUPED'
+          and c.state_changed_at < now() - interval '$STALE_MINUTES minutes')
+    )
   order by
     (c.source = 'listing:clipping.net') desc,
     coalesce((r.rules_spec->'payout'->>'rate')::numeric, 0) desc
@@ -56,19 +78,42 @@ for id in $ids; do
   version=$("${PSQL[@]}" "
     select r.parser_version from campaign_rules r
     where r.campaign_id = '$id' and r.is_current limit 1" | tr -d '\r')
-  state=$("${PSQL[@]}" "select state from campaigns where id = '$id'" | tr -d '\r')
+  # State and "has it settled" in one question, because the second is only
+  # meaningful for the first's DEDUPED answer and asking twice invites the two
+  # to be read at different moments.
+  now=$("${PSQL[@]}" "
+    select state || '|' ||
+           (state_changed_at < now() - interval '$STALE_MINUTES minutes')
+    from campaigns where id = '$id'" | tr -d '\r')
+  state="${now%%|*}"
+  settled="${now##*|}"
   case "$version" in
     1.3 | s1.1)
       say "[$n/$total] $id already at $version, skipped"
       continue
       ;;
   esac
-  if [ "$state" != "REVIEW_REQUIRED" ]; then
-    say "[$n/$total] $id is $state, not REVIEW_REQUIRED - reparse refuses it, skipped"
-    continue
-  fi
+  case "$state" in
+    REVIEW_REQUIRED) ;;
+    DEDUPED)
+      # Hours can pass between the list above and this line, so the window is
+      # re-read here rather than trusted from the query that chose the campaign.
+      if [ "$settled" != "t" ]; then
+        say "[$n/$total] $id reached DEDUPED inside the last ${STALE_MINUTES}m - something may be walking it, skipped"
+        continue
+      fi
+      ;;
+    *)
+      say "[$n/$total] $id is $state, which this pass does not move, skipped"
+      continue
+      ;;
+  esac
 
-  say "[$n/$total] $id reparsing (was $version)"
+  if [ "$state" = "DEDUPED" ]; then
+    say "[$n/$total] $id resuming from DEDUPED (was $version, a stall left it there)"
+  else
+    say "[$n/$total] $id reparsing (was $version)"
+  fi
   start=$(date +%s)
   if docker compose exec -T worker python -m cros.cli.review --reparse "$id" \
       --reason "Spec parsed under $version, before the per-100k division and before rate_basis_views existed: the rate on file may be a hundred times the rate the page quotes." \
@@ -108,8 +153,9 @@ done
 
 say "reparse: $done_ok reparsed, $stalled stalled, $failed failed, of $n considered"
 # A stalled campaign is usually left at DEDUPED rather than back at
-# REVIEW_REQUIRED, which puts it outside this pass's own filter: the sweeper
-# picks those up by itself, and running this again will not.
+# REVIEW_REQUIRED. That used to put it outside this pass's own filter, so the
+# sweeper was its only way back; the selection above takes DEDUPED now, so
+# running this again in half an hour is what retries them.
 if [ "$stalled" -gt 0 ]; then
-  say "reparse: the $stalled stalled are waiting on the sweeper, at DEDUPED"
+  say "reparse: the $stalled stalled are at DEDUPED; re-run this in ${STALE_MINUTES}m and it will pick them up"
 fi
