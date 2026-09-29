@@ -62,5 +62,12 @@ Thumbs.db
 # can run the integration suite; the committed stack deliberately publishes
 # nothing but the API, and that must stay true for anyone who clones this.
 docker-compose.override.yml
-reparse_20260929.stderr.txt
+# The backlog pass's own leavings. The loop and the sleep inhibitor are
+# committed; what is not is one night's output and the throwaway launchers
+# around it - including the frozen copy a run walks, which exists only because
+# bash re-reads a script as it runs it and `reparse_backlog.sh` had an edit owed
+# while the 29th's pass was mid-walk.
+reparse_*.stderr.txt
 scripts/_run_reparse_*.sh
+scripts/_reparse_pass_*.sh
+.reparse_running
