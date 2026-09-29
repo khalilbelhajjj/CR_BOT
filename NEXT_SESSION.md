@@ -7,31 +7,76 @@ to carry, seventy-nine titles no fix would ever reach, seventeen integration
 tests asserting a vocabulary shipped away that morning, and a summary line
 re-acquiring the boilerplate as fast as the trim removed it.**
 
-## Where it stands, 00:50 on the 27th - read this first
+## Where it stands, 01:45 on the 29th - read this first
 
-- **The re-parse pass is running** and should be left running: `4/84` when the
-  session ended, ~5 minutes a campaign now that nothing competes for the machine,
-  so it finishes in the small hours. `grep -E '^[0-9]{2}:' reparse_20260927.log`
-  is the progress and `STALLED` lines are the ones to read. If it died with the
-  shell, relaunch it - it is resumable and skips what is done:
-  `REPARSE_LOG=reparse_20260927.log nohup bash scripts/reparse_backlog.sh &`
-- **The stack is up, and must be left up** (see §7 of the twenty-fifth session:
-  a session-end `docker compose stop` is what kept the automation dark for twelve
-  hours). Nothing to do at the end of a session; just do not stop it.
-- **A rebuild is owed and was deliberately not done.** `readable_text` (`30e39dc`)
-  is in the tree and not in any image, so the running containers still hand the
-  parser the site's navigation. Rebuilding kills whatever walk is in flight, so
-  the order tomorrow is: let the pass finish, **then** `docker compose build api
-  worker beat control && docker compose up -d`, then re-run the pass once for the
-  stalled ones. Checking the image against the tree before trusting a pass is the
-  lesson of §1.
-- **First thing tomorrow, in this order**: finish the pass, rebuild, then the
-  full suite (`pytest tests/unit` and `pytest tests/integration` - redirected to a
-  file, never piped to `tail`) to confirm the tree is clean on a quiet machine.
-- **Then the open list below**, of which the cheapest is `site_catalog.py`
-  declaring clipping.net and whop as real scrapers instead of the generic
-  `poll_listings` path.
+The block that stood here planned the 27th's morning. None of it happened: the
+stack went down at some point on the 27th, which took the pass with it at
+`11/84`, and the machine sat idle for two days. What that plan asked for is now
+done, in its order, and it turned up two more things that were not true.
 
+- **The re-parse pass is running again**, detached, from the rebuilt image:
+  `reparse_20260929.log`, 72 campaigns, about 10-14 minutes each against a cold
+  ollama, so roughly twelve hours. `grep -E '^[0-9]{2}:' reparse_20260929.log` is
+  the progress; `STALLED` lines are the ones to read. **`nohup ... &` is not how
+  to relaunch it on this machine** - `setsid` does not exist in Git Bash and the
+  launch dies silently. `scripts/_run_reparse_20260929.sh` is the wrapper that
+  works, started with PowerShell `Start-Process`, and `Start-Process` must be
+  handed *a script path* rather than a quoted `bash -c` string, which it mangles.
+- **The stack is up and the rebuild is done** - all four images carry
+  `readable_text`, checked by importing it inside the worker rather than trusting
+  the build log, which is §1's lesson.
+- **A rebuild is owed again**, for `719e606` (below). Nothing is waiting on it:
+  it changes the *declared scraper* path, which the running pass does not use.
+  Build it when the pass is finished, not before.
+- **The full suite is green on a quiet machine**: 2884 unit/contract/security/
+  architecture and 456 integration, zero failures, zero skips.
+
+### The two things that were not true
+
+1. **The `readable_text` fix had reached one of the two ingresses.** It was in
+   `listing_source.py` and not in `site_source.py`, so a declared site still
+   handed the parser the furniture. Fixed in `719e606`, with the `<title>` leak
+   it exposed. Same shape as three earlier entries in this file, and the reason
+   the comment at each of those two lines now names the other.
+
+2. **`pytest tests/integration` exits 0 having run nothing.** Without
+   `CROS_TEST_DATABASE_URL` exported, all 456 skip and the summary is green. The
+   first "full suite" of this session was exactly that, and it was believed for
+   several minutes. It belongs with the `tail` trap and the `.env` drifts: the
+   verification did not fail, it lied. Documented in `.env.example`; **count what
+   ran, not whether it passed.**
+
+### The next thing, and it is a decision rather than a task
+
+**Tonight's pass cannot clean the briefs, only the specs.** `--reparse` sends a
+campaign to `DEDUPED` and the parse runs off the *stored* `raw_brief`
+(`campaign_tasks.py:489`); nothing re-fetches. So `readable_text` reaches only
+campaigns discovered after the rebuild, and the 82 clipping.net briefs on file
+still average 1635 characters where the same page now reads as 355 - about 78% of
+every stored brief is navigation. The pass is still worth its twelve hours: it is
+what fixes `rate_basis_views` and the per-100k rate. It just does not fix this.
+
+There is no re-fetch pass, and the one existing mechanism that would re-fetch is
+also the decision: **declaring clipping.net in `site_catalog.py`**. The research
+is done and the block is not written, because writing it has a data consequence
+the operator should choose rather than inherit.
+
+- **The board is the sitemap, not `/campaigns`.** `/campaigns` is a marketing
+  page - its streamed payload is `(marketing)/campaigns` and `CampaignsHero`,
+  with no slug in it. `https://clipping.net/sitemap.xml` is 122 URLs of which
+  **81 are `/c/<slug>` campaigns**, and `/sitemap.xml` is already inside the
+  recorded grant's scope. `locations_in()` already reads that shape.
+- **No facts and no title from the listing.** A sitemap carries neither. Leaving
+  `SiteEntry.title` empty is correct rather than lazy: `site_source.py:234` falls
+  back to the detail page's own `<title>`, so nothing needs inventing from a slug.
+- **The consequence to decide.** `site_id` lands in `campaigns.source` as
+  `site:<id>`, and the 82 on file are `listing:clipping.net`. Those 81 campaigns
+  would arrive as *new* - and `content_hash` will not dedupe them, because
+  `readable_text` makes the brief genuinely different text. So it re-fetches
+  every clipping.net brief clean, and it duplicates the platform's whole
+  inventory. **Either a deliberate migration or a mess, depending on whether
+  anybody decided it.** The alternative is a re-fetch pass that rewrites
+  `raw_brief` in place, which is more code and no duplicates.
 ## 1. The pass could not have worked, and the reason was the image
 
 `--reparse` did not exist inside the container: `cros-worker` and `cros-beat`
