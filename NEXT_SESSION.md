@@ -7,75 +7,83 @@ to carry, seventy-nine titles no fix would ever reach, seventeen integration
 tests asserting a vocabulary shipped away that morning, and a summary line
 re-acquiring the boilerplate as fast as the trim removed it.**
 
-## Where it stands, 11:45 on the 29th - read this first
+## Where it stands, 15:55 on the 29th - read this first
 
-**Twenty-seventh session, the 29th's morning: the pass was dead before this
-session opened, and the two hours it had been dead were the window three
-sessions had been waiting for.** Everything below §1 is the twenty-sixth
+**Twenty-eighth session, the 29th's afternoon: the second pass died the same
+way the first did, and the machine has now taken three of them. The code was
+not involved in any of the three.** Everything below §1 is the twenty-sixth
 session's entry and still worth reading; it explains most of the traps named
 here.
 
-The 01:45 block below described a pass that was running. **It died at `32/72`
-when the machine slept at 09:11**, which is the second pass lost to the machine
-rather than to the code: the 27th's went at `11/84` when the stack went down.
-Nothing in the log says so - the last line is a normal `llm.completed` at
-09:10:26 and then the file stops; the System log has the sleep, and every
-container reports `Up 43 seconds` on the other side of it.
+The 11:45 block below described a pass that was running. **It died at `10/41`
+when the machine slept at 12:00:13**, and this time the sleep took Docker
+Desktop with it: `Exited (137)` and `(143)` across the stack, `service
+"postgres" is not running` in the stderr, and finally the engine's own named
+pipe gone. Campaign `[4/39]` reads `FAILED in 373s` and was not a failure -
+four `llm.completed` lines land normally, the last at 11:59:57, and the kill
+is two seconds later.
 
-- **The pass is running again**, from 11:33, 39 campaigns behind
-  `('1.3','s1.1')`: `reparse_20260929b.log`, launcher
-  `scripts/_run_reparse_20260929b.sh`, started the way the 01:45 block
-  describes (PowerShell `Start-Process`, handed *a script path*). About 4-10
-  minutes each against a warm ollama, so expect it to finish mid-afternoon.
-  `grep -E '^[0-9]{2}:' reparse_20260929b.log` is the progress.
-- **It walks a frozen copy of the loop** (`scripts/_reparse_pass_20260929b.sh`),
-  which is what bought the edit below: bash re-reads a script as it runs it, so
-  `reparse_backlog.sh` was uneditable for three sessions while a pass was in
-  flight. The copy is the old selection. Do not edit the copy.
-- **`scripts/_keep_awake.ps1` is holding the machine awake** for as long as
-  `.reparse_running` exists, which the launcher removes on its way out. It stops
-  an *idle* sleep only: a closed lid or a chosen Sleep still takes the pass, and
-  the sleep that happened was recorded as `Application API` rather than a policy
-  timeout, so this may not be the sleep it would have prevented. AC standby is
-  already `never` here. `powercfg /requests` needs an elevated prompt.
-- **The rebuild that was owed is done** - all four images, and `control` too,
-  checked by importing `material_links`, `MATERIALS`, the `httpx.HTTPError`
-  handler and the board's floor *inside* the containers rather than trusting the
-  build log, which is §1's lesson. The parser is still `s1.1`, so nothing the
-  pass has already done is invalidated.
-- **A rebuild is owed again, and this one blocks something.** `3d12d0c` changes
-  `cros.cli.review`, which the pass runs *inside the worker container* - so
-  until the images are rebuilt, `reparse_backlog.sh`'s new DEDUPED branch will be
-  refused by the old code and reported as `FAILED`. Rebuild after this pass
-  finishes and **before** running `reparse_backlog.sh` again.
-- **`cros-control` is not running.** It is behind the `telegram` profile and was
-  not up when this session started, so the phone is getting nothing. The image is
-  built and current; starting it is `docker compose --profile telegram up -d
-  control`, and it is the operator's call because it starts talking to a phone.
-- **The suite was not re-run this session, deliberately.** Only the touched
-  files: `ruff`, `mypy`, and the two new tests. A full run competes with the pass
-  for the CPU, and that is exactly what threw away a twelve-minute walk on the
-  26th when the timeout was still 300s. `make lint types test` plus the
-  integration suite (with `CROS_TEST_DATABASE_URL` exported - **count what ran**,
-  §2 below) is owed once the machine is quiet.
+**The sleeps are deliberate, which is why `_keep_awake.ps1` did not stop
+them.** `Get-WinEvent` Id 42 gives the reason: 12:00:13 was `Application API`
+and 13:28:25 was `Button or Lid`. `SetThreadExecutionState` suppresses an
+*idle* timeout and nothing else, so it was never the thing that would have
+helped - and AC standby here is already `never`, on AC power, so the idle path
+was closed before the script existed. **If the pass is to finish, the machine
+has to be left open and awake for the length of it.** The alternative, not
+built, is to move the loop inside the stack as a `restart: unless-stopped`
+service, because the containers *do* come back on wake and a host shell does
+not.
 
-### What the pass cannot do, and what to run when it finishes
+- **The pass is running again**, from 15:55, 41 campaigns behind
+  `('1.3','s1.1')`: `reparse_20260929c.log`, launcher
+  `scripts/_run_reparse_20260929c.sh`, frozen copy
+  `scripts/_reparse_pass_20260929c.sh` (do not edit the copy - bash re-reads a
+  script as it runs it, which is how `reparse_backlog.sh` stayed unfixed for
+  three sessions). About 4-10 minutes each against a warm ollama, so expect it
+  somewhere between 18:30 and 22:00.
+  `grep -E '^[0-9]{2}:' reparse_20260929c.log` is the progress.
+- **This is the first run with the DEDUPED fix underneath it**, so a sleep
+  mid-campaign now costs that campaign and not its place in every future run.
+  `01a0bbdc-aa63...`, which the 11:33 pass reported as `FAILED in 0s` against a
+  worker that was already gone, is `[5/41]` of this one. That is the fix
+  working.
+- **The rebuild that `3d12d0c` owed is done** - `api`, `worker`, `beat` and
+  `control`, containers recreated, and checked by importing *inside* the worker
+  rather than trusting the build log (§1's lesson): `_reparse`'s DEDUPED
+  docstring, `--refetch-all`, the `httpx.HTTPError` wrap in `http_fetcher`,
+  `readable_text` in **both** `site_source` and `listing_source`, and
+  `web_text.material_links`. All six present.
+- **The pre-outage backlog is clearing on its own**, which is what the section
+  below predicted. Four campaigns had moved to `DEDUPED` within thirty minutes
+  of the stack coming back, so this pass skipped them as possibly-in-flight -
+  correctly. They are the sweeper's, and a later run of the pass will take
+  whatever it leaves.
+- **`scripts/_keep_awake.ps1` is running** against `.reparse_running` again. It
+  costs nothing and closes the one path it closes; read the paragraph above
+  before trusting it with a twelve-hour walk.
+- **`cros-control` is still not running.** Behind the `telegram` profile, image
+  built and current, so the phone is getting nothing. `docker compose --profile
+  telegram up -d control` starts it, and it is the operator's call because it
+  starts talking to a phone.
+- **The suite is still owed and was still not run**, for the same reason as
+  last session: a full run competes with the pass for the CPU, and that is what
+  threw away a twelve-minute walk on the 26th. `make lint types test` plus the
+  integration suite (with `CROS_TEST_DATABASE_URL` exported - **count what
+  ran**, §2 below) once the machine is quiet.
+
+### What to run when it finishes
 
 1. **Check by version, not by the pass's own count** - the query in the section
-   below. `39` at 11:33 against `38 + 1` behind the bump is the same number read
-   two ways; a stall changes that.
-2. **Then rebuild** (the point above), **then run `reparse_backlog.sh` again.**
-   It now takes `DEDUPED` as well as `REVIEW_REQUIRED` once a campaign has sat
-   there 30 minutes (`STALE_MINUTES`), so the second run is what picks up the
-   stalls - six are waiting, two of them this pass's own. That was the fix the
-   file kept describing and could not make while a pass held the script open.
+   below. At 15:55 it read 35 `REVIEW_REQUIRED` + 6 `DEDUPED` at `s1.0`, which
+   is the 41; the rows at `REJECTED_ETHICAL`, `ACTIVE`, `ABANDONED` and
+   `RECOMMENDED` are behind the bump too and this pass does not move them.
+2. **Then run `reparse_backlog.sh` again** - the real file this time, not the
+   copy. The second run is what picks up whatever the sweeper was holding and
+   whatever this run stalls on; the rebuild it used to need is done.
 3. **Then the re-fetch pass**, unchanged and still the only thing that reaches
    the furniture in the 82 stored briefs: `--refetch-all --host clipping.net
    --limit 2` first, read the summary, then widen. It walks the same campaigns
    the re-parse walks, so not beside it.
-4. The 12 campaigns sitting at `DISCOVERED`/`DEDUPED` from before the outage
-   (now 9 and 12) should clear on their own once ollama is free. If they have
-   not, that is the thing to look at.
 
 ### The three things that were not true
 
@@ -141,11 +149,15 @@ because the stack was down for two days and, since it came back, ollama has been
 saturated by the re-parse. Expect them to clear on their own once it finishes -
 and if they have not, that is the thing to look at, not a re-run of the pass.
 
-Fixing the selection means editing `reparse_backlog.sh` to take
-`REVIEW_REQUIRED` *and* `DEDUPED` behind the version, dispatching the second
-group by advancing rather than by `--reparse`. **Not done, deliberately: bash
-reads a script as it runs it, so editing that file while the pass is walking
-would corrupt the run in flight.** After it finishes.
+**Done, in `3d12d0c`.** `reparse_backlog.sh` now takes `REVIEW_REQUIRED` *and*
+`DEDUPED` behind the version, and `--reparse` is idempotent at `DEDUPED` rather
+than refusing there, so the pass retries its own casualties instead of shedding
+them onto the sweeper. A `DEDUPED` campaign is only taken once it has sat
+`STALE_MINUTES` (30), checked in the selection and again per campaign, so a walk
+in flight this minute is left alone. Shipped in the worker image on the 29th's
+afternoon and running under the 15:55 pass. The paragraphs above are kept
+because they are the reasoning, and because the version query is still how you
+check.
 
 ### The next thing, and it is now built rather than a decision
 
