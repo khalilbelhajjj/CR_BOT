@@ -108,9 +108,7 @@ def client(wired: None, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]
     # The board acts as somebody the *control plane* authorises, not as
     # somebody the board invented, so the test has to be on that list for the
     # press to be a real press.
-    settings = get_settings().model_copy(
-        update={"control_operator_ids": frozenset({OPERATOR})}
-    )
+    settings = get_settings().model_copy(update={"control_operator_ids": frozenset({OPERATOR})})
     monkeypatch.setattr(board_api, "board_user_id", lambda *_a, **_k: OPERATOR)
     monkeypatch.setattr(
         board_api,

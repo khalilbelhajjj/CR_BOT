@@ -8,7 +8,7 @@ description: Run CROS's lint, types and tests the way they actually pass - use w
 **One command does all of it:**
 
 ```powershell
-.\scripts\check.ps1              # ruff, mypy, and the full suite
+.\scripts\check.ps1              # ruff, ruff format, mypy, and the full suite
 .\scripts\check.ps1 -Fast        # skips the integration tests
 .\scripts\check.ps1 -Setup       # creates and migrates cros_test, then runs
 ```
@@ -18,8 +18,12 @@ Use it. It reads the password out of `.env`, builds the test URL, sets
 against each command rather than a pipeline. Reaching for raw `pytest` instead
 is how every trap below gets re-discovered.
 
-`make check` is the POSIX entry point and calls `.venv/bin/python`, which does
-not exist on this machine. On Windows, `check.ps1` is the one.
+Four steps: `ruff check` and `ruff format --check` over
+`src tests migrations scripts`, `mypy src scripts`, then the suite. `make
+check` is the POSIX equivalent and has the same four.
+
+`make check` calls `.venv/bin/python`, the POSIX layout, which does not exist
+on this machine. On Windows, `check.ps1` is the one that runs.
 
 ## The four traps
 
@@ -67,19 +71,30 @@ export CROS_TEST_DATABASE_URL="$(grep '^CROS_DATABASE_URL=' .env | cut -d= -f2- 
 .venv/Scripts/python.exe -m pytest tests/integration/test_board.py -q
 ```
 
-## Reporting a run
+## Reporting a run: do not pass `-q`
 
-`pytest -q` in this project prints no summary count line, so "3178 passed" is
-not something to copy off the screen - there is nothing to copy. Count it:
+`pyproject.toml` already sets `addopts = "-q --strict-markers"`. A `-q` on the
+command line makes it **`-qq`, which suppresses the summary line entirely** - so
+`pytest -q` ends at `[100%]` and there is no "3178 passed" to read. That absence
+is what makes it tempting to report a count from memory.
 
 ```bash
-.venv/Scripts/python.exe -m pytest -q -p no:warnings > out.txt 2>&1; echo "exit=$?"
+.venv/Scripts/python.exe -m pytest                    # "3178 passed, 1 skipped in ..."
+.venv/Scripts/python.exe -m pytest -q                 # ends at [100%], no count
+```
+
+So just leave `-q` off and read the line. If you already have a `-qq` run and
+want the breakdown without re-running, count the result characters:
+
+```bash
 grep -o '[.sFE]' out.txt | sort | uniq -c
 ```
 
-The exit status is the verdict; the character counts are the breakdown. Do not
-pipe pytest into `tail` and then read `$?` - that is `tail`'s status, not
-pytest's, and it is `0` no matter what pytest did.
+**And never pipe pytest into `tail` and then read `$?`** - that is `tail`'s
+status, not pytest's, and it is `0` whatever pytest did. Redirect to a file and
+check the status on its own, or use `check.ps1`, which checks `$LASTEXITCODE`
+against each command for exactly this reason.
 
-Current baseline, for comparison: **3178 passed, 1 skipped, exit 0**, `mypy`
-clean on 247 files, `ruff check src tests migrations scripts` clean.
+Current baseline: **3178 passed, 1 skipped, exit 0**; `mypy src scripts` clean
+on 248 files; `ruff check` and `ruff format --check` clean on
+`src tests migrations scripts`.

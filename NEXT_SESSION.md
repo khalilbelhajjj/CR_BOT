@@ -294,9 +294,31 @@ gets them without being told.
 | `cros-board` | offering the phone back, and the third button |
 
 `scripts/check.ps1` already encoded most of what `cros-check` says, and was
-better than what this session did by hand for four attempts - **it now also
-lints `scripts/`**, which it did not, so `ab_parse.py` was escaping the
-project's own check. `Makefile` got the same two lines.
+better than what this session did by hand for four attempts. It now runs
+**four** steps rather than three, because two things were escaping it:
+
+- **`ruff format` was only ever a `make fmt` target, so nothing failed when the
+  tree drifted.** Four files were unformatted on the 30th, three of them added
+  that day. `ruff format --check` is now a gate in both entry points, and the
+  tree is formatted for the first time that anything has verified.
+- **`mypy` was `src` only**, and its config names `packages = ["cros"]`, so a
+  file under `scripts/` is checked only when passed explicitly. Now `mypy src
+  scripts`, 248 files clean. `ruff check` gained `scripts` too.
+
+**`pytest -q` hides the count, and the reason is in `pyproject.toml`.**
+`addopts` already carries `-q`, so a second one makes it `-qq` and suppresses
+the summary line - which is why this session kept grepping for a "3178 passed"
+that was never printed. Drop the `-q` and pytest says
+`3178 passed, 1 skipped in 86.22s`. Written into `cros-check`.
+
+**`mypy tests` is 284 errors in 52 files, and that is a boundary, not a
+backlog.** `pyproject.toml` types the `cros` package strictly and leaves the
+suite to pytest. The errors are what strict mode always says about test code:
+75 `arg-type` (pydantic coerces `rate="1.00"` at runtime), 46 `no-untyped-def`,
+45 `union-attr` (`session.get()` is Optional and the test wants to fail loudly),
+42 `no-untyped-call`. Closing them would mean 284 edits that make the tests
+noisier and some that weaken assertions. **Not attempted. Do not treat the
+number as debt** unless the operator asks for typed tests.
 
 ### What to run when it finishes
 

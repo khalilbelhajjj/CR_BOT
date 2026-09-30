@@ -79,7 +79,13 @@ function Invoke-Step([string]$label, [scriptblock]$body) {
 }
 
 Invoke-Step "ruff" { & $python -m ruff check src tests migrations scripts }
-Invoke-Step "mypy" { & $python -m mypy src }
+# Formatting was only ever a `make fmt` target, so nothing failed when the tree
+# drifted - four files were unformatted on 2026-09-30, three of them added that
+# day. --check writes nothing and returns non-zero, which is what makes it a gate.
+Invoke-Step "ruff format" { & $python -m ruff format --check src tests migrations scripts }
+# `scripts` as well as `src`: mypy's config names packages = ["cros"], so a file
+# under scripts/ is type-checked only if it is passed explicitly.
+Invoke-Step "mypy" { & $python -m mypy src scripts }
 
 if ($Fast) {
     Invoke-Step "pytest (no infrastructure)" { & $python -m pytest -q }

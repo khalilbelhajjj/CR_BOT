@@ -221,13 +221,10 @@ def _dry_run(rows: list[dict[str, Any]]) -> None:
     total = Decimal(0)
     for row in rows:
         brief_tokens = len(row["raw_brief"]) // CHARS_PER_TOKEN
-        out_tokens = (
-            len(json.dumps(row["rules_spec"], separators=(",", ":"))) // CHARS_PER_TOKEN
-        )
+        out_tokens = len(json.dumps(row["rules_spec"], separators=(",", ":"))) // CHARS_PER_TOKEN
         in_tokens = system_tokens + schema_tokens + brief_tokens
         cost = (
-            Decimal(in_tokens) * price.input_per_mtok
-            + Decimal(out_tokens) * price.output_per_mtok
+            Decimal(in_tokens) * price.input_per_mtok + Decimal(out_tokens) * price.output_per_mtok
         ) / Decimal(1_000_000)
         total += cost
         print(

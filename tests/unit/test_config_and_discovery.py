@@ -37,9 +37,7 @@ class TestSettings:
         """An unconfigured control plane is closed, not open (SPEC 49)."""
         assert Settings(control_operator_ids="").control_operator_ids == frozenset()
 
-    def test_an_empty_operator_list_means_nobody_from_a_dotenv_file(
-        self, tmp_path: Path
-    ) -> None:
+    def test_an_empty_operator_list_means_nobody_from_a_dotenv_file(self, tmp_path: Path) -> None:
         """The value ``.env.example`` ships must not kill the process.
 
         Every other test here passes the field as a kwarg, which pydantic

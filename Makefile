@@ -71,10 +71,13 @@ lint: ## Lint
 fmt: ## Format
 	$(PY) -m ruff format src tests migrations scripts
 
-types: ## Type-check
-	$(PY) -m mypy src
+fmt-check: ## Fail if anything is unformatted, without writing
+	$(PY) -m ruff format --check src tests migrations scripts
 
-check: lint types test ## Everything CI runs
+types: ## Type-check
+	$(PY) -m mypy src scripts
+
+check: lint fmt-check types test ## Everything CI runs
 
 # --- Disaster recovery -------------------------------------------------------
 

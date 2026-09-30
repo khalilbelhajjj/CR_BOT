@@ -243,9 +243,7 @@ def test_the_materials_are_printed_without_anything_having_to_be_opened() -> Non
 def test_the_materials_come_before_the_figures_and_before_the_decision() -> None:
     """Read the folder, then decide - so the link is above both the site's
     figures and the button that opens the panel, not below them."""
-    card = page._card(
-        _row(parsed=True, materials=MATS, listing_facts=(("Spots", "83 left"),)), NOW
-    )
+    card = page._card(_row(parsed=True, materials=MATS, listing_facts=(("Spots", "83 left"),)), NOW)
     assert card.index('class="mats"') < card.index('class="listing"') < card.index("<footer>")
 
 
