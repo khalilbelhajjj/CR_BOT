@@ -472,6 +472,11 @@ def generate_clip(clip_id: uuid.UUID) -> dict[str, Any]:
             policy=policy,
             now=_clock.now(),
             hook_card=inputs.hook_card,
+            # What the transcript has inside the cuts, read before the plan is
+            # made. A caption operation the caller cannot supply cues for is a
+            # plan the renderer is right to refuse, so the planner is told the
+            # one fact that settles it rather than finding out downstream.
+            has_speech=bool(inputs.captions),
         )
     else:
         result = plan_clip(
@@ -517,6 +522,7 @@ def generate_clip(clip_id: uuid.UUID) -> dict[str, Any]:
             policy=policy,
             now=_clock.now(),
             hook_card=inputs.hook_card,
+            has_speech=bool(inputs.captions),
         )
 
     if result.plan is None:
@@ -629,6 +635,9 @@ def preview_plan(clip_id: uuid.UUID) -> PlanResult:
         policy=policy,
         now=_clock.now(),
         hook_card=inputs.hook_card,
+        # Same fact as the render path's, so a preview shows the plan that would
+        # actually be rendered rather than one with a caption operation on it.
+        has_speech=bool(inputs.captions),
     )
 
 

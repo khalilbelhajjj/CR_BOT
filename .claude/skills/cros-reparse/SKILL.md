@@ -29,6 +29,13 @@ The marker is `touch`ed by the launcher and removed by an `EXIT` trap, so a
 marker with a log that stopped writing means the shell died without unwinding -
 which is what a machine sleep looks like.
 
+**A leftover marker is not evidence the pass died, so read the log's last line
+before believing it.** The 29th's third pass printed
+`reparse: 35 reparsed, 0 stalled, 0 failed, of 41 considered` at 02:23:01 and the
+machine slept at 02:23:56 - fifty-five seconds later, `Application API` - so the
+trap never ran on a walk that had completed. Delete the marker and move on; the
+summary line is the verdict and the marker is only a lock.
+
 **Never start a second pass while one is running**, and never re-parse a single
 campaign by hand during one: ollama holds one model at a time, so the extra
 request queues behind the walk and slows it further on top of the sweeper's

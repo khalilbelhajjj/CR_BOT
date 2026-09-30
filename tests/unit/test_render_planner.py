@@ -83,6 +83,7 @@ def _plan(
     template: TemplateSpec | None = None,
     constraints: ContentConstraints | None = None,
     hook_card: str | None = None,
+    has_speech: bool = True,
 ) -> PlanResult:
     return plan_clip(
         span=_span() if span is _UNSET else span,
@@ -94,6 +95,7 @@ def _plan(
         policy=policy,
         now=NOW,
         hook_card=hook_card,
+        has_speech=has_speech,
     )
 
 
@@ -623,6 +625,7 @@ def _assembly(
     template: TemplateSpec | None = None,
     *,
     hook_card: str | None = None,
+    has_speech: bool = True,
 ) -> PlanResult:
     return plan_assembly(
         pieces=[
@@ -636,6 +639,7 @@ def _assembly(
         policy=policy,
         now=NOW,
         hook_card=hook_card,
+        has_speech=has_speech,
     )
 
 
@@ -762,6 +766,45 @@ def test_the_rest_of_the_template_still_applies(policy: RenderPolicy) -> None:
     assert result.plan is not None
     assert result.plan.has("reframe")
     assert not result.refused
+
+
+def test_captions_are_left_off_a_cut_with_no_speech_in_it(
+    policy: RenderPolicy,
+) -> None:
+    """The twin of the subtitled case, and the one that used to reach FFmpeg.
+
+    A moment is ranked on loudness and faces, so a cut landing between two
+    sentences is something the detector chooses on purpose. With the caption
+    operation in the plan and no cues to hand the renderer, the renderer refused
+    a plan it was right to refuse - and the refusal arrived as an uncaught
+    ProviderError that left the clip at MOMENT_DETECTED with nothing written on
+    it. Reproduced on 2026-09-30 against a real asset whose transcript has a
+    gap from 19.97s to 26.56s and a moment at 20.2-26.2s.
+    """
+    result = _plan(
+        policy,
+        template=_template(captions={"enabled": True}),
+        has_speech=False,
+    )
+
+    assert result.plan is not None
+    assert not result.plan.has("burn_captions")
+    assert "no_speech_to_caption" in _codes(result, PlanImpact.DISCLOSURE)
+    # Left off, not refused: a silent passage is a publishable clip.
+    assert not result.refused
+    assert result.plan.has("reframe")
+
+
+def test_an_edit_with_nothing_said_over_it_is_captioned_no_differently(
+    policy: RenderPolicy,
+) -> None:
+    """The assembly path takes the same argument, so the same gap cannot open
+    on the format the operator actually cuts."""
+    result = _assembly(policy, _template(captions={"enabled": True}), has_speech=False)
+
+    assert result.plan is not None
+    assert not result.plan.has("burn_captions")
+    assert "no_speech_to_caption" in _codes(result, PlanImpact.DISCLOSURE)
 
 
 def test_clean_footage_is_captioned_as_before(policy: RenderPolicy) -> None:

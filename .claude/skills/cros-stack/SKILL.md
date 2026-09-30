@@ -47,6 +47,19 @@ gives `401` and a missing route gives `404`, so an unauthenticated `404` is
 evidence the route is gone - but only because the auth check would have fired
 first. Reason about the specific handler before reading a code as proof.
 
+**And `find_spec` is not evidence either, because an empty directory is a
+package.** Checking the Telegram removal on the 30th, `worker` answered that
+`cros.infrastructure.telegram` was *present* while `cros.cli.control` and
+`cros.core.notify` were gone. The package's files had been deleted in
+`c4b8b9e`; the directory had not, git does not track an empty one, and Python
+imports any directory as a namespace package - so `COPY` carried the ghost into
+every image. `rmdir` and rebuild. When a module has to be *absent*, ask for an
+attribute rather than a spec:
+
+```bash
+find src tests -type d -empty      # before believing a deletion shipped
+```
+
 ## The build context is the working tree
 
 `docker compose build` copies the working directory, not `HEAD`. **Uncommitted
@@ -89,7 +102,11 @@ powercfg /query $g SUB_SLEEP STANDBYIDLE | Select-String 'Index'
 powercfg /change standby-timeout-ac 0      # never; 60 restores it
 ```
 
-It is now `0`. The **lid** setting is hidden on this machine - the query for
+Re-measured 2026-09-30: AC is `0`, as claimed. **The DC index is still
+`0x0e10` - sixty minutes on battery**, so a long walk on an unplugged machine
+has the idle path armed whatever AC says. `powercfg /change standby-timeout-dc 0`
+closes it; it is left alone here because nothing has asked for a walk on
+battery. The **lid** setting is hidden on this machine - the query for
 `5ca83367-6e45-459f-a27b-476b1d01c936` returns only the scheme header - so do
 not blind-write it. That leaves closing the lid as the one open path: for a long
 walk, leave the machine open.

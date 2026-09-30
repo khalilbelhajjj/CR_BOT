@@ -7,7 +7,145 @@ to carry, seventy-nine titles no fix would ever reach, seventeen integration
 tests asserting a vocabulary shipped away that morning, and a summary line
 re-acquiring the boilerplate as fast as the trim removed it.**
 
-## Where it stands, 00:30 on the 30th - read this first
+## Where it stands, 11:30 on the 30th - read this first
+
+**Thirtieth session: the three-step list below is done, and two of its three
+steps turned out to be shorter than written.** The twelve-hour pass finished
+cleanly; the second pass it asked for has nothing to walk; and the re-fetch it
+deferred is measured but deliberately not written, for a reason the plan did not
+name.
+
+- **The pass finished at 02:23:01**: `35 reparsed, 0 stalled, 0 failed, of 41
+  considered`, `reparse_20260929c.log`. **It left nothing behind** - the version
+  query returns 9 rows and every one is at `REJECTED_ETHICAL`, `RECOMMENDED`,
+  `ACTIVE` or `ABANDONED`, states this pass does not move. `3d12d0c` worked: the
+  five DEDUPED skips were taken later in the same walk rather than shed onto the
+  sweeper.
+- **Step 2's re-run is a no-op and does not need running.** The script's own
+  selection, run against the database, returns **0** - nothing sits at
+  `REVIEW_REQUIRED` or stale-`DEDUPED` behind `('1.3','s1.1')`. The paragraph
+  saying "run it again, the second run picks up what the first stalls on" was
+  written before `3d12d0c` made the first run do that itself. **Do not start a
+  twelve-hour pass to confirm a zero** - run the count.
+- **The 12 campaigns from 2026-09-26 cleared on their own**, as predicted. Two
+  `DEDUPED` remain and both moved today (01:21 and 10:11), i.e. the sweeper
+  working, not a backlog.
+- **`worker`, `beat` and `api` are rebuilt and verified from inside**, not from a
+  build log. Which is how the ghost below was found.
+- **The marker outlived a pass that had succeeded.** `.reparse_running` was still
+  there this morning; the machine slept at **02:23:56**, fifty-five seconds after
+  the summary line, so the `EXIT` trap never ran. A leftover marker is a lock, not
+  a verdict. Deleted. Written into `cros-reparse`.
+
+### Three defects, each one step short of a change that had already shipped
+
+**The board's 503 named a variable nobody reads** (`17e8457`). `_authorise`
+refuses with "Nobody is authorised to decide anything: `CROS_TELEGRAM_ALLOWED_USER_IDS`
+is empty" - and that setting was renamed `control_operator_ids` on the 29th when
+the transport went. The one instruction the refusal exists to give named nothing.
+The test asserts every `CROS_*` word in the detail against `Settings.model_fields`
+rather than a literal, so the message cannot outlive the next rename; it fails on
+the old name.
+
+**`cros.infrastructure.telegram` was still importable in every image.** The
+package's files went in `c4b8b9e`; **the directory did not**, git does not track
+an empty one, and Python imports any directory as a namespace package - so
+`find_spec` answered *present* in `worker` while `cros.cli.control` and
+`cros.core.notify` answered gone. `COPY` had been carrying the ghost into every
+build for a day. `rmdir`, rebuild all three services, verified gone. Written into
+`cros-stack`: **a `find_spec` is not evidence of a deletion either**, and
+`find src tests -type d -empty` is the check.
+
+**`check.ps1` was suppressing the count it exists to print** (`17e8457`). Both
+pytest steps passed `-q`, and `pyproject.toml`'s `addopts` already carries one, so
+every gated run was `-qq` and ended at `[100%]` with no summary line - the exact
+trap `cros-check` documents, committed in the script that documents it. Removed,
+with a comment saying why. The gate now reads **3179 passed, 1 skipped** (3178 plus
+the new test), `mypy src scripts` clean on 248 files, `ruff` and `ruff format`
+clean on 397.
+
+### Power: measured again rather than repeated
+
+AC standby is `0`, as the 30th's entry claimed - that half holds. **The DC index
+is `0x0e10`, sixty minutes**, so the idle path is still armed on battery whatever
+AC says. Left alone because nothing has asked for a walk on battery;
+`powercfg /change standby-timeout-dc 0` is the close. Neither setting touches the
+two `Application API` sleeps in the log (12:00:13 on the 29th, 02:23:56 on the
+30th) - something asked, and only the lid and the idle timer are ours to refuse.
+
+### The montage pipeline: the exact point it stopped, found and fixed
+
+**Asked to stop the re-fetch and stabilise the local edit instead. The
+blockage is one missing branch in the planner, and it is fixed and proven
+against real footage.**
+
+**What was verified before touching anything.** Every subprocess in
+`infrastructure/video/` is bounded (ffmpeg 900s, the three scanners 120-300s,
+loudness 300s); the worker consumes all three queues
+(`cros.default,cros.critical,cros.media` in `docker/entrypoint.sh`), so nothing
+was stranded in an unread queue; celery carries `task_soft_time_limit=1800`.
+None of those was the fault. The sweeper is on with all three kinds
+(`campaign,asset,clip`), so the automatic path exists.
+
+**The symptom in the data.** `SWEEP_STALLED` on assets, 24 of them, the last at
+**10:11 on the 30th**, both `INDEXED` assets, `attempt: 3`, forever. That part is
+by design - `cut_asset` answers *"already cut into 1 clip(s)"* and `INDEXED` has
+no exit - and it is what hid the real fault underneath it.
+
+**Reproduced on real footage, no fake anything.** Real moment
+`01a08caa-de5d…` (20.2-26.2s) of real asset `01a08ca3…`, real template
+`aixfunded-vertical`, real FFmpeg. `generate_clip` raised at **63s**:
+
+```
+ffmpeg_renderer.py:689  ProviderError:
+  The plan burns captions and no cues were supplied
+```
+
+and the clip was left at `MOMENT_DETECTED` **with nothing written on it** - not
+even the `state_reason` that `_refuse` writes - so the sweeper re-ran the same
+exception every tick and the operator saw a clip that simply never moved.
+
+**The cause, exactly.** The transcript of that asset has a gap: a segment ends
+at **19.97s** and the next begins at **26.56s**. The moment sits inside it, so
+`_cues` correctly returns nothing - a moment is ranked on loudness and faces, so
+a silent cut is something the detector picks *on purpose*. The plan asked for
+captions anyway. `_operations` in `core/render/planner.py` already had the twin
+branch - footage that carries its own subtitles gets the caption op **left off
+with a DISCLOSURE factor, not refused** - and the "nothing is said over this
+cut" case was missing from it. `_disclose_still_captions` does not cover it
+either: it returns early on `not cues`.
+
+**The fix.** A `has_speech` argument on `plan_clip`, `plan_assembly` and
+`_operations`, defaulted `True` so no existing caller changes, and passed as
+`bool(inputs.captions)` from all three production call sites in `clip_tasks.py`
+(`generate_clip`'s two shapes and `preview_plan`). The new branch emits
+`no_speech_to_caption` and leaves the op off. Nothing was replaced; one branch
+was added beside the one it belongs with.
+
+**Proven end to end, on the same clip that failed.**
+`01a0f1e5-620d-7834-be1b-71b2da25c538`: `MOMENT_DETECTED -> CLIP_GENERATED ->
+VIDEO_REVIEW_REQUIRED`, QC `passed: True, failed: []`, 94s, 1080x1920, 6.006s
+for a 6.0s span, 9.7 MB, `ffmpeg-1.3`, `burn_caption_ops = 0` and
+`no_speech_to_caption` on the record. A second silent moment (36.4-42.4s) does
+the same. Logs: `e2e_montage_20260930{,b,c}.log`; the driver is
+`scripts/_e2e_montage_probe.py`, which prints a phase timeline so the next hang
+has a location.
+
+**What is NOT yet proven, and it is the one thing left on this fix.** That a cut
+*with* speech still burns its captions. Both moments rendered so far were
+silent, so the non-regression half is carried by the unit tests
+(`test_clean_footage_is_captioned_as_before` still passes, and the two new ones
+pin the silent case both shapes) and **not** yet by a real render. The moment to
+use is `01a08caa-de5e-7107-8f87-b588ebc22006` (149.2-155.2s, over speech at
+149.58-155.02): run the probe on it and check `burn_caption_ops = 1` in the
+stored plan. **Do that first next session.**
+
+Also true and unfixed, deliberately: an `INDEXED` asset that has been cut is
+swept forever at `attempt: 3` for a no-op. It costs one sweeper slot per tick
+out of a `batch_size` of 1. Noted, not touched - the operator asked for the
+montage and nothing else.
+
+## Where it stood at 00:30 on the 30th
 
 **Twenty-ninth session, past midnight into the 30th: the third pass is the
 first one to survive a sleep, and the card is down to two buttons.** Two

@@ -80,6 +80,11 @@ def plan_clip(
     zoom_path: Sequence[ZoomPoint] = (),
     tile_band: TileBand | None = None,
     text_runs: Sequence[TextRun] = (),
+    #: Whether the transcript has anything inside the cut. The caller reads the
+    #: cues; this is the one fact the planner needs from them, and it is what
+    #: decides whether a caption operation can be honoured. See the branch in
+    #: :func:`_operations`.
+    has_speech: bool = True,
 ) -> PlanResult:
     """Decide what to render, or refuse and say why.
 
@@ -179,6 +184,7 @@ def plan_clip(
         clip_duration_s=duration,
         tile_band=tile_band,
         fill_zoom=fill_zoom,
+        has_speech=has_speech,
     )
     # Asked again, because the hook card is planned in there and can refuse: a
     # hook nobody can read in the seconds it is up is not fixed by rendering it.
@@ -225,6 +231,11 @@ def plan_assembly(
     hook_card: str | None = None,
     tile_band: TileBand | None = None,
     text_runs: Sequence[TextRun] = (),
+    #: Whether the transcript has anything inside the cut. The caller reads the
+    #: cues; this is the one fact the planner needs from them, and it is what
+    #: decides whether a caption operation can be honoured. See the branch in
+    #: :func:`_operations`.
+    has_speech: bool = True,
 ) -> PlanResult:
     """Decide what to edit together, or refuse and say why.
 
@@ -446,6 +457,7 @@ def plan_assembly(
         # the clean half is silent; the cue builder leaves the subtitled pieces
         # out, so the words appear exactly where they are missing.
         carries_subtitles=all(piece.source.carries_subtitles for piece in pieces),
+        has_speech=has_speech,
         tile_band=tile_band,
         any_tiles=any(cut.tiles is not None for cut in cuts),
         hook_card=hook_card,
@@ -1153,6 +1165,13 @@ def _operations(
     policy: RenderPolicy,
     factors: list[PlanFactor],
     carries_subtitles: bool | None = None,
+    #: Whether the clip has anything to caption. ``True`` by default so that
+    #: every caller which does not read a transcript keeps the behaviour it
+    #: had; the render path passes what it actually found. See the branch
+    #: below - a template with captions on and a cut with no speech in it is
+    #: the twin of footage that carries its own words, and takes the same
+    #: answer.
+    has_speech: bool = True,
     hook_card: str | None = None,
     clip_duration_s: Decimal | None = None,
     tile_band: TileBand | None = None,
@@ -1249,6 +1268,35 @@ def _operations(
                     "differently-worded copy of the first, because it comes from a "
                     "transcript of the same speech rather than from the same person. "
                     "The template's other work is unaffected."
+                ),
+            )
+        )
+    elif template.captions.enabled and not has_speech:
+        # **The twin of the branch above, and the one that was missing.** A cut
+        # can land in a passage with no speech in it - a reaction, a sting, six
+        # seconds between two sentences - and a moment is ranked on loudness and
+        # faces, so silence is something the detector picks on purpose.
+        #
+        # Left off rather than refused, for the same reason: the template is
+        # right about every other cut of the same file, and a clip of a silent
+        # passage is publishable without words over it. Before this branch the
+        # operation went into the plan, the caller had no cues to hand the
+        # renderer, and the renderer refused a plan it was right to refuse -
+        # which surfaced as an uncaught ProviderError leaving the clip at
+        # MOMENT_DETECTED with nothing written on it, and a sweeper re-running
+        # the same exception every tick.
+        factors.append(
+            PlanFactor(
+                code="no_speech_to_caption",
+                label="Nothing is said over this cut; captions are left off",
+                impact=PlanImpact.DISCLOSURE,
+                detail=(
+                    "This template burns captions and the transcript has no words "
+                    "inside the cut, so there is nothing to draw. The clip renders "
+                    "without them. If the cut was meant to carry speech, the moment "
+                    "is in the wrong place or the transcript is missing a passage - "
+                    "both are answered by choosing another moment, not by editing "
+                    "the template."
                 ),
             )
         )
