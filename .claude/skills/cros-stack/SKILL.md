@@ -70,10 +70,29 @@ running, confirm it moved: `grep -E '^[0-9]{2}:' reparse_*.log | tail -2`.
 
 ## Sleep takes the stack with it
 
-The machine sleeping has killed three passes. It is not an idle timeout -
-`Get-WinEvent` Id 42 reported `Application API` and `Button or Lid` - so
-`scripts/_keep_awake.ps1` (which suppresses only the idle path) cannot stop it,
-and AC standby here is already `never`. Containers do come back on wake; a host
-shell does not. If a long walk matters, either leave the machine open or move
-the loop into the stack as a `restart: unless-stopped` service, which is named
-in `NEXT_SESSION.md` and not built.
+The machine sleeping has killed three passes. Containers do come back on wake;
+a host shell does not, which is why a pass dies and the stack survives.
+
+The two recorded kills were **not** idle timeouts - `Get-WinEvent` Id 42 gave
+`Application API` and `Button or Lid` - so `scripts/_keep_awake.ps1`, which
+suppresses only the idle path via `SetThreadExecutionState`, could not have
+stopped either.
+
+**Check the settings rather than repeating them.** `NEXT_SESSION.md` asserted
+for several sessions that AC standby here was already `never`. Measured
+2026-09-30, it was `0x0e10` - 3600s, **sixty minutes** - so an idle path was
+armed the whole time and the only thing closing it was a userland script:
+
+```powershell
+$g = '381b4222-f694-41f0-9685-ff5bb260df2e'
+powercfg /query $g SUB_SLEEP STANDBYIDLE | Select-String 'Index'
+powercfg /change standby-timeout-ac 0      # never; 60 restores it
+```
+
+It is now `0`. The **lid** setting is hidden on this machine - the query for
+`5ca83367-6e45-459f-a27b-476b1d01c936` returns only the scheme header - so do
+not blind-write it. That leaves closing the lid as the one open path: for a long
+walk, leave the machine open.
+
+The durable fix, named in `NEXT_SESSION.md` and not built, is to move the loop
+into the stack as a `restart: unless-stopped` service.

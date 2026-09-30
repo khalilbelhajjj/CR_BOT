@@ -43,9 +43,15 @@ is two seconds later.
 them.** `Get-WinEvent` Id 42 gives the reason: 12:00:13 was `Application API`
 and 13:28:25 was `Button or Lid`. `SetThreadExecutionState` suppresses an
 *idle* timeout and nothing else, so it was never the thing that would have
-helped - and AC standby here is already `never`, on AC power, so the idle path
-was closed before the script existed. **If the pass is to finish, the machine
-has to be left open and awake for the length of it.** The alternative, not
+helped against either of those two. **The clause that used to sit here - "AC
+standby here is already `never`, so the idle path was closed before the script
+existed" - was wrong, and stood for several sessions.** Measured 00:30 on the
+30th: `STANDBYIDLE` on AC read `0x0e10`, sixty minutes. An idle path was armed
+the whole time and the only thing closing it was a userland script. Set to `0`
+at 01:48 on the 30th; `powercfg /change standby-timeout-ac 60` restores it. The
+**lid** setting is hidden on this machine and was left alone rather than
+blind-written, so closing the lid is still a live way to kill a pass. **If a
+pass is to finish, leave the machine open.** The alternative, not
 built, is to move the loop inside the stack as a `restart: unless-stopped`
 service, because the containers *do* come back on wake and a host shell does
 not.

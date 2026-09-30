@@ -10,6 +10,13 @@ A pass walks campaigns behind the current parser version and re-derives their
 ollama, so 40 campaigns is most of a day. Measured on the 29th's third pass:
 median 465s, mean 1,529s.
 
+**Those durations are not a clean measure of the model.** The sweeper runs every
+ten minutes and `campaign` is one of its kinds, so it parses briefs through the
+same ollama throughout. Measured on that pass: 55 specs written between 15:55
+and 02:10, of which the pass itself accounts for about 33 - the rest is the
+sweeper. A pass never has the model to itself, and `ok in 465s` is a figure for
+a contended ollama, not for llama3.1.
+
 ## Is one running
 
 ```bash
@@ -24,9 +31,10 @@ which is what a machine sleep looks like.
 
 **Never start a second pass while one is running**, and never re-parse a single
 campaign by hand during one: ollama holds one model at a time, so the extra
-request queues behind the walk and slows it. This is also why
-`scripts/ab_parse.py` reads the local side from the database instead of
-re-parsing it.
+request queues behind the walk and slows it further on top of the sweeper's
+share. This is why `scripts/ab_parse.py` reads the local side from the database
+instead of re-parsing it. The sweeper's own load is not something to switch off
+for a pass - it is what reads the briefs nothing else will, see below.
 
 ## Starting one
 
