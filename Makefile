@@ -66,10 +66,10 @@ cov: ## Tests with domain coverage (gate: 90%)
 # --- Quality -----------------------------------------------------------------
 
 lint: ## Lint
-	$(PY) -m ruff check src tests migrations
+	$(PY) -m ruff check src tests migrations scripts
 
 fmt: ## Format
-	$(PY) -m ruff format src tests migrations
+	$(PY) -m ruff format src tests migrations scripts
 
 types: ## Type-check
 	$(PY) -m mypy src

@@ -261,10 +261,16 @@ to make it cacheable would mean giving up schema-constrained output, which is a
 much worse trade. `--dry-run` prints both numbers so this does not have to be
 re-derived.
 
-**One real gap in the price table**: it is dated 2026-08-18 and has
-`claude-fable-5`, not `claude-fable-5-1`. A model absent from the table is
-refused at construction, so that is a silent dead end for anyone who configures
-the current Fable. Not fixed here.
+**The price table and Fable 5.1 - checked, and not a defect.** The table is
+dated 2026-08-18 and carries `claude-fable-5`, not `claude-fable-5-1`, and an
+earlier note here called that a silent dead end. It is not silent: the
+constructor raises `ConfigurationError` naming the model, listing every priced
+model in `known=`, and telling the operator to use a listed one or pass
+`price=` explicitly. That is the designed behaviour, and the right behaviour -
+**the entry is deliberately not added here, because nobody in this session had
+Fable 5.1's published price and inventing one is the exact failure the table
+exists to prevent.** Add it from an invoice or the pricing page when the
+operator wants that model.
 
 **Not a defect, though it reads as one**: the pass log prints `(assumed)` on
 every parsed brief, and `rate_basis_views` is null on 127 of the 131 s1.1 rows
@@ -272,6 +278,25 @@ that carry a rate. Checked: all 127 derive their top-level rate from the
 per-platform entries, and **340 of 340 platform entries carry their basis**.
 Nothing is lost; the word is the shell script's label for "this came from the
 platform rows". Left alone.
+
+### The project has skills now, in `.claude/skills/`
+
+Five, each written from something in this file or in the code that has already
+cost a session. They are the project's, not a session's, so a new conversation
+gets them without being told.
+
+| skill | what it stops happening again |
+|---|---|
+| `cros-check` | reporting a green suite that ran nothing - 2728/451 skipped and 3178/1 are both exit 0 |
+| `cros-stack` | trusting a build log, and rebuilding `worker` into a running pass |
+| `cros-reparse` | editing a script bash is reading, and reading a `FAILED` that was a machine kill |
+| `cros-llm` | inventing a price, hardcoding a parse strategy, re-deriving the caching dead end |
+| `cros-board` | offering the phone back, and the third button |
+
+`scripts/check.ps1` already encoded most of what `cros-check` says, and was
+better than what this session did by hand for four attempts - **it now also
+lints `scripts/`**, which it did not, so `ab_parse.py` was escaping the
+project's own check. `Makefile` got the same two lines.
 
 ### What to run when it finishes
 

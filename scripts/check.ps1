@@ -78,7 +78,7 @@ function Invoke-Step([string]$label, [scriptblock]$body) {
     }
 }
 
-Invoke-Step "ruff" { & $python -m ruff check src tests migrations }
+Invoke-Step "ruff" { & $python -m ruff check src tests migrations scripts }
 Invoke-Step "mypy" { & $python -m mypy src }
 
 if ($Fast) {

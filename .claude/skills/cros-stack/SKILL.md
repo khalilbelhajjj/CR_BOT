@@ -1,0 +1,79 @@
+---
+name: cros-stack
+description: Rebuild and restart CROS's docker services without killing work in flight, and verify what a container is actually running. Use before any `docker compose build`, `up`, or `restart`, and whenever you need to know whether a source change has reached a running service. Encodes two lessons that each cost a session - a build log is not evidence, and the build context is the working tree, not HEAD.
+---
+
+# The stack
+
+Nine services: `api`, `worker`, `beat`, `postgres`, `redis`, `minio`,
+`backup`, `backup-media`, and a `jarvis-pgtest` that belongs to something else.
+`api` serves the dashboard and the board on `127.0.0.1:8000` and is the whole
+operator interface.
+
+## Rebuild one service, not the stack
+
+```bash
+docker compose up -d --build --no-deps api
+```
+
+**`--no-deps` is not optional when anything is in flight.** Without it compose
+recreates the dependencies too, and `worker` going down mid-campaign costs
+whatever it was walking. A re-parse pass runs for hours: check for
+`.reparse_running` and read `reparse_*.log`'s last line before touching
+`worker` or `beat`. `api` alone is always safe - nothing long-running lives
+there.
+
+## A build log is not evidence
+
+This project has shipped a worker image a day behind the fix it was supposed to
+carry, with a clean build log. **Check inside the container:**
+
+```bash
+docker compose exec -T api python -c "
+import inspect, cros.api.board as b
+src = inspect.getsource(b)
+print('parse_now:', 'parse_now' in src)
+"
+```
+
+For a route, ask the running service rather than the source:
+
+```bash
+curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8000/board/pulse
+```
+
+Note what a status code does and does not prove. On the board, a missing token
+gives `401` and a missing route gives `404`, so an unauthenticated `404` is
+evidence the route is gone - but only because the auth check would have fired
+first. Reason about the specific handler before reading a code as proof.
+
+## The build context is the working tree
+
+`docker compose build` copies the working directory, not `HEAD`. **Uncommitted
+edits ship.** This has already happened here: a rebuild for one change carried
+a second, unrelated, uncommitted change into production a day early. Before
+building, run `git status --short` and know what is going along for the ride.
+
+The converse trap is the same fact from the other side: a change you committed
+but did not rebuild is not running. Committed and deployed are two separate
+facts about this project and both have to be stated separately.
+
+## After a rebuild
+
+```bash
+docker ps --format "{{.Names}} {{.Status}}"
+curl -s -o /dev/null -w "health=%{http_code}\n" http://127.0.0.1:8000/health
+```
+
+`api` reports `(healthy)` via its own healthcheck; give it ~12s. If a pass was
+running, confirm it moved: `grep -E '^[0-9]{2}:' reparse_*.log | tail -2`.
+
+## Sleep takes the stack with it
+
+The machine sleeping has killed three passes. It is not an idle timeout -
+`Get-WinEvent` Id 42 reported `Application API` and `Button or Lid` - so
+`scripts/_keep_awake.ps1` (which suppresses only the idle path) cannot stop it,
+and AC standby here is already `never`. Containers do come back on wake; a host
+shell does not. If a long walk matters, either leave the machine open or move
+the loop into the stack as a `restart: unless-stopped` service, which is named
+in `NEXT_SESSION.md` and not built.

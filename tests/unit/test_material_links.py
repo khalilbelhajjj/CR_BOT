@@ -53,7 +53,7 @@ class TestWhatItTakes:
 
     def test_the_anchors_own_words_are_the_label(self) -> None:
         """What the page called it beats anything this could invent."""
-        found = dict((url, label) for label, url in material_links(PAGE, base_url=BASE))
+        found = {url: label for label, url in material_links(PAGE, base_url=BASE)}
 
         assert found["https://drive.google.com/drive/folders/ABC123"] == "Google Drive"
         assert found["https://docs.google.com/document/d/XYZ/edit"] == "rules doc"

@@ -1,0 +1,98 @@
+---
+name: cros-reparse
+description: Start, watch, or diagnose a CROS re-parse pass over the campaign backlog. Use when asked to re-parse campaigns, when a pass is running and its state matters, or when a pass has died and you need to tell whether the code or the machine killed it. Encodes the frozen-copy convention, the DEDUPED skip, and how to read a FAILED that was not a failure.
+---
+
+# A re-parse pass
+
+A pass walks campaigns behind the current parser version and re-derives their
+`rules_spec`. On the local model that is **4-10 minutes each** against a warm
+ollama, so 40 campaigns is most of a day. Measured on the 29th's third pass:
+median 465s, mean 1,529s.
+
+## Is one running
+
+```bash
+ls .reparse_running                                   # the marker
+grep -E '^[0-9]{2}:' reparse_*.log | tail -3          # progress
+stat -c '%y' reparse_*.log                            # is it still writing
+```
+
+The marker is `touch`ed by the launcher and removed by an `EXIT` trap, so a
+marker with a log that stopped writing means the shell died without unwinding -
+which is what a machine sleep looks like.
+
+**Never start a second pass while one is running**, and never re-parse a single
+campaign by hand during one: ollama holds one model at a time, so the extra
+request queues behind the walk and slows it. This is also why
+`scripts/ab_parse.py` reads the local side from the database instead of
+re-parsing it.
+
+## Starting one
+
+Two files, by convention, both disposable and both dated:
+
+- `scripts/_run_reparse_<date>.sh` - the launcher. Sets the marker with an
+  `EXIT` trap, exports `REPARSE_LOG`, and `exec`s the loop.
+- `scripts/_reparse_pass_<date>.sh` - a **frozen copy** of the loop.
+
+**The frozen copy is the point, and it is not optional.** Bash re-reads a
+script as it executes it, so running the live `scripts/reparse_backlog.sh`
+makes it uneditable for the length of the walk - which is how a bug in it
+survived three sessions. Copy it, run the copy, and **do not edit the copy
+while it runs.**
+
+## Reading the log
+
+```
+17:54:36 [20/41] 01a0c49c... ok in 746s -> s1.1 rate=1 per 1000 (assumed) views
+15:55:23  [1/41] 01a0cfc0... reached DEDUPED inside the last 30m - skipped
+00:11:29 [21/41] 01a0b9f6... ok in 22611s -> s1.1 ...
+```
+
+- **`skipped` at DEDUPED** is correct, not a failure. The campaign moved
+  recently, so something may be walking it; the pass defers rather than
+  double-parsing. The sweeper takes it, or a later pass does.
+- **`(assumed)`** is the script's own label for a rate that came from the
+  per-platform entries rather than from a single stated figure. It is **not** a
+  lost field: checked on 2026-09-30, all 127 such rows derive their rate from
+  the platform entries and 340 of 340 of those carry their basis. Do not report
+  it as a parsing defect.
+- **A huge `ok in <seconds>`** - 22611s against a 465s median - is a sleep the
+  campaign survived rather than a slow parse. Worth noting, not worth chasing.
+- **`STALLED`** means the parser version did not move: a step was refused, and
+  the reason is in the log body.
+
+## When a pass dies
+
+Three have. **The code was involved in none of them.** Before looking at the
+code:
+
+```powershell
+Get-WinEvent -FilterHashtable @{LogName='System'; Id=42} -MaxEvents 5 |
+  Select-Object TimeCreated, Message
+```
+
+Id 42 is the sleep, and its reason distinguishes a deliberate sleep
+(`Application API`, `Button or Lid`) from an idle timeout. Only the idle path is
+what `_keep_awake.ps1` suppresses, so a deliberate sleep going through is not
+that script failing.
+
+**A `FAILED in <n>s` right before a kill is usually not a failure.** On the
+29th, `[4/39]` read `FAILED in 373s` with four `llm.completed` lines landing
+normally, the last two seconds before the kill. Check the JSON events around
+the timestamp before believing the verdict:
+
+```bash
+tail -5 reparse_<date>.log            # the raw events
+docker ps -a --format "{{.Names}} {{.Status}}"   # look for Exited (137)/(143)
+```
+
+`Exited (137)` and `(143)` across the stack, plus `service "postgres" is not
+running`, is the machine having taken Docker Desktop down - not a code path.
+
+## What would retire this whole skill
+
+Hosted inference. A pass that takes minutes instead of twelve hours does not
+need a marker, a frozen copy, or a sleep diagnosis. See the `cros-llm` skill
+and the provider section of `NEXT_SESSION.md`.
