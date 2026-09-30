@@ -1161,8 +1161,11 @@ Three pieces make that work, and each is small:
   environment it is minted per process, so there is nothing to configure and a
   tab open across a restart just needs reloading.
 
-Who the board acts as is `CROS_TELEGRAM_ALLOWED_USER_IDS`' lowest id - the same
+Who the board acts as is `CROS_CONTROL_OPERATOR_IDS`' lowest id - the same
 allowlist, deliberately, so there is one answer to "who may decide things".
+(Named `CROS_TELEGRAM_ALLOWED_USER_IDS` when this entry was written; renamed
+on the 29th with the transport, and the board's own 503 was still printing the
+dead name until the 30th.)
 
 ## Two defects the board found, both older than it
 

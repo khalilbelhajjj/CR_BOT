@@ -136,7 +136,7 @@ def _authorise(token: str | None) -> int:
     Two refusals, and they are different situations: a request with no valid
     token is somebody else's page talking to ours, and a valid token with no
     operator configured is *this* board with nobody authorised to act - the
-    same fail-closed rule the Telegram allowlist follows, reached from the
+    same fail-closed rule ``control_operator_ids`` carries, reached from the
     other side.
     """
     if not token or not secrets.compare_digest(token, board_token()):
@@ -145,9 +145,7 @@ def _authorise(token: str | None) -> int:
     if user_id is None:
         raise HTTPException(
             status_code=503,
-            detail=(
-                "Nobody is authorised to decide anything: CROS_TELEGRAM_ALLOWED_USER_IDS is empty."
-            ),
+            detail="Nobody is authorised to decide anything: CROS_CONTROL_OPERATOR_IDS is empty.",
         )
     return user_id
 

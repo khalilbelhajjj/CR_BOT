@@ -26,6 +26,9 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
+import pytest
+from fastapi import HTTPException
+
 from cros.api import board as page
 from cros.control.views import BoardPage, BoardPulse, BoardRow, CampaignView
 from cros.control.web import WEB_CHAT_ID, WebNotifier
@@ -795,3 +798,31 @@ class TestTheJsonCarriesTheFloorThePageShows:
 
         assert sent["required_views"] == 1167
         assert sent["binding_floor"] == "break_even"
+
+
+class TestTheRefusalNamesSomethingSettable:
+    """A 503 that names a dead variable is an operator told to configure nothing.
+
+    ``telegram_allowed_user_ids`` became ``control_operator_ids`` when the
+    transport went on the 29th, and this refusal kept printing the old name for
+    a day. The assert is against the settings model rather than a string
+    literal, so the message cannot outlive the next rename either.
+    """
+
+    def test_the_unconfigured_refusal_names_a_variable_settings_read(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from cros.core.config import Settings
+
+        monkeypatch.setattr(page, "board_token", lambda: "a-real-token")
+        monkeypatch.setattr(page, "board_user_id", lambda *_a, **_k: None)
+
+        with pytest.raises(HTTPException) as caught:
+            page._authorise("a-real-token")
+
+        assert caught.value.status_code == 503
+        detail = str(caught.value.detail)
+        named = [w.strip(".,'\"") for w in detail.split() if w.startswith("CROS_")]
+        assert named, detail
+        for variable in named:
+            assert variable.removeprefix("CROS_").lower() in Settings.model_fields

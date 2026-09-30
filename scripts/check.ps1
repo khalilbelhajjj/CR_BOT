@@ -87,14 +87,18 @@ Invoke-Step "ruff format" { & $python -m ruff format --check src tests migration
 # under scripts/ is type-checked only if it is passed explicitly.
 Invoke-Step "mypy" { & $python -m mypy src scripts }
 
+# No -q on either pytest step: pyproject's addopts already carries one, so a
+# second makes it -qq and suppresses the "N passed" summary line - which is the
+# only place the count a run gets reported from is printed.
+
 if ($Fast) {
-    Invoke-Step "pytest (no infrastructure)" { & $python -m pytest -q }
+    Invoke-Step "pytest (no infrastructure)" { & $python -m pytest }
 } else {
     # Set for this step only. Leaving it in the session would point a later
     # ad-hoc pytest at the test database without anyone deciding that.
     $env:CROS_TEST_DATABASE_URL = $testUrl
     try {
-        Invoke-Step "pytest (with PostgreSQL)" { & $python -m pytest -q }
+        Invoke-Step "pytest (with PostgreSQL)" { & $python -m pytest }
     } finally {
         Remove-Item Env:\CROS_TEST_DATABASE_URL -ErrorAction SilentlyContinue
     }
