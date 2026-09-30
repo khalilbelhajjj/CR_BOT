@@ -208,6 +208,71 @@ it** and the served page now reads 60 cards, five `class="mats"` rows, and no
 the rebuild and `worker` and `beat` are still nine hours up - they are
 untouched by any of this and still owe the rebuild named above.
 
+### The provider decision, with the numbers it needs
+
+**The "2026 upgrade" is already built in this repo and switched off in `.env`.**
+`ports/llm.py` + `providers/anthropic_llm.py` is a finished adapter: current
+model ids, `llm_effort`, thinking headroom, temperature-0 by contract, a price
+table that refuses to construct a client for a model it cannot price. The
+default in `config.py` is `anthropic` / `claude-opus-5`. What overrides it:
+
+```
+CROS_LLM_PROVIDER=ollama
+CROS_OLLAMA_MODEL=llama3.1
+# CROS_ANTHROPIC_API_KEY=...   <- commented out
+```
+
+`llm_parse_strategy=auto` already resolves `sectioned` for local and `single`
+for hosted, so flipping the provider also drops the five-questions-per-brief
+workaround. No code change is involved in the switch at all.
+
+**What local costs, measured on this pass:** median 465s per brief, mean
+1,529s, 535 minutes for the 21 briefs done by 00:30. The three passes the
+machine killed are a consequence of a twelve-hour walk, not of a code defect -
+in hosted the same walk is minutes and the sleep problem stops mattering.
+
+**What hosted costs, measured rather than guessed** - run
+`python scripts/ab_parse.py --sample 5 --dry-run`:
+
+| | per brief | the 41 of this pass | all 167 on file |
+|---|---|---|---|
+| `claude-opus-5` | ~$0.029 | ~$1.20 | ~$4.90 |
+| `claude-sonnet-5` | ~$0.018 | ~$0.72 | ~$2.90 |
+| `claude-haiku-4-5` | ~$0.006 | ~$0.24 | ~$1.00 |
+
+Input is counted (system prompt 3,106 chars, schema 11,800, brief median 1,618);
+output is taken from the specs already on file. An order of magnitude.
+
+**`scripts/ab_parse.py` is the way to decide without guessing.** It compares
+the spec on file against what Claude makes of the same brief, field by field,
+and prints the real latency and the real cost off the `ProviderCall`. It
+writes nothing to the database, and it does **not** re-parse the local side -
+ollama holds one model at a time, so a second request would queue behind
+whatever the pass is walking. `--dry-run` spends nothing.
+
+**Prompt caching was investigated and does not apply here.** The adapter
+prices `cache_read_input_tokens` but never sends `cache_control`, which looks
+like an easy 90% off the input - it is not. The big stable artefact is the
+11,800-char schema, and it travels in `output_config.format`, which is not one
+of the three places a cache breakpoint can sit (`system`, `messages`, `tools`).
+The system prompt, which *is* cacheable, is ~776 tokens - under the ~1,024 a
+prefix must reach to be cached at all. Moving the schema into the system prompt
+to make it cacheable would mean giving up schema-constrained output, which is a
+much worse trade. `--dry-run` prints both numbers so this does not have to be
+re-derived.
+
+**One real gap in the price table**: it is dated 2026-08-18 and has
+`claude-fable-5`, not `claude-fable-5-1`. A model absent from the table is
+refused at construction, so that is a silent dead end for anyone who configures
+the current Fable. Not fixed here.
+
+**Not a defect, though it reads as one**: the pass log prints `(assumed)` on
+every parsed brief, and `rate_basis_views` is null on 127 of the 131 s1.1 rows
+that carry a rate. Checked: all 127 derive their top-level rate from the
+per-platform entries, and **340 of 340 platform entries carry their basis**.
+Nothing is lost; the word is the shell script's label for "this came from the
+platform rows". Left alone.
+
 ### What to run when it finishes
 
 1. **Check by version, not by the pass's own count** - the query in the section
