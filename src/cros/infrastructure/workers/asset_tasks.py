@@ -1090,3 +1090,61 @@ def transcribe_asset_task(asset_id: str) -> dict[str, Any]:
 @celery_app.task(name="cros.critical.detect_moments")
 def detect_moments_task(asset_id: str) -> dict[str, Any]:
     return detect_moments_guarded(uuid.UUID(asset_id))
+
+
+@celery_app.task(name="cros.critical.retry_asset")
+def retry_asset_task(asset_id: str) -> dict[str, Any]:
+    """Reopen one failed asset and carry it as far as it now goes.
+
+    Registered for the montage page, which is the first thing other than a
+    typed command that can ask for it. The walk is not optional here for the
+    same reason it is not optional in the CLI: an operator who fixed what broke
+    wants the asset transcribed, not parked one state further on.
+
+    ``by`` names the board rather than a person. ``board_user_id`` is who an
+    audit row is stamped with elsewhere, and this reason is not an audit row -
+    it is the sentence on the asset saying what reopened it.
+    """
+    from cros.infrastructure.workers.pipeline import advance_asset
+
+    identifier = uuid.UUID(asset_id)
+    outcome = retry_asset(identifier, by="board")
+    walk = advance_asset(identifier)
+    return {
+        "asset_id": asset_id,
+        "was": outcome["was"],
+        "state": walk.finished_in,
+        "visited": list(walk.visited),
+        "error": walk.error,
+    }
+
+
+@celery_app.task(name="cros.critical.ingest_from_drive")
+def ingest_from_drive_task(
+    *, link: str, campaign_id: str | None = None, note: str = ""
+) -> list[dict[str, Any]]:
+    """Resolve a Drive link and register what it points at.
+
+    One task for the whole job, not one per file, because what becomes an asset
+    is only known once the folder has been resolved - a link can be a folder of
+    forty videos - and the process that holds the link has no reason to load a
+    Drive client to find out.
+
+    **And then each one is walked.** :func:`ingest_from_drive` carries a file to
+    ``STORED`` and stops there, which is right for a CLI run that prints what it
+    stored and wrong for a button: an operator who pastes a folder link is
+    asking for clips, not for four rows sitting on transcription. So every
+    asset it created is queued for the rest of the walk, one task each, which is
+    also what keeps a folder of forty from being one task that dies on the
+    thirty-ninth.
+    """
+    outcomes = ingest_from_drive(
+        link,
+        campaign_id=uuid.UUID(campaign_id) if campaign_id else None,
+        note=note,
+    )
+    for outcome in outcomes:
+        stored = outcome.get("asset_id")
+        if stored:
+            celery_app.send_task("cros.critical.advance_asset", args=[str(stored)])
+    return outcomes

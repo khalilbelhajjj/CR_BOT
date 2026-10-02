@@ -71,6 +71,27 @@ The converse trap is the same fact from the other side: a change you committed
 but did not rebuild is not running. Committed and deployed are two separate
 facts about this project and both have to be stated separately.
 
+**And it copies the tree at the moment `COPY` runs, not at the moment you typed
+the command.** A build started in the background while you are still writing
+code copies whatever existed when it reached that layer - which on 2026-10-02
+was an `api` image with no `montage.py` in it, built from a log full of `DONE`
+and recreated without complaint. The `apt` layer here takes five minutes on a
+160 kB/s mirror, so the gap between "I started the build" and "it copied my
+files" is long enough to lose a whole module in. **Finish editing, then build**,
+and check inside the container afterwards:
+
+```bash
+docker compose exec -T api python -c "import cros.api.montage; print('ok')"
+```
+
+**A fresh `exec python -c` is not the serving process, either.** It does not run
+the FastAPI lifespan, so anything wired at start-up - `configure_providers_from_settings`,
+which is what makes the ethical gate answerable - is unwired in it. On
+2026-10-02 that made `TaskEthicalReleaser.releasable` raise "No ethical gate is
+configured" in a probe while the serving process was wired correctly all along.
+Use `exec` to ask what *code* is in the image; ask the running service, or read
+what it wrote to the database, for what is *configured*.
+
 ## After a rebuild
 
 ```bash

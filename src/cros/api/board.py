@@ -703,6 +703,10 @@ def _refresh_message(looked: list[str], skipped: list[dict[str, str]]) -> str:
 #: Adding a page is adding a line here, and it appears on all of them at once.
 NAV_PAGES: Final[tuple[tuple[str, str], ...]] = (
     ("/board", "Board"),
+    # In pipeline order, not alphabetical: a campaign is decided on the board,
+    # its footage is carried to a clip on the montage page, and the clip is
+    # watched on Clips. The bar reads as the job does.
+    ("/montage", "Montage"),
     ("/clips", "Clips"),
     ("/dashboard", "Earnings"),
     ("/accounts", "Accounts"),

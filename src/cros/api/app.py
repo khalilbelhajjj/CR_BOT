@@ -25,6 +25,7 @@ from cros.api.board import router as board_router
 from cros.api.clips import router as clips_router
 from cros.api.dashboard import router as dashboard_router
 from cros.api.health import router as health_router
+from cros.api.montage import router as montage_router
 from cros.core.config import get_settings
 from cros.core.correlation import correlation_scope, new_correlation_id
 from cros.core.logging import configure_logging, get_logger
@@ -107,6 +108,11 @@ def create_app() -> FastAPI:
     # page is served with, because loopback stops a stranger and does not stop
     # the operator's own browser being aimed at us by somebody else's tab.
     app.include_router(board_router)
+    # Source footage and every step from it to a clip. It decides nothing
+    # either - each button queues the worker's own pipeline step by name - but
+    # it does *start* work, so its mutating routes want the same header the
+    # board's do. See its module docstring for what it deliberately cannot do.
+    app.include_router(montage_router)
     # The clip queue, the same transport one page further on: a browser can
     # play a video the phone had to be sent.
     app.include_router(clips_router)

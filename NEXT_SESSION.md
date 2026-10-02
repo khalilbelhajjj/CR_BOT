@@ -1,6 +1,94 @@
 # Resume here
 
-## Where it stands, 22:10 on the 2nd of October - read this first
+## The montage has a page, and "Approve does nothing" was measured - 22:45 on the 2nd
+
+**Same session, later: the operator reported that Approve and Reject do nothing
+and create nothing, and that they want the whole pipeline - scraping, montage,
+everything - driven from the dashboard. The first was reproduced on a real
+campaign and is not a broken button; the second now has its montage half.**
+
+### Approve: pressed on real data, start to finish
+
+Pressed on `01a0f9d4-2cab-7c01-9fad-affb91e0a3bc` through the same route the
+page uses. `{"applied": true, "dispatched": true, "from_state":
+"REVIEW_REQUIRED", "to_state": "ETHICAL_REVIEW"}` - token, authorisation, state
+machine, audit row, dispatch, all real.
+
+**Then twenty-five minutes and 37 local LLM calls**, `llama3.1` 8B through
+ollama at 38-78s a call, and the campaign came back to **`REVIEW_REQUIRED`**
+with `(leftover): The brief raises a specific concern about the advertiser's
+business model...`. The ethical gate deferred, and a deferral parks it where it
+started.
+
+**What the operator sees for those twenty-five minutes is nothing.** 400ms after
+the press the panel redraws, `/board/campaign/{id}` answers `buttons: []`, the
+card says `State: ETHICAL_REVIEW` and no more - and `ETHICAL_REVIEW` is in
+neither `_WAITING_LOOK` nor `_DEAD_LOOK`, so the row's pill stays neutral too.
+Nothing on the board says work is in flight, or that it takes minutes.
+
+**And the second press is the one that moves it.** Now that a finding is on
+file, the card's Approve has become `clear_ethical_flag`, not `rerun_gates` -
+confirmed in `telegram_actions`, two rows at 21:31 against `rerun_gates` at
+21:06. The clearance superseding the bare release is working exactly as
+`_clearance_prompts` says it should; the design is a two-press path whose first
+press is silent for half an hour. **Not pressed a second time on purpose**:
+releasing an ethical finding is the operator's judgement and the reason written
+on it is the only record of what was checked.
+
+So "Approve ne fait rien" is a feedback defect, not a logic one, and the
+feedback is the thing to build: a card that says a gate walk is running, which
+step, since when.
+
+⚠️ **`docker compose exec api python -c` is the wrong instrument for asking
+whether providers are wired.** It raised "No ethical gate is configured" and
+proved nothing - a fresh process never runs the FastAPI lifespan that calls
+`configure_providers_from_settings`. Ask the serving process, or read what it
+wrote: the `clear_ethical_flag` row is what proved the gate was configured.
+
+### Also measured: 169 of 173 campaigns are parked on an incomplete spec
+
+All of them `The parsed spec is incomplete: N clause(s) could not be parsed`. At
+twenty-five minutes of gates per Approve, clearing that backlog by hand is about
+twenty hours of press-and-wait.
+
+### The montage page
+
+`/montage`, `src/cros/api/montage.py`, in the nav between Board and Clips. Paste
+an https URL or a Drive link; every asset shows its state, its facts, its moment
+count and its clips, and each one offers the next step the pipeline would take.
+Four reads and three writes: `GET /montage`, `GET /montage.json`,
+`POST /montage/ingest`, `POST /montage/step`.
+
+**It dispatches and does not do.** Every button sends a Celery task by name -
+`advance_asset`, `generate_clip`, `qc_clip`, plus two new ones,
+`cros.critical.retry_asset` and `cros.critical.ingest_from_drive`. No pipeline
+step is reimplemented or re-ordered.
+
+**The one design decision worth keeping.** An asset stays at `INDEXED` after its
+first clip - there is no "indexed and cut" state - so a table keyed on state
+would offer "Cut it into clips" for ever on an asset the planner answers
+*already cut into 4 clip(s)*. That is a dead button, which is the complaint this
+page exists to answer. So `cut_asset`'s row-reading half was extracted as
+`cut_plan_for(session, asset)` and the page asks it: the button draws only when
+the planner would cut, and otherwise the planner's own refusal is printed. On
+this machine that means **both `INDEXED` assets correctly show no button** -
+they are the two the sweeper has been re-asking at `attempt: 3` since the 30th.
+
+**What it deliberately does not do.** No file drop: `ingest_asset` reads a path
+in the *worker's* filesystem and no media volume is shared with `api`, so a drop
+zone would need either that volume or a staged-key branch in `ingest_asset`.
+Named, not faked. No discard either - it demands a written reason and a page
+must not invent one.
+
+**Next on this page, in order:** a second cut on an already-cut asset (the
+planner's refusal says it outright: *another one is a command somebody types*) -
+which needs a moment picker, since the question is which moments and which
+template; then the file drop; then the scraping half.
+
+Gate after all of it: **3211 passed, 1 skipped**, exit 0, mypy clean on 250
+files, ruff and format clean.
+
+## Where it stands, 22:10 on the 2nd of October
 
 **Thirty-first session: a restyle had been applied to the four operator pages by
 throwaway regex scripts, and it was sitting uncommitted while the running `api`

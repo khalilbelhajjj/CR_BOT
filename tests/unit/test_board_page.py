@@ -584,12 +584,13 @@ class TestTheNavigationIsTheSameEverywhere:
         from datetime import UTC
         from datetime import datetime as dt
 
-        from cros.api import accounts, clips, dashboard
+        from cros.api import accounts, clips, dashboard, montage
         from cros.core.attention import Attention
         from cros.core.economics.ledger import Ledger
 
         return {
             "/board": page._page(BoardPage(rows=(), total=0, counts={}), BoardPulse()),
+            "/montage": montage._page([]),
             "/clips": clips._page({"total": 0, "clips": [], "offset": 0, "next_offset": None}),
             "/dashboard": dashboard._page(Ledger(at=dt.now(UTC)), Attention()),
             "/accounts": accounts._page([]),

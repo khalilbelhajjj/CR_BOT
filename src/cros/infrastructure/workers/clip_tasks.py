@@ -42,7 +42,7 @@ from typing import Any, Final
 from sqlalchemy.orm import Session
 
 from cros.core.clock import Clock, SystemClock
-from cros.core.content.cutting import DEFAULT_PIECES, plan_cut
+from cros.core.content.cutting import DEFAULT_PIECES, CutPlan, plan_cut
 from cros.core.content.models import quantize_time
 from cros.core.domain.enums import AssetState, ClipState, ContentType
 from cros.core.domain.events import Actor, EventType
@@ -320,6 +320,46 @@ def create_assembly(
         return clip.id
 
 
+def cut_plan_for(session: Session, asset: Asset) -> CutPlan:
+    """What an automatic cut of this asset would be, or why there is none.
+
+    Reads the rows and asks :func:`plan_cut`, which is pure. Writes nothing, so
+    it is safe to ask from anywhere - and the montage page does, because a page
+    offering "Cut it into clips" on an asset the planner would refuse is a
+    button that queues a task to be told no. Asking the same planner the worker
+    asks is the only version of that check that cannot drift from it; a second
+    predicate beside it would be a second opinion.
+    """
+    moments = moment_store.for_asset(session, asset.id, limit=DEFAULT_PIECES)
+    existing = clip_store.for_asset(session, asset.id)
+
+    # The campaign's own choice, kept in ``extra`` rather than in a column
+    # of its own: it is a preference an operator sets and changes, not a
+    # fact the machine derives, and it belongs to the campaign rather than
+    # to any of its assets.
+    # The asset's own answer first: it is the more specific of the two, and
+    # it is how somebody who pasted a link and a word said what they meant.
+    # The campaign's is the standing answer for everything under it.
+    chosen_template: str | None = (asset.extra or {}).get("clip_template")
+    if chosen_template is None and asset.campaign_id is not None:
+        campaign = session.get(Campaign, asset.campaign_id)
+        if campaign is not None and campaign.extra:
+            chosen_template = campaign.extra.get("clip_template")
+    # Every active template, not the ones matching a content type: an asset
+    # row carries no content type, and the template is what decides one.
+    available = tuple(
+        dict.fromkeys(row.name for row in template_store.all(session, active_only=True))
+    )
+
+    return plan_cut(
+        ranked_moment_ids=tuple(str(moment.id) for moment in moments),
+        ranked_starts=tuple(Decimal(str(moment.start_s)) for moment in moments),
+        campaign_template=chosen_template,
+        available_templates=available,
+        already_cut=len(existing),
+    )
+
+
 def cut_asset(asset_id: uuid.UUID) -> dict[str, Any]:
     """INDEXED asset -> one clip, chosen without asking anybody.
 
@@ -350,34 +390,7 @@ def cut_asset(asset_id: uuid.UUID) -> dict[str, Any]:
                 expected=AssetState.INDEXED.value,
                 actual=asset.state,
             )
-        moments = moment_store.for_asset(session, asset_id, limit=DEFAULT_PIECES)
-        existing = clip_store.for_asset(session, asset_id)
-
-        # The campaign's own choice, kept in ``extra`` rather than in a column
-        # of its own: it is a preference an operator sets and changes, not a
-        # fact the machine derives, and it belongs to the campaign rather than
-        # to any of its assets.
-        # The asset's own answer first: it is the more specific of the two, and
-        # it is how somebody who pasted a link and a word said what they meant.
-        # The campaign's is the standing answer for everything under it.
-        chosen_template: str | None = (asset.extra or {}).get("clip_template")
-        if chosen_template is None and asset.campaign_id is not None:
-            campaign = session.get(Campaign, asset.campaign_id)
-            if campaign is not None and campaign.extra:
-                chosen_template = campaign.extra.get("clip_template")
-        # Every active template, not the ones matching a content type: an asset
-        # row carries no content type, and the template is what decides one.
-        available = tuple(
-            dict.fromkeys(row.name for row in template_store.all(session, active_only=True))
-        )
-
-        plan = plan_cut(
-            ranked_moment_ids=tuple(str(moment.id) for moment in moments),
-            ranked_starts=tuple(Decimal(str(moment.start_s)) for moment in moments),
-            campaign_template=chosen_template,
-            available_templates=available,
-            already_cut=len(existing),
-        )
+        plan = cut_plan_for(session, asset)
 
     if not plan.can_cut:
         logger.info("clip.not_cut", asset_id=str(asset_id), why=plan.refusal)
