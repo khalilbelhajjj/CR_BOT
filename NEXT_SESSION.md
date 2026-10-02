@@ -1,5 +1,57 @@
 # Resume here
 
+## Where it stands, 22:10 on the 2nd of October - read this first
+
+**Thirty-first session: a restyle had been applied to the four operator pages by
+throwaway regex scripts, and it was sitting uncommitted while the running `api`
+served it. Three things it had broken are repaired, the gate is green again, and
+the one instruction the previous block left at the top had already been carried
+out before it was written.**
+
+- **The gate reads `3181 passed, 1 skipped`, exit 0**, `mypy src scripts` clean
+  on 249 files, `ruff check` and `ruff format --check` clean on 398. Measured
+  with `CROS_TEST_DATABASE_URL` set, i.e. the stores, the routes and the state
+  machine actually ran.
+- **The restyle is now committed.** New palette (`--accent:#38bdf8`), a glass
+  `.sheet`, a radial-gradient ground, and the wordmark `LILK'S CLIPPING` at the
+  left of every navigation bar, now a single constant `_WORDMARK` in `board.py`
+  beside `NAV_PAGES`.
+- **The build context is the working tree, so the live `api` had been serving
+  this restyle for a day with none of it in git.** That is the trap `cros-stack`
+  records, from the side nobody checks: not "committed but not rebuilt" but
+  "rebuilt and never committed". `git status --short` before a build is the whole
+  defence.
+
+### What the regex scripts had broken, and what each cost
+
+**The navigation lost every JSON link.** `_nav` was rewritten to draw the
+wordmark and dropped `status.json` and the per-page `board.json` /
+`clips.json` / `dashboard.json` / `accounts.json` on the way out - while keeping
+the `*raw` parameter all four pages still pass.
+`test_the_raw_endpoints_are_named_for_the_documents_they_answer` is exactly the
+test that caught it, and it was the only red one in the suite. Wordmark kept, links back, `a.raw` pushed to
+the far end again by `nav.cros a:not(.raw) + a.raw{margin-left:auto}`.
+
+**The clips page lost its only responsive rule.** `@media (max-width:52rem){
+.clip{grid-template-columns:1fr} }` had been replaced by a verbatim copy of the
+desktop rule - `minmax(12rem,20rem) 1fr`, at phone width, which is the single
+thing the query exists to undo. No test covers it; nothing but reading the diff
+would have found it. Restored.
+
+**`button.open:hover` was written twice in `board.py`**, the second copy
+repeating only the border-colour the first already set. Folded into one.
+
+**29 lines over 100 columns**, all of them one-line CSS rules in the four
+touched files, all `E501`. Folded under the limit by hand, with the shared
+blocks (`.sheet`, `header.top`, `.grid`, `.card`) kept identical across the
+pages that draw them.
+
+⚠️ **The four scripts that did this are deleted and must not be rebuilt.**
+`update_nav.py` was syntactically invalid (`return fg''…`, a stray `"rr'`, and
+`[s\S]` where `[\s\S]` was meant) - it could never have run as written, which is
+why the file it was meant to edit ended up half-edited. A stylesheet is edited by
+reading it, not by `re.sub` over a Python source file holding doubled braces.
+
 **2026-09-26 into the 27th, twenty-sixth session: the re-parse pass that three
 sessions had deferred is running, and getting it to run turned up four things
 that were quietly not true - a worker image a day behind the fix it was supposed
@@ -7,7 +59,7 @@ to carry, seventy-nine titles no fix would ever reach, seventeen integration
 tests asserting a vocabulary shipped away that morning, and a summary line
 re-acquiring the boilerplate as fast as the trim removed it.**
 
-## Where it stands, 11:30 on the 30th - read this first
+## Where it stood, 11:30 on the 30th
 
 **Thirtieth session: the three-step list below is done, and two of its three
 steps turned out to be shorter than written.** The twelve-hour pass finished
@@ -131,14 +183,20 @@ the same. Logs: `e2e_montage_20260930{,b,c}.log`; the driver is
 `scripts/_e2e_montage_probe.py`, which prints a phase timeline so the next hang
 has a location.
 
-**What is NOT yet proven, and it is the one thing left on this fix.** That a cut
-*with* speech still burns its captions. Both moments rendered so far were
-silent, so the non-regression half is carried by the unit tests
-(`test_clean_footage_is_captioned_as_before` still passes, and the two new ones
-pin the silent case both shapes) and **not** yet by a real render. The moment to
-use is `01a08caa-de5e-7107-8f87-b588ebc22006` (149.2-155.2s, over speech at
-149.58-155.02): run the probe on it and check `burn_caption_ops = 1` in the
-stored plan. **Do that first next session.**
+**The non-regression half is proven too, and it was proven the same morning -
+this paragraph asked for work that had already been done.** It read "do that
+first next session"; the run it asked for is `e2e_montage_20260930d.log`, at
+10:49 on the 30th, twenty minutes after the two silent ones. The moment is the
+one named here, `01a08caa-de5e-7107-8f87-b588ebc22006` (149.2-155.2s, over
+speech), clip `01a0f1ee-b9d6-77e7-a269-7423ebfaed7a`: the stored `render_plan`
+carries **one `burn_captions` op** (`style: WORD`), FFmpeg logged
+`ops: [trim, reframe, burn_captions, draw_text, normalise_audio]`, QC
+`passed: true`, `VIDEO_REVIEW_REQUIRED`, 170s, `ffmpeg-1.3`. Read out of the
+database on 2026-10-02, not out of the log alone.
+
+So `has_speech` is closed on both sides: a silent cut leaves the caption op off
+with `no_speech_to_caption`, a spoken cut still burns it, each shown on real
+footage through real FFmpeg.
 
 Also true and unfixed, deliberately: an `INDEXED` asset that has been cut is
 swept forever at `attempt: 3` for a no-op. It costs one sweeper slot per tick

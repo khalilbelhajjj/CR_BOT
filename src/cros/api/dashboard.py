@@ -413,83 +413,118 @@ def _page(ledger: Ledger, attention: Attention) -> str:
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;500;600&amp;family=Newsreader:opsz,wght@6..72,300;6..72,400;6..72,500&amp;display=swap">
 <style>
   :root {{
-    --paper:#0a0c0f; --field:#14171b; --ink:#f1f3f5; --soft:#9aa1ab; --faint:#5b6169;
-    --rule:#2a2f36; --hair:#1e2227;
-    --debit:#ef5a55; --credit:#2fe6a4; --stated:#e3b341;
-    --accent:#2fe6a4; --accentbg:rgba(47,230,164,.12);
+    --paper: #09090b; --field: rgba(24, 24, 27, 0.4); 
+    --ink: #f8fafc; --soft: #94a3b8; --faint: #475569;
+    --rule: rgba(255, 255, 255, 0.12); --hair: rgba(255, 255, 255, 0.06);
+    --debit: #fb7185; --credit: #34d399; --stated: #fbbf24;
+    --accent: #38bdf8; --accentbg: rgba(56, 189, 248, 0.15);
   }}
   *{{box-sizing:border-box}}
   body{{
-    margin:0;background:var(--paper);color:var(--ink);
-    font:400 16px/1.55 Archivo,"Segoe UI",system-ui,sans-serif;
+    margin:0;
+    background:
+      radial-gradient(circle at top right, #17132b, #09090b 50%),
+      radial-gradient(circle at bottom left, #0d1b2a, #09090b 50%);
+    background-color: var(--paper);
+    background-attachment: fixed;
+    color:var(--ink);
+    font:400 16px/1.6 Archivo,"Segoe UI",system-ui,sans-serif;
     -webkit-font-smoothing:antialiased;
   }}
-  .sheet{{max-width:70rem;margin:0 auto;padding:1.6rem 1.5rem 5rem}}
+  .sheet{{
+    max-width:74rem; margin:2.5rem auto; padding:3rem 3.5rem 5rem;
+    background: rgba(15, 15, 20, 0.65);
+    backdrop-filter: blur(24px);
+    -webkit-backdrop-filter: blur(24px);
+    border-radius: 24px;
+    border: 1px solid rgba(255,255,255,0.06);
+    box-shadow: 0 25px 50px -12px rgba(0,0,0,0.5), inset 0 1px 0 rgba(255,255,255,0.1);
+  }}
 {_NAV_CSS}
   /* --- The one large thing on the page ---------------------------------- */
   .verdict{{
-    display:flex;flex-wrap:wrap;align-items:flex-end;gap:.5rem 2.5rem;
-    padding-bottom:1.4rem;border-bottom:2px solid var(--ink);
+    display:flex;flex-wrap:wrap;align-items:flex-end;gap:1rem 3rem;
+    padding-bottom:1.8rem;border-bottom:2px solid rgba(255,255,255,0.1);
+    margin-bottom: 2rem;
   }}
   .verdict .amount{{
     font-family:Newsreader,Georgia,"Times New Roman",serif;
-    font-weight:300;font-size:clamp(3.4rem,13vw,6.5rem);line-height:.9;
-    letter-spacing:-.03em;font-variant-numeric:tabular-nums lining-nums;
+    font-weight:400;font-size:clamp(4rem,14vw,7rem);line-height:1;
+    letter-spacing:-.04em;font-variant-numeric:tabular-nums lining-nums;
     margin:0;
+    text-shadow: 0 4px 24px rgba(0,0,0,0.3);
   }}
-  .verdict.down .amount{{color:var(--debit)}}
-  .verdict.up .amount{{color:var(--credit)}}
-  .verdict .said{{flex:1 1 16rem;max-width:26rem;padding-bottom:.7rem}}
-  .verdict .said p{{margin:0;color:var(--soft);font-size:.95rem}}
+  .verdict.down .amount{{color:var(--debit); text-shadow: 0 0 40px rgba(251,113,133,0.3);}}
+  .verdict.up .amount{{color:var(--credit); text-shadow: 0 0 40px rgba(52,211,153,0.3);}}
+  .verdict .said{{flex:1 1 16rem;max-width:28rem;padding-bottom:.8rem}}
+  .verdict .said p{{margin:0;color:var(--soft);font-size:1.05rem;line-height:1.6}}
   .verdict .said .cur{{
-    display:block;color:var(--ink);font-weight:500;font-size:.86rem;
-    letter-spacing:.02em;margin-bottom:.15rem;
+    display:block;color:var(--ink);font-weight:600;font-size:.95rem;
+    letter-spacing:.04em;margin-bottom:.3rem;text-transform:uppercase;
   }}
   .stamp{{
-    margin-left:auto;padding-bottom:.75rem;text-align:right;
-    font-size:.78rem;color:var(--faint);line-height:1.5;
+    margin-left:auto;padding-bottom:1rem;text-align:right;
+    font-size:.85rem;color:var(--faint);line-height:1.6;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
   }}
 
   /* --- The figures the verdict is made of -------------------------------- */
   .basis{{
-    display:grid;grid-template-columns:repeat(auto-fit,minmax(11rem,1fr));
-    border-bottom:1px solid var(--rule);margin:0;
+    display:grid;grid-template-columns:repeat(auto-fit,minmax(12rem,1fr));
+    gap: 1rem; margin:0 0 3.5rem;
   }}
-  .basis div{{padding:1.1rem 1.4rem 1.1rem 0}}
-  .basis dt{{font-size:.86rem;color:var(--soft);margin:0 0 .2rem}}
+  .basis div{{
+    padding:1.5rem; background: var(--field); border-radius: 16px;
+    border: 1px solid var(--hair);
+    transition: transform 0.2s, box-shadow 0.2s;
+  }}
+  .basis div:hover{{
+    transform: translateY(-2px);
+    box-shadow: 0 8px 24px rgba(0,0,0,0.2);
+    border-color: var(--rule);
+  }}
+  .basis dt{{
+    font-size:.9rem;color:var(--soft);margin:0 0 .5rem;font-weight:500;
+    text-transform:uppercase;letter-spacing:0.03em;
+  }}
   .basis dd{{
-    margin:0;font-family:Newsreader,Georgia,serif;font-size:1.9rem;font-weight:400;
-    letter-spacing:-.015em;font-variant-numeric:tabular-nums lining-nums;
+    margin:0;font-family:Newsreader,Georgia,serif;font-size:2.2rem;font-weight:400;
+    letter-spacing:-.02em;font-variant-numeric:tabular-nums lining-nums;
   }}
-  .basis small{{display:block;color:var(--faint);font-size:.78rem;margin-top:.2rem}}
+  .basis small{{display:block;color:var(--faint);font-size:.8rem;margin-top:.4rem}}
 
   /* --- What wants the operator ------------------------------------------- */
   h2{{
-    font-family:Newsreader,Georgia,serif;font-weight:400;font-size:1.35rem;
-    letter-spacing:-.01em;margin:2.6rem 0 .7rem;
+    font-family:Newsreader,Georgia,serif;font-weight:400;font-size:1.6rem;
+    letter-spacing:-.01em;margin:3.5rem 0 1.2rem; color: var(--ink);
   }}
-  table{{width:100%;border-collapse:collapse}}
-  .queue td{{padding:.5rem .6rem .5rem 0;border-bottom:1px solid var(--hair)}}
+  table{{width:100%;border-collapse:collapse; text-align:left;}}
+  .queue td{{padding:.8rem 1rem .8rem 0;border-bottom:1px solid var(--hair)}}
   .queue tr:last-child td{{border-bottom:none}}
+  .queue tr{{transition: background-color 0.2s; border-radius: 8px;}}
+  .queue tr:hover td{{background-color: rgba(255,255,255,0.02);}}
   .queue .q-n{{
-    width:2.6rem;text-align:right;padding-right:.9rem;font-weight:600;
-    font-variant-numeric:tabular-nums;
+    width:3.2rem;text-align:right;padding-right:1.2rem;font-weight:600;
+    font-variant-numeric:tabular-nums; font-size: 1.1rem;
   }}
-  .queue .q-a{{text-align:right;color:var(--faint);font-size:.85rem;white-space:nowrap}}
+  .queue .q-a{{text-align:right;color:var(--soft);font-size:.9rem;white-space:nowrap}}
   .queue .fault .q-n,.queue .fault .q-l{{color:var(--debit)}}
   .queue .clear .q-l{{color:var(--soft)}}
 
   /* --- The ledger --------------------------------------------------------- */
-  .scroll{{overflow-x:auto}}
-  .book{{min-width:46rem;font-size:.94rem}}
+  .scroll{{overflow-x:auto; margin-top: 1rem; padding-bottom: 1rem;}}
+  .book{{min-width:50rem;font-size:.95rem}}
   .book thead th{{
-    text-align:left;font-weight:500;font-size:.82rem;color:var(--soft);
-    padding:0 .8rem .5rem 0;border-bottom:1px solid var(--rule);white-space:nowrap;
+    text-align:left;font-weight:600;font-size:.85rem;color:var(--soft);
+    padding:0 1rem .8rem 0;border-bottom:1px solid var(--rule);white-space:nowrap;
+    text-transform:uppercase; letter-spacing:0.04em;
   }}
   .book thead th.num{{text-align:right}}
   .book td,.book th[scope=row]{{
-    padding:.72rem .8rem .72rem 0;border-bottom:1px solid var(--hair);vertical-align:baseline;
+    padding:.9rem 1rem .9rem 0;border-bottom:1px solid var(--hair);vertical-align:baseline;
   }}
+  .book tr{{transition: background-color 0.2s;}}
+  .book tr:hover td, .book tr:hover th{{background-color: rgba(255,255,255,0.02);}}
   .book tr:last-child td,.book tr:last-child th{{border-bottom:none}}
   .book .who{{text-align:left;font-weight:500}}
   /* The width has to sit on a block *inside* the cell. ``max-width`` on a cell
@@ -497,48 +532,54 @@ def _page(ledger: Ledger, attention: Attention) -> str:
      with a long title - "SEGA - Crazy Taxi: World Tour - Multiplayer Trailer
      Clipping" - stretched the table past the sheet and pushed Views and Live
      off the right edge of a desktop window. */
-  .book .who .name{{display:block;max-width:20rem;overflow-wrap:anywhere}}
+  .book .who .name{{display:block;max-width:22rem;overflow-wrap:anywhere; font-size:1.05rem;}}
   .book .state{{
-    display:block;color:var(--faint);font-size:.76rem;font-weight:400;margin-top:.1rem;
+    display:block;color:var(--soft);font-size:.8rem;font-weight:500;margin-top:.2rem;
+    text-transform:uppercase; letter-spacing:0.04em;
   }}
   .book .num{{
     text-align:right;white-space:nowrap;
-    font-family:Newsreader,Georgia,serif;font-size:1.02rem;
+    font-family:Newsreader,Georgia,serif;font-size:1.1rem;
     font-variant-numeric:tabular-nums lining-nums;
   }}
-  .book .num.small{{font-family:Archivo,system-ui,sans-serif;font-size:.86rem;color:var(--soft)}}
-  .book .empty{{padding:1.4rem 0;color:var(--soft)}}
-  .fig.debit{{color:var(--debit)}}
-  .fig.credit{{color:var(--credit)}}
+  .book .num.small{{font-family:Archivo,system-ui,sans-serif;font-size:.9rem;color:var(--soft)}}
+  .book .empty{{padding:2rem 0;color:var(--soft); text-align:center; font-style:italic;}}
+  .fig.debit{{color:var(--debit); font-weight: 500;}}
+  .fig.credit{{color:var(--credit); font-weight: 500;}}
   /* The one visual idea: a figure that does not rest on a measurement wears
      the mark itself, so nobody has to hold a footnote in their head. */
   .fig.stated{{border-bottom:1.5px dotted var(--stated);padding-bottom:1px;cursor:help}}
   .est{{
-    margin-left:.4rem;color:var(--stated);font-size:.78rem;
+    margin-left:.5rem;color:var(--stated);font-size:.8rem;
     font-family:Archivo,system-ui,sans-serif;
   }}
   /* Not ``.est``: a credited count is the *best* attested number on the row,
      and wearing the colour that means "nobody measured this" would say the
      opposite of what it is. */
   .credited{{
-    margin-left:.4rem;color:var(--soft);font-size:.78rem;
+    margin-left:.5rem;color:var(--soft);font-size:.8rem;
     font-family:Archivo,system-ui,sans-serif;
   }}
 
-  .foot{{color:var(--soft);font-size:.88rem;max-width:44rem;margin:1.5rem 0 0}}
+  .foot{{color:var(--soft);font-size:.9rem;max-width:48rem;margin:2rem 0 0; line-height:1.6;}}
   .legend{{
-    margin-top:2.2rem;padding-top:1.1rem;border-top:1px solid var(--rule);
-    color:var(--soft);font-size:.88rem;max-width:46rem;
+    margin-top:3rem;padding-top:1.5rem;border-top:1px solid var(--rule);
+    color:var(--soft);font-size:.9rem;max-width:50rem; line-height:1.6;
   }}
-  .legend p{{margin:0 0 .55rem}}
-  .legend b{{font-weight:500;color:var(--ink)}}
+  .legend p{{margin:0 0 .8rem}}
+  .legend b{{font-weight:600;color:var(--ink)}}
   .legend .stated{{border-bottom:1.5px dotted var(--stated);padding-bottom:1px}}
-  a{{color:inherit;text-decoration-color:var(--faint);text-underline-offset:3px}}
-  a:focus-visible{{outline:2px solid var(--ink);outline-offset:3px}}
+  a{{
+    color:var(--accent);text-decoration-color:var(--accentbg);
+    text-underline-offset:3px;transition:color .2s,text-decoration-color .2s;
+  }}
+  a:hover{{color:var(--ink);text-decoration-color:var(--ink);}}
+  a:focus-visible{{outline:2px solid var(--accent);outline-offset:3px; border-radius:4px;}}
 
-  @media (max-width:36rem){{
-    .sheet{{padding:2rem 1.1rem 3.5rem}}
+  @media (max-width:48rem){{
+    .sheet{{padding:2rem 1.5rem 3.5rem; margin:1rem; border-radius:16px;}}
     .stamp{{margin-left:0;text-align:left;padding-bottom:0}}
+    .basis{{grid-template-columns:1fr;}}
   }}
 </style>
 </head><body>

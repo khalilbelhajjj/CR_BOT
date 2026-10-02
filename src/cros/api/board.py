@@ -708,19 +708,35 @@ NAV_PAGES: Final[tuple[tuple[str, str], ...]] = (
     ("/accounts", "Accounts"),
 )
 
+#: The name the operator gave the board, drawn at the left of every bar. Here
+#: rather than inline in ``_nav`` so the one place it is spelled is beside the
+#: pages it names, already escaped.
+_WORDMARK: Final[str] = "LILK&#39;S CLIPPING"
+
 #: What every page's navigation looks like. Lives beside ``_BASE_CSS`` and is
 #: served by the same pages, so the bar cannot drift in style either.
 _NAV_CSS = """  nav.cros{
-    display:flex;align-items:baseline;gap:1.1rem;font-size:.85rem;
-    padding-bottom:1rem;margin-bottom:1.4rem;border-bottom:1px solid var(--hair);
+    display:flex;align-items:center;gap:1.5rem;font-size:.9rem;
+    padding-bottom:1rem;margin-bottom:1.4rem;border-bottom:1px solid rgba(255,255,255,0.06);
   }
-  nav.cros a{color:var(--soft);text-decoration:none;border-bottom:1px solid transparent}
-  nav.cros a:hover{color:var(--ink);border-color:var(--rule)}
-  nav.cros a.on{color:var(--accent)}
+  nav.cros .logo{
+    font-size:1.4rem;font-family:Newsreader,Georgia,serif;font-weight:700;
+    color:var(--ink);letter-spacing:0.05em;text-shadow:0 0 10px rgba(255,255,255,0.2);
+  }
+  nav.cros a{
+    color:var(--soft);text-decoration:none;border-bottom:2px solid transparent;
+    padding-bottom:0.2rem;transition:all 0.15s;font-weight:500;
+  }
+  nav.cros a:hover{color:var(--ink);border-color:rgba(255,255,255,0.2);}
+  nav.cros a.on{
+    color:var(--accent);border-color:var(--accent);
+    text-shadow:0 0 8px rgba(56,189,248,0.4);
+  }
   /* The raw endpoints, pushed to the far end and set in a monospace face so
      the eye can tell a page from a document before clicking, not after. */
   nav.cros a.raw{
-    font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:.78rem;opacity:.6;
+    font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:.78rem;
+    font-weight:400;opacity:.6;
   }
   nav.cros a:not(.raw) + a.raw{margin-left:auto}
 """
@@ -741,7 +757,10 @@ def _nav(current: str, *raw: tuple[str, str]) -> str:
         for path, label in NAV_PAGES
     )
     extra = "".join(f'<a class="raw" href="{_e(href)}">{_e(label)}</a>' for href, label in raw)
-    return f'<nav class="cros">{links}<a class="raw" href="/status">status.json</a>{extra}</nav>'
+    return (
+        f'<nav class="cros"><div class="logo">{_WORDMARK}</div>{links}'
+        f'<a class="raw" href="/status">status.json</a>{extra}</nav>'
+    )
 
 
 #: The palette, the type and the page frame, shared by every operator-facing
@@ -750,19 +769,32 @@ def _nav(current: str, *raw: tuple[str, str]) -> str:
 #: board (ClipRadar named as the reference), and that reference has no light
 #: mode either - matching it is the point, not a compromise from it.
 _BASE_CSS = """  :root {
-    --bg:#0a0c0f; --panel:#0e1114; --row-hover:#161a1f; --field:#14171b;
-    --ink:#f1f3f5; --soft:#9aa1ab; --faint:#5b6169;
-    --rule:#2a2f36; --hair:#1e2227;
-    --accent:#2fe6a4; --accentbg:rgba(47,230,164,.12);
-    --wait:#e3b341; --waitbg:rgba(227,179,65,.12);
-    --calm:#6fb0e0; --calmbg:rgba(111,176,224,.12);
-    --dead:#7a828c; --deadbg:rgba(122,130,140,.1);
-    --bad:#ef5a55; --badbg:rgba(239,90,85,.12);
+    --bg: #09090b; 
+    --panel: rgba(15, 15, 20, 0.65); 
+    --row-hover: rgba(255, 255, 255, 0.04); 
+    --field: rgba(24, 24, 27, 0.4);
+    --ink: #f8fafc; 
+    --soft: #94a3b8; 
+    --faint: #475569;
+    --rule: rgba(255, 255, 255, 0.12); 
+    --hair: rgba(255, 255, 255, 0.06);
+    --accent: #38bdf8; --accentbg: rgba(56, 189, 248, 0.15);
+    --wait: #fbbf24; --waitbg: rgba(251, 191, 36, 0.15);
+    --calm: #818cf8; --calmbg: rgba(129, 140, 248, 0.15);
+    --dead: #64748b; --deadbg: rgba(100, 116, 139, 0.15);
+    --bad: #fb7185; --badbg: rgba(251, 113, 133, 0.15);
   }
   *{box-sizing:border-box}
   body{
-    margin:0;background:var(--bg);color:var(--ink);
-    font:400 15px/1.5 Archivo,"Segoe UI",system-ui,sans-serif;-webkit-font-smoothing:antialiased;
+    margin:0;
+    background:
+      radial-gradient(circle at top right, #17132b, #09090b 50%),
+      radial-gradient(circle at bottom left, #0d1b2a, #09090b 50%);
+    background-color: var(--bg);
+    background-attachment: fixed;
+    color:var(--ink);
+    font:400 15px/1.6 Archivo,"Segoe UI",system-ui,sans-serif;
+    -webkit-font-smoothing:antialiased;
   }
 """
 
@@ -1093,18 +1125,21 @@ def _page(page: BoardPage, beat: BoardPulse) -> str:
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;500;600&amp;family=Newsreader:opsz,wght@6..72,300;6..72,400&amp;display=swap">
 <style>
 {_BASE_CSS}{_NAV_CSS}
-  .sheet{{max-width:82rem;margin:0 auto;padding:0 1.25rem 5rem}}
+  .sheet{{
+    max-width:86rem;margin:2.5rem auto;padding:2rem 3rem 4rem;
+    background:rgba(15,15,20,0.65);
+    backdrop-filter:blur(24px);-webkit-backdrop-filter:blur(24px);
+    border-radius:24px;border:1px solid rgba(255,255,255,0.06);
+    box-shadow:0 25px 50px -12px rgba(0,0,0,0.5),inset 0 1px 0 rgba(255,255,255,0.1);
+  }}
   header.top{{
     display:flex;flex-wrap:wrap;gap:.6rem 1.5rem;align-items:baseline;
-    position:sticky;top:0;z-index:5;margin:0 -1.25rem;padding:1.6rem 1.25rem 1rem;
-    background:color-mix(in srgb, var(--bg) 90%, transparent);
-    backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);
+    position:sticky;top:0;z-index:5;margin:0 -3rem;padding:1.6rem 3rem 1rem;
+    background:color-mix(in srgb, rgba(15,15,20,0.85) 90%, transparent);
+    backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);
     border-bottom:1px solid var(--hair);
   }}
-  header.top h1{{
-    font-family:Newsreader,Georgia,serif;font-weight:300;letter-spacing:-.02em;
-    font-size:clamp(1.7rem,4.5vw,2.6rem);margin:0;color:var(--ink);
-  }}
+  header.top h1{{margin:0;font-size:1.8rem;font-weight:600;letter-spacing:-.02em;color:var(--ink);}}
   /* The bar itself is in `_NAV_CSS`, with the other pages'. What is here is
      only how this page's own sticky header sits under it. */
   nav.cros{{padding-top:1.4rem}}
@@ -1122,52 +1157,68 @@ def _page(page: BoardPage, beat: BoardPulse) -> str:
   button.look[disabled]{{opacity:.55;cursor:default;filter:none}}
   .live .msg{{max-width:34rem}}
 
-  .tabs{{display:flex;flex-wrap:wrap;gap:.35rem;margin:1.1rem 0 .4rem}}
+  .tabs{{display:flex;flex-wrap:wrap;gap:.5rem;margin:1.4rem 0 1.2rem}}
   .tab{{
-    display:inline-flex;gap:.45rem;align-items:baseline;padding:.35rem .7rem;
-    border:1px solid var(--rule);border-radius:2rem;color:var(--soft);
-    text-decoration:none;font-size:.85rem;background:var(--field);transition:all .12s;
+    display:inline-flex;gap:.45rem;align-items:baseline;padding:.4rem .9rem;
+    border:1px solid rgba(255,255,255,0.12);border-radius:2rem;color:var(--soft);
+    text-decoration:none;font-size:.85rem;background:rgba(255,255,255,0.03);transition:all .15s;
   }}
-  .tab:hover{{border-color:var(--soft);color:var(--ink)}}
-  .tab b{{font-weight:500;color:var(--faint);font-variant-numeric:tabular-nums}}
-  .tab.on{{background:var(--accentbg);color:var(--accent);border-color:var(--accent)}}
+  .tab:hover{{border-color:rgba(255,255,255,0.25);color:var(--ink);transform:translateY(-1px);}}
+  .tab b{{font-weight:500;color:var(--faint);font-variant-numeric:tabular-nums;margin-left:0.3rem;}}
+  .tab.on{{
+    background:var(--accentbg);color:var(--accent);border-color:var(--accent);
+    box-shadow:0 0 12px rgba(56,189,248,0.2);
+  }}
   .tab.on b{{color:var(--accent);opacity:.8}}
+  
   form.find{{margin:.6rem 0 .7rem;display:flex;gap:.5rem}}
   form.find input{{
-    flex:1 1 auto;max-width:22rem;padding:.45rem .7rem;border:1px solid var(--rule);
-    border-radius:.4rem;background:var(--field);color:var(--ink);font:inherit;
+    flex:1 1 auto;max-width:24rem;padding:.5rem .8rem;border:1px solid rgba(255,255,255,0.12);
+    border-radius:.5rem;background:rgba(255,255,255,0.03);color:var(--ink);font:inherit;
+    transition:border-color 0.2s,box-shadow 0.2s;
+  }}
+  form.find input:focus{{
+    outline:none;border-color:var(--accent);box-shadow:0 0 0 2px var(--accentbg);
   }}
   form.find input::placeholder{{color:var(--faint)}}
   form.find button{{
-    padding:.45rem .9rem;border:1px solid var(--rule);border-radius:.4rem;
-    background:var(--field);color:var(--ink);font:inherit;cursor:pointer;
-    transition:border-color .12s;
+    padding:.5rem 1rem;border:1px solid rgba(255,255,255,0.12);border-radius:.5rem;
+    background:rgba(255,255,255,0.03);color:var(--ink);font:inherit;cursor:pointer;
+    transition:all .15s;
   }}
-  form.find button:hover{{border-color:var(--soft)}}
+  form.find button:hover{{
+    border-color:rgba(255,255,255,0.25);transform:translateY(-1px);
+    box-shadow:0 4px 12px rgba(0,0,0,0.1);
+  }}
 
-  .platforms{{display:flex;flex-wrap:wrap;gap:.4rem;margin:0 0 1.6rem}}
+  .platforms{{display:flex;flex-wrap:wrap;gap:.5rem;margin:0 0 1.8rem}}
   .pf{{
-    padding:.3rem .75rem;border:1px solid var(--rule);border-radius:2rem;
-    background:var(--field);color:var(--soft);font:inherit;font-size:.78rem;
-    cursor:pointer;text-transform:capitalize;transition:all .12s;
+    padding:.35rem .85rem;border:1px solid rgba(255,255,255,0.12);border-radius:2rem;
+    background:rgba(255,255,255,0.03);color:var(--soft);font:inherit;font-size:.8rem;
+    cursor:pointer;text-transform:capitalize;transition:all .15s;
   }}
-  .pf:hover{{border-color:var(--soft);color:var(--ink)}}
-  .pf.active{{background:var(--accentbg);border-color:var(--accent);color:var(--accent)}}
+  .pf:hover{{border-color:rgba(255,255,255,0.25);color:var(--ink);transform:translateY(-1px);}}
+  .pf.active{{
+    background:var(--accentbg);border-color:var(--accent);color:var(--accent);
+    box-shadow:0 0 12px rgba(56,189,248,0.2);
+  }}
+
 
   /* One bordered panel holding every row, hairline-separated - not a grid of
      independent boxes sitting side by side. */
   .grid{{
     display:flex;flex-direction:column;
-    border:1px solid var(--hair);border-radius:.75rem;overflow:hidden;background:var(--panel);
+    border:1px solid rgba(255,255,255,0.06);border-radius:1rem;overflow:hidden;
+    background:rgba(10,10,15,0.4);box-shadow:0 10px 30px -10px rgba(0,0,0,0.5);
   }}
   .card{{
-    background:transparent;border:0;border-bottom:1px solid var(--hair);border-radius:0;
-    padding:.95rem 1.1rem;
-    display:grid;grid-template-columns:1fr auto;column-gap:1rem;row-gap:.4rem;align-items:start;
-    transition:background .1s;
+    background:transparent;border:0;border-bottom:1px solid rgba(255,255,255,0.05);
+    border-radius:0;padding:1.25rem 1.5rem;
+    display:grid;grid-template-columns:1fr auto;column-gap:1.5rem;row-gap:.5rem;
+    align-items:start;transition:background .2s;
   }}
   .card:last-of-type{{border-bottom:0}}
-  .card:hover{{background:var(--row-hover)}}
+  .card:hover{{background:rgba(255,255,255,0.03)}}
   .card[data-hide]{{display:none}}
   .card>header{{
     grid-column:1/-1;display:flex;align-items:center;gap:.55rem;
@@ -1201,7 +1252,8 @@ def _page(page: BoardPage, beat: BoardPulse) -> str:
     display:flex;align-items:baseline;gap:.3rem;
   }}
   .rate .amt{{
-    font-size:1.35rem;font-weight:700;line-height:1;letter-spacing:-.01em;color:var(--accent);
+    font-size:1.5rem;font-weight:700;line-height:1;letter-spacing:-.01em;
+    color:var(--accent);text-shadow:0 2px 12px rgba(56,189,248,0.25);
   }}
   .rate .cur,.rate .unit{{font-size:.76rem;color:var(--faint)}}
   .rate.none{{font-size:.85rem;color:var(--faint);font-style:italic}}
@@ -1252,10 +1304,14 @@ def _page(page: BoardPage, beat: BoardPulse) -> str:
   .listing li span{{color:var(--faint)}}
   .card>footer{{grid-column:1/-1;display:flex;align-items:center;gap:.6rem;padding-top:.15rem}}
   button.open,.panel button{{
-    border:1px solid var(--rule);border-radius:.4rem;background:var(--field);color:var(--ink);
-    font:inherit;font-size:.82rem;padding:.32rem .75rem;cursor:pointer;transition:border-color .12s;
+    border:1px solid var(--rule);border-radius:.5rem;background:var(--field);
+    color:var(--ink);font:inherit;font-size:.85rem;padding:.4rem .85rem;
+    cursor:pointer;transition:all .15s;
   }}
-  button.open:hover,.panel button:hover{{border-color:var(--soft)}}
+  button.open:hover,.panel button:hover{{
+    border-color:var(--soft);transform:translateY(-1px);
+    box-shadow:0 4px 12px rgba(0,0,0,0.15);
+  }}
   .panel button.go{{
     background:var(--accent);color:#04140e;border-color:var(--accent);font-weight:600;
   }}

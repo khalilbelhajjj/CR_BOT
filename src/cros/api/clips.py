@@ -121,16 +121,32 @@ def _page(data: dict[str, Any]) -> str:
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;500;600&amp;family=Newsreader:opsz,wght@6..72,300;6..72,400&amp;display=swap">
 <style>
 {_BASE_CSS}{_NAV_CSS}
-  .sheet{{max-width:64rem;margin:0 auto;padding:2.2rem 1.25rem 5rem}}
-  header.top{{display:flex;flex-wrap:wrap;gap:.6rem 1.5rem;align-items:baseline;
-    border-bottom:2px solid var(--ink);padding-bottom:1rem;margin-bottom:1.6rem}}
-  header.top h1{{font-family:Newsreader,Georgia,serif;font-weight:300;letter-spacing:-.02em;
-    font-size:clamp(1.7rem,4.5vw,2.6rem);margin:0}}
+  .sheet{{
+    max-width:86rem;margin:2.5rem auto;padding:2rem 3rem 4rem;
+    background:rgba(15,15,20,0.65);
+    backdrop-filter:blur(24px);-webkit-backdrop-filter:blur(24px);
+    border-radius:24px;border:1px solid rgba(255,255,255,0.06);
+    box-shadow:0 25px 50px -12px rgba(0,0,0,0.5),inset 0 1px 0 rgba(255,255,255,0.1);
+  }}
+  header.top{{
+    display:flex;flex-wrap:wrap;gap:.6rem 1.5rem;align-items:baseline;
+    position:sticky;top:0;z-index:5;margin:0 -3rem 1.6rem;padding:1.6rem 3rem 1rem;
+    background:color-mix(in srgb, rgba(15,15,20,0.85) 90%, transparent);
+    backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);
+    border-bottom:1px solid rgba(255,255,255,0.1);
+  }}
+  header.top h1{{margin:0;font-size:1.8rem;font-weight:600;letter-spacing:-.02em;color:var(--ink);}}
   nav.cros{{padding-top:1.4rem}}
   .clip{{
-    display:grid;gap:1.2rem;grid-template-columns:minmax(12rem,20rem) 1fr;
-    background:var(--field);border:1px solid var(--hair);border-radius:.5rem;
-    padding:1rem;margin-bottom:1rem;
+    display:grid;gap:1.5rem;grid-template-columns:minmax(12rem,20rem) 1fr;
+    background:rgba(20,20,25,0.4);border:1px solid rgba(255,255,255,0.06);
+    border-radius:1rem;padding:1.5rem;margin-bottom:1.5rem;
+    transition:transform .2s,box-shadow .2s;
+    box-shadow:0 10px 30px -10px rgba(0,0,0,0.5);
+  }}
+  .clip:hover{{
+    transform:translateY(-2px);box-shadow:0 15px 40px -10px rgba(0,0,0,0.6);
+    border-color:rgba(255,255,255,0.1);
   }}
   @media (max-width:52rem){{ .clip{{grid-template-columns:1fr}} }}
   .film video{{width:100%;border-radius:.35rem;background:#000;aspect-ratio:9/16;
@@ -145,8 +161,13 @@ def _page(data: dict[str, Any]) -> str:
     color:var(--soft);max-height:11rem;overflow:auto}}
   .acts{{display:flex;flex-wrap:wrap;gap:.35rem;margin-top:auto}}
   .acts button,.about input{{
-    border:1px solid var(--rule);border-radius:.3rem;background:var(--paper);color:var(--ink);
-    font:inherit;font-size:.82rem;padding:.3rem .7rem;cursor:pointer;
+    border:1px solid var(--rule);border-radius:.5rem;background:var(--field);
+    color:var(--ink);font:inherit;font-size:.85rem;padding:.4rem .85rem;
+    cursor:pointer;transition:all .15s;
+  }}
+  .acts button:hover,.about input:hover{{
+    border-color:var(--soft);transform:translateY(-1px);
+    box-shadow:0 4px 12px rgba(0,0,0,0.15);
   }}
   .acts button.go{{background:var(--ink);color:var(--paper);border-color:var(--ink)}}
   .msg{{font-size:.78rem;color:var(--soft)}}

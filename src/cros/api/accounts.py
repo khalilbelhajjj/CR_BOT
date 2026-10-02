@@ -145,18 +145,21 @@ def _page(rows: list[Account]) -> str:
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;500;600&amp;family=Newsreader:opsz,wght@6..72,300;6..72,400&amp;display=swap">
 <style>
 {_BASE_CSS}{_NAV_CSS}
-  .sheet{{max-width:82rem;margin:0 auto;padding:0 1.25rem 5rem}}
+  .sheet{{
+    max-width:86rem;margin:2.5rem auto;padding:2rem 3rem 4rem;
+    background:rgba(15,15,20,0.65);
+    backdrop-filter:blur(24px);-webkit-backdrop-filter:blur(24px);
+    border-radius:24px;border:1px solid rgba(255,255,255,0.06);
+    box-shadow:0 25px 50px -12px rgba(0,0,0,0.5),inset 0 1px 0 rgba(255,255,255,0.1);
+  }}
   header.top{{
     display:flex;flex-wrap:wrap;gap:.6rem 1.5rem;align-items:baseline;
-    position:sticky;top:0;z-index:5;margin:0 -1.25rem;padding:1.6rem 1.25rem 1rem;
-    background:color-mix(in srgb, var(--bg) 90%, transparent);
-    backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);
-    border-bottom:1px solid var(--hair);
+    position:sticky;top:0;z-index:5;margin:0 -3rem 1.6rem;padding:1.6rem 3rem 1rem;
+    background:color-mix(in srgb, rgba(15,15,20,0.85) 90%, transparent);
+    backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);
+    border-bottom:1px solid rgba(255,255,255,0.1);
   }}
-  header.top h1{{
-    font-family:Newsreader,Georgia,serif;font-weight:300;letter-spacing:-.02em;
-    font-size:clamp(1.7rem,4.5vw,2.6rem);margin:0;color:var(--ink);
-  }}
+  header.top h1{{margin:0;font-size:1.8rem;font-weight:600;letter-spacing:-.02em;color:var(--ink);}}
   nav.cros{{padding-top:1.4rem}}
   .cli{{margin:1.1rem 0 1.6rem;font-size:.82rem;color:var(--faint)}}
   .cli code{{
@@ -165,16 +168,17 @@ def _page(rows: list[Account]) -> str:
   }}
   .grid{{
     display:flex;flex-direction:column;
-    border:1px solid var(--hair);border-radius:.75rem;overflow:hidden;background:var(--panel);
+    border:1px solid rgba(255,255,255,0.06);border-radius:1rem;overflow:hidden;
+    background:rgba(10,10,15,0.4);box-shadow:0 10px 30px -10px rgba(0,0,0,0.5);
   }}
   .card{{
-    background:transparent;border:0;border-bottom:1px solid var(--hair);
-    padding:.95rem 1.1rem;
-    display:grid;grid-template-columns:1fr auto;column-gap:1rem;row-gap:.4rem;align-items:start;
-    transition:background .1s;
+    background:transparent;border:0;border-bottom:1px solid rgba(255,255,255,0.05);
+    border-radius:0;padding:1.25rem 1.5rem;
+    display:grid;grid-template-columns:1fr auto;column-gap:1.5rem;row-gap:.5rem;
+    align-items:start;transition:background .2s;
   }}
   .card:last-of-type{{border-bottom:0}}
-  .card:hover{{background:var(--row-hover)}}
+  .card:hover{{background:rgba(255,255,255,0.03)}}
   .card>header{{grid-column:1/-1;display:flex;align-items:center;gap:.55rem}}
   .dot{{width:.5rem;height:.5rem;border-radius:50%;display:inline-block;flex:0 0 auto}}
   .who{{display:flex;flex-direction:column;gap:.1rem;min-width:0}}
