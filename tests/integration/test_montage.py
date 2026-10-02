@@ -32,7 +32,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from cros.api import montage as montage_api
 from cros.core.domain.enums import AssetState, ClipState, ContentType
 from cros.infrastructure.postgres import session as session_module
-from cros.infrastructure.postgres.models import Asset, Clip
+from cros.infrastructure.postgres.models import Asset, Campaign, Clip
 
 pytestmark = pytest.mark.integration
 
@@ -412,3 +412,159 @@ def test_the_json_and_the_page_show_the_same_asset(
     assert page.status_code == 200
     assert str(asset.id) in page.text
     assert "Transcribe it" in page.text
+
+
+# =============================================================================
+# Letting the model cut, which is the half that produces anything good
+# =============================================================================
+
+
+def _campaign(session: Session, *, title: str = "A campaign") -> Campaign:
+    campaign = Campaign(
+        id=uuid.uuid4(),
+        source="test",
+        external_id=str(uuid.uuid4()),
+        title=title,
+        raw_brief="A brief with nothing in it that matters here.",
+        content_hash=uuid.uuid4().hex,
+        state="ACTIVE",
+        state_changed_at=datetime.now(UTC),
+        discovered_at=datetime.now(UTC),
+    )
+    session.add(campaign)
+    session.commit()
+    return campaign
+
+
+def test_an_edit_without_the_header_is_refused(client: TestClient) -> None:
+    response = client.post(
+        "/montage/edit", json={"campaign_id": str(uuid.uuid4()), "template": "x"}
+    )
+
+    assert response.status_code == 403
+
+
+def test_an_edit_naming_no_template_is_refused(client: TestClient, token: str) -> None:
+    """Two templates are two different products and picking one is a decision -
+    the same sentence the cut planner refuses with."""
+    response = client.post(
+        "/montage/edit",
+        json={"campaign_id": str(uuid.uuid4())},
+        headers={"X-CROS-Board": token},
+    )
+
+    assert response.status_code == 400
+    assert "template" in response.json()["detail"].lower()
+
+
+def test_an_edit_naming_a_template_nothing_has_is_refused(
+    client: TestClient, token: str, broker: _Broker
+) -> None:
+    response = client.post(
+        "/montage/edit",
+        json={"campaign_id": str(uuid.uuid4()), "template": "not-a-template"},
+        headers={"X-CROS-Board": token},
+    )
+
+    assert response.status_code == 400
+    assert broker.sent == []
+
+
+def test_a_campaign_with_no_transcribed_footage_gets_the_editors_own_sentence(
+    client: TestClient,
+    token: str,
+    broker: _Broker,
+    factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Not a 400: there is nothing wrong with the request, the footage is simply
+    not ready - and the sentence that says so names the remedy."""
+    monkeypatch.setattr(montage_api, "_templates", lambda _s: ("aixfunded-edit",))
+
+    session = factory()
+    try:
+        campaign = _campaign(session)
+    finally:
+        session.close()
+
+    response = client.post(
+        "/montage/edit",
+        json={"campaign_id": str(campaign.id), "template": "aixfunded-edit"},
+        headers={"X-CROS-Board": token},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["queued"] is False
+    assert "no transcribed footage" in body["message"]
+    assert broker.sent == []
+
+    session = factory()
+    try:
+        session.execute(delete(Campaign).where(Campaign.id == campaign.id))
+        session.commit()
+    finally:
+        session.close()
+
+
+def test_one_clip_goes_to_edit_campaign_and_several_go_to_edit_batch(
+    client: TestClient, token: str, broker: _Broker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The two tasks are not interchangeable. ``edit_campaign`` makes one edit;
+    ``edit_batch`` asks the model for an *angle* per clip first, so eight clips
+    are eight different takes rather than eight variants of one."""
+    monkeypatch.setattr(montage_api, "_templates", lambda _s: ("aixfunded-edit",))
+    monkeypatch.setattr(montage_api, "_editable", lambda _s, _c: (3, None))
+    campaign_id = str(uuid.uuid4())
+
+    one = client.post(
+        "/montage/edit",
+        json={"campaign_id": campaign_id, "template": "aixfunded-edit", "count": 1},
+        headers={"X-CROS-Board": token},
+    )
+    many = client.post(
+        "/montage/edit",
+        json={
+            "campaign_id": campaign_id,
+            "template": "aixfunded-edit",
+            "count": 8,
+            "seconds": 45,
+        },
+        headers={"X-CROS-Board": token},
+    )
+
+    assert one.status_code == 200 and one.json()["queued"] is True
+    assert many.status_code == 200 and many.json()["queued"] is True
+
+    names = [name for name, _args, _kwargs in broker.sent]
+    assert names == ["cros.critical.edit_campaign", "cros.critical.edit_batch"]
+
+    _, _, single = broker.sent[0]
+    assert single == {
+        "campaign_id": campaign_id,
+        "template_name": "aixfunded-edit",
+        "target_max_s": None,
+        "angle": None,
+    }
+    _, _, batch = broker.sent[1]
+    assert batch == {
+        "campaign_id": campaign_id,
+        "template_name": "aixfunded-edit",
+        "count": 8,
+        "target_max_s": 45,
+    }
+
+
+def test_a_count_outside_the_range_is_refused(
+    client: TestClient, token: str, broker: _Broker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(montage_api, "_templates", lambda _s: ("aixfunded-edit",))
+
+    response = client.post(
+        "/montage/edit",
+        json={"campaign_id": str(uuid.uuid4()), "template": "aixfunded-edit", "count": 99},
+        headers={"X-CROS-Board": token},
+    )
+
+    assert response.status_code == 400
+    assert broker.sent == []

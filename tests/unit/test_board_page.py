@@ -590,7 +590,7 @@ class TestTheNavigationIsTheSameEverywhere:
 
         return {
             "/board": page._page(BoardPage(rows=(), total=0, counts={}), BoardPulse()),
-            "/montage": montage._page([]),
+            "/montage": montage._page([], [], ()),
             "/clips": clips._page({"total": 0, "clips": [], "offset": 0, "next_offset": None}),
             "/dashboard": dashboard._page(Ledger(at=dt.now(UTC)), Attention()),
             "/accounts": accounts._page([]),

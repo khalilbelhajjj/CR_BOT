@@ -74,6 +74,43 @@ the planner would cut, and otherwise the planner's own refusal is printed. On
 this machine that means **both `INDEXED` assets correctly show no button** -
 they are the two the sweeper has been re-asking at `attempt: 3` since the 30th.
 
+### The model's editor is on the page, and it is the half that works
+
+Asked whether the montage is "intelligent like OpusClip and reads Google Docs
+and does it all by itself", and the honest answer turned out to be *yes, and the
+page shipped an hour earlier exposed the wrong half*.
+
+**What exists.** `edit_campaign` hands every transcript of a campaign to a model
+in **one call** - the interesting decisions are comparative, which of eleven
+videos opens, what follows it, what repeats - and gets back cuts as **segment
+indices**, so a cut cannot land inside a word. Each piece carries a role and a
+sentence. `edit_batch` asks for an *angle* per clip first, so eight clips are
+eight takes rather than eight variants.
+
+**Measured on the seven clips here: two were cut by the model, four by the
+arithmetic, one is a single moment - and the two model cuts are the two that got
+published.** Their roles: `HOOK, SUBSTANCE, PAYOFF` and
+`HOOK, SUBSTANCE, TURN, PAYOFF`. The telling detail is that the two shapes of
+`assembled_from` differ by one key: the arithmetic writes
+`{moment_id, start_s, end_s}`, the model adds `role`, `why`, `text`. That key is
+what `edited_by_model` rests on.
+
+**What was added.** `POST /montage/edit` (one clip → `edit_campaign`, more →
+`edit_batch`), a form per campaign above the asset list, and the model's own
+account of each edit drawn on the clip - closed by default, because it is for
+reading before a render rather than scanning. A campaign the editor would refuse
+carries `_transcripts_of`'s own sentence instead of a form.
+
+Also true and not fixed: nothing automatically attaches new footage to the
+campaign whose brief should govern it, and `cut_asset` - the arithmetic - is
+still what the sweeper runs. The model's editor is a press, never a timer.
+
+⚠️ **`ruff format` can emit Python 3.12 f-strings on a 3.11 venv.** It collapsed
+a nested f-string into one reusing the outer quote (PEP 701) and `montage.py`
+stopped parsing - with `target-version = "py311"` set in `pyproject.toml`, which
+does not cover the formatter's quote handling. `mypy` caught it; `ruff check`
+did not. Build HTML with locals, not with expressions inside the braces.
+
 ### ⚠️ The montage cannot make a clip from new footage at all, and the page found it
 
 Proving the ingest path on the live stack found the thing that matters most this

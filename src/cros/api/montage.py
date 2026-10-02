@@ -24,6 +24,19 @@ name here against the worker's registry - an unregistered name is a message the
 broker accepts and nobody delivers, which is the one failure this project has
 already paid for twice.
 
+**The model's edit is the one worth pressing, and it is here.** Two things cut a
+clip and they are not comparable: ``cut_asset`` takes the five best-ranked
+moments and plays them in order - arithmetic that never read the words - while
+``edit_campaign`` hands every transcript of a campaign to a model in one call
+and gets back cuts chosen by segment index, each carrying a role and a sentence
+saying why it is there. Measured 2026-10-02: of seven clips on this machine, two
+were cut by the model and **both of those are the ones that got published**. The
+model path was reachable only from ``python -m cros.cli.clips --edit``, so the
+first version of this page exposed the arithmetic and hid the part that works.
+``POST /montage/edit`` is that path, and the reasoning it stores is drawn on
+each clip - which is the point of storing it: a greeting in the middle, or a
+hook that is not one, can be seen before anything is encoded.
+
 **One step of the chain is not in the stack, by design.** ``[transcription]`` is
 left out of the image - faster-whisper's runtime is large, it downloads weights
 on first use, and on this deployment it runs on the host where the GPU is. So an
@@ -255,11 +268,45 @@ def _clip_step(state: str) -> Step | None:
 # =============================================================================
 
 
+def _pieces(clip: Clip) -> list[dict[str, Any]]:
+    """The cuts this clip is made of, and what the model said about each.
+
+    ``assembled_from`` carries two different shapes and telling them apart is
+    the whole point. The arithmetic path writes ``{moment_id, start_s, end_s}``;
+    the model writes ``{role, why, text, ...}`` as well. So a piece with a role
+    is a piece somebody reasoned about, and it is the one worth putting on
+    screen: *"Opens on an unexplained contradiction - perfect performance
+    followed by a ban - so the viewer needs the answer."* A clipper can disagree
+    with that before a frame is encoded, which they cannot do with a timestamp.
+    """
+    out: list[dict[str, Any]] = []
+    for entry in clip.assembled_from or ():
+        # ``.get`` on every key rather than a shape check: the two shapes differ
+        # by which keys are present, and this reads the ones it has. Same
+        # posture as ``clip_tasks``, which branches on ``"asset_id" in entry``.
+        out.append(
+            {
+                "role": entry.get("role"),
+                "why": entry.get("why"),
+                "text": entry.get("text"),
+                "start_s": entry.get("start_s"),
+                "end_s": entry.get("end_s"),
+            }
+        )
+    return out
+
+
 def _clip_json(clip: Clip) -> dict[str, Any]:
     step = _clip_step(str(clip.state))
+    pieces = _pieces(clip)
     return {
         "clip_id": str(clip.id),
         "state": str(clip.state),
+        "pieces": pieces,
+        # Whether a model chose these cuts, which is the difference between a
+        # clip somebody can argue with and one that is the output of a sort.
+        "edited_by_model": any(piece["role"] for piece in pieces),
+        "hook_card": clip.hook_card,
         "state_reason": clip.state_reason,
         "duration_s": float(clip.duration_s) if clip.duration_s is not None else None,
         "width": clip.width,
@@ -307,17 +354,17 @@ def _asset_json(
     }
 
 
-def _read(limit: int = 30) -> list[dict[str, Any]]:
-    """Every recent asset with its moments and its clips, in one read.
+def _read_all(
+    limit: int = 30,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], tuple[str, ...]]:
+    """The footage, the campaigns it belongs to, and the templates to cut with.
 
-    The moment count is taken from the rows rather than from
-    ``count_for(detector_version=...)``: the page is reporting what was found,
-    not auditing which detector found it, and asking per-version would show
-    zero for an asset indexed by a detector since bumped.
+    One session for all three: the page needs them together and the campaign
+    rows are derived from the assets it just read.
     """
     with session_scope() as session:
         assets = asset_store.recent(session, limit=limit)
-        return [
+        rows = [
             _asset_json(
                 asset,
                 moments=len(moment_store.for_asset(session, asset_id=asset.id)),
@@ -326,13 +373,185 @@ def _read(limit: int = 30) -> list[dict[str, Any]]:
             )
             for asset in assets
         ]
+        return rows, _campaigns(session, assets), _templates(session)
+
+
+# =============================================================================
+# The model's edit, which is the one that is any good
+#
+# Two ways a clip gets cut and they are not comparable. ``cut_asset`` takes the
+# five best-ranked moments and plays them in chronological order - arithmetic,
+# and the arithmetic never read the words. ``edit_campaign`` hands every
+# transcript of a campaign to a model in one call and gets back cuts chosen by
+# segment index, each with a role and a sentence saying why it is there.
+#
+# Measured on this machine 2026-10-02: of seven clips, **two were cut by the
+# model and both of those are the ones that got published**; four are
+# arithmetic assemblies and one is a single moment. The model path was reachable
+# only from ``python -m cros.cli.clips --edit``, so the page shipped earlier
+# today exposed the arithmetic and hid the part that works. That is what this
+# section is.
+# =============================================================================
+
+
+def _templates(session: Session) -> tuple[str, ...]:
+    """Active template names, newest version first, each named once."""
+    from cros.infrastructure.postgres.templates import template_store
+
+    return tuple(dict.fromkeys(row.name for row in template_store.all(session, active_only=True)))
+
+
+def _editable(session: Session, campaign_id: uuid.UUID) -> tuple[int, str | None]:
+    """How many transcripts this campaign offers the editor, and why not if none.
+
+    Asks ``_transcripts_of`` - the function the edit task itself calls - rather
+    than counting rows beside it. It skips assets that were never transcribed
+    and refuses only when nothing is left, which is the behaviour the button has
+    to match: a campaign whose eleventh video is still encoding is editable from
+    the ten that are ready.
+    """
+    from cros.core.errors import CrosError
+    from cros.infrastructure.workers.edit_tasks import _transcripts_of
+
+    try:
+        sources, _ = _transcripts_of(session, campaign_id)
+    except CrosError as exc:
+        return 0, str(exc)
+    return len(sources), None
+
+
+def _campaigns(session: Session, assets: list[Asset]) -> list[dict[str, Any]]:
+    """One row per campaign with footage here, with what the editor could do.
+
+    Keyed on campaign and not on asset because the model's call is: *one* call
+    for the whole campaign, never one per file. The interesting decisions are
+    comparative - which of eleven videos opens, what follows it, what is
+    repetition - and a call per file could not make any of them.
+    """
+    from cros.infrastructure.postgres.models import Campaign
+
+    seen: dict[uuid.UUID, dict[str, Any]] = {}
+    for asset in assets:
+        if asset.campaign_id is None or asset.campaign_id in seen:
+            continue
+        campaign = session.get(Campaign, asset.campaign_id)
+        if campaign is None:
+            continue
+        sources, refusal = _editable(session, asset.campaign_id)
+        seen[asset.campaign_id] = {
+            "campaign_id": str(asset.campaign_id),
+            "title": campaign.title,
+            "state": str(campaign.state),
+            "sources": sources,
+            "refusal": refusal,
+        }
+    return list(seen.values())
 
 
 @router.get("/montage.json")
 def montage_json() -> dict[str, Any]:
     """The montage as data, so the page is never the only way to read it."""
-    rows = _read()
-    return {"version": __version__, "total": len(rows), "rows": rows}
+    rows, campaigns, templates = _read_all()
+    return {
+        "version": __version__,
+        "total": len(rows),
+        "rows": rows,
+        "campaigns": campaigns,
+        "templates": list(templates),
+    }
+
+
+@router.post("/montage/edit")
+def edit(
+    payload: Annotated[dict[str, Any], Body()],
+    token: Annotated[str | None, Header(alias=TOKEN_HEADER)] = None,
+) -> dict[str, Any]:
+    """Let the model cut this campaign's footage.
+
+    ``count`` of one goes to ``edit_campaign``, which makes one edit. More than
+    one goes to ``edit_batch``, which asks the model for *angles* first - a
+    subject and a rationale each - and then cuts one clip per angle, so eight
+    clips from one folder are eight different takes rather than eight variants
+    of the same one.
+
+    Nothing is rendered by either. The edit is created with its reasoning
+    stored, and the render is the clip's own next step on this page - which is
+    the whole point of keeping them apart: an edit can be read and rejected
+    before anything is encoded.
+    """
+    _authorise(token)
+
+    try:
+        campaign_id = uuid.UUID(str(payload.get("campaign_id", "")))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="campaign_id must be a uuid") from exc
+
+    template = str(payload.get("template") or "").strip()
+    if not template:
+        raise HTTPException(
+            status_code=400,
+            detail="Name a template. Two templates are two different products and "
+            "picking one is a decision.",
+        )
+
+    count = int(payload.get("count") or 1)
+    if not 1 <= count <= 12:
+        raise HTTPException(status_code=400, detail="count must be between 1 and 12")
+
+    seconds = payload.get("seconds")
+    target_max_s = int(seconds) if seconds else None
+    angle = str(payload.get("angle") or "").strip() or None
+
+    with session_scope() as session:
+        if template not in _templates(session):
+            raise HTTPException(status_code=400, detail=f"No active template is named {template!r}")
+        sources, refusal = _editable(session, campaign_id)
+
+    if refusal is not None:
+        # The editor's own sentence, which names the remedy. Not a 400: there is
+        # nothing wrong with the request, the footage simply is not ready.
+        return {"queued": False, "sources": 0, "message": refusal}
+
+    from cros.infrastructure.workers.celery_app import celery_app
+
+    if count == 1:
+        name = "cros.critical.edit_campaign"
+        kwargs: dict[str, Any] = {
+            "campaign_id": str(campaign_id),
+            "template_name": template,
+            "target_max_s": target_max_s,
+            "angle": angle,
+        }
+    else:
+        name = "cros.critical.edit_batch"
+        kwargs = {
+            "campaign_id": str(campaign_id),
+            "template_name": template,
+            "count": count,
+            "target_max_s": target_max_s,
+        }
+
+    try:
+        celery_app.send_task(name, kwargs=kwargs)
+    except Exception as exc:  # pragma: no cover - broker down
+        return _no_queue(exc)
+
+    logger.info(
+        "montage.edit_queued",
+        campaign_id=str(campaign_id),
+        template=template,
+        count=count,
+        sources=sources,
+    )
+    return {
+        "queued": True,
+        "sources": sources,
+        "message": (
+            f"Queued: the model reads {sources} transcript(s) in one call and "
+            f"chooses {count} edit(s) against {template}. It takes minutes on "
+            "the local model, and nothing is rendered until you press Render it."
+        ),
+    }
 
 
 # =============================================================================
@@ -601,6 +820,62 @@ def _facts(row: dict[str, Any]) -> str:
     return "".join(f'<span class="chip soft">{bit}</span>' for bit in bits)
 
 
+#: How a piece's role is tinted. The roles are the editor's vocabulary, read
+#: off the two model-cut clips on this machine - HOOK, SUBSTANCE, TURN, PAYOFF -
+#: and an unknown one falls back rather than being refused: the model's
+#: vocabulary may grow and a role nobody tinted is still worth reading.
+_ROLE_LOOK: Final[dict[str, str]] = {
+    "HOOK": "good",
+    "PAYOFF": "good",
+    "TURN": "wait",
+    "SUBSTANCE": "calm",
+    "CONTEXT": "calm",
+    "PROOF": "calm",
+    "CTA": "wait",
+}
+
+
+def _reasoning(clip: dict[str, Any]) -> str:
+    """The model's own account of the edit, piece by piece.
+
+    Closed by default. The point of storing it was that a human can see a
+    mistake before watching the render - a greeting in the middle, a hook that
+    is not one - and that reading is deliberate, not something to push into the
+    scan of a list.
+    """
+    if not clip["edited_by_model"]:
+        return ""
+
+    # Built with locals rather than expressions inside the f-string, and
+    # deliberately: a nested f-string reusing the outer quote is PEP 701, which
+    # is Python 3.12, and this project runs 3.11. ``ruff format`` collapsed an
+    # earlier version of this block into exactly that and the module stopped
+    # parsing - with ``target-version = "py311"`` set, which does not cover the
+    # formatter's quote handling. Keep the pieces out of the braces.
+    rows: list[str] = []
+    for piece in clip["pieces"]:
+        role = piece["role"]
+        if not role:
+            continue
+        look = _ROLE_LOOK.get(str(role).upper(), "calm")
+        why = _e(piece["why"] or "")
+        said = piece["text"]
+        quote = "<q>" + _e(said) + "</q>" if said else ""
+        rows.append(
+            f'<li><span class="role {look}">{_e(role)}</span>'
+            f'<span class="why">{why}</span>{quote}</li>'
+        )
+
+    card = clip["hook_card"]
+    hook = '<p class="hook">Hook card: <b>' + _e(card) + "</b></p>" if card else ""
+    cuts = len(clip["pieces"])
+    return f"""<details class="why">
+  <summary>{cuts} cut(s), chosen by the model &mdash; why</summary>
+  {hook}
+  <ol class="pieces">{"".join(rows)}</ol>
+</details>"""
+
+
 def _clip_line(clip: dict[str, Any]) -> str:
     short = clip["clip_id"][:8]
     facts: list[str] = []
@@ -623,11 +898,16 @@ def _clip_line(clip: dict[str, Any]) -> str:
     else:
         action = ""
 
+    mark = '<span class="chip model">model cut</span>' if clip["edited_by_model"] else ""
     return f"""<li>
-  <code>{_e(short)}</code>
-  {_pill(clip["state"], clip["state_reason"])}
-  <span class="facts">{" &middot; ".join(facts)}</span>
-  {action}
+  <div class="head">
+    <code>{_e(short)}</code>
+    {_pill(clip["state"], clip["state_reason"])}
+    {mark}
+    <span class="facts">{" &middot; ".join(facts)}</span>
+    {action}
+  </div>
+  {_reasoning(clip)}
 </li>"""
 
 
@@ -674,15 +954,68 @@ def _card(row: dict[str, Any]) -> str:
 
 @router.get("/montage", response_class=HTMLResponse)
 def montage_page() -> HTMLResponse:
-    return HTMLResponse(_page(_read()))
+    return HTMLResponse(_page(*_read_all()))
 
 
-def _page(rows: list[dict[str, Any]]) -> str:
+def _montage_block(campaigns: list[dict[str, Any]], templates: tuple[str, ...]) -> str:
+    """One row per campaign, each offering the model the whole of its footage.
+
+    Above the asset list, because it is the interesting control on the page: the
+    assets below are *material*, and this is where an edit gets decided. A
+    campaign the editor would refuse carries the editor's own sentence instead
+    of a form - the same rule as every other button here.
+    """
+    if not campaigns:
+        return (
+            '<p class="said">No footage here belongs to a campaign yet, and the '
+            "model edits a campaign's footage rather than a loose file - its one "
+            "call compares every video it is given.</p>"
+        )
+    if not templates:
+        return (
+            '<p class="said">No active template, so there is nothing to cut '
+            "against. Add one with <code>python -m cros.cli.clips --add-template"
+            "</code>.</p>"
+        )
+
+    options = "".join(f'<option value="{_e(name)}">{_e(name)}</option>' for name in templates)
+    rows = ""
+    for campaign in campaigns:
+        if campaign["refusal"]:
+            body = f'<p class="said">{_e(campaign["refusal"])}</p>'
+        else:
+            body = f"""<form class="cut" data-campaign="{_e(campaign["campaign_id"])}">
+  <select name="template">{options}</select>
+  <input name="count" type="number" min="1" max="12" value="1" title="how many clips">
+  <input name="seconds" type="number" min="5" max="180" placeholder="max s">
+  <input name="angle" placeholder="angle (optional)">
+  <button class="go" type="submit">Let the model cut it</button>
+  <span class="msg"></span>
+</form>"""
+        rows += f"""<article class="camp">
+  <header>
+    <h3>{_e(campaign["title"] or campaign["campaign_id"][:8])}</h3>
+    {_pill(campaign["state"])}
+    <span class="counts">{campaign["sources"]} transcript(s)</span>
+  </header>
+  {body}
+</article>"""
+
+    return rows
+
+
+def _page(
+    rows: list[dict[str, Any]],
+    campaigns: list[dict[str, Any]],
+    templates: tuple[str, ...],
+) -> str:
     cards = "".join(_card(row) for row in rows) or (
         '<p class="empty">No footage yet. Paste a media URL or a Drive link above.</p>'
     )
     clips = sum(len(row["clips"]) for row in rows)
     waiting = sum(1 for row in rows if row["next"])
+    by_model = sum(1 for row in rows for clip in row["clips"] if clip["edited_by_model"])
+    block = _montage_block(campaigns, templates)
 
     return f"""<!doctype html>
 <html lang="en"><head>
@@ -707,6 +1040,62 @@ def _page(rows: list[dict[str, Any]]) -> str:
   }}
   header.top h1{{margin:0;font-size:1.8rem;font-weight:600;letter-spacing:-.02em;color:var(--ink);}}
   nav.cros{{padding-top:1.4rem}}
+  header.top .sub{{margin:0;color:var(--faint);font-size:.82rem}}
+
+  h2{{
+    font-family:Newsreader,Georgia,serif;font-weight:400;font-size:1.4rem;
+    letter-spacing:-.01em;margin:0 0 .6rem;color:var(--ink);
+  }}
+  section.cutting{{
+    margin:0 0 2rem;padding:1.4rem 1.6rem;
+    border:1px solid var(--rule);border-radius:1rem;
+    background:rgba(56,189,248,0.04);
+  }}
+  .camp{{
+    padding:.9rem 0;border-top:1px solid var(--hair);
+  }}
+  .camp>header{{display:flex;align-items:center;gap:.6rem;flex-wrap:wrap}}
+  .camp h3{{margin:0;font-size:.95rem;font-weight:600;color:var(--ink);overflow-wrap:anywhere}}
+  form.cut{{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center;margin-top:.7rem}}
+  form.cut select,form.cut input{{
+    padding:.4rem .7rem;border:1px solid var(--rule);border-radius:.5rem;
+    background:rgba(255,255,255,0.04);color:var(--ink);font:inherit;font-size:.85rem;
+  }}
+  form.cut select{{min-width:11rem}}
+  form.cut input[type=number]{{width:6rem}}
+  form.cut input[name=angle]{{flex:1 1 12rem;min-width:9rem}}
+  form.cut select:focus,form.cut input:focus{{
+    outline:none;border-color:var(--accent);box-shadow:0 0 0 2px var(--accentbg);
+  }}
+
+  /* The model's account of its own edit. Closed by default: it is for reading
+     before a render, not for scanning a list. */
+  details.why{{margin:.5rem 0 0 0}}
+  details.why summary{{
+    cursor:pointer;color:var(--soft);font-size:.78rem;list-style:none;
+  }}
+  details.why summary::-webkit-details-marker{{display:none}}
+  details.why summary::before{{content:"\\25B8  ";color:var(--faint)}}
+  details.why[open] summary::before{{content:"\\25BE  "}}
+  details.why summary:hover{{color:var(--ink)}}
+  .hook{{margin:.5rem 0 .2rem;font-size:.82rem;color:var(--soft)}}
+  ol.pieces{{margin:.4rem 0 .2rem;padding-left:1.2rem}}
+  ol.pieces li{{
+    display:block;padding:.3rem 0;border:0;font-size:.8rem;color:var(--soft);
+  }}
+  .role{{
+    display:inline-block;margin-right:.4rem;padding:.05rem .4rem;border-radius:.3rem;
+    font-size:.68rem;font-weight:600;letter-spacing:.04em;
+    background:var(--calmbg);color:var(--calm);
+  }}
+  .role.good{{background:var(--accentbg);color:var(--accent)}}
+  .role.wait{{background:var(--waitbg);color:var(--wait)}}
+  ol.pieces q{{display:block;margin-top:.15rem;color:var(--faint);font-style:italic}}
+  .chip.model{{
+    border-color:var(--accent);color:var(--accent);background:var(--accentbg);
+    font-weight:500;
+  }}
+  ul.clips li .head{{display:flex;align-items:center;gap:.6rem;flex-wrap:wrap;width:100%}}
 
   form.feed{{
     display:grid;grid-template-columns:1fr auto;gap:.6rem;
@@ -792,7 +1181,19 @@ def _page(rows: list[dict[str, Any]]) -> str:
   {_nav("/montage", ("/montage.json", "montage.json"))}
   <header class="top">
     <h1>{len(rows)} piece{"" if len(rows) == 1 else "s"} of footage, {clips} clip(s)</h1>
+    <p class="sub">{by_model} of them cut by the model</p>
   </header>
+
+  <section class="cutting">
+    <h2>Let the model cut</h2>
+    <p class="said">One call per campaign, not per file: the decisions worth
+      making are comparative - which video opens, what follows it, what is
+      repetition - and the model returns segment indices, so a cut cannot land
+      inside a word. Ask for more than one clip and it proposes an <em>angle</em>
+      for each. Nothing is rendered here; the edit is created with its reasoning
+      and you render it below.</p>
+    {block}
+  </section>
 
   <form class="feed" id="feed">
     <div class="wide">
@@ -856,6 +1257,33 @@ document.querySelectorAll('button.go[data-kind]').forEach(btn => {{
     }} catch (err) {{
       msg.textContent = String(err.message || err);
       btn.disabled = false;
+    }}
+  }};
+}});
+
+// Letting the model cut. The slowest press on the page - one call carrying
+// every transcript of a campaign, minutes on the local model - so the button
+// says it was taken and the page reloads to show the edits when they land.
+document.querySelectorAll('form.cut').forEach(form => {{
+  form.onsubmit = async (event) => {{
+    event.preventDefault();
+    const msg = form.querySelector('.msg');
+    const button = form.querySelector('button');
+    const field = (name) => form.querySelector(`[name=${{name}}]`).value.trim();
+    button.disabled = true;
+    try {{
+      const out = await call('/montage/edit', {{
+        campaign_id: form.dataset.campaign,
+        template: field('template'),
+        count: Number(field('count') || 1),
+        seconds: field('seconds') || null,
+        angle: field('angle') || null,
+      }});
+      msg.textContent = out.message;
+      if (out.queued) later(); else button.disabled = false;
+    }} catch (err) {{
+      msg.textContent = String(err.message || err);
+      button.disabled = false;
     }}
   }};
 }});

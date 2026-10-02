@@ -145,6 +145,23 @@ class _FakeClip:
         self.size_bytes = fields.get("size_bytes")
         self.renderer_version = fields.get("renderer_version")
         self.storage_key = fields.get("storage_key")
+        self.assembled_from = fields.get("assembled_from")
+        self.hook_card = fields.get("hook_card")
+
+
+#: The two shapes ``assembled_from`` carries, as the real rows carry them. Read
+#: off this machine 2026-10-02: four clips hold the first, two hold the second.
+_ARITHMETIC = [{"moment_id": str(uuid.uuid4()), "start_s": "20.200", "end_s": "26.200"}]
+_MODEL_CUT = [
+    {
+        "role": "HOOK",
+        "why": "Opens on an unexplained contradiction, so the viewer needs the answer.",
+        "text": "Lost the account after a perfect month.",
+        "start_s": "4.100",
+        "end_s": "9.800",
+    },
+    {"role": "PAYOFF", "why": "Answers it.", "text": "The rule nobody reads.", "start_s": "31.0"},
+]
 
 
 def _json(asset: Any, **kwargs: Any) -> dict[str, Any]:
@@ -247,7 +264,7 @@ def test_a_clip_at_moment_detected_is_offered_the_render() -> None:
 
 
 def test_an_empty_page_says_what_to_do_rather_than_nothing() -> None:
-    html = montage._page([])
+    html = montage._page([], [], ())
 
     assert "Paste a media URL or a Drive link" in html
 
@@ -255,7 +272,7 @@ def test_an_empty_page_says_what_to_do_rather_than_nothing() -> None:
 def test_the_page_draws_its_bar_in_the_document_and_not_in_its_stylesheet() -> None:
     """The same failure the board paid for: a nav interpolated one line early,
     inside the ``<style>`` block, draws nothing and breaks the rule it lands in."""
-    html = montage._page([])
+    html = montage._page([], [], ())
     body = html.split("</style>", 1)[-1]
 
     assert '<nav class="cros">' in body
@@ -270,7 +287,7 @@ def test_a_hostile_note_is_escaped_rather_than_rendered() -> None:
             extra={"note": '<script>alert("x")</script>'},
         )
     )
-    html = montage._page([row])
+    html = montage._page([row], [], ())
 
     assert "<script>alert" not in html
     assert "&lt;script&gt;" in html
@@ -283,7 +300,7 @@ def test_the_card_carries_the_ids_its_buttons_send() -> None:
         _FakeAsset(id=asset_id, state=AssetState.STORED.value),
         clips=[_FakeClip(id=clip_id, state=ClipState.CLIP_GENERATED.value)],
     )
-    html = montage._page([row])
+    html = montage._page([row], [], ())
 
     assert f'data-kind="asset" data-id="{asset_id}"' in html
     assert f'data-kind="clip" data-id="{clip_id}"' in html
@@ -294,8 +311,154 @@ def test_the_counts_in_the_heading_are_the_rows_and_not_a_guess() -> None:
         _json(_FakeAsset(state=AssetState.STORED.value), clips=[_FakeClip(), _FakeClip()]),
         _json(_FakeAsset(state=AssetState.PURGED.value)),
     ]
-    html = montage._page(rows)
+    html = montage._page(rows, [], ())
 
     assert "2 pieces of footage, 2 clip(s)" in html
     # One of the two can be carried further; the purged one cannot.
     assert "1 of 2 can be carried further" in html
+
+
+# =============================================================================
+# The model's edit, which is the half worth showing
+# =============================================================================
+
+
+def test_a_clip_cut_by_arithmetic_is_not_claimed_as_a_model_edit() -> None:
+    """The two shapes differ by one key and the page's claim rests on it.
+
+    ``cut_asset`` writes ``{moment_id, start_s, end_s}`` - the top five ranked
+    moments in chronological order, and nothing read the words. Marking that
+    "model cut" would be the page inventing a provenance.
+    """
+    row = _json(_FakeAsset(), clips=[_FakeClip(assembled_from=_ARITHMETIC)])
+    clip = row["clips"][0]
+
+    assert clip["edited_by_model"] is False
+    assert montage._reasoning(clip) == ""
+
+
+def test_a_clip_cut_by_the_model_carries_its_roles_and_its_reasons() -> None:
+    row = _json(_FakeAsset(), clips=[_FakeClip(assembled_from=_MODEL_CUT, hook_card="One rule")])
+    clip = row["clips"][0]
+
+    assert clip["edited_by_model"] is True
+    assert [piece["role"] for piece in clip["pieces"]] == ["HOOK", "PAYOFF"]
+
+    html = montage._reasoning(clip)
+    assert "2 cut(s), chosen by the model" in html
+    assert "unexplained contradiction" in html
+    assert "One rule" in html
+
+
+def test_a_clip_with_no_assembly_claims_nothing() -> None:
+    """A single-moment clip has no pieces at all, and must not read as a defect."""
+    row = _json(_FakeAsset(), clips=[_FakeClip(assembled_from=None)])
+    clip = row["clips"][0]
+
+    assert clip["pieces"] == []
+    assert clip["edited_by_model"] is False
+
+
+def test_the_reasoning_escapes_what_the_model_wrote() -> None:
+    """Every word in it came out of a model, which is outside input like any
+    other - and it is rendered inside the page rather than in an attribute."""
+    hostile = [{"role": "HOOK", "why": '<img src=x onerror="alert(1)">', "text": "</q><script>"}]
+    row = _json(_FakeAsset(), clips=[_FakeClip(assembled_from=hostile)])
+
+    html = montage._reasoning(row["clips"][0])
+
+    assert "<img src=x" not in html
+    assert "<script>" not in html
+    assert "&lt;img" in html
+
+
+def test_an_unknown_role_is_shown_rather_than_dropped() -> None:
+    """The editor's vocabulary may grow; a role nobody tinted is still readable."""
+    row = _json(
+        _FakeAsset(),
+        clips=[_FakeClip(assembled_from=[{"role": "COLDOPEN", "why": "it opens cold"}])],
+    )
+
+    html = montage._reasoning(row["clips"][0])
+
+    assert "COLDOPEN" in html
+    assert "it opens cold" in html
+
+
+# =============================================================================
+# The montage block: one form per campaign the editor could work on
+# =============================================================================
+
+
+def test_a_campaign_with_transcripts_gets_a_form_carrying_its_id() -> None:
+    campaign_id = str(uuid.uuid4())
+    html = montage._montage_block(
+        [
+            {
+                "campaign_id": campaign_id,
+                "title": "AiXFunded RULES",
+                "state": "ACTIVE",
+                "sources": 3,
+                "refusal": None,
+            }
+        ],
+        ("aixfunded-edit", "mw4"),
+    )
+
+    assert f'data-campaign="{campaign_id}"' in html
+    assert 'value="aixfunded-edit"' in html
+    assert "3 transcript(s)" in html
+
+
+def test_a_campaign_the_editor_would_refuse_gets_the_sentence_and_no_form() -> None:
+    html = montage._montage_block(
+        [
+            {
+                "campaign_id": str(uuid.uuid4()),
+                "title": "FundingPips - Clipping",
+                "state": "ACTIVE",
+                "sources": 0,
+                "refusal": "this campaign has no transcribed footage to edit",
+            }
+        ],
+        ("aixfunded-edit",),
+    )
+
+    assert "no transcribed footage to edit" in html
+    assert "<form" not in html
+
+
+def test_no_active_template_is_said_rather_than_offered_as_an_empty_select() -> None:
+    html = montage._montage_block(
+        [
+            {
+                "campaign_id": str(uuid.uuid4()),
+                "title": "Anything",
+                "state": "ACTIVE",
+                "sources": 2,
+                "refusal": None,
+            }
+        ],
+        (),
+    )
+
+    assert "nothing to cut" in html
+    assert "<form" not in html
+
+
+def test_footage_belonging_to_no_campaign_says_why_the_model_cannot_help() -> None:
+    html = montage._montage_block([], ("aixfunded-edit",))
+
+    assert "belongs to a campaign" in html
+    assert "<form" not in html
+
+
+def test_the_heading_counts_the_model_cut_clips() -> None:
+    rows = [
+        _json(_FakeAsset(), clips=[_FakeClip(assembled_from=_MODEL_CUT)]),
+        _json(_FakeAsset(), clips=[_FakeClip(assembled_from=_ARITHMETIC)]),
+    ]
+
+    html = montage._page(rows, [], ())
+
+    assert "1 of them cut by the model" in html
