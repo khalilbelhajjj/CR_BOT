@@ -256,7 +256,16 @@ def test_a_step_on_a_stored_asset_queues_the_walk(
     broker: _Broker,
     factory: sessionmaker[Session],
     cleanup: list[uuid.UUID],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Pinned, because whether a transcriber exists is a fact about the machine.
+
+    ``_can_transcribe`` reads the installed packages, and this extra is present
+    in the host venv and absent in both containers - so left unpinned this test
+    asserts the environment it happens to run in rather than the route.
+    """
+    monkeypatch.setattr(montage_api, "_can_transcribe", lambda: True)
+
     session = factory()
     try:
         asset = _asset(session, state=AssetState.STORED.value)
@@ -374,8 +383,13 @@ def test_a_bad_kind_is_refused(client: TestClient, token: str) -> None:
 
 
 def test_the_json_and_the_page_show_the_same_asset(
-    client: TestClient, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    client: TestClient,
+    factory: sessionmaker[Session],
+    cleanup: list[uuid.UUID],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(montage_api, "_can_transcribe", lambda: True)
+
     session = factory()
     try:
         asset = _asset(

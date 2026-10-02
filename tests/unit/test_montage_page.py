@@ -174,14 +174,48 @@ def test_an_indexed_asset_the_planner_refuses_loses_its_button_and_keeps_the_rea
     refusal is the planner's own sentence, passed in by the reader.
     """
     refusal = "already cut into 4 clip(s); another one is a command somebody types"
-    row = _json(_FakeAsset(state=AssetState.INDEXED.value), cut_refusal=refusal)
+    row = _json(_FakeAsset(state=AssetState.INDEXED.value), refusal=refusal)
 
     assert row["next"] is None
     assert row["waiting_for"] == refusal
 
 
+def test_a_stored_asset_loses_its_button_when_the_image_has_no_transcriber(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``[transcription]`` is left out of the image on purpose - it runs on the
+    host where the GPU is - so an asset taken in from the page stops at
+    ``STORED`` and "Transcribe it" would queue a refusal. The sentence has to
+    carry the command *and the id*, or it sends the operator hunting."""
+    montage._can_transcribe.cache_clear()
+    monkeypatch.setattr(montage, "_can_transcribe", lambda: False)
+
+    class _Session:
+        pass
+
+    asset = _FakeAsset(state=AssetState.STORED.value)
+    refusal = montage._refusal(_Session(), asset)  # type: ignore[arg-type]
+    row = _json(asset, refusal=refusal)
+
+    assert row["next"] is None
+    assert "runs on the host" in (row["waiting_for"] or "")
+    assert f"--advance {asset.id}" in (row["waiting_for"] or "")
+
+
+def test_a_stored_asset_keeps_its_button_where_a_transcriber_exists(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    montage._can_transcribe.cache_clear()
+    monkeypatch.setattr(montage, "_can_transcribe", lambda: True)
+
+    class _Session:
+        pass
+
+    assert montage._refusal(_Session(), _FakeAsset(state=AssetState.STORED.value)) is None  # type: ignore[arg-type]
+
+
 def test_an_indexed_asset_the_planner_accepts_keeps_its_button() -> None:
-    row = _json(_FakeAsset(state=AssetState.INDEXED.value), cut_refusal=None)
+    row = _json(_FakeAsset(state=AssetState.INDEXED.value), refusal=None)
 
     assert row["next"] == {"label": "Cut it into clips", "task": "cros.critical.advance_asset"}
 
@@ -190,7 +224,7 @@ def test_a_clip_waiting_to_be_watched_offers_no_step_and_points_at_the_queue() -
     row = _json(
         _FakeAsset(),
         clips=[_FakeClip(state=ClipState.VIDEO_REVIEW_REQUIRED.value)],
-        cut_refusal="already cut into 1 clip(s)",
+        refusal="already cut into 1 clip(s)",
     )
     clip = row["clips"][0]
 

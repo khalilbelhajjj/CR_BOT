@@ -24,6 +24,14 @@ name here against the worker's registry - an unregistered name is a message the
 broker accepts and nobody delivers, which is the one failure this project has
 already paid for twice.
 
+**One step of the chain is not in the stack, by design.** ``[transcription]`` is
+left out of the image - faster-whisper's runtime is large, it downloads weights
+on first use, and on this deployment it runs on the host where the GPU is. So an
+asset taken in here reaches ``STORED`` and is carried past it from the host venv.
+The page says that, with the command and the asset id in it, rather than drawing
+a "Transcribe it" the stack would refuse. Until that split closes, this page
+drives all of the montage except one step.
+
 **What it still does not do, deliberately.** It cannot take a file off the
 operator's desk: ``ingest_asset`` reads a local path, and the path it would
 read is in the *worker's* filesystem, which shares no media volume with the
@@ -43,6 +51,7 @@ import html
 import json
 import uuid
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Annotated, Any, Final
 
 from fastapi import APIRouter, Body, Header, HTTPException
@@ -150,6 +159,50 @@ def _asset_step(state: str) -> Step | None:
     return _ASSET_STEPS.get(state)
 
 
+@lru_cache(maxsize=1)
+def _can_transcribe() -> bool:
+    """Whether a transcriber exists in the image at all.
+
+    **Asked here because ``api`` and ``worker`` are the same image.** Both are
+    built from ``*app-base`` in the compose file and differ only in their
+    command, so what this process can import is what that one can import. If
+    that ever stops being true this check has to move to the worker and come
+    back over the wire; the assumption is load-bearing and is written down for
+    that reason.
+
+    **And the answer is expected to be no.** ``[transcription]`` is left out of
+    the image on purpose - ``docker/Dockerfile`` says why: faster-whisper carries
+    the CTranslate2 runtime and downloads weights on first use, and on this
+    deployment transcription runs on the host, where the GPU is. So an asset
+    ingested from this page reaches ``STORED`` in the stack and is carried the
+    rest of the way from the host venv, which does have it. Measured
+    2026-10-02: absent in both containers, present in ``.venv``.
+
+    That is a deliberate split and not a defect, but it is a split this page has
+    to show. Without this check "Transcribe it" is a button that queues a task,
+    is refused by a provider that was never meant to be there, moves nothing and
+    writes nothing on the card - the exact shape of the complaint this page was
+    built to answer.
+    """
+    import importlib.util
+
+    return importlib.util.find_spec("faster_whisper") is not None
+
+
+def _no_transcriber(asset: Asset) -> str:
+    """What to do about an asset the stack cannot transcribe, with its id in it.
+
+    Per-asset because the remedy is a command that needs the id, and a sentence
+    that makes the operator go and find it is a sentence that gets ignored.
+    """
+    return (
+        "The bytes are stored. Transcription is not in the worker image on "
+        "purpose - it runs on the host, where the GPU is - so carry this one "
+        f"there: python -m cros.cli.assets --advance {asset.id}. Moments and "
+        "the cut follow from it, and this page will show them."
+    )
+
+
 def _cut_refusal(session: Session, asset: Asset) -> str | None:
     """Why this indexed asset cannot be cut right now, in the worker's own words.
 
@@ -174,6 +227,23 @@ def _cut_refusal(session: Session, asset: Asset) -> str | None:
     if plan.can_cut:
         return None
     return plan.refusal or "The cut planner refused, without saying why."
+
+
+def _refusal(session: Session, asset: Asset) -> str | None:
+    """Why this asset's next step would refuse if it were asked for, or None.
+
+    Two states can refuse while leaving the asset exactly where the step table
+    expects it, which is what makes them invisible to a table keyed on state
+    alone - and a button that queues a refusal is the complaint this page
+    answers. ``STORED`` refuses when the image has no transcriber; ``INDEXED``
+    refuses when the planner has nothing left to cut.
+    """
+    state = str(asset.state)
+    if state == AssetState.STORED and not _can_transcribe():
+        return _no_transcriber(asset)
+    if state == AssetState.INDEXED:
+        return _cut_refusal(session, asset)
+    return None
 
 
 def _clip_step(state: str) -> Step | None:
@@ -203,10 +273,13 @@ def _clip_json(clip: Clip) -> dict[str, Any]:
 
 
 def _asset_json(
-    asset: Asset, *, moments: int, clips: list[Clip], cut_refusal: str | None = None
+    asset: Asset, *, moments: int, clips: list[Clip], refusal: str | None = None
 ) -> dict[str, Any]:
     step = _asset_step(str(asset.state))
-    if step is not None and cut_refusal is not None:
+    # A refusal takes the button away. The state tables cannot see these:
+    # one is a row the planner reads, the other is a package the image
+    # lacks, and both leave the asset exactly where the table expects it.
+    if step is not None and refusal is not None:
         step = None
     extra = asset.extra or {}
     return {
@@ -230,7 +303,7 @@ def _asset_json(
         "moments": moments,
         "clips": [_clip_json(clip) for clip in clips],
         "next": {"label": step.label, "task": step.task} if step else None,
-        "waiting_for": cut_refusal or _ASSET_WAITS.get(str(asset.state)),
+        "waiting_for": refusal or _ASSET_WAITS.get(str(asset.state)),
     }
 
 
@@ -249,9 +322,7 @@ def _read(limit: int = 30) -> list[dict[str, Any]]:
                 asset,
                 moments=len(moment_store.for_asset(session, asset_id=asset.id)),
                 clips=clip_store.for_asset(session, asset.id),
-                cut_refusal=(
-                    _cut_refusal(session, asset) if str(asset.state) == AssetState.INDEXED else None
-                ),
+                refusal=_refusal(session, asset),
             )
             for asset in assets
         ]
@@ -416,8 +487,7 @@ def step(
             # again against the rows as they are now. A tab open since before
             # the asset was cut would otherwise queue a cut to be refused in
             # the worker, where nobody reads the answer.
-            if state == AssetState.INDEXED:
-                refused = _cut_refusal(session, asset)
+            refused = _refusal(session, asset)
         else:
             clip = session.get(Clip, entity_id)
             if clip is None:

@@ -74,6 +74,46 @@ the planner would cut, and otherwise the planner's own refusal is printed. On
 this machine that means **both `INDEXED` assets correctly show no button** -
 they are the two the sweeper has been re-asking at `attempt: 3` since the 30th.
 
+### ⚠️ The montage cannot make a clip from new footage at all, and the page found it
+
+Proving the ingest path on the live stack found the thing that matters most this
+session. A 1 MB public test video through `POST /montage/ingest`:
+**`REGISTERED -> DOWNLOADING -> STORED`**, 991,017 bytes in MinIO, asset
+`01a0fe8b-49d2-7802-a747-6f17c1dfefdd` - the route, the SSRF-checked fetch, the
+upload and the dispatch all real. Then:
+
+```
+pipeline.step_refused  state=STORED
+  faster-whisper is not installed, so nothing can be transcribed
+  (provider='faster-whisper', remediation="pip install 'cros[transcription]'")
+```
+
+**`faster_whisper` is absent from both the `api` and the `worker` container and
+present in the host venv** - `api` and `worker` share `*app-base`, so it is one
+image and one absence.
+
+**And it is absent on purpose.** `docker/Dockerfile` says so in as many words:
+faster-whisper carries the CTranslate2 runtime and downloads weights on first
+use, "and on this deployment transcription runs on the host where the GPU is".
+So this is a deliberate split, not a defect - the first read of it here called
+it a broken pipeline and was wrong.
+
+What it *does* mean for "everything from the dashboard" is concrete: **the stack
+can drive every montage step except one.** An asset taken in from the page
+reaches `STORED` and has to be carried past transcription from the host venv.
+The page says that now, with the command and the id in it, rather than drawing a
+"Transcribe it" the worker would refuse:
+`python -m cros.cli.assets --advance <asset-id>`.
+
+Closing that split is a real choice and the operator's: put the extra in the
+image and lose the GPU, or give the page something host-side it can reach.
+`_can_transcribe()` and `_refusal()` are where the answer would land.
+
+The test asset from the proof is `01a0fe8b-49d2-7802-a747-6f17c1dfefdd`, sitting
+at `STORED` with its bytes in MinIO - advance it from the host to watch the rest
+of the chain, or discard it with
+`python -m cros.cli.assets --discard 01a0fe8b-49d2-7802-a747-6f17c1dfefdd --reason "..."`.
+
 **What it deliberately does not do.** No file drop: `ingest_asset` reads a path
 in the *worker's* filesystem and no media volume is shared with `api`, so a drop
 zone would need either that volume or a staged-key branch in `ingest_asset`.

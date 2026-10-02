@@ -32,6 +32,42 @@ for is behind that link, so it is readable without opening anything. It was
 briefly drawn in the panel over the buttons as well; that put the same link on
 screen twice and was removed. One copy, in the card.
 
+## Five pages, one bar
+
+`NAV_PAGES` in `board.py` is the whole operator surface and the bar is drawn by
+`_nav` on every page, in pipeline order: **Board** (decide a campaign),
+**Montage** (`api/montage.py` - footage to clips), **Clips** (watch and decide
+one), **Earnings**, **Accounts**. Adding a page means adding it to `NAV_PAGES`
+*and* to `_rendered()` in `tests/unit/test_board_page.py`, which is what holds
+every page to the one-bar rule. `_WORDMARK` beside `NAV_PAGES` is the one place
+`LILK'S CLIPPING` is spelled.
+
+## A button must not queue a refusal
+
+The complaint that produced the montage page on 2026-10-02 was *"approve et
+rejected ne font rien ne cree pas"*, and the lesson generalises: **a press that
+dispatches a task the worker will refuse is indistinguishable, on screen, from a
+dead button.** Two ways a state table lies about that, both live:
+
+- **a row the planner would refuse.** An asset stays at `INDEXED` after its
+  first clip - there is no "indexed and cut" - so a table keyed on state offers
+  "Cut it into clips" for ever. `montage._cut_refusal` asks
+  `clip_tasks.cut_plan_for`, the same function the worker asks, and prints its
+  refusal. Never write a second predicate beside a planner; call the planner.
+- **a provider the image does not have.** `[transcription]` is left out of the
+  image on purpose (`docker/Dockerfile`: it runs on the host, where the GPU is),
+  so "Transcribe it" would be refused by a provider never meant to be there.
+  `montage._can_transcribe` answers it, and the card names the host command and
+  the asset id instead.
+
+`montage._refusal` is the one place that answers "would this asset's next step
+refuse", and both the page and `POST /montage/step` go through it - the route
+re-asks, because a tab can be a day old.
+
+**And a slow press needs to look like one.** A campaign gate walk is ~25 minutes
+of local `llama3.1` and the board shows nothing while it runs; that is the
+feedback half of the same complaint, measured and not yet built.
+
 ## Card and panel are rendered in two different places
 
 - **The card** is server-rendered Python f-strings (`_card`, `_materials`,
