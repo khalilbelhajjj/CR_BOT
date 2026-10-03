@@ -1,5 +1,114 @@
 # Resume here
 
+## The twenty-five minutes behind Approve are on the card - 21:50 on the 3rd
+
+**Thirty-third session, one item: the feedback half of "approve et rejected ne
+font rien", which the previous session measured and deliberately left. The
+board now says a gate walk is running, which step, and since when.**
+
+The press was never broken - that was proven on a real campaign on the 2nd:
+applied, dispatched, 37 local `llama3.1` calls, twenty-five minutes of gates.
+What was broken is that for all twenty-five minutes the card drew a **neutral
+pill, an empty button row and no other word**, which on screen is a dead
+button. `ETHICAL_REVIEW` was in neither `_WAITING_LOOK` nor `_DEAD_LOOK`, so it
+took the same colour as a campaign nobody had opened.
+
+### What is on the page now
+
+- **`_GATE_STEPS`** - the five walking states with what each one is doing,
+  **read twice rather than listed twice**: it feeds `STATE_WORDS`, so the pill
+  reads `checking the ethics` instead of falling back to the enum, and it feeds
+  `_walk`.
+- **`_RUNNING_LOOK`**, the pill class that was missing. The comment above
+  `_WAITING_LOOK` claimed three classes and meant four.
+- **`_walk`** - the one answer to "is work running here, which step, since
+  when". `_walk_cell` draws it in the card body above the materials, with a
+  `<time class="updated">` that **inherits the existing `paintUpdated`
+  painter**, so a tab nobody touches says "4m ago" after four minutes.
+- **The sentence that was actually missing**: *Nothing to press until it
+  finishes - a walk is minutes, not seconds.* No figure in it on purpose.
+  Twenty-five minutes was one walk on one machine; a number on the page would
+  outlive its measurement and "minutes, not seconds" cannot go stale.
+- **`running` on every row of `board.json`**, `None` when nothing is in flight.
+  A script reading the whole board is the reader most likely to mistake a walk
+  for a stall.
+- **The panel prints the server's `says`** and composes nothing. Every figure
+  on this page is server-rendered for one reason - a client that re-derived any
+  of it would be the second renderer the board has never had - and the walk is
+  not where that starts.
+- **An applied press polls eagerly for half an hour.** It is the one press on
+  this page that takes that long.
+
+### The open card re-asks for itself, and that needed a guard
+
+`busy()` refuses to reload the board while a panel is open, on purpose: one of
+those panels holds a clearance reason, the only record of why a flag was
+released. **That refusal is also exactly the position a press creates** - panel
+open, gates running, a page that has promised not to reload. So the open card
+re-asks for itself every 20s while `row.running` is set, and the step and its
+clock advance under the cursor.
+
+⚠️ **The timer must not be armed over a closed panel.** `draw` sets
+`panel.hidden = false` at the top and the timer is armed at the bottom of the
+`render` that same call reaches, so a Close pressed *while the fetch was in
+flight* got undone twenty seconds later - the card back on screen, button still
+reading "Decide". The close handler clears the timers that exist; it cannot
+clear one that does not exist yet. Found by reading the commit back, not by a
+failure. Fixed, and the ordering is asserted against the served markup.
+
+### What holds it down
+
+- **`test_every_state_is_classified_so_a_new_gate_cannot_be_silently_neutral`**
+  asserts every `CampaignState` by name against the four looks. A sixth gate
+  state fails it until somebody chooses the look - which is the whole defect,
+  prevented rather than re-found.
+- Placement and escaping in `tests/unit/test_board_page.py` (no database), the
+  payload contract in `tests/integration/test_board.py` (PostgreSQL). A test
+  cannot see the panel's DOM; what is pinned there is the payload it draws from.
+
+### Proven, and on what
+
+**On a real row**, not a fixture: campaign `01a0fe63-a7b1-707d-b1c2-59881044fd6b`
+(*Geezerbomb - All I Got*, with a Google Docs materials link) pulled out of the
+live database, its state swapped **in memory only** and the card re-rendered at
+each of three gates - right word, right timestamp, materials still drawn, and
+no walk line at `REVIEW_REQUIRED`.
+
+**On the served page**, not the build log: `api` rebuilt, `_RUNNING_LOOK` found
+inside the container, and `.pill.run`, `walkTimers`, the guard-before-arm
+ordering and `role="status"` all read back off
+`curl http://127.0.0.1:8000/board`.
+
+**On the live JSON**: all **185 real rows carry `running`**, every one `null` -
+correct, because nothing is mid-walk right now. The live board is 174
+`REVIEW_REQUIRED`, 4 `ABANDONED`, 3 `REJECTED_ETHICAL`, 3 `RECOMMENDED`, 1
+`ACTIVE`.
+
+⚠️ **Not seen with eyes.** The Chrome extension was not connected, so the
+spinner, the breathing pill dot and the line's layout are asserted in markup
+and **not looked at**. A page rendered from real rows with three walks in
+flight is at
+`…/scratchpad/walk.html` (session scratchpad) if it is worth opening. The
+`prefers-reduced-motion` branch is likewise written and unobserved.
+
+Gate: **3245 passed, 1 skipped**, exit 0; `mypy src scripts` clean on 250
+files; `ruff check` and `ruff format --check` clean on 401.
+
+### Still open, unchanged by this
+
+- **169 of 173 campaigns are parked on an incomplete spec**, every one *N
+  clause(s) could not be parsed*. At twenty-five minutes of gates per Approve
+  that is ~20 hours of press-and-wait. The feedback above makes the wait
+  legible; it does not shorten it. **That backlog, not the button, is the next
+  real problem.**
+- **The montage page's own list**, in order: a second cut on an already-cut
+  asset (needs a moment picker - the planner's refusal says *another one is a
+  command somebody types*); then the file drop; then the scraping half.
+- **Transcription is out of the image on purpose** and that split is the
+  operator's call to close. Test asset `01a0fe8b-49d2-7802-a747-6f17c1dfefdd`
+  is still at `STORED` with its bytes in MinIO.
+
+
 ## The montage has a page, and "Approve does nothing" was measured - 22:45 on the 2nd
 
 **Same session, later: the operator reported that Approve and Reject do nothing

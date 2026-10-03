@@ -64,9 +64,31 @@ dead button.** Two ways a state table lies about that, both live:
 refuse", and both the page and `POST /montage/step` go through it - the route
 re-asks, because a tab can be a day old.
 
-**And a slow press needs to look like one.** A campaign gate walk is ~25 minutes
-of local `llama3.1` and the board shows nothing while it runs; that is the
-feedback half of the same complaint, measured and not yet built.
+**And a slow press needs to look like one.** A campaign gate walk is ~25
+minutes of local `llama3.1`, and the board used to show nothing at all while it
+ran - the same neutral pill as a campaign nobody had opened, plus `buttons:
+[]`. That is why the press looked dead. Built on 2026-10-03:
+
+- `_GATE_STEPS` names the five walking states and what each is doing, and is
+  read twice rather than listed twice - it feeds `STATE_WORDS` (the pill's
+  word) and `_walk` (the card line and the JSON).
+- `_walk` is the one answer to "is work running here, which step, since when",
+  and the panel prints its `says` rather than composing a sentence from `state`
+  and `last_update`. **This page has one renderer.** Every figure on a card is
+  server-rendered for that reason; the walk is not where a second one starts.
+- `running` is on every row of `board.json`, not only the opened card: a script
+  reading the board is the reader most likely to mistake a walk for a stall.
+- **The open card re-asks for itself every 20s while a walk runs.** `busy()`
+  refuses to reload the board over an open panel on purpose - one can hold a
+  half-typed clearance reason - and that is exactly the position a press
+  creates. The timer is cleared on every path that replaces the panel, and it
+  is **not armed over a closed panel**: `draw` un-hides at the top, so a timer
+  armed by a fetch that resolved after a Close would reopen the card by itself.
+
+Every `CampaignState` is classified by name in
+`test_every_state_is_classified_so_a_new_gate_cannot_be_silently_neutral`, so a
+sixth gate state cannot inherit the neutral pill by default - it fails the test
+until somebody chooses its look.
 
 ## Card and panel are rendered in two different places
 
