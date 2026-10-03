@@ -953,3 +953,14 @@ def test_an_open_card_redraws_itself_while_a_walk_runs() -> None:
     # And an applied press polls eagerly for long enough to cover a walk,
     # rather than the fifteen seconds the idle poll would take to notice.
     assert "eagerUntil = Date.now() + 1800000" in html
+
+
+def test_a_redraw_does_not_reopen_a_card_the_operator_just_closed() -> None:
+    """``draw`` un-hides the panel, so a timer armed after a Close would put
+    the card back on screen twenty seconds later with the button still reading
+    "Decide". The close handler clears the timers that exist; this is the one
+    it cannot reach - armed by a fetch that resolved after the close."""
+    html = page._page(BoardPage(rows=[], counts={}, bucket="open", total=0), BoardPulse())
+    armed = html.index("walkTimers.set(card")
+    guard = html.rindex("if (!panel.hidden) {", 0, armed)
+    assert guard < armed

@@ -1359,7 +1359,7 @@ def _page(page: BoardPage, beat: BoardPulse) -> str:
     color:var(--soft);
   }}
   .walk b{{color:var(--run);font-weight:600}}
-  .walk .updated{{color:var(--run);margin-left:0}}
+  .walk .updated{{color:var(--run);margin-left:0;font-size:inherit}}
   .spin{{
     flex:0 0 auto;width:.7rem;height:.7rem;border-radius:50%;
     border:2px solid color-mix(in srgb,var(--run) 30%,transparent);
@@ -1566,6 +1566,7 @@ function render(card, panel, data) {{
   if (run) {{
     const walk = document.createElement('p');
     walk.className = 'walk';
+    walk.setAttribute('role', 'status');
     const spin = document.createElement('span');
     spin.className = 'spin';
     spin.setAttribute('aria-hidden', 'true');
@@ -1573,7 +1574,14 @@ function render(card, panel, data) {{
     text.textContent = run.says + ' Started ' + relTime(run.since) + '.';
     walk.append(spin, text);
     panel.appendChild(walk);
-    walkTimers.set(card, setTimeout(() => draw(card), WALK_MS));
+    // Not over a closed panel. `draw` un-hides the panel at the top, so a
+    // timer armed by a fetch that resolved *after* the operator pressed Close
+    // would reopen the card on its own, twenty seconds later, with the button
+    // still reading "Decide". The close handler clears the timers that exist;
+    // this is the one it cannot reach.
+    if (!panel.hidden) {{
+      walkTimers.set(card, setTimeout(() => draw(card), WALK_MS));
+    }}
   }}
 
   const acts = document.createElement('div');
