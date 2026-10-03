@@ -82,9 +82,28 @@ BUCKETS: tuple[tuple[str, str], ...] = (
     ("all", "All"),
 )
 
+#: The states a campaign is in *while the gate walk is running*, in the order
+#: it walks them, each with what it is doing. Measured on this machine on
+#: 2026-10-02: one Approve is twenty-five minutes and 37 ``llama3.1`` calls at
+#: 38-78s each, and for all twenty-five minutes the board drew a neutral pill,
+#: an empty button row and nothing else. That is the whole of "approve ne fait
+#: rien" - the press worked, the walk ran, and the page never said so.
+#:
+#: One dict, read twice: it is the pill's word (through ``STATE_WORDS`` below)
+#: and the walk line's step. Two lists of the same five states would be two
+#: lists to remember on the day a sixth is added.
+_GATE_STEPS: dict[str, str] = {
+    "ETHICAL_REVIEW": "checking the ethics",
+    "LEGAL_REVIEW": "checking the law",
+    "RISK_REVIEW": "checking the risk",
+    "ELIGIBILITY_CHECK": "checking we are eligible",
+    "SCORING": "pricing it",
+}
+
 #: How a state reads to a person, where the enum's own word would mislead. Only
 #: the ones that need it: ``ACTIVE`` and ``COMPLETED`` say what they mean.
 STATE_WORDS: dict[str, str] = {
+    **_GATE_STEPS,
     "DISCOVERED": "found, unread",
     "DEDUPED": "unread",
     "PARSED": "read",
@@ -99,10 +118,13 @@ STATE_WORDS: dict[str, str] = {
     "REJECTED_RISK": "refused, risk",
 }
 
-#: Which colour a state's pill takes. Three classes, not twenty-two: a person
-#: scanning wants "mine to answer" / "running" / "over", and a palette with one
-#: entry per state is a legend to memorise.
+#: Which colour a state's pill takes. Four classes, not twenty-two: a person
+#: scanning wants "mine to answer" / "working on it" / "over" / "nothing to do
+#: about it yet", and a palette with one entry per state is a legend to
+#: memorise. ``_RUNNING_LOOK`` was the missing one - a gate walk used to take
+#: the same neutral pill as a campaign nobody had looked at.
 _WAITING_LOOK = ("REVIEW_REQUIRED", "RECOMMENDED", "HUMAN_APPROVED", "MANUAL_JOIN_REQUIRED")
+_RUNNING_LOOK = tuple(_GATE_STEPS)
 _DEAD_LOOK = (
     "REJECTED_ETHICAL",
     "REJECTED_LEGAL",
@@ -211,6 +233,11 @@ def _row_json(row: BoardRow) -> dict[str, Any]:
         ],
         "unparsed_clauses": list(row.view.unparsed_clauses),
         "listing_facts": [{"label": label, "value": value} for label, value in row.listing_facts],
+        # Whether a gate walk is running on this campaign, which step, and
+        # since when - ``None`` when nothing is in flight. On every row rather
+        # than only on the opened card, because a script polling the board is
+        # the reader most likely to mistake a walk for a stall.
+        "running": _walk(row),
         "materials": [{"label": label, "url": url} for label, url in row.materials],
         "score": _score_json(row),
     }
@@ -786,6 +813,7 @@ _BASE_CSS = """  :root {
     --wait: #fbbf24; --waitbg: rgba(251, 191, 36, 0.15);
     --calm: #818cf8; --calmbg: rgba(129, 140, 248, 0.15);
     --dead: #64748b; --deadbg: rgba(100, 116, 139, 0.15);
+    --run: #38bdf8; --runbg: rgba(56, 189, 248, 0.15);
     --bad: #fb7185; --badbg: rgba(251, 113, 133, 0.15);
   }
   *{box-sizing:border-box}
@@ -896,9 +924,73 @@ def _score_cell(row: BoardRow) -> str:
 
 
 def _pill(row: BoardRow) -> str:
-    look = "wait" if row.state in _WAITING_LOOK else "dead" if row.state in _DEAD_LOOK else "calm"
+    if row.state in _WAITING_LOOK:
+        look = "wait"
+    elif row.state in _RUNNING_LOOK:
+        look = "run"
+    elif row.state in _DEAD_LOOK:
+        look = "dead"
+    else:
+        look = "calm"
     word = STATE_WORDS.get(row.state, row.state.replace("_", " ").lower())
     return f'<span class="pill {look}" title="{_e(row.state)}">{_e(word)}</span>'
+
+
+#: What the page says while a walk is running, in one sentence beside the step.
+#: The second half is the half that was missing: ``buttons: []`` on a card that
+#: looked exactly like a card whose buttons were broken is what the complaint
+#: was about, and "nothing to press" is a different fact from "nothing works".
+#: No figure in it on purpose - twenty-five minutes was one walk on one machine
+#: and a number on the page would outlive the measurement. "Minutes, not
+#: seconds" is the part that cannot go stale.
+_WALK_NOTE = "Nothing to press until it finishes - a walk is minutes, not seconds."
+
+
+def _walk(row: BoardRow) -> dict[str, str] | None:
+    """The gate walk in flight on this campaign, or ``None``.
+
+    The one place that answers "is work running on this campaign, which step,
+    since when", and every reader goes through it: the card draws it, the JSON
+    carries it, and the panel prints the sentence rather than composing one -
+    the page has one renderer and the board is not where a second one starts.
+
+    ``last_update`` is ``Campaign.state_changed_at``, so it is the moment this
+    *step* began rather than the moment the operator pressed Approve. That is
+    the more useful of the two while a walk is advancing, and the press is in
+    the audit log either way.
+    """
+    step = _GATE_STEPS.get(row.state)
+    if step is None:
+        return None
+    since = row.last_update or row.discovered_at
+    return {
+        "state": row.state,
+        "step": step,
+        "since": since.isoformat(),
+        "says": f"{step[0].upper()}{step[1:]}. {_WALK_NOTE}",
+    }
+
+
+def _walk_cell(row: BoardRow) -> str:
+    """The walk as a line in the card body, with a clock the viewer paints.
+
+    ``class="updated"`` on the ``<time>`` is not decoration: ``paintUpdated``
+    selects ``time.updated[datetime]`` and this inherits that painter, so the
+    line says "4m ago" after four minutes on a tab nobody has touched. A walk
+    is minutes long, which is exactly how long a baked-in timestamp stays true.
+    """
+    walk = _walk(row)
+    if walk is None:
+        return ""
+    step = _e(walk["step"])
+    since = _e(walk["since"])
+    note = _e(_WALK_NOTE)
+    return (
+        '<p class="walk"><span class="spin" aria-hidden="true"></span>'
+        f"<span><b>{step}</b>, started "
+        f'<time class="updated" datetime="{since}" title="{since}"></time>. '
+        f"{note}</span></p>"
+    )
 
 
 def _chips(row: BoardRow) -> str:
@@ -1031,6 +1123,7 @@ def _card(row: BoardRow, now: datetime) -> str:
   <h2>{_e(row.title)}</h2>
   {_rate_cell(row)}
   {_score_cell(row)}
+  {_walk_cell(row)}
   <div class="chips">{_chips(row)}</div>
   {summary}
   {review}
@@ -1245,6 +1338,39 @@ def _page(page: BoardPage, beat: BoardPulse) -> str:
     opacity:1;box-shadow:0 0 0 3px color-mix(in srgb, var(--wait) 25%, transparent);
   }}
   .pill.dead{{background:var(--deadbg);color:var(--dead)}}
+  /* A walk in flight, picked out of forty rows without reading a word. The
+     dot breathes rather than spins: one moving thing per card, and the card
+     body already has the spinner. */
+  .pill.run{{background:var(--runbg);color:var(--run);font-weight:500}}
+  .pill.run::before{{opacity:1;animation:breathe 1.8s ease-in-out infinite}}
+  @keyframes breathe{{
+    0%,100%{{opacity:.35;transform:scale(.8)}}
+    50%{{opacity:1;transform:scale(1.15)}}
+  }}
+
+  /* What is running, which step, since when. Full width and above the
+     materials, because while it is true it is the only thing on the card that
+     has changed since the operator last looked. */
+  .card>.walk{{grid-column:1/-1}}
+  .walk{{
+    display:flex;gap:.5rem;align-items:baseline;margin:.1rem 0 0;
+    padding:.45rem .7rem;border-radius:.5rem;font-size:.78rem;
+    background:var(--runbg);border:1px solid color-mix(in srgb,var(--run) 35%,transparent);
+    color:var(--soft);
+  }}
+  .walk b{{color:var(--run);font-weight:600}}
+  .walk .updated{{color:var(--run);margin-left:0}}
+  .spin{{
+    flex:0 0 auto;width:.7rem;height:.7rem;border-radius:50%;
+    border:2px solid color-mix(in srgb,var(--run) 30%,transparent);
+    border-top-color:var(--run);animation:turn .9s linear infinite;
+    align-self:center;
+  }}
+  @keyframes turn{{to{{transform:rotate(360deg)}}}}
+  /* A laptop set to reduce motion gets the same two facts and no movement. */
+  @media (prefers-reduced-motion:reduce){{
+    .spin,.pill.run::before{{animation:none}}
+  }}
   .card>h2{{
     grid-column:1;align-self:center;
     margin:0;font-size:1rem;font-weight:600;line-height:1.3;color:var(--ink);
@@ -1386,9 +1512,34 @@ async function call(url, body) {{
 
 function say(card, text) {{ card.querySelector('.msg').textContent = text || ''; }}
 
+// ===========================================================================
+// An open card redraws itself while a gate walk is running
+//
+// `busy()` below refuses to reload the board while a panel is open - one of
+// those panels can hold a half-typed clearance reason, which is the only
+// record of why a flag was released. That refusal is right and it is also
+// exactly the position the operator is in after pressing Approve: panel open,
+// twenty-five minutes of gates running, and a page that has promised not to
+// reload. So the open card re-asks for itself instead, and the step and its
+// clock advance under the cursor.
+//
+// Only while `row.running` is set, so a card parked at REVIEW_REQUIRED costs
+// one request when it is opened and none after. Cleared on every path that
+// replaces the panel's contents - `ask()` above all, which is the one with
+// something typed in it.
+// ===========================================================================
+const WALK_MS = 20000;
+const walkTimers = new Map();
+
+function stopWalk(card) {{
+  const t = walkTimers.get(card);
+  if (t !== undefined) {{ clearTimeout(t); walkTimers.delete(card); }}
+}}
+
 async function draw(card) {{
   const id = card.dataset.id;
   const panel = card.querySelector('.panel');
+  stopWalk(card);
   panel.hidden = false;
   panel.innerHTML = '<p class="msg">Reading…</p>';
   try {{
@@ -1405,6 +1556,25 @@ function render(card, panel, data) {{
   const pre = document.createElement('pre');
   pre.textContent = [...(data.notes || []), data.card || ''].join('\\n\\n');
   panel.appendChild(pre);
+
+  // The walk, when one is running: the server's own sentence, not one composed
+  // here. `data.row.running.says` names the step and says that there is
+  // nothing to press - which is the difference between this card and a card
+  // whose buttons are broken, and that difference is the complaint this
+  // answers. The clock is painted by `relTime`, like the card's.
+  const run = (data.row || {{}}).running;
+  if (run) {{
+    const walk = document.createElement('p');
+    walk.className = 'walk';
+    const spin = document.createElement('span');
+    spin.className = 'spin';
+    spin.setAttribute('aria-hidden', 'true');
+    const text = document.createElement('span');
+    text.textContent = run.says + ' Started ' + relTime(run.since) + '.';
+    walk.append(spin, text);
+    panel.appendChild(walk);
+    walkTimers.set(card, setTimeout(() => draw(card), WALK_MS));
+  }}
 
   const acts = document.createElement('div');
   acts.className = 'acts';
@@ -1436,7 +1606,11 @@ async function press(card, panel, actionId) {{
     const out = await call('/board/press', {{action_id: actionId}});
     say(card, out.message);
     if (out.question) {{ ask(card, panel, out.question); return; }}
-    if (out.applied) {{ setTimeout(() => draw(card), 400); }}
+    // An applied press is the start of a gate walk, and a walk is ~25 minutes
+    // of local llama3.1. Poll eagerly for long enough to cover one, so the
+    // board redraws the moment it ends rather than up to fifteen seconds
+    // later - this is the one press on the page that takes that long.
+    if (out.applied) {{ eagerUntil = Date.now() + 1800000; setTimeout(() => draw(card), 400); }}
     else {{ draw(card); }}
   }} catch (err) {{
     say(card, String(err.message || err));
@@ -1445,6 +1619,7 @@ async function press(card, panel, actionId) {{
 }}
 
 function ask(card, panel, question) {{
+  stopWalk(card);
   panel.innerHTML = '';
   const p = document.createElement('pre');
   p.textContent = question.text;
@@ -1481,6 +1656,7 @@ document.querySelectorAll('button.open').forEach(btn => {{
     const card = btn.closest('.card');
     const panel = card.querySelector('.panel');
     if (!panel.hidden) {{
+      stopWalk(card);
       panel.hidden = true; panel.innerHTML = ''; btn.textContent = 'Decide'; return;
     }}
     btn.textContent = 'Close';

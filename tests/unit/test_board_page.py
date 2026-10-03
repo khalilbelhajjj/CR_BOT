@@ -33,6 +33,7 @@ from cros.api import board as page
 from cros.control.views import BoardPage, BoardPulse, BoardRow, CampaignView
 from cros.control.web import WEB_CHAT_ID, WebNotifier
 from cros.core.domain.enums import (
+    CampaignState,
     ConfidenceLevel,
     ContentType,
     SaturationLevel,
@@ -827,3 +828,128 @@ class TestTheRefusalNamesSomethingSettable:
         assert named, detail
         for variable in named:
             assert variable.removeprefix("CROS_").lower() in Settings.model_fields
+
+
+# =============================================================================
+# A gate walk in flight, which was twenty-five minutes of nothing on screen
+#
+# Measured on 2026-10-02: Approve on a real campaign applied, dispatched, and
+# ran 37 local `llama3.1` calls over twenty-five minutes - and the board drew a
+# neutral pill, `buttons: []` and no other word for the whole of it. On screen
+# that is indistinguishable from a button that did nothing, which is what the
+# operator reported. What is held down here is the difference.
+# =============================================================================
+
+
+def test_a_running_gate_walk_is_not_drawn_like_a_campaign_nobody_has_touched() -> None:
+    running = page._pill(_row(state="ETHICAL_REVIEW"))
+    idle = page._pill(_row(state="PARSED"))
+    assert "pill run" in running
+    assert "pill run" not in idle
+    assert "pill calm" in idle
+
+
+def test_every_state_is_classified_so_a_new_gate_cannot_be_silently_neutral() -> None:
+    """The test that stops this regressing the next time a state is added.
+
+    ``_RUNNING_LOOK`` exists because ``ETHICAL_REVIEW`` fell through to the
+    neutral pill, and a sixth gate state added to the enum would fall through
+    exactly the same way. So every member of ``CampaignState`` is accounted
+    for by name here: adding one means choosing its look, in the same commit.
+    """
+    calm = {
+        "DISCOVERED",
+        "DEDUPED",
+        "PARSED",
+        "ACTIVE",
+        "COMPLETED",
+    }
+    classified = set(page._WAITING_LOOK) | set(page._RUNNING_LOOK) | set(page._DEAD_LOOK) | calm
+    assert {state.value for state in CampaignState} == classified
+
+
+def test_every_running_state_has_a_word_for_what_it_is_doing() -> None:
+    for state in page._RUNNING_LOOK:
+        assert page.STATE_WORDS[state] != state.replace("_", " ").lower()
+        assert page._GATE_STEPS[state]
+
+
+def test_the_card_says_which_step_is_running_and_since_when() -> None:
+    since = NOW - timedelta(minutes=12)
+    card = page._card(_row(state="ETHICAL_REVIEW", last_update=since), NOW)
+    assert "checking the ethics" in card
+    # The moment, as a machine-readable attribute rather than a baked-in
+    # "12m ago" - a walk is minutes long, which is exactly how long a rendered
+    # duration stays true on a tab nobody has touched.
+    assert f'datetime="{since.isoformat()}"' in card
+    # And it inherits the painter that turns that into words, which selects on
+    # this class. A <time> with no class would render as an empty element.
+    assert 'class="updated"' in card
+
+
+def test_the_card_says_there_is_nothing_to_press_rather_than_just_going_quiet() -> None:
+    """The actual complaint: the press worked and the card looked broken."""
+    card = page._card(_row(state="SCORING", last_update=NOW), NOW)
+    assert "Nothing to press until it finishes" in card
+    assert "minutes, not seconds" in card
+
+
+def test_a_card_with_no_walk_running_prints_no_walk_line() -> None:
+    for state in ("REVIEW_REQUIRED", "PARSED", "ACTIVE", "HUMAN_REJECTED"):
+        card = page._card(_row(state=state, last_update=NOW), NOW)
+        assert 'class="walk"' not in card, state
+
+
+def test_the_walk_is_one_answer_the_card_and_the_panel_both_read() -> None:
+    """The panel prints ``says``; it does not compose a sentence of its own.
+
+    Every other thing on this page is rendered once, on the server - the rate
+    and its unit, the pill, the estimate caveat - and a client that re-derived
+    the walk from ``state`` and ``last_update`` would be the second renderer
+    this page has never had.
+    """
+    row = _row(state="LEGAL_REVIEW", last_update=NOW - timedelta(minutes=3))
+    walk = page._walk(row)
+    assert walk is not None
+    assert walk["step"] == "checking the law"
+    assert walk["since"] == (NOW - timedelta(minutes=3)).isoformat()
+    assert walk["says"].startswith("Checking the law.")
+    assert "Nothing to press" in walk["says"]
+    assert page._row_json(row)["running"] == walk
+
+
+def test_a_walk_is_timed_from_the_step_not_from_the_press() -> None:
+    """``last_update`` is ``state_changed_at``, so it moves at every gate.
+
+    Which is the more useful of the two while a five-step walk advances: "the
+    ethics gate has been running four minutes" is actionable and "you pressed
+    Approve twenty minutes ago" is not. The press is in the audit log.
+    """
+    row = _row(state="RISK_REVIEW", last_update=NOW - timedelta(minutes=4))
+    walk = page._walk(row)
+    assert walk is not None
+    assert walk["since"] == (NOW - timedelta(minutes=4)).isoformat()
+
+
+def test_a_campaign_that_has_never_moved_dates_its_walk_from_discovery() -> None:
+    """Rather than crashing on ``None``, or printing an empty ``datetime``."""
+    walk = page._walk(_row(state="SCORING", last_update=None))
+    assert walk is not None
+    assert walk["since"] == (NOW - timedelta(days=1)).isoformat()
+
+
+def test_the_board_json_says_nothing_is_running_rather_than_omitting_the_key() -> None:
+    """A reader polling the board has to be able to tell the two apart."""
+    assert page._row_json(_row(state="REVIEW_REQUIRED"))["running"] is None
+
+
+def test_an_open_card_redraws_itself_while_a_walk_runs() -> None:
+    """The board refuses to reload over an open panel, on purpose - see
+    ``busy()``. That is also the position the operator is in right after
+    pressing Approve, so the open card has to re-ask for itself."""
+    html = page._page(BoardPage(rows=[], counts={}, bucket="open", total=0), BoardPulse())
+    assert "walkTimers" in html
+    assert "stopWalk(card)" in html
+    # And an applied press polls eagerly for long enough to cover a walk,
+    # rather than the fifteen seconds the idle poll would take to notice.
+    assert "eagerUntil = Date.now() + 1800000" in html

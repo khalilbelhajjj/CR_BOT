@@ -1023,3 +1023,92 @@ class TestTheCardIsTwoButtonsAndWhatYouNeedToPressThem:
         gone = client.post(f"/board/campaign/{campaign_id}/parse", headers=_headers())
 
         assert gone.status_code == 404
+
+
+# =============================================================================
+# What the payload says while a gate walk is running
+#
+# The panel is drawn by the page's own JavaScript and no test here can see its
+# DOM, so what is pinned is the payload it is drawn from. The complaint this
+# answers is a card at ETHICAL_REVIEW with `buttons: []` and nothing else -
+# twenty-five minutes of real work that read, on screen, as a dead button.
+# =============================================================================
+
+
+class TestARunningWalkIsOnThePayloadThePanelIsDrawnFrom:
+    def test_a_campaign_mid_walk_says_which_step_and_since_when(
+        self, client: TestClient, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        session = factory()
+        try:
+            campaign_id = _campaign(session, state="ETHICAL_REVIEW")
+            session.commit()
+        finally:
+            session.close()
+        cleanup.append(campaign_id)
+
+        row = client.get(f"/board/campaign/{campaign_id}").json()["row"]
+
+        assert row["running"] is not None
+        assert row["running"]["step"] == "checking the ethics"
+        # `_campaign` writes state_changed_at an hour back, and this is the
+        # column the walk is timed from - not discovered_at, two hours back.
+        assert row["running"]["since"] == (NOW - timedelta(hours=1)).isoformat()
+        assert "Nothing to press" in row["running"]["says"]
+
+    def test_the_same_payload_offers_no_buttons_which_is_why_it_has_to_say_so(
+        self, client: TestClient, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        """The two halves of the defect, in one assertion.
+
+        `buttons: []` is correct - a walk in flight is not the operator's to
+        interrupt - and on its own it is the whole reason the card looked
+        broken. `running` is what makes the empty list legible.
+        """
+        session = factory()
+        try:
+            campaign_id = _campaign(session, state="SCORING")
+            session.commit()
+        finally:
+            session.close()
+        cleanup.append(campaign_id)
+
+        card = client.get(f"/board/campaign/{campaign_id}").json()
+
+        assert card["buttons"] == []
+        assert card["row"]["running"] is not None
+
+    def test_a_parked_campaign_carries_the_key_set_to_null(
+        self, client: TestClient, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        """A reader has to be able to tell "not running" from "old payload"."""
+        session = factory()
+        try:
+            campaign_id = _campaign(session, state="REVIEW_REQUIRED")
+            session.commit()
+        finally:
+            session.close()
+        cleanup.append(campaign_id)
+
+        row = client.get(f"/board/campaign/{campaign_id}").json()["row"]
+
+        assert "running" in row
+        assert row["running"] is None
+
+    def test_a_walk_is_on_the_rows_of_board_json_too(
+        self, client: TestClient, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        """Because the reader most likely to mistake a walk for a stall is a
+        script reading the whole board, not somebody who opened one card."""
+        session = factory()
+        try:
+            campaign_id = _campaign(session, state="LEGAL_REVIEW")
+            session.commit()
+        finally:
+            session.close()
+        cleanup.append(campaign_id)
+
+        rows = client.get("/board.json?bucket=all&limit=200").json()["rows"]
+        row = next(r for r in rows if r["campaign_id"] == str(campaign_id))
+
+        assert row["running"]["step"] == "checking the law"
