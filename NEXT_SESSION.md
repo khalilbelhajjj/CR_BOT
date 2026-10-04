@@ -1,5 +1,141 @@
 # Resume here
 
+## 194 documents are named, nothing may read one, and that is a consent question rather than a bug - 2026-10-04, night
+
+**Thirty-fifth session, third stretch. contentrewards was re-read as well, the
+ruleset table is populated, `worker` and `beat` are running and the sweeper is
+chewing the backlog. Step 3 is blocked on a decision only the operator can take,
+and it is written out below.**
+
+### The second re-read
+
+`pg_dump` first again, verified by `pg_restore -l` rather than by existing:
+`cros-before-refetch-contentrewards-20261004T160515Z.dump`, 27 tables.
+
+```
+88 parked campaign(s) with a page:
+  refetched 83    too_thin 1    unchanged 4
+  removed 20131 characters      captured 132 reference material link(s)
+```
+
+**`too_thin` is a guard working**, not a failure: `site.brief_trim_refused` fired
+twice and the pass declined to replace a brief with something suspiciously short.
+
+Not step 2 as the note had written it - that named clipping.net - but the same
+operation on the same grant shape, taken because all 94 contentrewards pages are
+under `/discover`, which is exactly what its grant scopes, and because doing it
+*after* a re-parse would have re-parked every campaign and wasted the pass.
+
+### What the two passes bought
+
+| | before both | after both |
+|---|---|---|
+| rulesets detected | 141 | **317** |
+| with a URL a fetcher could try | 76 | **194** |
+| label only, a person must find it | 116 | 121 |
+| campaigns with a fetchable document | ~60 | **117** |
+
+Hosts: `docs.google.com` 131, `drive.google.com` 47, `www.dropbox.com` 9, five
+`notion.site`/`notion.so`, `next.frame.io` 1.
+
+### Rule 2 fired on live data, and it mattered
+
+The sync after the second pass: **123 inserted, 194 refreshed - of 197 stored.**
+Three rows the detector no longer finds, kept, `last_seen_at` frozen at 15:57
+while every other row moved to 17:50.
+
+One of the two campaigns involved (`01a0b9f6`) had its reference block change
+from Google Docs + Google Drive to Notion. **Without rule 2 its Doc and its
+Drive would have left the record silently and its RULE COVERAGE would have gone
+to 100 on the strength of a scrape.** This is the exact failure the rule was
+written for and it took four days of page drift to produce.
+
+⚠️ **The consequence to own: a stale mandatory row blocks for ever.** The store
+has no delete, by design, and there is no way for a person to retire a reference
+they have established is gone. Those two campaigns can never reach coverage 100
+until something lets a human say "that document no longer exists". That is a gap,
+not a bug, and it belongs on the same surface as the one below.
+
+### The stack is running again, and the sweeper's real rate is measured
+
+`worker` and `beat` rebuilt - `models.py` had gained `CampaignExternalRuleset` -
+and **verified from inside the image** (25 models, the table, all three new
+modules), not from the build log. ollama answers from inside a container on
+`host.docker.internal`.
+
+They were built **but not started** until the refetch finished: a sweeper running
+during the pass would have spent 4-10 minutes parsing a brief that was about to
+be rewritten.
+
+First tick, measured: `swept 2, moved 1, failed 0, skipped 5`, the campaign kind
+`swept 1, moved 1`, whole tick 185s. So a parse here is **~3 minutes**, faster
+than the 4-10 the `cros-reparse` skill quotes.
+
+⚠️ **The previous section called the sweeper "the cheaper alternative" to a
+dedicated pass. That was wrong.** `CROS_SWEEPER_BATCH_SIZE=1` with
+`CROS_SWEEPER_INTERVAL_MINUTES=10` is **one campaign every ten minutes** - so 158
+at `DEDUPED` is **26 hours of pickup**, slower than the dedicated pass, and the
+sweeper's pacing rather than the model is what binds. Raising the batch is the
+only thing that makes the model the constraint; it is the operator's tuning and
+has been left alone. The sweeper is chewing: 159 -> 158 within the first tick.
+
+**The re-parse is not on step 3's critical path.** The reader works off
+`campaign_external_rulesets`, which is populated. The specs improving is worth
+having and blocks nothing.
+
+### The decision step 3 cannot start without
+
+**Nine hosts are named by the 194 fetchable rulesets. There is a live grant for
+none of them.** `fetch_grants` holds `clipping.net`, `contentrewards.com`,
+`whop.com` - the three platforms - and `GuardedReader` fetches only what a live
+grant for the host covers. So **the external-document reader cannot read one
+single document today**, and that is the consent model doing its job rather than
+failing.
+
+**And `fetch_grants` is the wrong shape for this, which is the real finding.**
+That table records *what somebody at a platform agreed to in writing* and exists
+to be evidence in a dispute. Writing a row for `docs.google.com` would be
+recording a grant nobody at Google gave, which would make the table a lie and
+destroy the only thing it is for. The project's own rule says it plainly:
+*permission to read a clipping site is not permission to read somebody's Drive.*
+
+But reading these documents is **a different act from crawling a site.** The
+brief says *Reference materials: Google Docs <link>*, and that link is the
+campaign's own instruction to go and read it. The mandate comes from the
+advertiser, not from the host.
+
+So the three ways forward, and the first is the recommendation:
+
+1. **A per-URL mandate, not a per-host grant.** The
+   `campaign_external_rulesets` row *is* the authority: the brief named this
+   exact URL as governing. A reader that fetches only URLs already present in
+   that table - no crawling, no link-following, no discovery - is doing what the
+   campaign asked and nothing else. This needs a new, small mechanism beside
+   `may_fetch`, and it must never widen into a host allowlist.
+2. **Stretch `fetch_grants` to cover Google.** Cheapest to write and it makes the
+   evidence table dishonest. Named here to be refused on purpose.
+3. **A person reads them.** Already possible - `record_state` is the door - but
+   there is no dashboard surface for *"I read this document, here is what it
+   says"*, which the standing instruction says is where it belongs. This also
+   fixes the stale-row gap above.
+
+1 and 3 are complementary: 1 handles the 194 with an anchor, 3 handles the 121
+with only a label and the rows whose documents have gone.
+
+### Where things stand
+
+```
+DEDUPED 158   REVIEW_REQUIRED 16   ABANDONED 4   REJECTED_ETHICAL 3
+RECOMMENDED 3   ACTIVE 1
+coverage 0% on 134      100% on 51
+317 ruleset rows, 320 in the table, spec_delta NULL on all of them
+```
+
+Nothing has been read. Nothing is approvable. Both are correct.
+
+Six commits are unpushed; nothing has been pushed this session.
+
+
 ## clipping.net has been re-read, 133 campaigns now invoke a corpus nobody has read, and 76 are waiting on a re-parse - 2026-10-04, evening
 
 **Thirty-fifth session continued. Step 2 of the order ran: `refetch_brief
