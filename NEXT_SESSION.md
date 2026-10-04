@@ -6076,3 +6076,13 @@ Q2 and Q4 remain the largest open variables overall.
   a passing one. Redirect to a file and check `$?`:
   `python -m pytest -q > out.txt 2>&1; echo $?`. It belongs in the same family
   as the two notes above: the verification did not fail, it lied.
+- **A ninth trap, 2026-10-04, and it is trap 8's sibling one layer up.** Writing
+  a new file through a `bash -c` heredoc failed twice on prose-heavy content -
+  `unexpected EOF while looking for matching '` - and both times the content was
+  a long docstring full of apostrophes. Whatever the exact cause, the lesson is
+  the same shape as the `\n` one: **a heredoc is for short, mechanical content.**
+  Write a real file with the editor tool, or write the text to the scratchpad and
+  `cat` it into place. The second habit is also what makes an append to a test
+  file safe, because the failure mode when it goes wrong is a half-written
+  Python file that the next `ruff check` catches - the good case - or an
+  `assert old in s` anchor that silently stops matching, which is the bad one.
