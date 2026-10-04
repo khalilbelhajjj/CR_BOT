@@ -1,5 +1,152 @@
 # Resume here
 
+## The three numbers are on the card, and a read document now has somewhere to be remembered - 2026-10-04, later
+
+**Thirty-fifth session, one item: step 1 of the order the last session settled -
+persist `ExternalRuleset`, and put SCORE / CONFIDENCE / RULE COVERAGE on the
+board card. Both done, deployed, and read back off the served page. Two commits,
+`1458e14` and `51c4951`.**
+
+### What exists now
+
+| file | what it is |
+|---|---|
+| `migrations/.../a1d7f36b8e04` | `campaign_external_rulesets`, the 25th table |
+| `infrastructure/postgres/models.py` | `CampaignExternalRuleset` |
+| `infrastructure/postgres/external_rulesets.py` | the store - `sync`, `overlay`, `unread`, `record_state` |
+| `campaign/external_rules/merge.py` | the pure fold, 10 tests |
+| `infrastructure/postgres/decisions.py` | **the one assembly** of a `ScoreCard` from the database |
+| `api/board.py` | `_decision_cell`, `_decision_json`, the CSS |
+| `scripts/sync_external_rulesets.py` | dry by default, `--write`, `--unread` |
+
+**The division of labour is the design, and it is the opposite of a cache.** The
+detector re-derives every `REFERENCED` row from the brief on every read, for
+free - so the table stores nothing it could recompute. What it stores is the one
+thing nothing can recompute: that somebody *read* the document. The detector is
+authoritative about which rulesets exist and how to describe them (a stored
+label goes stale against a re-fetched brief); the table is authoritative about
+how far each one has got. `merge` is where they meet and it is pure, so the
+direction it may never move coverage in is asserted without a database.
+
+**Two rules the store may not break**, both the detector's own rule carried into
+storage:
+
+1. **A re-detect never regresses a state.** The detector only produces
+   `REFERENCED` or `UNSUPPORTED`; writing either over `PARSED` would un-read a
+   document already load-bearing in a score. Expressed as membership of
+   `DETECTABLE_STATES`, not `if not PARSED`, so a sixth state cannot inherit the
+   wrong half by being neither.
+2. **A re-detect never deletes.** A re-fetch rewrites `raw_brief`, and a brief
+   that no longer names its Google Doc has not stopped being governed by it.
+   Dropping the row would take RULE COVERAGE from 0 to 100 - *"we know the
+   corpus and it is empty"* - on the strength of a scrape. `last_seen_at` stops
+   moving instead, and that gap is what a person reads.
+
+`spec_delta` is NULL until something reads the document and a **payload even
+when the document imposed nothing**: "we read it and it said nothing" raises
+coverage, "nobody has read it" does not, and the column has to tell them apart.
+
+### On the card
+
+Three figures, each labelled, in a bordered block above the materials link, then
+the recommendation in words and the blocker's own sentence.
+
+- **Coverage prints as a figure *and* a sentence.** The percentage stays - it is
+  what the dry run, `board.json` and the operator all name it by - and
+  *a governing document has not been read* stops a bare `0%` implying a third
+  value exists. It has only two.
+- **"not approvable yet", not `REVIEW`**, which would repeat the pill beside it.
+  Every `Recommendation` is asserted against `_ADVICE_WORDS`, the same shape as
+  the pill's four looks.
+- **A verdict with no reason after it is the shape of a dead button**, so one
+  blocker's sentence is printed - REJECT ahead of REVIEW, a veto not being a
+  longer wait - and the rest counted. 179 campaigns carry `SPEC_INCOMPLETE` as
+  well as everything else.
+- `None` for a campaign with no spec: nothing drawn, because a block of anchors
+  would read as a verdict on a brief nobody opened.
+- **No write on a GET.** The board merges detector and table on read, so an
+  empty table is harmless and correct - which is why there is no backfill.
+
+### Measured on the live 185, after the change
+
+```
+93 campaigns invoke a ruleset     141 rulesets: 89 DOC, 39 FOLDER, 8 UNKNOWN, 5 CHAT
+coverage   0% on 93    100% on 92
+APPROVE 0   REVIEW 182   REJECT 3
+SCORE      min 26  median 49  max 79
+CONFIDENCE min 26  median 62  max 93
+```
+
+Identical to the 3rd. **`EXTERNAL_RULES_UNREAD` was 93 then and the detector
+finds 93 now**, independently, which is the cross-check worth having.
+
+Served page, read off `curl`, not off a build log: **60 cards, 60 decision
+blocks, 60 labelled coverage figures, 60 reason sentences**; all 15 cards that
+have a materials link draw the decision above it. 49 at 0%, 11 at 100%.
+**~340ms** for the page; `/board/pulse` unchanged at ~6ms, because it scores
+nothing - which is the whole reason it is a separate endpoint.
+
+### Two defects found by looking, not by a test
+
+**The dry run and the board disagreed.** `AiXFunded RULES` read 79/85 in the
+terminal and 75/73 on the board. Not a bug in either number: five of the 185
+campaigns have a stored economic score, the board consults it and the dry run
+estimated unconditionally. An audited artefact beats arithmetic on the spec as it
+stands, so the dry run now follows `BoardStore.row`. **The shared `decisions.py`
+is what made this findable at all** - with two assemblies it would have been two
+defensible numbers.
+
+**`Blocker.detail` became operator-facing the moment the card drew it**, and the
+served page read *Economic factor no_eligible_accounts fired.* - an identifier
+wearing a full stop. Every `ScoreFactor` already has a label; `blocking_factors`
+simply was not passing it out. It is a four-tuple now and the code stays after
+the sentence, because that is what gets grepped. Every reason on the live board
+now reads as a sentence: *The brief does not quantify what it pays
+(payout_unquantified)*, *The pool can pay at most 8 creator(s) in full*.
+
+⚠️ A third, smaller: the CSS comment above `.decide .why` quoted the card's own
+wording, so a grep for "not approvable yet" over the served page counted 61 for
+60 cards. **A phrase that appears twice on this page is a verification that
+lies** - the same family as the `tail`-swallows-the-exit-status note below.
+
+### Still not done, deliberately
+
+- **No reader.** Nothing fetches a Google Doc, so nothing reaches `PARSED` on
+  the live base and coverage is still 0 on 93. `record_state` is the door that
+  was missing; step 3 walks through it.
+- **`sync_external_rulesets.py --write` has never been run.** It does not need
+  to be for the board, and the dry pass is above.
+- **Nothing on the panel.** The dimensions, the confidence parts and the full
+  blocker list are in `board.json` and not drawn anywhere.
+
+### Next, and the order is unchanged from here
+
+1. **`refetch_brief --write` on the 82 parked clipping.net campaigns.** Written,
+   dry-run measured 2026-09-30 (77 would change, 102,214 characters removed,
+   **59 material links captured**), never run. ⚠️ It rewrites the record of what
+   a platform said - `pg_dump` first. It is also what gives the detector real
+   anchors instead of text labels, so the 8 `UNKNOWN` rulesets should shrink.
+2. **The external-document reader.** What turns a `REVIEW` into an `APPROVE`;
+   the score only ranks. Google Docs and Drive first - 89 DOC and 39 FOLDER
+   references are waiting. **Discord is `kind=CHAT` and has no HTTP document
+   behind it**: a person reads it, and it must never be added to the fetch
+   allowlist to look solved.
+3. Then the `ACTIVE` trigger and phase 2.
+
+Still true: 80 campaigns sit above `break_even_views_ceiling: 50000`, which is a
+line of YAML and the operator's own consultation threshold; the ethical gate is
+18 model calls on `ollama`/`sectioned` against 1 on a hosted `single`; and the
+montage page's own list is owed - a second cut on an already-cut asset (needs a
+moment picker), the file drop, the scraping half.
+
+Gate: **3375 passed, 1 skipped**, exit 0; `mypy src scripts` clean on 262 files;
+`ruff check` and `ruff format --check` clean on 418. The table-count test refused
+the 25th table until somebody chose it, which is what it is for. `api` rebuilt
+and verified inside the container and against the served page; `worker` and
+`beat` are **not** running and were not rebuilt - nothing in this change is
+theirs, but `models.py` moved, so rebuild them before the next walk.
+
+
 ## The score exists, nothing is approvable, and that is the right answer - 2026-10-04
 
 **Thirty-fourth session. Two audits and one build. The decision engine is the

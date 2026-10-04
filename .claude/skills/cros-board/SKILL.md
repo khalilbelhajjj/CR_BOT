@@ -90,10 +90,51 @@ Every `CampaignState` is classified by name in
 sixth gate state cannot inherit the neutral pill by default - it fails the test
 until somebody chooses its look.
 
+## Three figures, never one
+
+Built 2026-10-04. `_decision_cell` draws SCORE, CONFIDENCE and RULE COVERAGE,
+each labelled, above the materials link. The operator asked for that distinction
+to be *extrêmement claire*: `79/85/100%` and `73/73/0%` are two different
+situations - a campaign worth doing, and a campaign whose rules nobody opened -
+and one number has to choose which question it answers and answers the other
+wrongly.
+
+- **Coverage is binary and prints as a figure *and* a sentence.** 0 and 100 are
+  its only values, because two of three documents read is not two thirds of the
+  rules when the unread one says *only creators located in Mexico*. The
+  percentage stays because it is what the dry run, `board.json` and the operator
+  all name it by; the sentence stops a bare `0%` implying a third value exists.
+- **The recommendation is worded, not spelled.** `_ADVICE_WORDS` says "not
+  approvable yet", because `REVIEW` beside a `REVIEW_REQUIRED` pill says nothing
+  twice. Every `Recommendation` is asserted against that table.
+- **A verdict with no reason after it is the shape of a dead button** - the same
+  defect as the empty button row. The blocker's own sentence is printed, REJECT
+  ahead of REVIEW, and the rest are counted. `Blocker.detail` is therefore
+  operator-facing text: it used to read *Economic factor no_eligible_accounts
+  fired.* and now carries the factor's label.
+- **`row.decision` is `None` for a campaign with no spec**, and the card draws
+  nothing - not a block of anchors, which would read as a verdict on a brief
+  nobody opened.
+- **One assembly.** `infrastructure/postgres/decisions.py` builds the
+  `ScoreCard`, and `scripts/score_dryrun.py` calls the same function. Two
+  assemblies is how a terminal and a screen start disagreeing - which they did,
+  on the five campaigns with a stored economic score, until the dry run stopped
+  estimating unconditionally.
+- The page costs ~340ms for 60 scored cards; `/board/pulse` is unchanged at ~6ms
+  because it scores nothing, which is the whole reason it exists.
+
+**RULE COVERAGE needs the table, not just the detector.** `external_rules.detector`
+re-derives REFERENCED from the brief for free on every read; only
+`campaign_external_rulesets` remembers that something was *read*.
+`external_rules.merge` folds them - the detector owns the description, the table
+owns the state - and it may never drop a ruleset, because that would take
+coverage from 0 to 100 on the strength of a scrape.
+
 ## Card and panel are rendered in two different places
 
 - **The card** is server-rendered Python f-strings (`_card`, `_materials`,
-  `_chips`, `_rate_cell`, ...). Everything interpolated goes through `_e()`.
+  `_chips`, `_rate_cell`, `_decision_cell`, ...). Everything interpolated goes
+  through `_e()`.
 - **The panel** is built by the page's own JavaScript in `render()`, from the
   JSON at `GET /board/campaign/{id}`. It is inside an f-string, so every JS
   brace is doubled: `{{` and `}}`.
