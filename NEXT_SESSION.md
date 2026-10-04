@@ -1,5 +1,131 @@
 # Resume here
 
+## clipping.net has been re-read, 133 campaigns now invoke a corpus nobody has read, and 76 are waiting on a re-parse - 2026-10-04, evening
+
+**Thirty-fifth session continued. Step 2 of the order ran: `refetch_brief
+--write` over the 83 parked clipping.net campaigns. Nothing was committed to the
+codebase this round - this is a data change, and the note is the record of it.**
+
+### What ran, and what it cost
+
+`pg_dump` first, as the step demanded:
+`OneDrive/cros-backups/daily/cros-before-refetch-clippingnet-20261004T154042Z.dump`,
+3.5 MB. **Verified by `pg_restore -l`**, not by the file existing - 27 tables of
+data, `campaigns`, `campaign_rules`, `ethical_reviews` and
+`campaign_external_rulesets` all present.
+
+The grant was read before anything touched the network: `clipping.net`, 6
+requests/minute, no expiry, not revoked, scope `/c/`, `/campaigns`,
+`/sitemap.xml`.
+
+```
+83 parked campaign(s) with a page:
+  refetched   76      unchanged   3      unreadable  4
+  removed 100928 characters      captured 56 reference material link(s)
+```
+
+The 2026-09-30 dry run predicted 77 / 102,214 / 59. Four days of page drift
+accounts for the difference, and the **4 `unreadable` are pages that have gone**
+(`page_reader.absent`) - campaigns whose source no longer exists, which is a
+finding rather than an error.
+
+⚠️ **The full dry pass was deliberately skipped.** It would have been 83 more
+requests to a platform that gave written consent, to re-confirm a measurement
+already on file and just confirmed on a 2-row sample. The write pass reports the
+same counters.
+
+### `refetch_brief` is a state transition, and that is the part to know
+
+It moves the campaign `REVIEW_REQUIRED -> DEDUPED`. **Not a queue** - nothing is
+piling up in Redis. But:
+
+- **76 campaigns have left the board's "waiting" bucket.** The live board is now
+  **76 `DEDUPED`**, 98 `REVIEW_REQUIRED`, 4 `ABANDONED`, 3 `REJECTED_ETHICAL`, 3
+  `RECOMMENDED`, 1 `ACTIVE`.
+- **Their spec was derived from the old brief.** The detector reads `raw_brief`
+  and `extra.materials` directly and improved immediately; the *spec* has not,
+  and will not until something re-parses them. `SPEC_INCOMPLETE` is still 179.
+- **Nothing will re-parse them**: `worker` and `beat` are not running, so the
+  sweeper is not running either.
+
+### The board is honestly worse now, and that is the correct direction
+
+| | before | after |
+|---|---|---|
+| campaigns invoking a ruleset | 93 | **133** |
+| rulesets detected | 141 | **197** |
+| RULE COVERAGE 0% | 93 | **133** |
+| RULE COVERAGE 100% | 92 | **52** |
+| `EXTERNAL_RULES_UNREAD` | 93 | **133** |
+| SCORE median / min | 49 / 26 | 48 / 24 |
+
+`141 + 56 = 197` exactly - the arithmetic closes against the captured links.
+
+**clipping.net never matched the "Reference materials" heading (0 of 85), so its
+only possible evidence of a corpus is a captured link.** Capturing 56 of them
+therefore *reveals* 40 more campaigns governed by documents nobody has read. It
+clears nothing. A step that makes the dashboard look worse by finding out what we
+did not know is working.
+
+### The table is populated, and the idempotence rule is proven in production
+
+`scripts/sync_external_rulesets.py --write`: **197 inserted**. A second pass:
+**0 inserted, 197 refreshed** - rule 1 holding on real data, not only in a test.
+197 rows, 197 distinct `(campaign_id, source_id)`, `spec_delta` NULL on all 197
+because nothing has read anything.
+
+Provenance: 114 `reference_materials_block`, **76 `materials_link`**, 7
+`reference_materials_block_unrecognised`.
+
+⚠️ **The 8 `UNKNOWN` rulesets did not shrink**, against the prediction written
+into the previous section of this note. They are contentrewards block-text rows,
+not clipping.net ones, so this pass could not have touched them. The prediction
+was wrong about which site owned them.
+
+### What step 3 actually has to work with
+
+```
+has a URL - a fetcher can try        66 DOC   10 FOLDER        = 76
+label only - a person must find it   75 DOC   33 FOLDER   8 UNKNOWN = 116
+hosts:  docs.google.com 63    drive.google.com 10    www.dropbox.com 3
+```
+
+**76 rulesets are fetchable today.** The other 116 are contentrewards briefs
+where the *label* was read out of the text and the `href` was never captured -
+the same defect this pass just fixed for clipping.net.
+
+**And the same fix is permitted there**: all 94 contentrewards campaigns are
+under `/discover`, which is exactly what its grant scopes, and only 15 of 94 have
+materials captured. That is not step 2, which named clipping.net; it is a
+proposal, and it is below.
+
+### Two decisions waiting, and they are coupled
+
+1. **The re-parse pass for the 76 at `DEDUPED`.** `CROS_LLM_PROVIDER=ollama`, and
+   `cros-reparse` measures 4-10 minutes each against a contended ollama - so
+   **6-14 hours**, with the documented trap that machine sleep has killed three
+   passes. Not started. The cheaper alternative is to bring `worker` and `beat`
+   up and let the sweeper take them ten minutes at a time.
+2. **Whether to refetch contentrewards' 94 as well.** It would convert most of
+   the 116 label-only references into fetchable URLs, which is precisely what
+   step 3 needs - and it would move ~88 more campaigns to `DEDUPED`, leaving
+   ~164 of 185 there.
+
+They are coupled because **doing contentrewards first means one re-parse pass
+covers everything** instead of two. Re-parsing now and refetching after would
+re-park every campaign a second time and waste the pass.
+
+⚠️ `worker` and `beat` have not been rebuilt since `models.py` gained
+`CampaignExternalRuleset`. Rebuild them before either option.
+
+### Unchanged
+
+The score layer, the card and the table are as the previous section describes -
+3375 passed, `api` deployed and verified against the served page. 80 campaigns
+still sit above `break_even_views_ceiling: 50000`; the ethical gate is still 18
+local model calls against 1 hosted; the montage page's own list is still owed.
+
+
 ## The three numbers are on the card, and a read document now has somewhere to be remembered - 2026-10-04, later
 
 **Thirty-fifth session, one item: step 1 of the order the last session settled -
