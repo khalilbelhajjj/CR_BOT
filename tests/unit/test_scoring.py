@@ -779,3 +779,31 @@ def test_the_four_live_viable_campaigns_come_out_in_a_defensible_order() -> None
         )
     )
     assert renyc.score > aixfunded.score
+
+
+def test_an_economic_blocker_reads_as_a_sentence_and_still_carries_its_code() -> None:
+    """The card prints ``Blocker.detail``, so that string is operator-facing.
+
+    It used to be composed as "Economic factor no_eligible_accounts fired.",
+    which is an identifier wearing a full stop - found on the served board on
+    2026-10-04, on a real row, once the decision block started drawing it. Every
+    ``ScoreFactor`` already has a human label, so there was never anything to
+    invent.
+
+    The code stays, after the sentence rather than instead of it: it is what an
+    operator greps the logs and the policy YAML for.
+    """
+    factors = (
+        ScoreFactor(
+            code="no_eligible_accounts",
+            label="No eligible account is available to post",
+            impact=ScoreImpact.REFUSAL,
+            detail="a discrepancy worth a human's attention",
+        ),
+    )
+    card = engine.score_campaign(_inputs(score=_score(factors=factors)))
+
+    blocker = next(b for b in card.blockers if b.code == "CONDITION_UNSATISFIED")
+    assert blocker.detail.startswith("No eligible account is available to post")
+    assert "no_eligible_accounts" in blocker.detail
+    assert "Economic factor" not in blocker.detail

@@ -1546,8 +1546,10 @@ def _page(page: BoardPage, beat: BoardPulse) -> str:
   .decide .advice.unsure{{color:var(--wait)}}
   .decide .cover{{font-size:.74rem;color:var(--soft)}}
   .decide .cover.bad{{color:var(--bad)}}
-  /* The blocker's own sentence, not a code. "not approvable yet" with nothing
-     after it is the shape of a dead button. */
+  /* The blocker's own sentence, not a code: a recommendation with nothing after
+     it is the shape of a dead button. The wording itself is in _ADVICE_WORDS and
+     deliberately not repeated here - a phrase that appears twice on this page
+     makes a grep over the served markup count one card too many. */
   .decide .why{{margin:.3rem 0 0;font-size:.76rem;color:var(--soft)}}
   .decide .more{{color:var(--faint)}}
   .card>.chips{{grid-column:1/-1}}

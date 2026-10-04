@@ -602,8 +602,15 @@ def _end_date_readable(score: CampaignScore | None, spec: RulesSpec) -> bool:
     return not unreadable
 
 
-def blocking_factors(score: CampaignScore | None) -> tuple[tuple[str, str, str], ...]:
-    """``(factor code, blocker code, kind)`` for every factor that blocks.
+def blocking_factors(score: CampaignScore | None) -> tuple[tuple[str, str, str, str], ...]:
+    """``(factor code, blocker code, kind, label)`` for every factor that blocks.
+
+    The **label** is carried out with the code because the card prints a sentence
+    and the factor already has one - "No eligible account is available to post".
+    Composing ``f"Economic factor {code} fired."`` instead put a code in sentence
+    costume in front of the operator, which is the thing this project corrects
+    rather than ships: an absent rate is words, not a zero, and a blocker is a
+    reason, not an identifier.
 
     ``market_reachability`` is the one code whose effect depends on its impact
     as well as its name: the engine emits it as a ``REFUSAL`` when the page
@@ -613,13 +620,13 @@ def blocking_factors(score: CampaignScore | None) -> tuple[tuple[str, str, str],
     """
     if score is None:
         return ()
-    out: list[tuple[str, str, str]] = []
+    out: list[tuple[str, str, str, str]] = []
     for factor in score.factors:
         rule = rule_for(factor.code)
         if rule.effect is FactorEffect.BLOCK_REJECT:
-            out.append((factor.code, rule.blocker, "REJECT"))
+            out.append((factor.code, rule.blocker, "REJECT", factor.label))
         elif rule.effect is FactorEffect.BLOCK_REVIEW:
             if factor.impact is ScoreImpact.DISCLOSURE:
                 continue
-            out.append((factor.code, rule.blocker, "REVIEW"))
+            out.append((factor.code, rule.blocker, "REVIEW", factor.label))
     return tuple(out)

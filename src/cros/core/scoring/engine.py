@@ -248,12 +248,17 @@ def blockers_of(inputs: ScoreInputs, conditions: tuple[Condition, ...]) -> tuple
     """
     out: list[Blocker] = []
 
-    for code, blocker, kind in dim.blocking_factors(inputs.score):
+    for code, blocker, kind, label in dim.blocking_factors(inputs.score):
         out.append(
             Blocker(
                 code=blocker,
                 kind=BlockerKind.REJECT if kind == "REJECT" else BlockerKind.REVIEW,
-                detail=f"Economic factor {code} fired.",
+                # The factor's own sentence, with the code after it rather than
+                # instead of it. The card prints this detail, so "Economic factor
+                # no_eligible_accounts fired." was an identifier wearing a full
+                # stop - and the code still has to be here, because it is what an
+                # operator greps the logs and the policy YAML for.
+                detail=f"{label} ({code}).",
             )
         )
 
