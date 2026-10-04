@@ -112,6 +112,44 @@ So the three ways forward, and the first is the recommendation:
    that table - no crawling, no link-following, no discovery - is doing what the
    campaign asked and nothing else. This needs a new, small mechanism beside
    `may_fetch`, and it must never widen into a host allowlist.
+
+   ✅ **Built, `8c90791`, and it reads nothing.**
+   `campaign/external_rules/mandate.py` answers *were we told to* -
+   `may_read(url, mandates)` against an index keyed on **scheme + host + path +
+   query**, fragment dropped, matched exactly. Six verdicts, because the reasons
+   are fixed by different people: `NOT_MANDATED` (a redirect target, a link
+   harvested from inside a document, a typo), `NOT_MANDATORY`,
+   `NOT_A_DOCUMENT` (a chat - a person's errand, and a retry cannot help),
+   `ALREADY_READ`, `UNFETCHABLE`. An `UNREACHABLE` row stays `ALLOWED`, because a
+   403 yesterday is not an instruction to stop. 15 tests, the heaviest being that
+   a **sibling URL on a mandated host is refused** - proven against the live
+   table, not a fixture: `https://docs.google.com/this-was-never-named` reads
+   `NOT_MANDATED`.
+
+   ⚠️ **Dropping the query would have been the quiet widening.** Plenty of hosts
+   carry the document id there, so `?id=A` and `?id=B` would have become one key.
+   The path is not case-folded either - a Google document id is case-sensitive.
+   There is no prefix mode and no host mode, and neither is to be added: a second
+   document on the same host needs its own row, which is what the detector
+   produces anyway.
+
+   ⚠️ **Whether `robots.txt` applies to a document handed over in a brief is
+   deliberately unanswered.** The argument that an exclusion file addresses
+   discovery and this was not discovered may well be right, and it is still not a
+   call to make silently. A reader must take it explicitly and record which way it
+   went, exactly as `FetchGrant.overrides_robots` is recorded rather than
+   inferred.
+
+   `scripts/ruleset_mandates.py` reports the decision over the real table and is
+   **incapable of fetching**: it imports no HTTP client, no `PageReader`, no
+   `GuardedReader`, so no flag turns it into one - the posture this file already
+   sets for the publisher spike. Live: 320 rows, 193 distinct mandated URLs, all
+   194 anchored rows `ALLOWED`, 126 with a label and no href.
+
+   **The read is still unauthorised.** What is missing is a sentence from the
+   operator, not a flag. When it comes, the reader fetches a mandated URL, parses
+   it, and calls `external_ruleset_store.record_state(..., PARSED, spec_delta=...)`
+   - the door is already there and already tested.
 2. **Stretch `fetch_grants` to cover Google.** Cheapest to write and it makes the
    evidence table dishonest. Named here to be refused on purpose.
 3. **A person reads them.** Already possible - `record_state` is the door - but
