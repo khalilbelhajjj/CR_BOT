@@ -1,8 +1,8 @@
 """ORM models - the complete CROS schema (SPEC 12, extended by V7).
 
-Twenty-one tables: the fifteen mandated by SPEC 12, plus five added by the V7
-corrections because the original list could not support the behaviour the rest
-of the spec demands, plus one added by M2:
+The fifteen tables mandated by SPEC 12, plus five added by the V7 corrections
+because the original list could not support the behaviour the rest of the spec
+demands, plus the ones each milestone has needed since:
 
 ===========================  ==========================================
 ``account_credentials``      OAuth tokens had nowhere to live (V7 #4)
@@ -15,6 +15,10 @@ of the spec demands, plus one added by M2:
 ``campaign_scores``          the ranked list has to be queryable, and
                              ``events`` is evidence, not a query
                              surface (SPEC 18 + SPEC 46)
+``campaign_external_``       whether anybody has read the document a
+``rulesets``                 campaign says governs it - the one thing
+                             about a ruleset that cannot be re-derived
+                             from the brief
 ===========================  ==========================================
 
 Alembic is the only source of truth for the physical schema (SPEC 12). These
@@ -68,6 +72,7 @@ from cros.core.domain.enums import (
     SubmissionState,
     Verdict,
 )
+from cros.core.scoring.models import RulesetKind, RulesetState
 from cros.infrastructure.postgres.base import (
     Base,
     created_at_column,
@@ -439,6 +444,114 @@ class CampaignScore(Base):
         Index("ix_campaign_scores_campaign_scored_at", "campaign_id", text("scored_at DESC")),
         # The ranked list the CLI and M5's queue both read.
         Index("ix_campaign_scores_verdict_scored_at", "verdict", "scored_at"),
+    )
+
+
+class CampaignExternalRuleset(Base):
+    """One document, folder or conversation a campaign says governs it.
+
+    **Why this is a table at all, when the detector is pure.**
+    ``external_rules.detector`` re-derives every row of this table from the
+    brief on every read, for free, and that is exactly why the scoring layer
+    shipped on 2026-10-03 without persistence. What it cannot re-derive is
+    anything *acquired*: that a fetcher opened the Google Doc, failed on it, or
+    read constraints out of it. ``REFERENCED`` is a conclusion about the brief
+    and survives a restart because the brief does; ``PARSED`` is work somebody
+    paid for and does not.
+
+    So the division of labour is fixed and it is the opposite of the usual one:
+    **the detector is authoritative about which rulesets exist, and this table
+    is authoritative about how far each one has got.** The board merges them on
+    read (``external_rules.merge``), the detector's side never being read off a
+    row and this side never being recomputed.
+
+    Mutable per ``(campaign_id, source_id)``, unlike ``campaign_scores`` beside
+    it, and the difference is real rather than stylistic. A score is a judgement
+    taken on a day and re-scoring must not erase what a past decision was taken
+    under. This is a *lifecycle* - one document walking REFERENCED -> FETCHED ->
+    PARSED - and an append-only version of it would make "has this been read"
+    a query over history rather than a fact. The history that matters is in
+    ``events``, where every fetch already writes.
+
+    **Two rules this table may not break**, both of them the same rule the
+    detector states for itself - *absence is never permission*:
+
+    1. **A re-detect never regresses a state.** The detector only ever produces
+       ``REFERENCED`` or ``UNSUPPORTED``; writing that over a ``PARSED`` row
+       would silently un-read a document whose contents are already load-bearing
+       in a score.
+    2. **A row is never deleted because the detector stopped seeing it.** A
+       re-fetch rewrites ``raw_brief``, and a brief that no longer names its
+       Google Doc has not stopped being governed by it. Deleting the row would
+       take COVERAGE from 0 to 100 - "we know the corpus and it is empty" -
+       which is the one conclusion this subsystem may never reach by accident.
+       ``last_seen_at`` records that the detector no longer finds it; a person
+       decides what that means.
+    """
+
+    __tablename__ = "campaign_external_rulesets"
+
+    id: Mapped[uuid.UUID] = pk_column()
+    campaign_id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True), ForeignKey("campaigns.id", ondelete="CASCADE"), nullable=False
+    )
+    #: ``detector._source_id`` - a digest of the campaign and the evidence that
+    #: produced the row, so two detections over an unchanged brief agree. It is
+    #: the join key between a derived ruleset and its acquired state, which is
+    #: why it is unique per campaign rather than merely indexed: two rows for
+    #: one document would mean two answers to "has it been read".
+    source_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    #: The block's own words, or the material link's label. Hostile input - it
+    #: came off somebody else's page - and ``Text`` rather than a bounded string
+    #: because the unrecognised-block fallback uses 80 characters of the brief.
+    label: Mapped[str] = mapped_column(Text, nullable=False)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    state: Mapped[str] = mapped_column(String(16), nullable=False)
+    #: Whether the brief presents this as governing rather than as a nicety.
+    #: A mandatory ruleset that is not ``PARSED`` is what makes COVERAGE zero,
+    #: so this column is the one that decides whether a campaign is approvable.
+    mandatory: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("true"))
+    #: Which detector rule produced the row. A conservative detector earns its
+    #: keep only if a false positive can be traced to the rule that caused it.
+    detected_by: Mapped[str] = mapped_column(String(64), nullable=False)
+    url: Mapped[str | None] = mapped_column(Text)
+    host: Mapped[str | None] = mapped_column(String(253))
+    #: The constraints the document imposes, as a ``RulesSpec`` payload, once
+    #: something has read it. **NULL until then, and never ``{}``**: "we read it
+    #: and it said nothing" and "nobody has read it" are different facts and
+    #: only the first one can raise COVERAGE. Same rule as every nullable number
+    #: on ``campaign_scores``.
+    spec_delta: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    #: Why a ``FETCHED`` attempt did not become ``PARSED``, or why it is
+    #: ``UNREACHABLE``. Text, not a code: the useful version of this is the
+    #: provider's own sentence, which an operator reads and acts on.
+    last_error: Mapped[str | None] = mapped_column(Text)
+    #: When the detector first saw it, and when it last did. The second is not
+    #: ``updated_at``: a detection pass that changes nothing still proves the
+    #: brief still names the document, and that is the fact rule 2 above needs.
+    first_seen_at: Mapped[datetime] = mapped_column(nullable=False)
+    last_seen_at: Mapped[datetime] = mapped_column(nullable=False)
+    #: When ``state`` last moved. The answer to "how long has this been
+    #: REFERENCED", which is the backlog the external-document reader exists to
+    #: clear.
+    state_changed_at: Mapped[datetime] = mapped_column(nullable=False)
+
+    created_at: Mapped[datetime] = created_at_column()
+    updated_at: Mapped[datetime] = updated_at_column()
+
+    __table_args__ = (
+        enum_check("kind", RulesetKind),
+        enum_check("state", RulesetState),
+        UniqueConstraint(
+            "campaign_id",
+            "source_id",
+            name="uq_campaign_external_rulesets_campaign_id_source_id",
+        ),
+        # "Every ruleset of these sixty campaigns", which is how the board reads
+        # a page: one query for the overlay, not one per card.
+        Index("ix_campaign_external_rulesets_campaign_id", "campaign_id"),
+        # "What is still unread", the reader's own work queue.
+        Index("ix_campaign_external_rulesets_state_kind", "state", "kind"),
     )
 
 
@@ -1153,6 +1266,7 @@ ALL_MODELS = (
     EthicalReview,
     GateClearance,
     CampaignScore,
+    CampaignExternalRuleset,
     Asset,
     Transcript,
     Moment,

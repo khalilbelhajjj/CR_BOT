@@ -33,6 +33,7 @@ from sqlalchemy import Engine, delete
 from sqlalchemy.orm import Session, sessionmaker
 
 from cros.api import board as board_api
+from cros.campaign.external_rules.detector import detect
 from cros.control.dispatch import NullDispatcher
 from cros.control.web import WebNotifier, board_control
 from cros.core.domain.enums import ConfidenceLevel, ContentType, SaturationLevel, ScoreVerdict
@@ -44,9 +45,11 @@ from cros.core.domain.rules_spec import (
 )
 from cros.core.economics.models import CampaignScore as Score
 from cros.core.ports.brief_parser import ParseResult
+from cros.core.scoring.models import Recommendation, RulesetState
 from cros.infrastructure.postgres import session as session_module
 from cros.infrastructure.postgres.board import board_store
 from cros.infrastructure.postgres.campaign_rules import campaign_rules_store
+from cros.infrastructure.postgres.external_rulesets import external_ruleset_store
 from cros.infrastructure.postgres.models import Campaign, TelegramAction
 from cros.infrastructure.postgres.scores import score_store
 from cros.infrastructure.workers import guards
@@ -160,6 +163,29 @@ def _campaign(
     session.add(row)
     session.flush()
     return row.id
+
+
+def _spec(session: Session, campaign_id: uuid.UUID, **fields: Any) -> None:
+    """A spec on file, so there is something to price.
+
+    Priced rather than parked: the 0-100 decision is ``None`` without a spec, and
+    most of what is worth asserting about it needs one.
+    """
+    campaign_rules_store.save(
+        session,
+        campaign_id=campaign_id,
+        result=ParseResult(
+            rules=RulesSpec(
+                summary=str(fields.get("summary", "Clip the podcast.")),
+                payout=PayoutTerms(model_type="PER_THOUSAND_VIEWS", rate="1.75"),
+                publication=PublicationRules(allowed_platforms=("tiktok",)),
+            ),
+            parser_version="test-1",
+            model_id="test",
+            content_hash=uuid.uuid4().hex,
+        ),
+    )
+    session.flush()
 
 
 # =============================================================================
@@ -1112,3 +1138,138 @@ class TestARunningWalkIsOnThePayloadThePanelIsDrawnFrom:
         row = next(r for r in rows if r["campaign_id"] == str(campaign_id))
 
         assert row["running"]["step"] == "checking the law"
+
+
+# =============================================================================
+# The 0-100 decision on a real row
+# =============================================================================
+
+
+def test_a_campaign_with_no_spec_carries_no_decision(db_session: Session) -> None:
+    """Same absence ``score`` reports, and for the same reason: nothing to judge."""
+    campaign_id = _campaign(db_session, state="DISCOVERED")
+    row = board_store.get(db_session, campaign_id)
+    assert row is not None
+    assert row.decision is None
+
+
+def test_a_parsed_campaign_carries_three_figures_and_is_not_approvable(
+    db_session: Session,
+) -> None:
+    """The live base's answer, on one row: nothing is approvable yet.
+
+    No ethical review exists for a fixture campaign, so ``ETHICS_NOT_ASKED``
+    alone forbids it - which is the correct answer and not a number to tune. An
+    APPROVE here would mean the thresholds had been lowered to produce one.
+    """
+    campaign_id = _campaign(db_session, state="REVIEW_REQUIRED")
+    _spec(db_session, campaign_id)
+
+    row = board_store.get(db_session, campaign_id)
+    assert row is not None
+    card = row.decision
+    assert card is not None
+    assert 0 <= card.score <= 100
+    assert 0 <= card.confidence <= 100
+    assert card.coverage in (0, 100)
+    assert card.recommendation is not Recommendation.APPROVE
+    assert "ETHICS_NOT_ASKED" in {b.code for b in card.blockers}
+
+
+def test_a_brief_naming_a_governing_document_has_zero_coverage(
+    db_session: Session,
+) -> None:
+    """Detected from the brief alone, with nothing in the ruleset table.
+
+    This is the state of 93 campaigns on the live base, and the blocker is what
+    stops an excellent set of economics reaching Approve on rules nobody read.
+    """
+    campaign_id = _campaign(db_session, state="REVIEW_REQUIRED")
+    campaign = db_session.get(Campaign, campaign_id)
+    assert campaign is not None
+    campaign.raw_brief = "Reference materials Google Docs here. Content requirements follow."
+    _spec(db_session, campaign_id)
+
+    row = board_store.get(db_session, campaign_id)
+    assert row is not None
+    assert row.decision is not None
+    assert row.decision.coverage == 0
+    assert "EXTERNAL_RULES_UNREAD" in {b.code for b in row.decision.blockers}
+    assert [r.label for r in row.decision.rulesets] == ["Google Docs"]
+
+
+def test_reading_that_document_takes_coverage_to_100_with_no_refetch(
+    db_session: Session,
+) -> None:
+    """The merge, end to end, and the point of persisting anything at all.
+
+    The brief is unchanged and the detector still reports REFERENCED. What moved
+    is one row in ``campaign_external_rulesets``, and the card picks it up on the
+    next read - which is why a document read today improves every score tomorrow
+    with no backfill.
+    """
+    campaign_id = _campaign(db_session, state="REVIEW_REQUIRED")
+    campaign = db_session.get(Campaign, campaign_id)
+    assert campaign is not None
+    campaign.raw_brief = "Reference materials Google Docs here. Content requirements follow."
+    _spec(db_session, campaign_id)
+
+    before = board_store.get(db_session, campaign_id)
+    assert before is not None and before.decision is not None
+    assert before.decision.coverage == 0
+    source_id = before.decision.rulesets[0].source_id
+
+    detected = detect(campaign_id=str(campaign_id), brief=campaign.raw_brief, extra={})
+    external_ruleset_store.sync(db_session, campaign_id=campaign_id, detected=detected, now=NOW)
+    db_session.flush()
+    external_ruleset_store.record_state(
+        db_session,
+        campaign_id=campaign_id,
+        source_id=source_id,
+        state=RulesetState.PARSED,
+        now=NOW,
+        spec_delta=RulesSpec(),
+    )
+    db_session.flush()
+
+    after = board_store.get(db_session, campaign_id)
+    assert after is not None and after.decision is not None
+    assert after.decision.coverage == 100
+    assert "EXTERNAL_RULES_UNREAD" not in {b.code for b in after.decision.blockers}
+    # The brief never changed, so CONFIDENCE rose on the coverage component
+    # alone - which is the one thing reading a document is supposed to buy.
+    assert after.decision.confidence > before.decision.confidence
+
+
+def test_a_page_prices_every_row_it_returns(db_session: Session) -> None:
+    """The context is built once and handed to all of them.
+
+    A page where only the first card carried a score would be the symptom of
+    each row fetching its own, which is the cost this is batched to avoid.
+    """
+    for _ in range(3):
+        _spec(db_session, _campaign(db_session, state="REVIEW_REQUIRED"))
+
+    page = board_store.page(db_session, bucket="waiting", limit=10)
+
+    priced = [row for row in page.rows if row.decision is not None]
+    assert len(priced) >= 3
+    assert all(row.decision is not None for row in page.rows if row.parsed)
+
+
+def test_the_board_json_carries_the_decision_on_every_row(db_session: Session) -> None:
+    """A script reading the board must see what the card shows.
+
+    ``running`` is on every row for the same reason, and the reasoning is the
+    same: a reader that has to open a card to learn whether it is approvable is
+    a reader the JSON has failed.
+    """
+    campaign_id = _campaign(db_session, state="REVIEW_REQUIRED")
+    _spec(db_session, campaign_id)
+
+    row = board_store.get(db_session, campaign_id)
+    assert row is not None
+    payload = board_api._row_json(row)
+    assert payload["decision"] is not None
+    assert set(payload["decision"]) >= {"score", "confidence", "coverage", "recommendation"}
+    assert payload["decision"]["coverage"] in (0, 100)

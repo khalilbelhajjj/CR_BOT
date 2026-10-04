@@ -33,14 +33,19 @@ class TestSchema:
         assert not missing, f"tables declared by the ORM but absent from the database: {missing}"
 
     def test_table_count(self, db_engine) -> None:
-        """24 domain tables: 15 from SPEC 12, 5 from the V7 corrections,
+        """25 domain tables: 15 from SPEC 12, 5 from the V7 corrections,
         ``campaign_scores`` from M2, ``ethical_clearances`` - the one row that
         records a human releasing a deterministic finding, which SPEC 5.3
-        allowed for and nothing implemented - and the two the consent layer
-        added on 2026-09-01, ``fetch_grants`` and ``crawl_plans``, which are
-        what makes reading a platform's own listing a record rather than a
-        setting."""
-        assert len(ALL_MODELS) == 24
+        allowed for and nothing implemented - the two the consent layer added on
+        2026-09-01, ``fetch_grants`` and ``crawl_plans``, which are what makes
+        reading a platform's own listing a record rather than a setting - and
+        ``campaign_external_rulesets`` from 2026-10-04, which holds the one thing
+        about a governing document that cannot be re-derived from the brief:
+        whether anybody has read it.
+
+        The number is here to be edited on purpose. A table arriving without
+        somebody deciding it should is the thing this assertion catches."""
+        assert len(ALL_MODELS) == 25
 
     def test_alembic_version_is_stamped(self, db_session: Session) -> None:
         version = db_session.execute(text("SELECT version_num FROM alembic_version")).scalar_one()

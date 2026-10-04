@@ -7,9 +7,16 @@
 
 **Read-only by construction.** It opens one session, reads campaigns, specs,
 scores, ethical reviews and accounts, and calls pure functions. No transition,
-no dispatch, no fetch, no model call. The economic score comes from
-``estimate_score``, which is the same pure path the board already uses to price
-a campaign the scoring gate never reached - 180 of 185 rows on this machine.
+no dispatch, no fetch, no model call.
+
+**The economic input is the stored score where the gate wrote one, and an
+estimate otherwise** - the board's own rule, not a second one. This script used
+to estimate unconditionally, which was invisible while nothing else scored and
+became a disagreement the moment the dashboard did: measured 2026-10-04,
+``AiXFunded RULES`` read 79/85 here and 75/73 on the board, for no reason except
+that five of the 185 campaigns have a stored score and only one surface was
+consulting it. An audited artefact beats arithmetic on the spec as it stands, so
+the terminal now follows the screen.
 
 The point of a dry run is to find out what a rule costs before paying for it.
 The rule here is the operator's: *a campaign with excellent economics must
@@ -28,85 +35,28 @@ from datetime import UTC, datetime
 
 from sqlalchemy import select
 
-from cros.campaign.eligibility import check as check_accounts
-from cros.campaign.eligibility.models import EligibilityResult
-from cros.campaign.external_rules.detector import detect
-from cros.core.domain.enums import Verdict
-from cros.core.scoring.engine import ScoreInputs, score_campaign
-from cros.core.scoring.models import (
-    EffectiveRules,
-    EligibilitySnapshot,
-    EthicsSnapshot,
-    ScoreCard,
-)
-from cros.infrastructure.postgres.accounts import account_kpi
+from cros.core.scoring.models import ScoreCard
 from cros.infrastructure.postgres.campaign_rules import campaign_rules_store
-from cros.infrastructure.postgres.models import Account, Campaign, EthicalReview
+from cros.infrastructure.postgres.decisions import card_for, context_for
+from cros.infrastructure.postgres.models import Campaign
+from cros.infrastructure.postgres.scores import score_store
 from cros.infrastructure.postgres.session import session_scope
-
-#: Markers that say a brief is still the whole page rather than its content.
-#: ``readable_text`` shipped 2026-09-27; everything scraped before it carries
-#: these, and that is what ``spec_from_clean_text`` reports.
-_FURNITURE = (
-    "Privacy Policy",
-    "Terms of Service",
-    "How to Become a Clipper",
-    "Sign Up Free",
-    "Cookie Policy",
-    "All Blog Posts",
-)
-
-_AUTHORITATIVE = ("ok", "skipped_deterministic_reject")
-
-
-def _ethics_of(rows: list[EthicalReview]) -> EthicsSnapshot:
-    """The most recent reusable verdict, or an empty snapshot.
-
-    Mirrors ``EthicalReviewStore.latest``: a row whose ``llm_status`` is not in
-    ``EthicalVerdict.AUTHORITATIVE`` is a deferral the provider caused, and
-    reading it as a verdict is the bug that made "Re-run gates" do nothing for
-    a day.
-    """
-    for row in sorted(rows, key=lambda r: r.reviewed_at, reverse=True):
-        categories = row.categories or {}
-        if categories.get("llm_status") not in _AUTHORITATIVE:
-            continue
-        matched = categories.get("matched") or categories.get("categories") or []
-        cleared = categories.get("cleared") or []
-        return EthicsSnapshot(
-            # Coerced, not passed through. The column is a plain string and
-            # ``Verdict`` is a ``StrEnum``, so ``row.verdict is Verdict.REJECT``
-            # is False for the string "REJECT" - identity, not equality. The
-            # first dry run reported 0 REJECT against three campaigns sitting
-            # in ``REJECTED_ETHICAL``, which is how this was found.
-            verdict=Verdict(row.verdict),
-            authoritative=True,
-            categories=tuple(str(c) for c in matched),
-            cleared=tuple(str(c) for c in cleared),
-        )
-    return EthicsSnapshot()
-
-
-def _eligibility_of(result: EligibilityResult) -> EligibilitySnapshot:
-    """Project the engine's result onto what the score reads.
-
-    Counts rather than accounts, and the mapping lives out here because
-    ``cros.core`` may not import ``cros.campaign`` - SPEC 23, enforced by
-    ``tests/architecture/test_dependency_direction.py``, which is what caught
-    the first draft of the scoring layer importing ``EligibilityResult``.
-    """
-    remedy = result.remedy
-    return EligibilitySnapshot(
-        verdict=result.verdict,
-        reason=result.reason,
-        eligible_accounts=len(result.eligible),
-        rejected_accounts=len(result.rejections),
-        remedy=None if remedy is None else remedy.remedy,
-        remedy_actionable=remedy is None or remedy.is_actionable,
-    )
 
 
 def _cards(limit: int | None, only: uuid.UUID | None) -> list[tuple[Campaign, ScoreCard]]:
+    """Every campaign with a spec, scored.
+
+    The assembly itself lives in ``infrastructure.postgres.decisions`` and is
+    shared with the board. It used to live here, which was fine while a dry run
+    was the only consumer and stopped being fine the moment the dashboard drew
+    the same three numbers: two assemblies of one set of inputs is how a terminal
+    and a screen start disagreeing about whether a campaign is approvable.
+
+    The economic score follows ``BoardStore.row``: the gate's row when there is
+    one, an estimate when there is not. Estimating unconditionally is what made
+    this script and the board disagree on the five campaigns that have a stored
+    score.
+    """
     from cros.core.policies import load_economic_policy
     from cros.infrastructure.workers.campaign_tasks import estimate_score
 
@@ -115,13 +65,6 @@ def _cards(limit: int | None, only: uuid.UUID | None) -> list[tuple[Campaign, Sc
     out: list[tuple[Campaign, ScoreCard]] = []
 
     with session_scope() as session:
-        accounts = [
-            account_kpi(row, now) for row in session.execute(select(Account)).scalars().all()
-        ]
-        reviews: dict[uuid.UUID, list[EthicalReview]] = collections.defaultdict(list)
-        for row in session.execute(select(EthicalReview)).scalars().all():
-            reviews[row.campaign_id].append(row)
-
         query = select(Campaign)
         if only is not None:
             query = query.where(Campaign.id == only)
@@ -129,24 +72,19 @@ def _cards(limit: int | None, only: uuid.UUID | None) -> list[tuple[Campaign, Sc
         if limit is not None:
             campaigns = campaigns[:limit]
 
+        context = context_for(session, [c.id for c in campaigns], now=now)
         for campaign in campaigns:
             rules_row = campaign_rules_store.current(session, campaign.id)
             if rules_row is None:
                 continue
             spec = campaign_rules_store.spec_of(rules_row)
-            brief = campaign.raw_brief or ""
-            rulesets = detect(campaign_id=str(campaign.id), brief=brief, extra=campaign.extra or {})
-            inputs = ScoreInputs(
-                campaign_id=campaign.id,
-                rules=EffectiveRules(spec=spec, rulesets=rulesets),
-                score=estimate_score(session, campaign.id, now=now, policy=policy),
-                eligibility=_eligibility_of(check_accounts(spec, accounts)),
-                ethics=_ethics_of(reviews.get(campaign.id, [])),
-                risk=None,
-                unparsed_clauses=len(spec.unparsed_clauses),
-                spec_from_clean_text=sum(1 for m in _FURNITURE if m in brief) < 2,
+            score_row = score_store.current(session, campaign.id)
+            score = (
+                estimate_score(session, campaign.id, now=now, policy=policy)
+                if score_row is None
+                else score_store.score_of(score_row)
             )
-            out.append((campaign, score_campaign(inputs)))
+            out.append((campaign, card_for(campaign, spec, score, context)))
     return out
 
 

@@ -43,6 +43,7 @@ from cros.core.domain.rules_spec import PayoutModel
 from cros.core.economics.models import CampaignScore
 from cros.core.ports.notification import ActionButton, DeliveredMessage, OutboundMessage
 from cros.core.ports.usage import Money
+from cros.core.scoring.models import Blocker, BlockerKind, Recommendation, ScoreCard
 
 NOW = datetime(2026, 9, 22, 12, 0, tzinfo=UTC)
 
@@ -964,3 +965,216 @@ def test_a_redraw_does_not_reopen_a_card_the_operator_just_closed() -> None:
     armed = html.index("walkTimers.set(card")
     guard = html.rindex("if (!panel.hidden) {", 0, armed)
     assert guard < armed
+
+
+# =============================================================================
+# The 0-100 decision: three figures, and the reason behind the one word
+# =============================================================================
+
+
+def _card(**kwargs: object) -> ScoreCard:
+    """A ScoreCard holding only what a test is asserting on.
+
+    Hand-built rather than produced by ``score_campaign``: this file is the
+    page's renderer and the engine's arithmetic is held down beside the engine.
+    A card assembled here cannot fail because a weight changed.
+    """
+    fields: dict[str, object] = {
+        "campaign_id": uuid.uuid4(),
+        "score": 73,
+        "raw": 80,
+        "confidence": 73,
+        "coverage": 0,
+        "recommendation": Recommendation.REVIEW,
+        "dimensions": (),
+        "confidence_parts": (),
+    }
+    fields.update(kwargs)
+    return ScoreCard(**fields)  # type: ignore[arg-type]
+
+
+def test_a_campaign_with_no_spec_draws_no_decision_at_all() -> None:
+    """Rather than a block of anchors, which would read as a verdict.
+
+    The rate cell already says "nobody has read this brief yet" two lines above,
+    and that is the whole of what is known about it.
+    """
+    assert page._decision_cell(_row(parsed=False)) == ""
+
+
+def test_all_three_figures_are_on_the_card_and_each_one_is_labelled() -> None:
+    """The distinction the operator asked to be extremely clear on screen.
+
+    79/85/100% and 73/73/0% are two different situations - a campaign worth
+    doing, and a campaign whose rules nobody has opened - and a single number
+    cannot say both. So the card prints three figures and names each one.
+    """
+    cell = page._decision_cell(_row(decision=_card(score=79, confidence=85, coverage=100)))
+    assert ">79<" in cell
+    assert ">85<" in cell
+    assert ">100<" in cell
+    for label in ("score", "confidence", "rule coverage"):
+        assert f">{label}</span>" in cell
+
+
+def test_zero_coverage_is_a_sentence_as_well_as_a_figure() -> None:
+    """A bare 0% invites the reading that a third value exists.
+
+    It does not: the engine is binary on purpose, because two of three documents
+    read is not two thirds of the rules when the unread one may be the one that
+    says *only creators located in Mexico*.
+    """
+    cell = page._decision_cell(_row(decision=_card(coverage=0)))
+    assert "a governing document has not been read" in cell
+    assert ">0<" in cell
+
+
+def test_full_coverage_says_the_opposite_in_the_same_slot() -> None:
+    cell = page._decision_cell(_row(decision=_card(coverage=100)))
+    assert "every governing document is read" in cell
+    assert "has not been read" not in cell
+
+
+def test_the_recommendation_does_not_repeat_the_state_it_is_drawn_beside() -> None:
+    """Every campaign in this bucket is already at REVIEW_REQUIRED.
+
+    Printing "REVIEW" beside that pill says nothing twice. "not approvable yet"
+    says the thing the operator needs: Approve is not available, and why.
+    """
+    cell = page._decision_cell(_row(decision=_card(recommendation=Recommendation.REVIEW)))
+    assert "not approvable yet" in cell
+    assert ">REVIEW<" not in cell
+
+
+def test_a_blocker_puts_its_own_sentence_on_the_card() -> None:
+    """A verdict with no reason after it is the shape of a dead button.
+
+    That is the complaint the walk line below this block was built for, and it
+    applies to a recommendation exactly as it applied to an empty button row.
+    """
+    cell = page._decision_cell(
+        _row(
+            decision=_card(
+                blockers=(
+                    Blocker(
+                        code="EXTERNAL_RULES_UNREAD",
+                        kind=BlockerKind.REVIEW,
+                        detail="2 governing document(s) are not read: Google Docs, Discord.",
+                    ),
+                )
+            )
+        )
+    )
+    assert "2 governing document(s) are not read" in cell
+    assert "EXTERNAL_RULES_UNREAD" not in cell
+
+
+def test_a_veto_is_printed_ahead_of_a_wait() -> None:
+    """A REJECT is not a longer REVIEW.
+
+    If one exists it is the only sentence worth the operator's attention,
+    whatever order the engine happened to append the blockers in.
+    """
+    cell = page._decision_cell(
+        _row(
+            decision=_card(
+                recommendation=Recommendation.REJECT,
+                blockers=(
+                    Blocker(code="SPEC_INCOMPLETE", kind=BlockerKind.REVIEW, detail="a wait"),
+                    Blocker(code="ETHICS_REJECT", kind=BlockerKind.REJECT, detail="a veto"),
+                ),
+            )
+        )
+    )
+    assert "a veto" in cell
+    assert "a wait" not in cell
+    assert "refuse it" in cell
+
+
+def test_the_remaining_blockers_are_counted_rather_than_listed() -> None:
+    """179 campaigns on the live base carry SPEC_INCOMPLETE as well as the rest.
+
+    A card listing eight blockers is a card nobody reads, so one is named and
+    the others are a number.
+    """
+    cell = page._decision_cell(
+        _row(
+            decision=_card(
+                blockers=tuple(
+                    Blocker(code=f"B{n}", kind=BlockerKind.REVIEW, detail=f"reason {n}")
+                    for n in range(4)
+                )
+            )
+        )
+    )
+    assert "reason 0" in cell
+    assert "+3 more" in cell
+    assert "reason 3" not in cell
+
+
+def test_a_blocker_detail_off_somebody_elses_page_is_escaped() -> None:
+    """A blocker's detail is composed from ruleset labels.
+
+    A ruleset label is 80 characters of a brief, which is hostile input like
+    every other string on this page.
+    """
+    cell = page._decision_cell(
+        _row(
+            decision=_card(
+                blockers=(
+                    Blocker(
+                        code="EXTERNAL_RULES_UNREAD",
+                        kind=BlockerKind.REVIEW,
+                        detail='not read: <img src=x onerror="alert(1)">',
+                    ),
+                )
+            )
+        )
+    )
+    assert "<img" not in cell
+    assert "&lt;img" in cell
+
+
+def test_the_decision_block_sits_above_the_materials_link() -> None:
+    """The figures first, the evidence for them directly after.
+
+    Approving is a claim to have read what the campaign asks for; the decision
+    is that claim and the link is what backs it. Both are in the card body.
+    """
+    html = page._card(
+        _row(decision=_card(), materials=(("Google Drive", "https://drive.google.com/x"),)),
+        NOW,
+    )
+    assert html.index('class="decide"') < html.index('class="mats"')
+
+
+def test_board_json_carries_the_whole_card_rather_than_a_summary() -> None:
+    """One renderer.
+
+    The page draws its three figures off the same payload the JSON sends, so a
+    script reading the board and a person reading the card cannot disagree.
+    """
+    card = _card(score=79, confidence=85, coverage=100)
+    payload = page._row_json(_row(decision=card))["decision"]
+    assert payload == card.payload()
+    assert payload["score"] == 79
+    assert payload["coverage"] == 100
+
+
+def test_board_json_says_there_is_no_decision_rather_than_sending_zeroes() -> None:
+    """Nothing to judge, and judged and bad, are different facts.
+
+    That distinction is what this whole subsystem is built around, so a reader
+    must be able to tell them apart without consulting a second field.
+    """
+    assert page._row_json(_row(parsed=False))["decision"] is None
+
+
+def test_every_recommendation_has_a_word_so_a_fourth_cannot_print_an_enum() -> None:
+    """The same shape as the pill's four looks.
+
+    A recommendation nobody has chosen wording for fails here rather than
+    reaching the operator spelled as its enum.
+    """
+    for member in Recommendation:
+        assert member.value in page._ADVICE_WORDS

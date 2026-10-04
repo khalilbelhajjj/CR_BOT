@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import Select, func, or_, select
 from sqlalchemy.orm import Session
@@ -43,6 +43,15 @@ from cros.infrastructure.postgres.campaign_rules import campaign_rules_store
 from cros.infrastructure.postgres.models import Campaign
 from cros.infrastructure.postgres.presentation import site_name_of, summary_for_a_person
 from cros.infrastructure.postgres.scores import score_store
+
+if TYPE_CHECKING:  # pragma: no cover - types only
+    # Imported for annotations alone. The runtime import is inside
+    # ``_decision_context`` and ``_decision`` on purpose: a board whose scoring
+    # layer will not import must still draw every other figure, which is the
+    # posture ``_estimate`` has taken since the board started pricing anything.
+    from cros.core.domain.rules_spec import RulesSpec
+    from cros.core.scoring.models import ScoreCard
+    from cros.infrastructure.postgres.decisions import DecisionContext
 
 logger = get_logger(__name__)
 
@@ -114,8 +123,13 @@ class BoardStore:
                 .offset(offset)
             ).scalars()
         )
+        # Built once for the whole page and handed to every row. The account
+        # inventory and the ruleset overlay are per-database, not per-campaign,
+        # and a version of this that let each row fetch its own would be sixty
+        # account inventories and sixty queries to draw one screen.
+        context = _decision_context(session, [row.id for row in rows])
         return BoardPage(
-            rows=tuple(self.row(session, row) for row in rows),
+            rows=tuple(self.row(session, row, context=context) for row in rows),
             total=total,
             offset=offset,
             bucket=bucket,
@@ -171,12 +185,23 @@ class BoardStore:
             latest_change=changed,
         )
 
-    def row(self, session: Session, campaign: Campaign) -> BoardRow:
+    def row(
+        self,
+        session: Session,
+        campaign: Campaign,
+        *,
+        context: DecisionContext | None = None,
+    ) -> BoardRow:
         """One campaign, everything a board shows about it.
 
         The spec is fetched once and five things are read off it, for the
         reason ``ControlPlane._view`` fetches it once: a lookup per field is
         the same row read five times per card and three hundred times per page.
+
+        ``context`` is the page's shared half of the 0-100 decision - the
+        account inventory, the ethical reviews, the external-ruleset overlay.
+        Passed in by :meth:`page`, built for one campaign when absent, which is
+        the single-card path (:meth:`get`) and costs the three queries once.
         """
         rules_row = campaign_rules_store.current(session, campaign.id)
         spec = None if rules_row is None else campaign_rules_store.spec_of(rules_row)
@@ -186,6 +211,17 @@ class BoardStore:
         )
         summary = (spec.summary or "").strip() if spec is not None else ""
         summary = summary_for_a_person(summary, url=campaign.url)
+        score = estimate if score_row is None else score_store.score_of(score_row)
+        decision = (
+            None
+            if spec is None
+            else _decision(
+                campaign,
+                spec,
+                score,
+                context if context is not None else _decision_context(session, [campaign.id]),
+            )
+        )
 
         return BoardRow(
             view=CampaignView(
@@ -195,7 +231,7 @@ class BoardStore:
                 advertiser=campaign.advertiser or (spec.advertiser if spec else None),
                 url=campaign.url,
                 state_reason=campaign.state_reason,
-                score=estimate if score_row is None else score_store.score_of(score_row),
+                score=score,
                 score_is_estimate=score_row is None and estimate is not None,
                 ends_at=campaign.ends_at,
                 remedy=None if campaign.review_remedy is None else Remedy(campaign.review_remedy),
@@ -227,6 +263,7 @@ class BoardStore:
             needs_review=spec.requires_human_review() if spec is not None else False,
             listing_facts=listing_facts_of(campaign.extra),
             materials=materials_of(campaign.extra),
+            decision=decision,
         )
 
     def _filtered(self, *, bucket: str, search: str | None) -> Select[Any]:
@@ -286,6 +323,48 @@ def _estimate(session: Session, campaign_id: uuid.UUID) -> CampaignScore | None:
         )
     except Exception as exc:
         logger.info("board.estimate_unavailable", campaign_id=str(campaign_id), error=str(exc))
+        return None
+
+
+def _decision_context(session: Session, campaign_ids: list[uuid.UUID]) -> DecisionContext | None:
+    """The page's shared half of the 0-100 decision, or ``None``.
+
+    ``None`` is not an error, and the board reads exactly as it did before 2026-
+    10-04 when it happens: no SCORE on any card, every other figure unchanged.
+    Same posture as :func:`_estimate`, and the same reason - a board must keep
+    drawing when one of the things it draws cannot be computed.
+    """
+    try:
+        from cros.infrastructure.postgres.decisions import context_for
+
+        return context_for(session, campaign_ids, now=datetime.now(UTC))
+    except Exception as exc:
+        logger.info("board.decision_context_unavailable", error=str(exc))
+        return None
+
+
+def _decision(
+    campaign: Campaign,
+    spec: RulesSpec,
+    score: CampaignScore | None,
+    context: DecisionContext | None,
+) -> ScoreCard | None:
+    """SCORE, CONFIDENCE and RULE COVERAGE for one row.
+
+    The economic ``score`` is passed in rather than recomputed: the row above
+    already has it, stored or estimated, and pricing the campaign twice per card
+    would double the one expensive thing on this page. No session, because every
+    query this needs was already made once for the page - that is what
+    ``context`` is.
+    """
+    if context is None:
+        return None
+    try:
+        from cros.infrastructure.postgres.decisions import card_for
+
+        return card_for(campaign, spec, score, context)
+    except Exception as exc:
+        logger.info("board.decision_unavailable", campaign_id=str(campaign.id), error=str(exc))
         return None
 
 

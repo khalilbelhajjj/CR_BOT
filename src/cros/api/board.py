@@ -57,6 +57,7 @@ from cros.core.domain.rules_spec import payout_unit_phrase
 from cros.core.errors import CrosError, UnauthorisedError
 from cros.core.logging import get_logger
 from cros.core.ports.notification import ActionButton
+from cros.core.scoring.models import BlockerKind
 from cros.infrastructure.postgres.board import board_store
 from cros.infrastructure.postgres.session import session_scope
 
@@ -240,7 +241,25 @@ def _row_json(row: BoardRow) -> dict[str, Any]:
         "running": _walk(row),
         "materials": [{"label": label, "url": url} for label, url in row.materials],
         "score": _score_json(row),
+        "decision": _decision_json(row),
     }
+
+
+def _decision_json(row: BoardRow) -> dict[str, Any] | None:
+    """The 0-100 decision, as the card draws it and in the same words.
+
+    ``ScoreCard.payload()`` verbatim, with nothing composed on top. The page
+    renders the same three figures from the same object, so a script reading the
+    board and a person reading the card cannot disagree - which is the rule the
+    walk line is already held to: **this page has one renderer.**
+
+    ``None`` means no spec on file, or that the scoring layer is not importable
+    on this machine. Deliberately not an object full of zeroes: a reader has to
+    be able to tell "nothing to judge" from "judged and bad", and that is the one
+    distinction this whole subsystem is built around.
+    """
+    card = row.decision
+    return None if card is None else card.payload()
 
 
 def _score_json(row: BoardRow) -> dict[str, Any] | None:
@@ -923,6 +942,92 @@ def _score_cell(row: BoardRow) -> str:
     return f'<div class="score">{"".join(parts)}</div>'
 
 
+#: ``Recommendation`` -> the word the card prints and the class that colours it.
+#: Not the enum's own spelling: ``REVIEW`` on a card already at
+#: ``REVIEW_REQUIRED`` would read as the state repeated, and what the operator
+#: needs to know is that it is *not* approvable yet and why.
+_ADVICE_WORDS: Final[Mapping[str, tuple[str, str]]] = {
+    "APPROVE": ("approvable", "good"),
+    "REVIEW": ("not approvable yet", "unsure"),
+    "REJECT": ("refuse it", "bad"),
+}
+
+#: What RULE COVERAGE's two values mean, in words beside the figure.
+#:
+#: **The percentage is kept and the words are added, rather than one replacing
+#: the other.** The figure is what the dry run prints, what ``board.json``
+#: carries and what the operator asked for by name, so removing it would make
+#: the screen disagree with every other surface. But 0% and 100% are the only
+#: two values it has - the engine is binary on purpose, because "two of three
+#: documents read" is not two thirds of the rules when the unread one may be the
+#: one that says *only creators located in Mexico* - and a bare percentage
+#: invites exactly the reading that a third value exists.
+_COVERAGE_WORDS: Final[Mapping[int, tuple[str, str]]] = {
+    100: ("every governing document is read", "good"),
+    0: ("a governing document has not been read", "bad"),
+}
+
+
+def _decision_cell(row: BoardRow) -> str:
+    """SCORE, CONFIDENCE and RULE COVERAGE, and what stands between them and Approve.
+
+    **Three figures, never one, and that is the whole reason this block is not a
+    number beside the rate.** ``79 / 85 / 100%`` and ``73 / 73 / 0%`` are two
+    different situations: the first is a campaign worth doing whose rules we have
+    read, the second is a campaign whose economics look fine and whose rules
+    nobody has opened. One number has to choose which question it answers and
+    answers the other one wrongly - so the card prints all three, each labelled,
+    and the operator asked for that distinction to be *extrêmement claire*.
+
+    Empty for a campaign with no spec on file. There is nothing to judge, the
+    rate cell says *nobody has read this brief yet* two lines above, and a block
+    of anchored figures would read as a verdict on a brief nobody has opened.
+
+    **The reason is printed, not just the recommendation.** "not approvable yet"
+    with nothing after it is the shape of a dead button - the complaint that
+    produced the walk line below this one - so the blocker that decides it is
+    named, REJECT ahead of REVIEW because a veto outranks a wait. The rest are
+    counted rather than listed: 179 campaigns carry ``SPEC_INCOMPLETE`` as well
+    as everything else, and a card listing eight blockers is a card nobody reads.
+    """
+    card = row.decision
+    if card is None:
+        return ""
+
+    advice, look = _ADVICE_WORDS.get(
+        card.recommendation.value, (card.recommendation.value.lower(), "unsure")
+    )
+    cover_words, cover_look = _COVERAGE_WORDS.get(
+        card.coverage, (f"coverage {card.coverage}%", "unsure")
+    )
+
+    figures = (
+        f'<div class="fig"><span class="n">{card.score}</span>'
+        f'<span class="of">/100</span><span class="lbl">score</span></div>'
+        f'<div class="fig"><span class="n">{card.confidence}</span>'
+        f'<span class="of">/100</span><span class="lbl">confidence</span></div>'
+        f'<div class="fig {cover_look}"><span class="n">{card.coverage}</span>'
+        f'<span class="of">%</span><span class="lbl">rule coverage</span></div>'
+    )
+
+    # REJECT first: a veto is not a longer wait, and if one exists it is the
+    # only sentence worth the operator's attention.
+    blockers = card.rejecting or tuple(b for b in card.blockers if b.kind is BlockerKind.REVIEW)
+    reason = ""
+    if blockers:
+        rest = len(card.blockers) - 1
+        more = f' <span class="more">+{rest} more</span>' if rest > 0 else ""
+        reason = f'<p class="why">{_e(blockers[0].detail)}{more}</p>'
+
+    return (
+        f'<div class="decide" title="formula {_e(card.formula_version)}">'
+        f'<div class="figs">{figures}</div>'
+        f'<div class="verdict"><span class="advice {look}">{_e(advice)}</span>'
+        f'<span class="cover {cover_look}">{_e(cover_words)}</span></div>'
+        f"{reason}</div>"
+    )
+
+
 def _pill(row: BoardRow) -> str:
     if row.state in _WAITING_LOOK:
         look = "wait"
@@ -1123,6 +1228,7 @@ def _card(row: BoardRow, now: datetime) -> str:
   <h2>{_e(row.title)}</h2>
   {_rate_cell(row)}
   {_score_cell(row)}
+  {_decision_cell(row)}
   {_walk_cell(row)}
   <div class="chips">{_chips(row)}</div>
   {summary}
@@ -1407,6 +1513,43 @@ def _page(page: BoardPage, beat: BoardPulse) -> str:
     font-size:.64rem;text-transform:uppercase;letter-spacing:.08em;color:var(--faint);
     border:1px solid var(--rule);border-radius:.2rem;padding:.02rem .25rem;cursor:help;
   }}
+  /* The 0-100 decision. Full width and above the materials link, because it is
+     the thing being decided and the link is the evidence for it. The three
+     figures are given equal weight on purpose: a layout that made SCORE large
+     and the other two small would be the single-number card this block exists
+     to replace. */
+  .card>.decide{{grid-column:1/-1}}
+  .decide{{
+    margin:.35rem 0 .1rem;padding:.55rem .7rem;
+    background:var(--field);border:1px solid var(--hair);border-radius:.5rem;
+  }}
+  .decide .figs{{display:flex;flex-wrap:wrap;gap:1.1rem}}
+  .decide .fig{{display:flex;align-items:baseline;gap:.12rem;flex-wrap:wrap}}
+  .decide .n{{
+    font-size:1.25rem;font-weight:700;line-height:1;letter-spacing:-.01em;
+    font-variant-numeric:tabular-nums lining-nums;color:var(--ink);
+  }}
+  .decide .of{{font-size:.72rem;color:var(--faint)}}
+  .decide .lbl{{
+    flex-basis:100%;font-size:.62rem;text-transform:uppercase;letter-spacing:.09em;
+    color:var(--faint);
+  }}
+  .decide .fig.good .n{{color:var(--accent)}}
+  .decide .fig.bad .n{{color:var(--bad)}}
+  .decide .verdict{{
+    display:flex;flex-wrap:wrap;align-items:baseline;gap:.5rem;margin-top:.45rem;
+    padding-top:.4rem;border-top:1px solid var(--hair);
+  }}
+  .decide .advice{{font-size:.82rem;font-weight:600}}
+  .decide .advice.good{{color:var(--accent)}}
+  .decide .advice.bad{{color:var(--bad)}}
+  .decide .advice.unsure{{color:var(--wait)}}
+  .decide .cover{{font-size:.74rem;color:var(--soft)}}
+  .decide .cover.bad{{color:var(--bad)}}
+  /* The blocker's own sentence, not a code. "not approvable yet" with nothing
+     after it is the shape of a dead button. */
+  .decide .why{{margin:.3rem 0 0;font-size:.76rem;color:var(--soft)}}
+  .decide .more{{color:var(--faint)}}
   .card>.chips{{grid-column:1/-1}}
   .chips{{display:flex;flex-wrap:wrap;gap:.35rem}}
   .chip{{

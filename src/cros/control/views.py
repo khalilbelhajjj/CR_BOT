@@ -22,6 +22,7 @@ from cros.campaign.discovery import FetchGrant
 from cros.core.domain.enums import PostVisibility, Remedy
 from cros.core.economics import CampaignScore
 from cros.core.economics.market import MarketSnapshot, MarketVerdict
+from cros.core.scoring.models import ScoreCard
 from cros.core.services.kill_switch import KillSwitchState
 
 
@@ -135,6 +136,21 @@ class BoardRow:
     #: the operator can open it, because a campaign approved without it is one
     #: they cannot start.
     materials: tuple[tuple[str, str], ...] = ()
+    #: SCORE, CONFIDENCE, RULE COVERAGE and what vetoes them, or ``None``.
+    #:
+    #: **Three numbers and not one, and the board must keep them apart.** 79/85
+    #: at full coverage and 73/73 at zero coverage are two different situations
+    #: and a single figure cannot say both - the first is a campaign worth doing
+    #: and the second is a campaign we have not read the rules of. The operator
+    #: asked for that distinction to be *extrêmement claire* on screen.
+    #:
+    #: ``None`` for a campaign with no spec on file, which is the same absence
+    #: ``score`` reports and for the same reason: there is nothing to judge, and
+    #: a card full of anchors would read as a judgement rather than as "nobody
+    #: has looked". Also ``None`` when the scoring layer is not importable on
+    #: this machine, the posture ``score_is_estimate`` already takes - a board
+    #: without it reads exactly as it did before.
+    decision: ScoreCard | None = None
 
     @property
     def campaign_id(self) -> uuid.UUID:
