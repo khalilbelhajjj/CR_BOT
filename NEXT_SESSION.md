@@ -1,5 +1,162 @@
 # Resume here
 
+## The score exists, nothing is approvable, and that is the right answer - 2026-10-04
+
+**Thirty-fourth session. Two audits and one build. The decision engine is the
+priority now, ahead of the montage list - the operator said so in as many
+words: *"Commence par le SCORE 0-100. C'est maintenant la priorité numéro 1."*
+Pushed: `3d952e9..f975582`, eight commits, branch level with `origin/main`.**
+
+### What was built - `f975582`, read-only
+
+A new pure layer and a dry-run script. **No migration, no fetch, no model call,
+no transition, no Approve.** The backlog is untouched.
+
+| file | what it holds |
+|---|---|
+| `core/scoring/models.py` | `ScoreCard`, `ExternalRuleset`, `EffectiveRules`, `Condition`, `Conflict`, `Blocker`, the two snapshots |
+| `core/scoring/factors.py` | the **31** economic factor codes to a dimension and an effect, one rule per name |
+| `core/scoring/dimensions.py` | six integer ladders, the anchors, 10 condition families |
+| `core/scoring/engine.py` | CONFIDENCE, shrinkage, blockers, recommendation |
+| `campaign/external_rules/detector.py` | the conservative V1 ruleset detector |
+| `scripts/score_dryrun.py` | the dry run |
+| 2 test files | **73 tests** |
+
+**Three outputs, never one.** SCORE is how good the campaign is *if* its
+conditions are executable; CONFIDENCE is how much of the evidence base existed;
+COVERAGE is whether the applicable ruleset is known at all. `79 / 85 / 100%`
+and `73 / 73 / 0%` are two different situations and one number cannot say both.
+
+**Weights** D1 profitability 28, D2 reachability 22, D3 pool 14, D4
+executability 16, D5 compliance 10, D6 clarity 10. **Anchors** 20/25/30/30/25/0,
+every one below the midpoint. **Shrinkage** `35 + (raw-35) * (40+60*conf/100) /
+100`, so `raw 90 @ conf 30` gives 66 and loses to `raw 75 @ conf 90` giving 72.
+Chosen over a cap because a cap ties every sparsely-known campaign at one value
+and destroys the ranking the score exists for. **APPROVE** needs score >= 70,
+confidence >= 60, coverage 100, no blocker, every applicable condition
+satisfied, an authoritative ethical APPROVE, no unread mandatory ruleset, no
+unresolved conflict.
+
+### The dry run over all 185
+
+```
+SCORE       min 26   median 49   max 79
+CONFIDENCE  min 26   median 62   max 93
+APPROVE 0   REVIEW 182   REJECT 3
+COVERAGE    0% on 93      100% on 92
+
+179 SPEC_INCOMPLETE     117 ETHICS_NOT_ASKED    93 EXTERNAL_RULES_UNREAD
+ 93 UNKNOWN_MANDATORY_CONDITION                 80 OPERATOR_CONFIRMATION
+ 79 SATURATION_HIGH      46 CONDITION_UNSATISFIED  31 PAYOUT_UNQUANTIFIED
+  5 EXTERNAL_RULES_UNSUPPORTED   3 ETHICS_OPEN    3 ETHICS_REJECT
+  0 EXTERNAL_RULES_CONFLICT
+```
+
+**Nothing is approvable and that is correct**, not a bug to tune away: 117
+campaigns have no authoritative ethical verdict and 93 invoke rules nobody has
+read. `EXTERNAL_RULES_CONFLICT` is zero because no external document has been
+read yet, so no contradiction can exist - the code and the test are there and
+the number arrives with the reader. **Do not lower `APPROVE_SCORE` to make
+something pass**; the operator refused that explicitly.
+
+Ranked top of the base: `AiXFunded RULES` 79/85/100%, `Persona 4 Revival`
+79/93/100%, `Daimon X Syndicate` 78, `FundingPips` 77, `World Athletics x
+Roblox` 76, `Money Basics` 74, `ROBIN` 74/73/0%, `REN.Y.C Music` 73/73/0%.
+Bottom: `Clip MegaMcqueen` 26/38/0%. Every card is in `~/cards.json`.
+
+### Three defects the dry run found, none by reading code
+
+**A `StrEnum` compared with `is` against a plain string.**
+`EthicsSnapshot(verdict=row.verdict)` passed the column's `str` where a
+`Verdict` was typed, and `"REJECT" is Verdict.REJECT` is False. The first run
+reported **0 REJECT against three campaigns sitting in `REJECTED_ETHICAL`**.
+Coerced at the boundary. The lesson is to run `check.ps1` before trusting a
+number, not after.
+
+**A card printed `NOT_ASSESSED` beside `remedy NEW_CHANNEL is a bounded job`**,
+which cannot both be true of one campaign. `no_eligible_accounts` means
+*assessed and none qualified*; it had been mapped to `NOT_ASSESSED` on the
+strength of its own detail calling an empty account list a discrepancy. It now
+raises `CONDITION_UNSATISFIED`, and `NOT_ASSESSED` comes only from an account
+inventory nothing examined.
+
+**The detector missed 7 real reference blocks** whose labels were not in the
+table - `reachclipping.com`, `trendstory.io`, `content.clipalphafutures.com`,
+`clipback.fun`, `MP4 file`. A named block holding something unrecognised is
+still an unread corpus, so there is now a fallback that keeps the block's own
+words as the label with `kind=UNKNOWN`. Concluding "no corpus" from "no
+recognised label" is the one failure this module may not have.
+`EXTERNAL_RULES_UNREAD` went from 86 to 93.
+
+⚠️ **`tests/architecture/test_dependency_direction.py` refused the first
+draft**: it imported `EligibilityResult` into `cros.core`, which SPEC 23
+forbids. Both inputs are projections now (`EthicsSnapshot`,
+`EligibilitySnapshot`), the way `economics` takes an `AccountCapacity` rather
+than an ORM row. The test said it, not a review.
+
+### The detector's calibration, and why a bare word is never evidence
+
+```
+source                   n   "Reference materials"   "discord"
+site:contentrewards     94            94                 5
+listing:clipping.net    85             0                79
+drive                    4             0                 1
+manual                   2             0                 0
+```
+
+The 79 clipping.net Discords are the footer `LinkedIn X (Twitter) Discord
+Instagram`, and that source states no reference materials at all. The 5 inside
+a contentrewards block are real and become `kind=CHAT, state=UNSUPPORTED`.
+**Only a named block or a link we hold counts.** Two briefs say `No reference
+materials provided` and correctly produce nothing - and that negative can never
+cancel a ruleset a link already proved.
+
+⚠️ `AiXFunded RULES` scores coverage **100%**, not 0: its brief mentions
+"google drive" and "discord" but **not inside a named block**, so the detector
+declines. That is the requested conservatism working. Treating a `drive`-sourced
+brief as invoking its own folder is a rule to add on purpose, not by accident.
+
+### What is deliberately not done
+
+- **No persistence.** `ExternalRuleset` is derived by the detector at read
+  time; there is no table and no migration. That is what let the whole thing be
+  measured over 185 campaigns before costing anything.
+- **Nothing on the board.** No card draws a score yet.
+- **The clause penalty ships at weight 0**, the operator's arbitrage: on the
+  live base `unparsed_clauses` is 58 copies of `Payment paypal`, 35 of
+  `Min Views 100,000` and a quantity of navigation, so charging for it would
+  score a bad scrape as a vague brief. The **blocker** is not gated on that
+  switch - a non-empty clause list really does park the campaign today.
+- **No refetch, no Google Docs reader, no Drive reader, no Discord reader, no
+  ACTIVE trigger, no mass LLM pass.** All named off by the operator for this
+  step.
+
+### Next, and the order is now settled
+
+1. **Persist `ExternalRuleset`** (table + migration) and put SCORE / CONFIDENCE
+   / RULE COVERAGE on the board card - the operator wants that distinction
+   "extrêmement claire" on screen.
+2. **`refetch_brief --write` on the 82 parked clipping.net campaigns.** Written,
+   dry-run measured on 2026-09-30 (77 would change, 102,214 characters removed,
+   **59 material links captured**), never run. ⚠️ It rewrites the record of what
+   a platform said - `pg_dump` first.
+3. **The external-document reader.** This is what turns a `REVIEW` into an
+   `APPROVE`; the score only ranks. Google Docs and Drive first;
+   **Discord is `kind=CHAT` and has no HTTP document behind it** - a person
+   reads it, and it must never be added to the fetch allowlist to look solved.
+4. Then the `ACTIVE` trigger and phase 2.
+
+Still true and unchanged: 80 campaigns sit above `break_even_views_ceiling:
+50000`, which is the operator's own consultation threshold and a line of YAML;
+the ethical gate is 18 model calls on `ollama`/`sectioned` against 1 on a
+hosted `single`; and the montage page's own list is still owed - a second cut
+on an already-cut asset (needs a moment picker), the file drop, the scraping
+half.
+
+Gate at the end: **3334 passed, 1 skipped**, exit 0; `mypy src scripts` clean
+on 258 files; `ruff check` and `ruff format --check` clean.
+
+
 ## The twenty-five minutes behind Approve are on the card - 21:50 on the 3rd
 
 **Thirty-third session, one item: the feedback half of "approve et rejected ne
