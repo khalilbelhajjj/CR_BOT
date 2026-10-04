@@ -27,6 +27,7 @@ carried into storage:
 
 from __future__ import annotations
 
+import hashlib
 import uuid
 from collections.abc import Iterable, Sequence
 from datetime import datetime
@@ -224,6 +225,49 @@ class ExternalRulesetStore:
         row.last_error = error
         if state in COVERING_STATES:
             row.spec_delta = None if spec_delta is None else spec_delta.model_dump(mode="json")
+        return row
+
+    def record_fetch(
+        self,
+        session: Session,
+        *,
+        campaign_id: uuid.UUID,
+        source_id: str,
+        text: str,
+        now: datetime,
+    ) -> CampaignExternalRuleset | None:
+        """Store the document as text and move the row to ``FETCHED``.
+
+        ``None`` when there is no such row - a fetcher that created its own would
+        be a second writer of a table whose point is one answer per document.
+
+        **``FETCHED`` is not covering and this method must never make it so.**
+        Having the bytes is not having read them: ``COVERING_STATES`` is
+        ``{PARSED}``, so RULE COVERAGE does not move here and the campaign stays
+        blocked until something turns this text into constraints. Writing an
+        empty ``spec_delta`` alongside would be the shortcut that quietly
+        approves 194 campaigns on documents nobody has read.
+
+        The state is set even when the text is identical to what is already
+        stored: a re-fetch confirms the document still says what it said, and
+        ``fetch_sha256`` is what shows the content did not move.
+        """
+        row = session.execute(
+            select(CampaignExternalRuleset).where(
+                CampaignExternalRuleset.campaign_id == campaign_id,
+                CampaignExternalRuleset.source_id == source_id,
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            return None
+
+        if row.state != RulesetState.FETCHED.value:
+            row.state = RulesetState.FETCHED.value
+            row.state_changed_at = now
+        row.fetched_text = text
+        row.fetched_at = now
+        row.fetch_sha256 = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        row.last_error = None
         return row
 
     @staticmethod

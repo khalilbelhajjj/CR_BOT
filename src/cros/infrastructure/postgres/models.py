@@ -526,6 +526,18 @@ class CampaignExternalRuleset(Base):
     #: ``UNREACHABLE``. Text, not a code: the useful version of this is the
     #: provider's own sentence, which an operator reads and acts on.
     last_error: Mapped[str | None] = mapped_column(Text)
+    #: The document as text, once something has fetched it. **Having the bytes is
+    #: not having read them** - this is why ``FETCHED`` is a state of its own and
+    #: why it is outside ``COVERING_STATES``. A fetch costs one request; turning
+    #: the text into constraints costs a model call, and keeping them apart is
+    #: what lets the cheap half be measured over 194 documents before the
+    #: expensive half is paid for even once.
+    fetched_text: Mapped[str | None] = mapped_column(Text)
+    fetched_at: Mapped[datetime | None] = timestamp_column()
+    #: SHA-256 of ``fetched_text``. A re-fetch that changes nothing should be
+    #: visible as such rather than looking like new evidence - the same reason
+    #: ``campaigns`` carries a ``content_hash``.
+    fetch_sha256: Mapped[str | None] = mapped_column(String(64))
     #: When the detector first saw it, and when it last did. The second is not
     #: ``updated_at``: a detection pass that changes nothing still proves the
     #: brief still names the document, and that is the fact rule 2 above needs.

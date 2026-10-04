@@ -44,6 +44,10 @@ MAX_PAGE_BYTES: Final[int] = 4 * 1024 * 1024
 PAGE_MEDIA_TYPES: Final[tuple[str, ...]] = (
     "text/html",
     "text/plain",
+    # A spreadsheet export answers text/csv, and a sheet named as a campaign's
+    # governing document is a text document like any other. Added 2026-10-04,
+    # when one of the first mandated reads failed on the media type alone.
+    "text/csv",
     "application/xhtml+xml",
     "application/xml",
     "text/xml",
