@@ -1,5 +1,150 @@
 # Resume here
 
+## The credit ran out at 47 of 133, and the parser that needs no credit is built and measured - 2026-10-05
+
+**Nothing is in flight. One thing is blocked on the operator and it is money:
+the Anthropic account is out of credit.** Everything else below ran to
+completion.
+
+### Start here tomorrow
+
+```bash
+# 1. After topping up at console.anthropic.com - 85 campaigns, ~$3.80, ~15 min
+export CROS_DATABASE_URL="postgresql+psycopg://cros:<pw>@127.0.0.1:5432/cros"
+export REPARSE_LOG=reparse_rewritten_20261006.log
+bash scripts/_reparse_rewritten_briefs_20261004.sh
+
+# 2. Or, with no credit at all: the deterministic parser, measured below.
+#    One line in .env - CROS_LLM_PARSE_STRATEGY=rules - then recreate.
+#    No rebuild: docker-compose.yml reads env_file.
+docker compose up -d --no-deps --force-recreate api worker beat
+```
+
+### The pass stopped itself, correctly
+
+`reparse: 47 reparsed, 85 stalled, 0 failed`. The 85 are **refusals, not
+failures**: `PROVIDER_CREDIT_EXHAUSTED`, `campaign stays at DEDUPED; no rules row
+written`. Nothing was corrupted and the backlog is exactly where it was.
+
+Measured today: **48 calls, $2.1573, so $0.0449 a brief** - yesterday's $0.0509
+estimate held. Ledger total $5.2473.
+
+⚠️ **A "STALLED" line in that log can be an empty wallet.** The script logs the
+output tail only when `rc != 0`, and a refused provider exits 0, so 85 identical
+4-second stalls printed nothing about why. The first stall is at 11:27:12 and
+`read_rulesets.py` started at 11:26:58, which made concurrency look like the
+cause for ten minutes. **Reproduce one campaign by hand before believing a
+correlation** - the answer was in the walk's own output all along.
+
+### The documents are read
+
+`read_rulesets.py --all`, no model cost: **38 FETCHED, 23 TOO_THIN, 18
+NEEDS_A_PERSON, 3 NEEDS_AN_ACCOUNT, 1 FAILED** of 83. Rows carrying text went
+89 -> 127, **408,000 characters**. All 18 `NEEDS_A_PERSON` are
+`drive.google.com` - folders, not documents. RULE COVERAGE has not moved and
+that is still correct: `FETCHED` is outside `COVERING_STATES`.
+
+⚠️ **The script said 83 documents where this note promised 57.** Not chased. Its
+selection is wider than "REFERENCED with a URL".
+
+### Our own parser, with no model behind it
+
+`cros.campaign.parsing.rule_parser` over `grammar.py`, selectable as
+`CROS_LLM_PARSE_STRATEGY=rules`, and **`auto` never resolves to it** - a parser
+that reads half a brief by design is chosen, not fallen into.
+
+Measured by `scripts/measure_rule_parser.py`, **held out by source**, because 100
+of the 191 briefs are contentrewards and share a layout, so a random split
+measures memorisation rather than reading:
+
+| field | vs `claude-opus-5` (n=55) | vs `llama3.1` (n=129) | coverage, held-out clipping.net |
+|---|---|---|---|
+| `payout.rate` | **49/49** | 77/110 | 80/85 |
+| `rate_basis_views` | **47/47** | 22/23 | 76/85 |
+| `currency` | **55/55** | 125/129 | 85/85 |
+| `minimum_views` | **50/50** | 33/33 | 83/85 |
+
+**Where the disagreements with `llama3.1` were adjudicated by hand, the local
+model was the wrong one**: for a single shape, `earn up to $X per 100k`, it
+answered `40`, `0.025` and `0.0125` across three briefs - not even consistent
+with itself about the basis.
+
+⚠️ **Still weak and not fixed:** `allowed_platforms` agrees 1/4 with opus, and
+`platform_rates` 45/69 on contentrewards. That is the next thing to measure.
+
+**Two defects the measurement found that no test and no error would have.** Both
+are cases where the parser *answered* instead of failing:
+
+- Matching rates per platform segment put `up to` on the far side of the segment
+  boundary, so **80 of 85 clipping.net ceilings were read as rates.** Spans are
+  now matched on the whole text and partitioned afterwards, because a span's
+  meaning depends on the text to its left.
+- A capped rate is **not** `per_creator_cap` - that field is total earnings, and
+  a ceiling on the rate is a quantity the schema has no box for. Filling it
+  anyway agreed with the reference on 2 of 11 briefs. Now left unclaimed, which
+  took clipping.net from 191 unread quantities to 299. **A number in the wrong
+  field is worse than a number flagged as unread.**
+
+What it deliberately cannot do: the ethical gate, prose clauses, rights grants,
+modification policy. Those are judgements and still need a model.
+
+### Why training one from scratch is not on the table
+
+408,000 characters of documents and 191 briefs, against the ~10^12 tokens a
+language model needs - seven orders of magnitude - on a **GTX 1660 Ti, 6 GB,
+TU116, with no tensor cores**. Written down so it is not re-proposed.
+
+### The stack was broken this morning and is not now
+
+`api` was in a restart loop from the moment the machine woke: its image predated
+migration `c7e2b85d13a9_ruleset_fetched_text`, which the database already
+carried, so alembic could not locate the revision and the entrypoint died in a
+loop. **The dashboard was down and nothing announced it.**
+
+`api`, `worker` and `beat` are all rebuilt and **verified from inside** -
+`fetched_text` present, `rules-1.0` importable. `worker` and `beat` had been
+running the 15:29 image, four commits behind, the scoring engine among them.
+
+⚠️ **I rebuilt `api` before writing the parser, so it shipped without it**, from
+a clean build log. `docker compose exec` caught it; a build log never would.
+
+### Two Windows traps that produced a plausible, broken file
+
+The snapshot is `cros-before-readrulesets-20261005T112556Z.dump`, 3,732,333
+bytes, **27 tables**, SHA-256 identical inside the container and out. The *first*
+attempt was 3.7 MB of garbage - `pg_restore: did not find magic string in file
+header`:
+
+- **`docker compose exec` injects CR into a binary stream on Windows.** Dump
+  *inside* the container, then `docker compose cp` it out. Same cause as the
+  carriage-return strip already in the re-parse script.
+- **`docker compose cp` suffers MSYS path conversion.** A container path becomes
+  a Windows temp path, and a `/c/Users/...` destination gains a literal `c`
+  directory. Needs `MSYS_NO_PATHCONV=1` *and* a destination written `C:/...`.
+
+Which is exactly what "verified by `pg_restore -l`, not by the file existing"
+exists to catch.
+
+### State at the stop
+
+```
+campaigns   REVIEW_REQUIRED 89   DEDUPED 85   DISCOVERED 6   ABANDONED 4
+            RECOMMENDED 3   REJECTED_ETHICAL 3   ACTIVE 1
+rulesets    FETCHED 127   REFERENCED 131   UNSUPPORTED 44   UNREACHABLE 33
+documents   408,000 characters of rules text on the rows
+approvable  0
+spend       $5.2473 total, $2.1573 of it today
+```
+
+Gate: **3437 passed, 1 skipped**, exit 0, run with `CROS_TEST_DATABASE_URL`
+pointing at `cros_test` - without it, 493 integration tests skip, which is the
+whole gap against this note's older "3422 passed, 1 skipped". `mypy` clean on
+270 files; ruff and format clean on 431.
+
+⚠️ **The suite refuses a test URL pointing at the live `cros` database** and
+exits 4. That is a guard working, not a failure.
+
+
 ## The model stopped being the constraint, and 133 campaigns are waiting on a forty-minute pass - 2026-10-04, late
 
 **Stopped on the operator's word with the pass written, tested on three
