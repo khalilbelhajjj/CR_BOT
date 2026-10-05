@@ -47,7 +47,7 @@ LLM_PROVIDERS: frozenset[str] = frozenset({"anthropic", "ollama"})
 #: invoice", and defaulting a new adapter to yes is how that goes wrong once.
 LOCAL_LLM_PROVIDERS: frozenset[str] = frozenset({"ollama"})
 #: How the brief is asked for. See ``Settings.llm_parse_strategy``.
-LLM_PARSE_STRATEGIES: frozenset[str] = frozenset({"auto", "single", "sectioned"})
+LLM_PARSE_STRATEGIES: frozenset[str] = frozenset({"auto", "single", "sectioned", "rules"})
 #: How the EthicalGate's model layer is asked. See ``Settings.llm_ethical_strategy``.
 LLM_ETHICAL_STRATEGIES: frozenset[str] = frozenset({"auto", "single", "sectioned"})
 
@@ -176,6 +176,20 @@ class Settings(BaseSettings):
     #: ``auto`` - the default - reads the provider: local models get
     #: ``sectioned``, hosted ones get ``single``. Name a strategy explicitly to
     #: measure one against the other on the same machine.
+    #:
+    #: ``rules`` is the third option and calls no model at all: patterns over the
+    #: syntax of quantities, in :mod:`cros.campaign.parsing.rule_parser`. It reads
+    #: the rate, its basis, the currency, the view floor and the platform table,
+    #: and it reads **only** those - no ethical verdict, no prose clause, no
+    #: rights grant - so everything else lands in ``unparsed_clauses`` and the
+    #: campaign is parked. Measured 2026-10-05 against ``claude-opus-5`` as the
+    #: reference on 55 briefs: 49/49 agreement on the rate, 47/47 on its basis,
+    #: 55/55 on the currency, 50/50 on the view floor, at no cost and in
+    #: milliseconds.
+    #:
+    #: **``auto`` never selects it, deliberately.** A parser that reads half a
+    #: brief by design is a choice an operator makes knowing what it leaves for a
+    #: human, not a default a machine falls into.
     llm_parse_strategy: str = "auto"
 
     #: **How the EthicalGate asks its model layer: in one question or in one

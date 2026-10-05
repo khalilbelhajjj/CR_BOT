@@ -27,7 +27,7 @@ import uuid
 from collections.abc import Callable
 from typing import Final
 
-from cros.campaign.parsing import LLMBriefParser, SectionedBriefParser
+from cros.campaign.parsing import LLMBriefParser, RuleBriefParser, SectionedBriefParser
 from cros.core.config import Settings, get_settings
 from cros.core.content.tagger import TagSuggester
 from cros.core.domain.enums import PublishMode
@@ -733,7 +733,13 @@ def _parser_for(settings: Settings, client: LLMClient) -> BriefParser:
     frontier model needs none of that and would pay five times the input tokens
     for it.
     """
-    if settings.parse_strategy() == "sectioned":
+    strategy = settings.parse_strategy()
+    if strategy == "rules":
+        # The client is built and then not used, which is correct rather than
+        # wasteful: the provider stays configured for the ethical gate and the
+        # tagger, which this parser does not replace and cannot.
+        return RuleBriefParser()
+    if strategy == "sectioned":
         return SectionedBriefParser(client)
     return LLMBriefParser(client)
 
