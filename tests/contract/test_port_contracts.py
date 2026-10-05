@@ -178,14 +178,17 @@ class TestLLMContract:
         """The fake is not the only implementation any more.
 
         A structural check rather than a behavioural one - the real adapter's
-        behaviour is pinned in ``tests/unit/test_anthropic_llm.py``, against a
+        behaviour is pinned in ``tests/unit/test_ollama_llm.py``, against a
         stubbed transport. What this asserts is the thing a suite that only
         ever ran against a fake cannot: that the object the worker actually
         wires in is shaped like the port the domain calls.
-        """
-        from cros.infrastructure.providers.anthropic_llm import AnthropicLLMClient
 
-        client = AnthropicLLMClient("test-key", client=object())
+        There is one adapter to check since 2026-10-05, when the hosted one was
+        removed on the operator's instruction - no paid API anywhere.
+        """
+        from cros.infrastructure.providers.ollama_llm import OllamaLLMClient
+
+        client = OllamaLLMClient(model="qwen2.5:14b", client=None)
         assert isinstance(client, LLMClient)
         assert client.model_id
 

@@ -43,7 +43,6 @@ from cros.core.ports.storage import StorageProvider
 from cros.core.risk.engine import RiskContext
 from cros.infrastructure.measurement.tiktok import PLATFORM as TIKTOK_PLATFORM
 from cros.infrastructure.media import HttpMediaFetcher
-from cros.infrastructure.providers.anthropic_llm import AnthropicLLMClient
 from cros.infrastructure.providers.grants import Grant
 from cros.infrastructure.providers.ollama_llm import OllamaLLMClient
 from cros.infrastructure.providers.whisper import WhisperTranscriber
@@ -162,23 +161,17 @@ def build_llm_client(settings: Settings | None = None) -> LLMClient:
     """
     resolved = settings or get_settings()
 
-    if resolved.llm_provider == "ollama":
-        return OllamaLLMClient(
-            base_url=resolved.ollama_base_url,
-            model=resolved.ollama_model,
-            timeout_s=resolved.ollama_timeout_seconds,
-            keep_alive=resolved.ollama_keep_alive,
-            # ``0`` means "leave the model's own default" - see the setting.
-            num_ctx=resolved.ollama_num_ctx or None,
-        )
-
-    return AnthropicLLMClient(
-        resolved.require_llm(),
-        model=resolved.llm_model,
-        effort=resolved.llm_effort,
-        thinking_headroom=resolved.llm_thinking_headroom,
-        timeout_s=resolved.llm_timeout_seconds,
-        max_retries=resolved.llm_max_retries,
+    # **One provider, local, and no branch back to a billed one.** The operator's
+    # instruction on 2026-10-05 was to remove the paid API everywhere rather than
+    # make it optional, so there is no hosted adapter to select, no key to
+    # require, and no configuration mistake that can start billing.
+    return OllamaLLMClient(
+        base_url=resolved.ollama_base_url,
+        model=resolved.ollama_model,
+        timeout_s=resolved.ollama_timeout_seconds,
+        keep_alive=resolved.ollama_keep_alive,
+        # ``0`` means "leave the model's own default" - see the setting.
+        num_ctx=resolved.ollama_num_ctx or None,
     )
 
 
@@ -820,7 +813,7 @@ def configure_providers_from_settings(
         # Meaningless on the local path and logged anyway rather than omitted:
         # a field that appears and disappears is worse to query than one that
         # is sometimes not applicable.
-        effort=resolved.llm_effort if resolved.llm_provider == "anthropic" else "n/a",
+        effort="n/a",
     )
     return True
 

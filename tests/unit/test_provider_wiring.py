@@ -145,11 +145,15 @@ class TestPublishingWiring:
     def test_no_model_key_does_not_stop_publishing_being_wired(self) -> None:
         """Two different failures, and they should not share a fate.
 
-        A machine with no ``CROS_ANTHROPIC_API_KEY`` cannot parse a brief. It
-        can still hand a rendered clip to a human, and saying otherwise would
-        make one missing key look like a system with no publishing path.
+        A machine that names no local model cannot parse a brief. It can still
+        hand a rendered clip to a human, and saying otherwise would make one
+        unconfigured model look like a system with no publishing path.
+
+        The missing API key this used to withhold no longer exists: the hosted
+        provider was removed on 2026-10-05, so an unnamed local model is now the
+        only way the language model can fail to be built at all.
         """
-        wired = configure_providers_from_settings(_settings(anthropic_api_key=""))
+        wired = configure_providers_from_settings(_settings(ollama_model=" "))
 
         assert wired is False
         assert pipeline._publishing is not None
@@ -241,7 +245,7 @@ class TestEveryMachineIsWired:
         wired a model it could not build and stopped; nothing ever asked whether
         it could read a file, transcribe one or render one.
         """
-        configure_providers_from_settings(_settings(anthropic_api_key=""))
+        configure_providers_from_settings(_settings(ollama_model="qwen2.5:14b"))
 
         assert asset_tasks._storage is not None
         assert asset_tasks._fetcher is not None
@@ -264,7 +268,7 @@ class TestEveryMachineIsWired:
     def test_the_asset_machine_no_longer_refuses_its_first_step(self) -> None:
         """The failure the live database showed, asserted as a refusal that is
         gone: every one of those assets died on this line."""
-        configure_providers_from_settings(_settings(anthropic_api_key=""))
+        configure_providers_from_settings(_settings(ollama_model="qwen2.5:14b"))
 
         assert asset_tasks._require_storage() is not None
         assert asset_tasks._require_transcriber() is not None

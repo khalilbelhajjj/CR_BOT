@@ -38,7 +38,7 @@ class LogFormat(StrEnum):
 #: means somebody who configured a free pipeline learns otherwise from an
 #: invoice. Adding a name here is adding an adapter under
 #: ``cros.infrastructure.providers``; see ``wiring.build_llm_client``.
-LLM_PROVIDERS: frozenset[str] = frozenset({"anthropic", "ollama"})
+LLM_PROVIDERS: frozenset[str] = frozenset({"ollama"})
 #: Of those, the ones that run on this machine and bill nothing for an answer.
 #:
 #: Named rather than inferred, and a set rather than ``!= "anthropic"``: a
@@ -134,11 +134,6 @@ class Settings(BaseSettings):
     #: fails it differently behind a proxy.
     yunet_model_path: str = ""
 
-    # --- Language model (open question 5) -----------------------------------
-    #: The parser and the ethical gate both run through this. Unset, the
-    #: pipeline refuses at ``PARSED`` rather than starting on a default nobody
-    #: chose - the same rule every other provider in CROS follows.
-    anthropic_api_key: SecretStr = SecretStr("")
     #: **Which model answers.** ``anthropic`` is a hosted API and costs money
     #: per brief; ``ollama`` is a model on this machine and costs nothing.
     #:
@@ -148,17 +143,7 @@ class Settings(BaseSettings):
     #: written against the port and cannot tell which one it is holding. What
     #: changes with this value is the cost, the latency and how often a weak
     #: model has to be refused; nothing in the pipeline's shape changes at all.
-    llm_provider: str = "anthropic"
-    #: Both callers are gates, and a wrong verdict costs more than a call.
-    llm_model: str = "claude-opus-5"
-    #: Thinking depth. ``medium`` is the working default for schema-constrained
-    #: extraction; raise it if the parser starts missing clauses.
-    llm_effort: str = "medium"
-    #: Added to each caller's answer budget to pay for thinking, which shares
-    #: the same ceiling. See ``providers.anthropic_llm``.
-    llm_thinking_headroom: Annotated[int, Field(ge=0, le=64_000)] = 4096
-    llm_timeout_seconds: Annotated[float, Field(gt=0, le=600)] = 120.0
-    llm_max_retries: Annotated[int, Field(ge=0, le=10)] = 2
+    llm_provider: str = "ollama"
     #: **How the brief is asked for: in one question or in five.**
     #:
     #: ``single`` hands the model the whole 12,000-character ``RulesSpec``
@@ -190,7 +175,7 @@ class Settings(BaseSettings):
     #: **``auto`` never selects it, deliberately.** A parser that reads half a
     #: brief by design is a choice an operator makes knowing what it leaves for a
     #: human, not a default a machine falls into.
-    llm_parse_strategy: str = "auto"
+    llm_parse_strategy: str = "rules"
 
     #: **How the EthicalGate asks its model layer: in one question or in one
     #: per policy category.**
@@ -240,30 +225,6 @@ class Settings(BaseSettings):
     #: a number larger than the RAM is an OOM instead.
     ollama_num_ctx: Annotated[int, Field(ge=0, le=1_000_000)] = 0
 
-    def require_llm(self) -> str:
-        """The API key, or refuse naming what to set.
-
-        Called at composition time, not at import: a CLI that never parses a
-        brief (``cli.clips``, ``cli.accounts``) must keep working on a machine
-        with no key on it.
-
-        Only the hosted provider needs one. A local model is authorised by
-        being installed, so asking this on the Ollama path would refuse a
-        working configuration for want of a credential nothing uses.
-        """
-        key = self.anthropic_api_key.get_secret_value()
-        if not key:
-            raise ConfigurationError(
-                "No language model is configured, so briefs cannot be parsed or ethically reviewed",
-                remediation=(
-                    "set CROS_ANTHROPIC_API_KEY, or run free on a local model with "
-                    "CROS_LLM_PROVIDER=ollama and CROS_OLLAMA_MODEL=<tag>"
-                ),
-            )
-        return key
-
-    @field_validator("llm_provider")
-    @classmethod
     def _known_provider(cls, value: str) -> str:
         """Refuse a typo at start-up, with the valid set.
 
