@@ -27,7 +27,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 from dataclasses import dataclass
 from decimal import Decimal
@@ -97,14 +96,24 @@ def _hosted(row: dict[str, Any]) -> Side:
     from cros.core.ports.campaign_source import RawCampaign
     from cros.infrastructure.providers.anthropic_llm import AnthropicLLMClient
 
-    key = os.environ.get("CROS_ANTHROPIC_API_KEY", "")
+    settings = get_settings()
+    # **Read through settings, not the process environment.** This line used to
+    # be `os.environ.get("CROS_ANTHROPIC_API_KEY")`, which is not where the key
+    # lives on this machine: it is in `.env`, and pydantic settings is what reads
+    # that file. So on 2026-10-04 the script refused to measure the hosted side
+    # on a correctly configured machine and told the operator to set a key that
+    # had been set for six weeks - the script whose entire job is to decide
+    # whether to switch provider, declining to answer. The same family as
+    # piping pytest through `tail`: the check did not fail, it lied.
+    secret = settings.anthropic_api_key
+    key = secret.get_secret_value() if secret is not None else ""
     if not key:
         raise RuntimeError(
-            "CROS_ANTHROPIC_API_KEY is not set, so there is no hosted side. Run "
-            "with --dry-run for the local side and what this would have cost."
+            "No Anthropic key is configured, so there is no hosted side. Set "
+            "CROS_ANTHROPIC_API_KEY in .env, or run with --dry-run for the local "
+            "side and what this would have cost."
         )
 
-    settings = get_settings()
     client = AnthropicLLMClient(
         key,
         model=settings.llm_model,

@@ -1,5 +1,149 @@
 # Resume here
 
+## The model stopped being the constraint, and 133 campaigns are waiting on a forty-minute pass - 2026-10-04, late
+
+**Stopped on the operator's word with the pass written, tested on three
+campaigns and not run. Start tomorrow by running it.** Nothing is in flight; no
+background task is alive.
+
+### Start here tomorrow
+
+```bash
+export CROS_DATABASE_URL="postgresql+psycopg://cros:<pw>@127.0.0.1:5432/cros"
+export REPARSE_LOG=reparse_rewritten_20261005.log
+bash scripts/_reparse_rewritten_briefs_20261004.sh        # all 133, ~40 min, ~$7
+```
+
+Resumable: kill it and run it again. A campaign that reaches `REVIEW_REQUIRED`
+drops out of its list by itself. Tested on 3; `DEDUPED` went 136 -> 133.
+
+Then `scripts/read_rulesets.py --all` to finish the document reads: **57
+anchored rows left**, paced at 4/min/host, so ~15 minutes and no model cost. The
+other 121 REFERENCED rows are a label with no href and no reader can help them.
+
+### The provider is hosted now, and I did not switch it
+
+`.env` reads `CROS_LLM_PROVIDER=anthropic` with no `CROS_LLM_MODEL`, so
+`config.py`'s default `claude-opus-5` applies. **It said `ollama` when this
+session first looked and `anthropic` an hour later**, one line, no duplicate, and
+nothing this session ran edits `.env`. Most likely the operator flipped it after
+the provider analysis. Recorded as unexplained rather than claimed.
+
+⚠️ **What was actually wrong was that the containers still held `ollama`** - the
+"committed is not running" rule, in its env-var form. All 17 sweeper parses
+before 22:07 were local. `api`, `worker` and `beat` were recreated and verified
+from inside: `docker compose exec -T worker printenv CROS_LLM_PROVIDER` answers
+`anthropic`, and the walk logs `providers.llm_configured model=claude-opus-5`.
+
+⚠️ **`.env` is gitignored, so none of that is in a commit.** A clone does not
+get it. If the provider matters tomorrow, check the container, not the file.
+
+⚠️ **The `cros-llm` skill says a provider change needs a rebuild. It does not.**
+`docker-compose.yml` has `env_file: [.env]`, so `docker compose up -d --no-deps
+--force-recreate api worker beat` is enough and takes seconds. A rebuild is for
+code.
+
+### Measured, hosted against local
+
+| | local `llama3.1` | hosted `claude-opus-5` |
+|---|---|---|
+| one brief | ~465s median | **8.5s** |
+| one full walk, end to end | - | **18s** (3.5s of it process wiring) |
+| cost per brief | 0 | **$0.0509** measured |
+
+The dry run estimated $0.0305; the real figure is two thirds higher, because the
+estimate counts output tokens from the spec on file rather than from what the
+model writes. An order of magnitude, as it says of itself - not a quote.
+
+So the whole remaining backlog is **about $7 for the 133 re-parses** and well
+under $20 including the ethical gates and the document parses, against ~80 hours
+of local model time and three passes already killed by machine sleep.
+
+### Three defects found by running, not by reading
+
+**`ab_parse.py` read the key from the process environment.** Line 100 was
+`os.environ.get("CROS_ANTHROPIC_API_KEY")`, and on this machine the key lives in
+`.env`, which pydantic settings reads. So the script whose entire job is to
+decide whether to switch provider **refused to measure the hosted side on a
+correctly configured machine and told the operator to set a key that had been set
+for six weeks.** Now reads `settings.anthropic_api_key`. Same family as piping
+pytest through `tail`: the check did not fail, it lied.
+
+**`reparse_backlog.sh` cannot see this backlog.** Its list is "campaigns behind
+the current parser version" and it answers `0 campaigns behind` against 133 that
+need re-parsing. Nothing is behind - the parser version did not move. What moved
+is `raw_brief`, which the refetch passes rewrote under the spec.
+`_reparse_rewritten_briefs_20261004.sh` keys on state (`DEDUPED`) instead.
+
+**`read_rulesets.py --all` held one transaction across the whole pass.** 170
+paced requests, forty-five minutes, one commit at the end - so a machine sleep
+would have discarded every document already paid for, and nothing was visible in
+the table while it ran. This machine slept four times on the 4th. Now one
+transaction per document, printed as it goes.
+
+⚠️ **And a log that could not tell two campaigns apart.** `reparse_backlog.sh`
+abbreviates ids to eight characters; the keys are UUIDv7, so campaigns found in
+one sweep share their leading hex - `01a0d976` prefixes **25** of them. A
+three-campaign test printed the same label three times and looked exactly like a
+loop re-processing one row. The new pass prints the whole id.
+
+### Two corrections to what the earlier sections of this note claim
+
+- **A re-parse does not ask the ethical gate.** The walk goes `DEDUPED ->
+  REVIEW_REQUIRED` and stops; `ETHICS_NOT_ASKED` is still 117 and is a different
+  path. An earlier claim that one pass clears two blockers was wrong.
+- **The hosted switch does not break platform matching, and that was worth
+  checking.** `claude-opus-5` writes `TikTok` where `llama3.1` wrote `tiktok`,
+  and `PublicationRules.allowed_platforms` is **not** canonicalised - only
+  `PlatformRate.platform` has a validator. But eligibility compares through
+  `platforms.permits_platform`, which matches `TikTok` to `tiktok` and
+  `YouTube Shorts` to `youtube`. Verified directly.
+
+⚠️ **The latent gap that check exposed.** On one campaign the hosted model
+extracted **no** platforms where the local one extracted three, and an empty
+`allowed_platforms` means *no restriction* - every platform allowed. Nothing
+publishes automatically only because `requires_human_review()` parks anything
+with an unparsed clause, and both campaigns had four to six. **That safety is a
+side effect of being parked for another reason**, not a check on platforms. A
+brief that ever parsed with zero clauses and no platforms would be automatically
+publishable anywhere.
+
+### What the hosted model is better at, on two real briefs
+
+`payout.currency`: local said `USD`, hosted said `USDT`, and the brief says
+*Payment usdt*. The hosted side also parks more clauses (4 vs 2) and raises
+`parser_warnings` the local side did not - *"'Max payout $100.00' ..."*, *"'38
+CPM' appears in t..."* - which is a model declaring what it is unsure of rather
+than filling a field. That is the direction this project wants.
+
+### State at the stop
+
+```
+campaigns   DEDUPED 133   REVIEW_REQUIRED 41   DISCOVERED 6
+            ABANDONED 4   REJECTED_ETHICAL 3   RECOMMENDED 3   ACTIVE 1
+rulesets    320 rows: REFERENCED 178   FETCHED 89   UNSUPPORTED 27   UNREACHABLE 26
+            of the 178 REFERENCED: 57 have a URL, 121 are a label only
+documents   89 fetched, 275,311 characters of real rules text on the rows
+approvable  0
+spend       $3.09 total, of which ~$0.19 is today's hosted calls
+```
+
+**89 documents are in the database and RULE COVERAGE has not moved, which is
+correct.** `FETCHED` is outside `COVERING_STATES` by design: having the bytes is
+not having read them. Coverage goes to 100 for a campaign only when something
+turns that text into a `RulesSpec` and the row reaches `PARSED` - one model call
+per document, and the third pass still owed.
+
+The text is real. Sampled: *"NO BOTTING"*, *"KAMPAGNENBEDINGUNGEN / Deutscher
+Markt"* with account requirements, *"Watermark with @johnmalek"*, *"Audience: US
+Only, Males 18-35"* - country, demographic and account conditions that no brief
+on file states.
+
+Gate: **3422 passed, 1 skipped**, exit 0; `mypy src scripts` clean on 267 files;
+ruff and ruff format clean on 427. Ten commits unpushed; nothing has been pushed
+this session.
+
+
 ## 194 documents are named, nothing may read one, and that is a consent question rather than a bug - 2026-10-04, night
 
 **Thirty-fifth session, third stretch. contentrewards was re-read as well, the

@@ -71,6 +71,12 @@ def main(argv: list[str] | None = None) -> int:
     by_host: collections.Counter[str] = collections.Counter()
     lines: list[str] = []
 
+    # **One transaction per document, not one for the pass.** The first full run
+    # held a single transaction open across 170 paced requests - forty-five
+    # minutes - so a machine sleep would have discarded every document it had
+    # already paid a request for, and nothing was visible in the table while it
+    # ran. This machine slept four times on 2026-10-04. A pass that cannot
+    # survive that is a pass that will be run twice.
     with session_scope() as session:
         every = list(session.execute(select(CampaignExternalRuleset)).scalars().all())
         mandates = mandates_from(
@@ -95,23 +101,32 @@ def main(argv: list[str] | None = None) -> int:
         )
         if args.host:
             query = query.where(CampaignExternalRuleset.host == args.host)
-        queue = list(session.execute(query).scalars().all())
+        queue = [
+            (row.campaign_id, row.source_id, row.url, row.host)
+            for row in session.execute(query).scalars().all()
+        ]
         if not args.all:
             queue = queue[: max(1, args.limit)]
 
-        print(f"\n{len(queue)} document(s) to read.\n")
+    print(f"\n{len(queue)} document(s) to read.\n", flush=True)
 
-        for row in queue:
-            assert row.url is not None  # the query says so
-            result = reader.read(row.url, mandates=mandates)
-            outcomes[result.outcome.value] += 1
-            by_host[f"{row.host or '-'} {result.outcome.value}"] += 1
+    for campaign_id, source_id, url, host in queue:
+        assert url is not None  # the query says so
+        result = reader.read(url, mandates=mandates)
+        outcomes[result.outcome.value] += 1
+        by_host[f"{host or '-'} {result.outcome.value}"] += 1
+        line = f"  {result.outcome.value:14} {(host or '-'):22} {result.detail[:66]}"
+        lines.append(line)
+        # Printed as it happens as well as summarised at the end: a paced pass is
+        # minutes long and a reader watching it needs to see it moving.
+        print(line, flush=True)
 
+        with session_scope() as session:
             if result.stored and result.text is not None:
                 external_ruleset_store.record_fetch(
                     session,
-                    campaign_id=row.campaign_id,
-                    source_id=row.source_id,
+                    campaign_id=campaign_id,
+                    source_id=source_id,
                     text=result.text,
                     now=now,
                 )
@@ -121,13 +136,18 @@ def main(argv: list[str] | None = None) -> int:
                 # Discords rather than looking like a fetch that keeps failing.
                 external_ruleset_store.record_state(
                     session,
-                    campaign_id=row.campaign_id,
-                    source_id=row.source_id,
+                    campaign_id=campaign_id,
+                    source_id=source_id,
                     state=RulesetState.UNSUPPORTED,
                     now=now,
                     error=result.detail,
                 )
-            elif result.outcome in (ReadOutcome.ABSENT, ReadOutcome.FAILED, ReadOutcome.TOO_THIN):
+            elif result.outcome in (
+                ReadOutcome.ABSENT,
+                ReadOutcome.FAILED,
+                ReadOutcome.TOO_THIN,
+                ReadOutcome.NEEDS_AN_ACCOUNT,
+            ):
                 # UNREACHABLE rather than left at REFERENCED: the attempt is a
                 # fact and the next pass should not spend a request re-learning
                 # it. ``last_error`` carries why, and the row stays blocking
@@ -135,16 +155,12 @@ def main(argv: list[str] | None = None) -> int:
                 # reason.
                 external_ruleset_store.record_state(
                     session,
-                    campaign_id=row.campaign_id,
-                    source_id=row.source_id,
+                    campaign_id=campaign_id,
+                    source_id=source_id,
                     state=RulesetState.UNREACHABLE,
                     now=now,
                     error=result.detail,
                 )
-            lines.append(f"  {result.outcome.value:9} {(row.host or '-'):22} {result.detail[:70]}")
-
-    for line in lines:
-        print(line)
 
     print("\nOutcomes")
     for outcome, count in outcomes.most_common():
