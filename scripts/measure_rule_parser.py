@@ -109,13 +109,25 @@ def _comparable(path: str, value: Any) -> Any:
     if _empty(value):
         return None
     if path == "publication.allowed_platforms":
-        return frozenset(str(v).lower() for v in value)
+        # **Canonicalised on both sides, and this was a measurement bug.**
+        # ``PublicationRules.allowed_platforms`` is the one platform field the
+        # schema does *not* canonicalise - only ``PlatformRate.platform`` has a
+        # validator - so a model-written reference stores ``YouTube Shorts`` and
+        # ``Instagram Reels`` where this parser stores ``youtube`` and
+        # ``instagram``. Comparing the raw strings reported agreement of 1/4 for
+        # what is the same answer in two spellings, and eligibility compares
+        # through ``platforms.permits_platform``, which folds them too.
+        from cros.core.domain.platforms import canonical_platform
+
+        return frozenset(canonical_platform(str(v)) for v in value)
     if path == "payout.platform_rates":
+        from cros.core.domain.platforms import canonical_platform
+
         out = set()
         for entry in value:
             if isinstance(entry, dict):
                 rate = entry.get("rate")
-                out.add((str(entry.get("platform", "")).lower(), _num(rate)))
+                out.add((canonical_platform(str(entry.get("platform", ""))), _num(rate)))
         return frozenset(out)
     if path.endswith(("rate", "cap", "views")):
         return _num(value)

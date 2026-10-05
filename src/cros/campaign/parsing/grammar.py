@@ -53,6 +53,7 @@ __all__ = [
     "find_rates",
     "find_view_counts",
     "normalise",
+    "platform_positions",
     "unclaimed_quantity_spans",
 ]
 
@@ -468,14 +469,92 @@ def _find_vocabulary(text: str, table: tuple[tuple[str, str], ...]) -> tuple[str
     return tuple(hits)
 
 
+#: A URL, loosely. Only needed to know where one *is*, not to parse it.
+_URL = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
+#: ``Facebook:https://...`` - the name labels a link rather than granting a
+#: platform. The colon and the URL together are the signal; a colon alone is not,
+#: because ``Platforms: TikTok`` is a real grant with the same punctuation.
+_LINK_LABEL = re.compile(r"\s*:\s*(?:https?://|www\.)", re.IGNORECASE)
+#: ``X/Twitter Guide``, ``Instagram Reels Guide`` - a listing site's navigation,
+#: not the campaign.
+_NAV_WORD = re.compile(r"\s*(?:guides?|tutorials?|blog)\b", re.IGNORECASE)
+
+
 def find_platforms(text: str) -> tuple[str, ...]:
     """Platforms named in the text, canonicalised and deduplicated.
 
     ``YouTube Shorts`` folds to ``youtube`` because that is what
-    ``cros.core.platforms`` matches an account against; the surface form is not
-    load-bearing anywhere downstream.
+    ``cros.core.domain.platforms`` matches an account against; the surface form is
+    not load-bearing anywhere downstream.
+
+    **A name is not always a permission, and two contexts prove it**, both
+    measured on real pages 2026-10-05:
+
+    - inside a URL (``https://x.com/AiXFunded``) - the advertiser's own account
+    - labelling a link (``Facebook:https://www.facebook.com/...``) - the same
+      thing with the name outside the URL
+    - followed by a navigation word (``X/Twitter Guide``) - the listing site's menu
+
+    An occurrence in any of those is skipped, and a platform counts only if some
+    occurrence survives. Skipping too much is the safe direction: a platform this
+    function misses yields an empty list, which reads downstream as "the brief did
+    not say" and blocks rather than permits.
+
+    ⚠️ **It is still unreliable on a full-page scrape, and no pattern fixes that.**
+    One clipping.net campaign carries 25 platform occurrences and **every one is
+    site chrome** - a menu reading ``TikTok Guide YouTube Shorts Guide`` and
+    marketing copy reading ``...to TikTok, YouTube Shorts, Instagram Reels, and
+    X``. Requiring a platform to sit near a rate or behind an explicit
+    ``Platforms:`` label was tried on 2026-10-05 and **measured worse** -
+    contentrewards agreement fell from 80/93 to 78/93 and clipping.net did not
+    move off 1/6 - so it was removed rather than kept as plausible-looking code.
+    The fix is upstream: scope the scrape to the campaign's own region of the page.
+    Until then this field is worth 80/93 where a rate table anchors it and roughly
+    a coin-flip where only prose does.
     """
-    return _find_vocabulary(text, _PLATFORMS)
+    return tuple(name for _, name in platform_positions(text))
+
+
+def platform_positions(text: str) -> tuple[tuple[int, str], ...]:
+    """Where each platform is first named for real, earliest first.
+
+    **One definition of "a platform is named here", used by both callers.** The
+    rate-table reader in :mod:`cros.campaign.parsing.rule_parser` needs the same
+    answer :func:`find_platforms` gives, and when it had its own copy the two
+    disagreed: the table claimed a rate for ``twitter`` on a clipping.net campaign
+    whose platform list - correctly - did not contain it, because only one of the
+    two applied the URL and navigation exclusions. A spec that grants no platform
+    and prices one is incoherent in a way no single field shows.
+
+    Only the first surviving occurrence of each platform is returned, because the
+    rate reader segments on these: a brief mentioning TikTok in prose and again in
+    its table would otherwise have its table cut in half at the prose mention.
+    """
+    chrome = [(m.start(), m.end()) for m in _URL.finditer(text)]
+
+    # **Two passes, because the short alias defeats a one-pass exclusion.** In
+    # ``YouTube Shorts Guide`` the long form is followed by ``Guide`` and is
+    # skipped - and then ``\byoutube\b`` matches the same words, sees ``Shorts``
+    # after it, finds nothing suspicious and lets the platform straight back in.
+    # Measured as a failing test 2026-10-05. So every chrome occurrence is
+    # collected first, and an occurrence overlapping one is excluded whatever
+    # pattern found it: the long form's span contains the short form's.
+    occurrences: list[tuple[int, int, str]] = []
+    for pattern, canonical in _PLATFORMS:
+        for match in re.finditer(pattern, text, re.IGNORECASE):
+            after = text[match.end() : match.end() + 24]
+            if _LINK_LABEL.match(after) or _NAV_WORD.match(after):
+                chrome.append((match.start(), match.end()))
+            occurrences.append((match.start(), match.end(), canonical))
+
+    found: list[tuple[int, str]] = []
+    for start, _end, canonical in sorted(occurrences):
+        if any(name == canonical for _, name in found):
+            continue
+        if any(low <= start < high for low, high in chrome):
+            continue
+        found.append((start, canonical))
+    return tuple(sorted(found))
 
 
 def find_payment_methods(text: str) -> tuple[str, ...]:

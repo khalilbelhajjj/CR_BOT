@@ -59,18 +59,62 @@ measures memorisation rather than reading:
 
 | field | vs `claude-opus-5` (n=55) | vs `llama3.1` (n=129) | coverage, held-out clipping.net |
 |---|---|---|---|
-| `payout.rate` | **49/49** | 77/110 | 80/85 |
-| `rate_basis_views` | **47/47** | 22/23 | 76/85 |
+| `payout.rate` | **48/49** | 78/110 | 80/85 |
+| `rate_basis_views` | **47/47** | 22/23 | 80/85 |
 | `currency` | **55/55** | 125/129 | 85/85 |
 | `minimum_views` | **50/50** | 33/33 | 83/85 |
+| `allowed_platforms` | 3/4 | 82/100 | 7/85 |
+| `platform_rates` | - | 48/70 | 0/85 |
+
+⚠️ **The one rate disagreement with opus is deliberate, not an error.** On
+`01a0d976` the bounties are `$190/100k` and `$180/100k`; opus took 1.9, the
+headline, and this parser takes 1.8, the lowest. `PayoutTerms._rate_from_platforms`
+states that rule in its own docstring - *"the lowest of them, deliberately"* -
+because a campaign that clears break-even at its worst rate clears it everywhere.
+Do not "fix" it towards the model.
 
 **Where the disagreements with `llama3.1` were adjudicated by hand, the local
 model was the wrong one**: for a single shape, `earn up to $X per 100k`, it
 answered `40`, `0.025` and `0.0125` across three briefs - not even consistent
 with itself about the basis.
 
-⚠️ **Still weak and not fixed:** `allowed_platforms` agrees 1/4 with opus, and
-`platform_rates` 45/69 on contentrewards. That is the next thing to measure.
+⚠️ **The first "1/4 agreement on platforms" was my own measurement bug.**
+`PublicationRules.allowed_platforms` is the one platform field the schema does
+*not* canonicalise - only `PlatformRate.platform` has a validator - so the
+reference stores `YouTube Shorts` where this parser stores `youtube`, and the
+harness was comparing raw strings. Canonicalising both sides took it from 1/4 to
+3/4 without touching the parser. **Check the yardstick before changing the
+thing being measured.**
+
+⚠️ **`allowed_platforms` is unreliable on a full-page scrape and no pattern fixes
+it.** One clipping.net campaign carries 25 platform occurrences and **every one
+is site chrome**: a menu reading `TikTok Guide YouTube Shorts Guide` and
+marketing copy reading `...to TikTok, YouTube Shorts, Instagram Reels, and X`.
+The reference model read the same chrome and returned three platforms for a
+campaign that grants none. **The fix is upstream** - scope the scrape to the
+campaign's own region of the page. Worth 80/93 where a rate table anchors it,
+roughly a coin-flip where only prose does.
+
+Two things were tried and one was kept:
+
+- **Rejected, because it measured worse.** Requiring a platform to sit within 80
+  characters of a rate or behind an explicit `Platforms:` label dropped
+  contentrewards from 80/93 to 78/93 and left clipping.net at 1/6. Removed rather
+  than kept as plausible-looking code.
+- **Kept, because it measured better.** Excluding occurrences inside a URL,
+  labelling one (`Facebook:https://...`), or followed by a navigation word
+  (`X/Twitter Guide`), *and* giving both readers one shared definition of where a
+  platform is named. The rate table had its own copy and priced `twitter` from a
+  menu on a campaign whose platform list did not contain it - **a spec that
+  grants no platform and prices one**, incoherent in a way no single field shows.
+  contentrewards `platform_rates` went 45/69 -> 48/69 and clipping.net's four
+  chrome-derived rates went to zero.
+
+⚠️ **The short alias defeats a one-pass exclusion.** `YouTube Shorts Guide` is
+skipped as chrome, and then the bare `youtube` pattern matches the same words,
+sees `Shorts` after it and lets the platform back in. Chrome spans are collected
+in a first pass and any overlapping occurrence is excluded in the second,
+whatever pattern found it.
 
 **Two defects the measurement found that no test and no error would have.** Both
 are cases where the parser *answered* instead of failing:
@@ -136,10 +180,12 @@ approvable  0
 spend       $5.2473 total, $2.1573 of it today
 ```
 
-Gate: **3437 passed, 1 skipped**, exit 0, run with `CROS_TEST_DATABASE_URL`
-pointing at `cros_test` - without it, 493 integration tests skip, which is the
-whole gap against this note's older "3422 passed, 1 skipped". `mypy` clean on
-270 files; ruff and format clean on 431.
+Gate: **3440 passed, 1 skipped**, via `.\scripts\check.ps1`, which is the
+documented path and the one that prints the summary line. Running `pytest` by
+hand re-derived three of the four traps `cros-check` already documents: an unset
+`CROS_TEST_DATABASE_URL` turned 493 integration tests into silent skips at exit
+0, and a piped `pytest` reported `grep`'s exit status instead of its own. **Load
+the skill before the command.**
 
 ⚠️ **The suite refuses a test URL pointing at the live `cros` database** and
 exits 4. That is a guard working, not a failure.

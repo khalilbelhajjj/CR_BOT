@@ -206,3 +206,45 @@ def test_the_rules_strategy_is_selectable_and_auto_never_picks_it() -> None:
             anthropic_api_key="k",
         )
         assert auto.parse_strategy() != "rules"
+
+
+# --- Platforms: a name is not a permission -----------------------------------
+
+
+def test_a_platform_inside_a_url_is_not_a_permission() -> None:
+    """The advertiser's own account link grants nothing."""
+    text = grammar.normalise(
+        "FOLLOW AiXFunded X :https://x.com/AiXFunded Facebook:https://www.facebook.com/x"
+    )
+    assert grammar.find_platforms(text) == ()
+
+
+def test_a_navigation_menu_is_not_a_permission() -> None:
+    """clipping.net serves this menu on every campaign page it has."""
+    text = grammar.normalise(
+        "TikTok Guide YouTube Shorts Guide Instagram Reels Guide X/Twitter Guide"
+    )
+    assert grammar.find_platforms(text) == ()
+
+
+def test_an_explicit_grant_still_counts() -> None:
+    text = grammar.normalise("Platforms: TikTok and YouTube Shorts")
+    assert set(grammar.find_platforms(text)) == {"tiktok", "youtube"}
+
+
+def test_no_rate_is_priced_for_a_platform_the_brief_does_not_grant() -> None:
+    """One definition of "a platform is named here", shared by both readers.
+
+    When the rate table had its own copy of the platform scan, it priced
+    ``twitter`` from a navigation menu on a clipping.net campaign whose platform
+    list - correctly - did not contain it. A spec that grants no platform and
+    prices one is incoherent in a way no single field shows.
+    """
+    brief = (
+        "X/Twitter Guide Podcast Clipping Guide Join EDC Create viral clips and "
+        "earn $ 50 per 100k views. Min Views 50,000"
+    )
+    rules = RuleBriefParser().parse(_campaign(brief, source="listing:clipping.net")).result.rules
+    priced = {r.platform for r in rules.payout.platform_rates}
+    assert priced <= set(rules.publication.allowed_platforms)
+    assert "twitter" not in priced

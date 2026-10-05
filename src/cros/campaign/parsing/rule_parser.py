@@ -242,7 +242,7 @@ class RuleBriefParser:
         ``Platforms:`` case on clipping.net, where the label is printed and the
         list behind it is empty: naming a platform is not stating what it pays.
         """
-        marks = sorted(self._platform_positions(text), key=lambda p: p[0])
+        marks = grammar.platform_positions(text)
         if len(marks) < 2:
             return ()
 
@@ -290,22 +290,6 @@ class RuleBriefParser:
             for money in floors[:1] + caps[:1]:
                 claimed.append(money.span)
         return tuple(rates)
-
-    def _platform_positions(self, text: str) -> list[tuple[int, str]]:
-        """Where each platform name occurs, for segmenting.
-
-        Only the *first* occurrence of each platform is a segment boundary. A
-        brief that mentions TikTok in its prose and again in its rate table would
-        otherwise cut the table in half at the prose mention.
-        """
-        import re
-
-        positions: list[tuple[int, str]] = []
-        for pattern, canonical in grammar._PLATFORMS:
-            match = re.search(pattern, text, re.IGNORECASE)
-            if match and all(name != canonical for _, name in positions):
-                positions.append((match.start(), canonical))
-        return positions
 
     def _currency(
         self, text: str, platform_rates: tuple[PlatformRate, ...], rate: Decimal | None
