@@ -6675,3 +6675,18 @@ Q2 and Q4 remain the largest open variables overall.
   file safe, because the failure mode when it goes wrong is a half-written
   Python file that the next `ruff check` catches - the good case - or an
   `assert old in s` anchor that silently stops matching, which is the bad one.
+- **A tenth trap, 2026-10-05, and it writes a plausible file that is garbage.**
+  `docker compose exec -T postgres pg_dump ... > out.dump` produces a file of
+  exactly the right size which `pg_restore` refuses: *did not find magic string
+  in file header*. `docker compose exec` translates LF to CRLF on Windows, which
+  is harmless for text and fatal for a custom-format dump - the same cause as the
+  `tr -d '\r'` already sprinkled over every `psql` call in the scripts. **Dump
+  inside the container to a file, then `docker compose cp` it out**, and prove it
+  with `pg_restore -l` *and* a `sha256sum` on both sides.
+  Its sibling, found in the same minute: **`docker compose cp` suffers MSYS path
+  conversion.** A container path `/tmp/snap.dump` is rewritten to a Windows temp
+  path before docker sees it, and a destination written `/c/Users/...` becomes
+  `C:\c\Users\...`, which does not exist. Both halves are needed:
+  `MSYS_NO_PATHCONV=1` on the command, and the destination written `C:/...`.
+  Same family as traps 7 and 8 and the piped `pytest`: nothing errored, the
+  verification lied.
