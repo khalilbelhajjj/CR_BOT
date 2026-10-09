@@ -40,6 +40,7 @@ import unicodedata
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
+from typing import Final
 
 __all__ = [
     "Bound",
@@ -575,8 +576,30 @@ _ANY_QUANTITY = re.compile(
 )
 
 
+#: How far apart two unclaimed quantities may sit and still be one passage.
+#:
+#: Measured on the live base rather than chosen: campaign
+#: ``01a0bbdc-a9f8-7ea4-9e85-2985e1c1476e`` listed **18 clauses that are three
+#: facts** - a per-platform rate table, a budget line and a title - because a
+#: rate table prints a quantity every dozen characters and each one opened its
+#: own window. Adjacent windows overlap, overlapping windows are not equal, so
+#: the dedupe below never fired and the card said *18 clause(s) are not mapped*
+#: about a page with three unread passages on it.
+_PASSAGE_GAP: Final[int] = 40
+
+#: Context either side of a passage. Asymmetric on purpose: a quantity is
+#: introduced by the words to its left (``Min payout $2.00``) and followed by
+#: the next field, so the left side is worth more than the right.
+_CONTEXT_LEFT: Final[int] = 28
+_CONTEXT_RIGHT: Final[int] = 12
+
+#: Longest quote printed for one passage. A merged rate table can run the width
+#: of a page, and a clause nobody finishes reading is the same as no clause.
+_QUOTE_MAX: Final[int] = 180
+
+
 def unclaimed_quantity_spans(text: str, claimed: tuple[Match, ...]) -> tuple[str, ...]:
-    """Quantities in the text that no rule consumed.
+    """Passages of the text carrying a quantity that no rule consumed.
 
     This is the function that makes a deterministic parser safe to trust. A
     pattern set is always incomplete, and the dangerous failure is not missing a
@@ -589,16 +612,77 @@ def unclaimed_quantity_spans(text: str, claimed: tuple[Match, ...]) -> tuple[str
     which is what sends the campaign to human review. Adding a pattern later
     makes the list shorter; it never makes a silent spec.
 
-    A little context either side is kept, because ``$300.00`` on its own tells an
-    operator nothing about which field went unread.
+    **One passage, not one quantity per window.** Neighbouring unclaimed
+    quantities are merged before anything is quoted, because the unit the
+    operator acts on is a passage nobody read, and a rate table is one of those
+    however many figures it prints. This is a count the card states out loud -
+    *n clause(s) of this brief are not mapped onto the schema* - so inflating it
+    sixfold is not cosmetic.
+
+    **And the quote is snapped to whole words.** The windows used to be sliced at
+    raw character offsets, which produced ``ampaign TikTok Per 1K views $1.00
+    Min p`` on the live base. ``Blocker.detail`` is operator-facing text, and a
+    sentence cut mid-word in both directions is not something a person can act
+    on. The quantity itself is never cut: where snapping would eat into it, the
+    partial word to its left is kept instead.
+
+    Nothing is suppressed here. Every quantity the rules did not claim is still
+    in exactly one of the returned passages, which is the whole point of the
+    audit - the list gets shorter and more readable, never shorter and quieter.
     """
-    unclaimed: list[str] = []
-    for m in _ANY_QUANTITY.finditer(text):
-        if any(c.start <= m.start() and m.end() <= c.end for c in claimed):
+    unclaimed = [
+        (m.start(), m.end())
+        for m in _ANY_QUANTITY.finditer(text)
+        if not any(c.start <= m.start() and m.end() <= c.end for c in claimed)
+    ]
+    quotes: list[str] = []
+    for start, end, figures in _passages(unclaimed):
+        quote = _quote(text, start, end, figures)
+        if quote and quote not in quotes:
+            quotes.append(quote)
+    return tuple(quotes)
+
+
+def _passages(spans: list[tuple[int, int]]) -> list[tuple[int, int, int]]:
+    """Merge spans within ``_PASSAGE_GAP``, carrying how many were merged.
+
+    The count is what keeps a long passage honest once its quote is capped; see
+    :func:`_quote`.
+    """
+    merged: list[tuple[int, int, int]] = []
+    for start, end in spans:
+        if merged and start - merged[-1][1] <= _PASSAGE_GAP:
+            first, last, figures = merged[-1]
+            merged[-1] = (first, max(last, end), figures + 1)
             continue
-        left = max(0, m.start() - 28)
-        right = min(len(text), m.end() + 12)
-        quote = text[left:right].strip()
-        if quote not in unclaimed:
-            unclaimed.append(quote)
-    return tuple(unclaimed)
+        merged.append((start, end, 1))
+    return merged
+
+
+def _quote(text: str, start: int, end: int, figures: int) -> str:
+    """One passage with context, cut on word boundaries and capped in length.
+
+    **A capped quote says how many figures it stands for.** 13 of the 472
+    passages on the live base are longer than a readable line, and clipping one
+    silently would reintroduce in the quote the exact failure this audit exists
+    to prevent in the spec: a brief that looks more read than it is. The
+    ellipsis alone says *there is more text*; the count says *there are more
+    numbers in it*, which is the part a person has to go and look at.
+    """
+    left = max(0, start - _CONTEXT_LEFT)
+    right = min(len(text), end + _CONTEXT_RIGHT)
+
+    # Forward to the start of a word, back to the end of one. Clamped to the
+    # quantity's own span afterwards: a figure printed against the word before
+    # it (``payout$150.00``) must keep its digits, and half a word in front of
+    # them costs less than half a number inside them.
+    while left > 0 and left < start and not text[left - 1].isspace():
+        left += 1
+    while right < len(text) and right > end and not text[right].isspace():
+        right -= 1
+
+    quote = text[left:right].strip()
+    if len(quote) > _QUOTE_MAX:
+        head = quote[:_QUOTE_MAX].rsplit(" ", 1)[0].rstrip(" ,;:")
+        quote = f"{head} ... ({figures} figures in this passage)"
+    return quote

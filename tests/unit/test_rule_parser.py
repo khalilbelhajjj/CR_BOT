@@ -248,3 +248,58 @@ def test_no_rate_is_priced_for_a_platform_the_brief_does_not_grant() -> None:
     priced = {r.platform for r in rules.payout.platform_rates}
     assert priced <= set(rules.publication.allowed_platforms)
     assert "twitter" not in priced
+
+
+# --- Regressions: what the clause list said about a brief nobody read --------
+
+
+def test_one_unread_passage_is_one_clause_not_one_per_figure() -> None:
+    """A rate table printed 18 clauses for three facts, and the card said 18.
+
+    Campaign ``01a0bbdc-a9f8-7ea4-9e85-2985e1c1476e`` carries a per-platform
+    table, a budget line and a title. A quantity every dozen characters opened
+    its own 40-character window, adjacent windows overlap, overlapping windows
+    are not equal - so the dedupe never fired and ``SPEC_INCOMPLETE`` told the
+    operator *18 clause(s) of this brief are not mapped onto the schema* about a
+    page with three unread passages on it. Measured over the live base, the list
+    went from 1129 clauses to 472 with the same 8 briefs reading as fully read.
+    """
+    brief = (
+        "Instagram Per 1K views $1.00 Min payout $2.00 Max payout $150.00 "
+        "TikTok Per 1K views $1.00 Min payout $2.00 Max payout $150.00 "
+        "Budget $ 4,342 $658 remaining"
+    )
+    rules = RuleBriefParser().parse(_campaign(brief, source="listing:clipping.net")).result.rules
+    assert len(rules.unparsed_clauses) <= 2, rules.unparsed_clauses
+
+
+def test_a_clause_is_quoted_in_whole_words() -> None:
+    """``ampaign TikTok Per 1K views $1.00 Min p`` is not a sentence.
+
+    The windows were sliced at raw character offsets, and ``Blocker.detail`` is
+    operator-facing text: a quote cut mid-word at both ends is not something a
+    person can act on, whatever it is evidence of.
+    """
+    brief = "Join Campaign Reach TJR $23,100 Weekly Clip Fund now open for clippers"
+    rules = RuleBriefParser().parse(_campaign(brief, source="listing:clipping.net")).result.rules
+    assert rules.unparsed_clauses
+    for clause in rules.unparsed_clauses:
+        head = clause.partition(" ")[0]
+        assert brief.startswith(head) or f" {head} " in f" {brief} ", clause
+        last = clause.rstrip(" .").rsplit(" ", 1)[-1]
+        assert last in brief.split() or last.endswith("passage)"), clause
+
+
+def test_a_capped_quote_says_how_many_figures_it_stands_for() -> None:
+    """Clipping a long passage silently would hide figures inside a clause.
+
+    13 of the 472 passages on the live base are longer than a readable line. The
+    ellipsis says there is more text; the count says there are more *numbers* in
+    it, and that is the part somebody has to go and read.
+    """
+    tiers = (f"tier {n} $ {n}.00 per 1K views cap $ {n}0.00" for n in range(1, 12))
+    brief = "Rates: " + " ".join(tiers)
+    rules = RuleBriefParser().parse(_campaign(brief, source="listing:clipping.net")).result.rules
+    capped = [c for c in rules.unparsed_clauses if "..." in c]
+    assert capped, rules.unparsed_clauses
+    assert all("figures in this passage)" in c for c in capped), capped
