@@ -10,6 +10,13 @@ The first six are M1's gates, which answer "may we?". The seventh is M2's
 economic engine, which answers "is it worth it?". ``RECOMMENDED`` then waits for
 a human (``HUMAN_APPROVED``); nothing here approves anything.
 
+**An incomplete spec walks the gates instead of parking before them.** It used
+to stop at ``PARSED -> REVIEW_REQUIRED``, which on the live base meant 195
+campaigns of 196 and **no campaign ever reaching a gate at all**; since
+2026-10-09 it walks, and the gates themselves park it - an unparsed clause is a
+HIGH risk factor, which lands it at ``REVIEW_REQUIRED`` with a release a human
+can name. See ``_finish_parse``.
+
 Three shapes are used throughout and each is deliberate.
 
 **A gate is two transitions, not one.** The task first moves the campaign *into*
@@ -414,25 +421,31 @@ def _finish_parse(
         event_type=EventType.CAMPAIGN_PARSED,
     )
 
-    if not rules.requires_human_review():
-        return {"campaign_id": str(campaign_id), "state": CampaignState.PARSED.value}
-
-    reasons: list[str] = []
-    if rules.unparsed_clauses:
-        reasons.append(f"{len(rules.unparsed_clauses)} clause(s) could not be parsed")
-    if not rules.payout.is_quantified:
-        reasons.append("payout terms are not quantified")
-
-    transition_service.transition(
-        session,
-        entity_type="campaign",
-        entity_id=campaign_id,
-        to_state=CampaignState.REVIEW_REQUIRED,
-        expected_from=CampaignState.PARSED,
-        actor=_SYSTEM,
-        reason=f"The parsed spec is incomplete: {'; '.join(reasons)}.",
-    )
-    return {"campaign_id": str(campaign_id), "state": CampaignState.REVIEW_REQUIRED.value}
+    # **An incomplete spec walks the gates and parks after them, not before.**
+    #
+    # SPEC 5.3 parked it here, which was the conservative reading until the
+    # whole base was measured on 2026-10-09: *every* brief carries an unmapped
+    # clause - `claude-opus-5` averages 3.9 a brief and the pattern parser 2.5 -
+    # so this branch fired on 195 campaigns of 196 and **not one campaign has
+    # ever reached the ethical gate automatically.** `ETHICS_NOT_ASKED` on 127
+    # of them was never a gate that failed; it was a gate nobody asked, because
+    # the parse stopped one step short of it. And `pipeline.STEPS` has no
+    # `REVIEW_REQUIRED` entry - correctly, a park waits for a human - so nothing
+    # was ever going to pick them up either.
+    #
+    # The operator chose the other reading on 2026-10-09: walk the gates, park
+    # after. The gates are local, free and deterministic-or-refusing; what they
+    # answer about a brief with three unquoted figures in it is worth having,
+    # and nobody has to claim to have read anything to get it.
+    #
+    # **It still parks, and nothing new had to be written for that.** An
+    # unparsed clause is a HIGH factor in the risk engine, so `_RISK_ROUTING`
+    # sends it to REVIEW_REQUIRED two gates later - and to a park that offers a
+    # named release, `risk:unparsed_clauses`, which this one never did. An
+    # unquantified payout is MEDIUM and travels further, to an engine that
+    # refuses to price it. Measured by disabling a guard written for this and
+    # finding both tests still green. The park is moved, not removed.
+    return {"campaign_id": str(campaign_id), "state": CampaignState.PARSED.value}
 
 
 # =============================================================================
@@ -1903,6 +1916,16 @@ def score_campaign(
         )
 
         target = _SCORE_ROUTING[result.verdict]
+
+        # **No second predicate here, and that was checked rather than
+        # assumed.** When `_finish_parse` stopped parking incomplete specs on
+        # 2026-10-09, a guard went in on this line to keep one from reaching
+        # RECOMMENDED. Disabled, both integration tests for it still passed: an
+        # unparsed clause is a HIGH risk factor, so the risk gate parks the
+        # campaign before this task runs, and an unquantified payout makes the
+        # engine itself unable to price it. The state machine already owed the
+        # park twice over, so the guard was removed instead of kept as
+        # plausible-looking code.
         transition_service.transition(
             session,
             entity_type="campaign",

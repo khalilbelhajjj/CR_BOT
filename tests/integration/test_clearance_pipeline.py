@@ -331,10 +331,10 @@ class TestWhatIsNotOffered:
         """An unpriceable payout is not an ethical finding.
 
         The button must not appear here: it would promise a fix for a problem
-        it has no bearing on. This campaign parks before the gate ever runs,
-        which is the emptiest version of that case and the one a naive
-        implementation - "parked plus REVIEW_REQUIRED means clearable" - gets
-        wrong.
+        it has no bearing on. Nothing has asked the ethical gate about this
+        campaign yet, which is the emptiest version of that case and the one a
+        naive implementation - "parked plus REVIEW_REQUIRED means clearable" -
+        gets wrong.
         """
         unpriceable = PARSED_SPEC.model_copy(
             update={"payout": PayoutTerms(model_type=PayoutModel.UNKNOWN)}
@@ -351,12 +351,11 @@ class TestWhatIsNotOffered:
         campaign_id = uuid.UUID(str(result["campaign_id"]))
         cleanup.append(campaign_id)
         campaign_tasks.dedupe_campaign(campaign_id)
-        # It parks here, before any gate: an unquantified payout is refused by
-        # the parse itself, so there is not even an ethical review on file.
-        assert (
-            campaign_tasks.parse_campaign(campaign_id)["state"]
-            == CampaignState.REVIEW_REQUIRED.value
-        )
+        # **PARSED, not REVIEW_REQUIRED, since 2026-10-09**: an incomplete spec
+        # walks the gates and parks after them. What this test needs is
+        # unchanged and is the reason it stops here - no gate has run, so there
+        # is no ethical review on file and nothing can be releasable.
+        assert campaign_tasks.parse_campaign(campaign_id)["state"] == CampaignState.PARSED.value
 
         session = factory()
         try:

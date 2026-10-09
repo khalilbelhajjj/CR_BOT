@@ -974,20 +974,19 @@ class TestScoring:
                 ),
             }
         )
-        campaign_tasks.configure_providers(
-            llm=_scripted_llm(tiered.model_dump(mode="json"), APPROVING_VERDICT)
-        )
-        campaign_id = _ingest(
-            "Edit our podcast into shorts. Payment rises with views. Include #ad please.",
+        campaign_id = _run_to_scoring_with(
+            tiered,
             cleanup,
+            "Edit our podcast into shorts. Payment rises with views. Include #ad please.",
         )
-        campaign_tasks.dedupe_campaign(campaign_id)
 
-        outcome = campaign_tasks.parse_campaign(campaign_id)
+        outcome = campaign_tasks.score_campaign(campaign_id)
 
-        # Parked at the parse, not at the score: an unreadable payout is
-        # unquantified, and `requires_human_review` sends it to a person before
-        # any gate spends a model call on a brief nobody can price anyway.
+        # **Parked after the gates, not before them** - the 2026-10-09 decision.
+        # An unreadable payout is unquantified, so this campaign cannot be
+        # RECOMMENDED; but the gates are local and free, what they say about the
+        # brief is worth having, and parking at the parse meant they were never
+        # asked at all. The park is moved, not removed.
         assert outcome["state"] == CampaignState.REVIEW_REQUIRED.value
         assert _state(factory, campaign_id) == CampaignState.REVIEW_REQUIRED.value
 
@@ -1251,21 +1250,42 @@ class TestRefusal:
         assert outcome["state"] == CampaignState.REJECTED_LEGAL.value
         assert _state(factory, campaign_id) == CampaignState.REJECTED_LEGAL.value
 
-    def test_an_incomplete_spec_parks_the_campaign(
+    def test_an_incomplete_spec_walks_the_gates_and_parks_after_them(
         self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
     ) -> None:
-        """An unquantified payout must not reach the economic engine."""
+        """It reaches the gates, and it still cannot be recommended.
+
+        Until 2026-10-09 it parked at the parse. Measured over the whole base
+        that day, *every* brief carries an unmapped clause, so that branch fired
+        on 195 campaigns of 196 and no campaign had ever reached the ethical
+        gate automatically - `ETHICS_NOT_ASKED` was a gate nobody asked, not a
+        gate that failed. The operator chose to walk them and park after.
+        """
         vague = RulesSpec(unparsed_clauses=("Bonus terms negotiated case by case.",))
-        llm = _scripted_llm(vague.model_dump(mode="json"))
+        llm = _scripted_llm(vague.model_dump(mode="json"), APPROVING_VERDICT)
         campaign_tasks.configure_providers(llm=llm)
 
         campaign_id = _ingest(CLEAN_BRIEF, cleanup)
         campaign_tasks.dedupe_campaign(campaign_id)
 
-        outcome = campaign_tasks.parse_campaign(campaign_id)
+        assert campaign_tasks.parse_campaign(campaign_id)["state"] == CampaignState.PARSED.value
 
-        assert outcome["state"] == CampaignState.REVIEW_REQUIRED.value
-        assert _state(factory, campaign_id) == CampaignState.REVIEW_REQUIRED.value
+        # The gate is asked, which is the whole point of the change, and it
+        # leaves a row behind saying so.
+        campaign_tasks.ethical_review_campaign(campaign_id)
+        session = factory()
+        try:
+            reviews = (
+                session.execute(
+                    select(EthicalReviewRow).where(EthicalReviewRow.campaign_id == campaign_id)
+                )
+                .scalars()
+                .all()
+            )
+        finally:
+            session.close()
+        assert reviews, "the ethical gate was still never asked"
+        assert _state(factory, campaign_id) != CampaignState.PARSED.value
 
     def test_an_unusable_model_answer_parks_rather_than_invents(
         self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
@@ -1279,7 +1299,10 @@ class TestRefusal:
         campaign_tasks.dedupe_campaign(campaign_id)
 
         outcome = campaign_tasks.parse_campaign(campaign_id)
-        assert outcome["state"] == CampaignState.REVIEW_REQUIRED.value
+        # PARSED since 2026-10-09, and the point of this test is the *spec*: a
+        # model answer nobody could use records the whole brief as unread rather
+        # than defaulting to permissive. Where that parks is the walk's business.
+        assert outcome["state"] == CampaignState.PARSED.value
 
         session = factory()
         try:
@@ -1288,6 +1311,7 @@ class TestRefusal:
             ).scalar_one()
             spec = RulesSpec.model_validate(row.rules_spec)
             assert spec.unparsed_clauses == (CLEAN_BRIEF,)
+            assert spec.requires_human_review()
             assert not spec.permits_content_type(ContentType.DIRECT_CLIP)
         finally:
             session.close()
@@ -1906,3 +1930,86 @@ class TestAdvanceWithoutAPublishingCapability:
             assert walk.finished_in == CampaignState.RECOMMENDED.value
         finally:
             pipeline.reset_publishing()
+
+
+@pytest.mark.usefixtures("wired")
+def test_a_viable_spec_with_an_unread_clause_is_asked_of_the_gates_and_parks(
+    factory: sessionmaker[Session],
+    cleanup: list[uuid.UUID],
+    healthy_account: uuid.UUID,
+) -> None:
+    """The teeth of the 2026-10-09 decision: walk the gates, and still park.
+
+    The same spec that reaches ``RECOMMENDED`` elsewhere in this file, with one
+    clause nobody could map added. Before the change it parked at the parse and
+    no gate ever saw it. Now the ethical and legal gates both answer, and the
+    *risk* gate is what parks it - `unparsed_clauses` is a HIGH factor, and one
+    a human may release by name, which is the whole reason that park is a better
+    place for it than the parse was.
+    """
+    incomplete = PARSED_SPEC.model_copy(
+        update={"unparsed_clauses": ("Bonus terms negotiated case by case.",)}
+    )
+    campaign_tasks.configure_providers(
+        llm=_scripted_llm(incomplete.model_dump(mode="json"), APPROVING_VERDICT)
+    )
+    campaign_id = _ingest(
+        "Clip our launch stream. We pay $1.00 per 1000 views. Bonus terms vary. #ad", cleanup
+    )
+    campaign_tasks.dedupe_campaign(campaign_id)
+
+    assert campaign_tasks.parse_campaign(campaign_id)["state"] == CampaignState.PARSED.value
+    campaign_tasks.ethical_review_campaign(campaign_id)
+    campaign_tasks.legal_review_campaign(campaign_id, (ContentType.CREATIVE_CLIP,))
+    outcome = campaign_tasks.risk_review_campaign(
+        campaign_id,
+        (ContentType.CREATIVE_CLIP,),
+        RiskContext(publish_mode=PublishMode.OFFICIAL_API),
+    )
+
+    assert outcome["state"] == CampaignState.REVIEW_REQUIRED.value
+    assert _state(factory, campaign_id) == CampaignState.REVIEW_REQUIRED.value
+
+    session = factory()
+    try:
+        reviews = (
+            session.execute(
+                select(EthicalReviewRow).where(EthicalReviewRow.campaign_id == campaign_id)
+            )
+            .scalars()
+            .all()
+        )
+    finally:
+        session.close()
+    assert reviews, "the ethical gate was still never asked"
+
+
+@pytest.mark.usefixtures("wired")
+def test_an_unquantified_payout_cannot_be_recommended_even_past_the_risk_gate(
+    factory: sessionmaker[Session],
+    cleanup: list[uuid.UUID],
+    healthy_account: uuid.UUID,
+) -> None:
+    """`payout_unquantified` is MEDIUM, so the risk gate lets it through.
+
+    With no unparsed clause to raise HIGH, an unpriceable brief now reaches the
+    economic engine, where before 2026-10-09 the parse had parked it. It must
+    not come out the far side as RECOMMENDED.
+
+    A guard was written on the scoring exit for exactly this and then removed:
+    disabled, this test stayed green, because the engine cannot price an
+    unquantified payout and routes it here itself. The test is kept and the
+    guard is not - it is the behaviour that matters, and a second predicate
+    beside the engine is a thing that drifts from it.
+    """
+    unpriceable = PARSED_SPEC.model_copy(
+        update={"payout": PayoutTerms(model_type=PayoutModel.UNKNOWN)}
+    )
+    campaign_id = _run_to_scoring_with(
+        unpriceable, cleanup, "Clip our show. We pay well, terms on request. #ad"
+    )
+
+    outcome = campaign_tasks.score_campaign(campaign_id)
+
+    assert outcome["state"] == CampaignState.REVIEW_REQUIRED.value
+    assert _state(factory, campaign_id) == CampaignState.REVIEW_REQUIRED.value
