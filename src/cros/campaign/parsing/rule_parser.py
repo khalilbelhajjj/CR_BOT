@@ -67,7 +67,15 @@ from cros.core.services.idempotency import content_hash
 
 logger = get_logger(__name__)
 
-PARSER_VERSION = "rules-1.0"
+#: The parse cache is keyed on this string, so it moves whenever the spec this
+#: parser produces for unchanged text changes.
+#:
+#: ``rules-1.1`` (2026-10-09): one unread passage is one clause. Under
+#: ``rules-1.0`` every unclaimed quantity opened its own window, so a rate table
+#: listed 18 clauses for three facts and each was quoted mid-word. The specs on
+#: file carry those lists, and the card states their count out loud - without the
+#: bump, re-parsing a brief would hand the inflated list straight back.
+PARSER_VERSION = "rules-1.1"
 
 #: The payout unit everything converts to. Named rather than inlined because the
 #: conversion appears twice - once per platform, once globally - and a literal
