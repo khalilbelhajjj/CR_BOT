@@ -25,16 +25,22 @@ grep -E '^[0-9]{2}:' reparse_*.log | tail -3          # progress
 stat -c '%y' reparse_*.log                            # is it still writing
 ```
 
-The marker is `touch`ed by the launcher and removed by an `EXIT` trap, so a
-marker with a log that stopped writing means the shell died without unwinding -
-which is what a machine sleep looks like.
+⚠️ **A surviving marker means nothing at all, and it never did.** The launchers
+set `trap 'rm -f "$MARKER"' EXIT` and then `exec` the pass - and `exec` replaces
+the shell, so the trap never runs. Proven on 2026-10-09 with a two-line script:
+with `exec` the marker survives a clean `exit 0`, without it the trap fires.
+Every launcher up to `_run_reparse_20261009.sh` has this, so **no pass has ever
+removed its own marker**, including the ones that finished. Read the log's last
+line; it is the only verdict. New launchers drop the `exec`.
 
 **A leftover marker is not evidence the pass died, so read the log's last line
 before believing it.** The 29th's third pass printed
 `reparse: 35 reparsed, 0 stalled, 0 failed, of 41 considered` at 02:23:01 and the
-machine slept at 02:23:56 - fifty-five seconds later, `Application API` - so the
-trap never ran on a walk that had completed. Delete the marker and move on; the
-summary line is the verdict and the marker is only a lock.
+machine slept at 02:23:56 - fifty-five seconds later, `Application API`. That
+was recorded here as the sleep beating the trap; it was not, because `exec` had
+already discarded the trap and the marker was going to survive either way.
+Delete the marker and move on; the summary line is the verdict and the marker is
+only a lock.
 
 **Never start a second pass while one is running**, and never re-parse a single
 campaign by hand during one: ollama holds one model at a time, so the extra

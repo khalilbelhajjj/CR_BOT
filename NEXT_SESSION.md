@@ -143,6 +143,32 @@ absent as a *module* (asked by import, not `find_spec`), `LLM_PROVIDERS` is
  37  CONDITION_UNSATISFIED
 ```
 
+### One cause, two blockers, and the sweeper cannot help with either
+
+`RulesSpec.requires_human_review()` is `bool(unparsed_clauses) or not
+payout.is_quantified` - SPEC 5.3, deliberate and conservative. Every brief has
+an unmapped clause, so **every campaign parks at `REVIEW_REQUIRED` straight out
+of the parser and never reaches `PARSED -> ETHICAL_REVIEW`.** That is why 127
+campaigns have no ethical review: not a gate that failed, a gate that was never
+asked, because the parse stopped one step short of it.
+
+And `pipeline.STEPS` has no entry for `REVIEW_REQUIRED` - correctly: a park
+waits for a human. So **the sweeper will never work through those 127.** It
+chews through anything mid-pipeline (measured today: it finished the ethical
+gate on `01a0dd0d` at 20:38, four minutes after the host killed my walk at
+category 12, unattended and free, verdict `REVIEW_REQUIRED` on
+`ollama:llama3.1`), and it will not touch a parked campaign at all. Its batch is
+2 an entity-kind per ten-minute tick, shared with assets.
+
+So "clear `ETHICS_NOT_ASKED` on 127 campaigns" is **not** a question of letting
+the machine run overnight. Each one needs a release that writes a reason into
+the audit trail. The question underneath it is one decision:
+
+> **Should a brief with unmapped clauses park *before* the gates, or walk them
+> and park *after*?** Walking first costs ~10 minutes of free local model each
+> and would answer the ethics question for all 127 with nobody claiming to have
+> read anything. Parking first is what SPEC 5.3 says today.
+
 ⚠️ **The clause release exists in the gate path and the card cannot see it.**
 `clear_findings` files `risk:unparsed_clauses` in `gate_clearances` - three
 campaigns carry one, from August and September - and the risk gate honours it
