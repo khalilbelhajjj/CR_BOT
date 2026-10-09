@@ -23,6 +23,24 @@ unattended. Under the old rule that campaign stopped at the parse. Watch for the
 count going *up* while this happens: new campaigns enter the gate faster than a
 ten-minute walk leaves it, so `ETHICAL_REVIEW=190` is progress, not a queue.
 
+**What a walked campaign looks like, measured on the first one out.** At 21:35
+`01a12239-fc45` came out of the gate with an authoritative verdict and parked
+again. Its card went from four blockers including `ETHICS_NOT_ASKED` to four
+*without* it:
+
+```
+SCORE 42/100   CONFIDENCE 65/100   RULE COVERAGE 0%   RECOMMENDATION REVIEW
+OPERATOR_CONFIRMATION · EXTERNAL_RULES_UNREAD · UNKNOWN_MANDATORY_CONDITION · SPEC_INCOMPLETE
+clearable_findings -> ('model_judgement',)
+```
+
+No ethics blocker replaced it: `ETHICS_OPEN` fires only on
+`REVIEW_REQUIRED and findings_open`, and this deferral flagged no category. So
+the trade the decision bought is exactly this - one blocker gone, the confidence
+part for ethics earned, and **a release the operator can press**: the model
+saying *I cannot rule this out from the brief alone* is a question only somebody
+who looks at the material can close, and `clear_findings` offers it by name.
+
 ⚠️ **Do not identify these campaigns by their prefix.** `01a12239` is the prefix
 of at least four of them - UUIDv7 keys are time-ordered and a single sweep's
 campaigns share their leading hex - and three of those four moved within two
