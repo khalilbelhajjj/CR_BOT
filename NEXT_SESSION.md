@@ -1,6 +1,231 @@
 # Resume here
 
+## The backlog is parsed for nothing, and the clause count that parks all of it was six times too big - 2026-10-09
+
+**Nothing is in flight. One campaign is parked mid-pipeline on purpose:**
+`01a0dd0d-a8a5-7a5c-ab2c-150fdfa74e50` sits at `ETHICAL_REVIEW` with no
+`ethical_reviews` row, because the walk measuring the gate was **killed by the
+host for low memory** after 12 of its 17 categories. That is a state the machine
+knows and can resume from; nothing is corrupted and nothing was written.
+Everything else below ran to completion. The money problem in the section under this one is **gone, and not
+by paying** - the pattern parser cleared the whole backlog on 2026-10-05 at
+17:23, 84 campaigns in four minutes at no cost, which that section predates and
+nothing recorded.
+
+### Start here tomorrow
+
+```bash
+# Nothing is blocked on the operator's wallet. The stack is up and on HEAD.
+docker compose ps
+curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8000/health
+
+# What the engine says about the whole base, free, writes nothing:
+docker compose exec -T api python scripts/score_dryrun.py --cards 0
+```
+
+### The decision engine runs over the whole base, and says REVIEW to all of it
+
+196 campaigns scored at the stop, measured today:
+
+```
+score       min 25  median 50  max 79       confidence  min 30  median 53  max 93
+APPROVE 0   REVIEW 193   REJECT 3           coverage    0% 145   100% 51
+```
+
+The total drifts upward while `beat` runs - it was 193 four hours earlier - so
+compare distributions, not totals, across two runs of this script.
+
+⚠️ **`APPROVE` is unreachable today and that is the operator's own rule
+working.** `recommend()` returns `REVIEW` if *any* blocker stands, and
+`SPEC_INCOMPLETE` fires on `unparsed_clauses > 0`, which is **195 of 196**
+campaigns - every parser, not just the free one: `claude-opus-5` averages 3.9
+unmapped clauses a brief and `llama3.1` 5.5. No campaign has ever been able to
+reach `APPROVE`, and nothing is broken; the eight conditions were stated on
+2026-10-03 and this is the first measurement of what they cost. **Whether a
+brief with unmapped prose may ever be `APPROVE` is a decision only the operator
+can take.**
+
+### The clause count the card states was an artefact of how it was quoted
+
+`unclaimed_quantity_spans` opened a 40-character window on every unclaimed
+figure. A rate table prints one every dozen characters, adjacent windows
+overlap, overlapping windows are not equal - so the dedupe never fired.
+`01a0bbdc` listed **18 clauses for three facts**: a per-platform table, a budget
+line and a title. And every quote was sliced at raw character offsets, which put
+`ampaign TikTok Per 1K views $1.00 Min p` in front of the operator -
+`Blocker.detail` is operator-facing text.
+
+Neighbouring figures are now merged into one passage before anything is quoted,
+and quotes are snapped to whole words. Measured over 204 briefs with
+`scripts/_clause_census.py` before and after: **1129 clauses listed -> 472**,
+worst brief 21 -> 7, and **the same 8 briefs read as fully read** - which is the
+check that matters, because a fix that made one more brief look fully read would
+have hidden a quantity rather than counted it better.
+
+**And it does not over-collapse into one blob.** The worst brief, `01a0b9f6-48fa`,
+went 21 -> **4**, and the four are four different things nobody read: a
+creator-stats line, a status line, the rate table (declaring its 15 figures) and
+a leaderboard. The distribution after is 2 and 3 clauses for 164 of 204 briefs,
+which is the shape of "a listing page carries two or three unread passages".
+
+⚠️ **Nothing is suppressed, and the 13 passages too long to quote say so.** A
+capped quote ends `... (15 figures in this passage)` rather than a bare
+ellipsis: the ellipsis says there is more *text*, and the count says there are
+more *numbers*, which is the half a person has to go and look at.
+
+On the rows, after the pass: pattern-parsed clauses **614 -> 236**, average
+6.6 -> 2.5, worst 18 -> 7. That makes this parser's clause count **the lowest of
+the six parser versions on file, where it had been the highest.** The figure
+measured how it quoted, not how much it read.
+
+### The pass, and why its list was narrow
+
+`scripts/_run_reparse_20261009.sh` over `scripts/_reparse_pass_20261009.sh`,
+frozen copy as always, both gitignored: **94 reparsed, 0 stalled, 0 failed, five
+minutes, no cost.**
+
+The list is `parser_version='rules-1.0'` **exactly**, not "behind the current
+parser version": the wider list also holds the 94 specs a model produced, and
+re-reading those with the pattern parser would replace a spec carrying prose,
+rights and platforms with one that deliberately does not.
+
+⚠️ **The parse cache would have handed the inflated list straight back.** It is
+keyed on `(campaign, parser_version, content_hash)`, and the fix changes what
+the parser produces for text that has not moved - so `rules-1.0` -> **`rules-1.1`**,
+the same trap `SECTIONED_PARSER_VERSION` documents for the per-100k rate at
+`s1.1`. Bump the version with the behaviour, or a pass reaches nothing on file.
+
+**The pass changed exactly one thing, and that is checked rather than assumed.**
+The `rules-1.0` rows are still on file at `is_current = false`, so the two specs
+can be compared directly:
+
+```sql
+with old as (select campaign_id, rules_spec - 'unparsed_clauses' spec
+             from campaign_rules where parser_version='rules-1.0'),
+     new as (select campaign_id, rules_spec - 'unparsed_clauses' spec
+             from campaign_rules where parser_version='rules-1.1')
+select count(*) filter (where o.spec <> n.spec) from old o join new n using (campaign_id);
+```
+
+**94 pairs, 94 identical, 0 differing.** No rate, platform, currency or minimum
+moved; only the clause list did. A deterministic parser makes that checkable,
+and a version bump is the right moment to check it.
+
+Two things the smoke run cost, both now closed in the launcher rather than in a
+shell somebody has to remember:
+
+- **`.env` holds `@postgres:5432`, which resolves only inside the stack.** All
+  three smoke campaigns failed on the host at `failed to resolve host
+  'postgres'`. The launcher derives the host URL itself, as `check.ps1` does.
+  Trap 4 of `cros-check`, re-derived because the pass ran the CLI on the host.
+- **`--reparse` prints no clause count, only `--show` does.** A count scraped
+  from its output is always the default, so the log read `0 clause(s)` for all
+  94 campaigns while the rows held 1, 2 and 2. The field is gone. **A log line
+  that cannot be wrong about nothing is better than one that is confidently
+  zero.**
+
+### The stack was three days cold and its images were six minutes stale
+
+Everything had exited on 2026-10-06. The images were built at 18:22 on the 5th
+and `c8d9266`, which deletes the paid provider, landed at **18:28** - so the
+running code was never HEAD. Rebuilt and verified from inside: `anthropic_llm`
+absent as a *module* (asked by import, not `find_spec`), `LLM_PROVIDERS` is
+`['ollama']` alone, `rules-1.1` live, board 200 in 0.63s over 51 cards.
+
+### What is left, in the order the blockers rank
+
+```
+195  SPEC_INCOMPLETE            every brief; needs the operator's word, above
+145  EXTERNAL_RULES_UNREAD      the consent model working - 121 are a label with no href
+145  UNKNOWN_MANDATORY_CONDITION
+127  ETHICS_NOT_ASKED           free, local, and ours to clear
+ 58  OPERATOR_CONFIRMATION
+ 37  CONDITION_UNSATISFIED
+```
+
+⚠️ **The clause release exists in the gate path and the card cannot see it.**
+`clear_findings` files `risk:unparsed_clauses` in `gate_clearances` - three
+campaigns carry one, from August and September - and the risk gate honours it
+through `_acknowledged_factors`. But `decisions.card_for` passes
+`unparsed_clauses=len(spec.unparsed_clauses)` unconditionally and consults the
+clearance table **not once** (`grep -c gate_clearance decisions.py` -> 0). So a
+campaign whose clauses the operator has read and released still prints
+`SPEC_INCOMPLETE` and *not approvable yet*, for ever, on the one surface the
+operator uses. Whether a released clause should clear that blocker is a decision
+about when CROS is allowed to say `APPROVE`, so it is **not** taken here.
+
+`ETHICS_NOT_ASKED` is the biggest blocker that is **ours to clear** - no credit,
+no permission, just the machine's own time. Measured today on one campaign,
+inside the stack, on `llama3.1`:
+
+```
+12 calls, 406s of model time, mean 33.9s (min 27.9, max 44.8), cost 0
+```
+
+**17 categories in `ethical_policy.yaml` 3.0, so ~10 minutes for the ethical
+gate alone**, before legal, risk, eligibility and scoring. The note's old
+"~25 min a walk" stands; 127 campaigns is tens of hours, not an afternoon.
+
+⚠️ **The walk was killed by the host, not by the code: 1.96 GB free of 32 GB,
+with ollama holding llama3.1 and Docker holding the stack.** Check free memory
+before starting a long walk - this is a fourth way a pass dies, beside the three
+sleeps `cros-reparse` records, and it leaves no `Exited (137)` on the stack to
+point at it.
+
+**The gate writes its verdict once, at the end.** Killed at category 12 of 17,
+it left zero `ethical_reviews` rows - the same property the provider outage
+showed an hour earlier, from the other direction. A partial gate is not a
+partial verdict.
+
+⚠️ **A gate walk cannot be driven from the host CLI with this `.env`, and it
+fails as eight warnings rather than one error.** `CROS_OLLAMA_BASE_URL` is
+`http://host.docker.internal:11434`, which answers 200 from inside a container
+and **does not resolve from the host at all** - measured both ways today. The
+first walk released the campaign to `ETHICAL_REVIEW` and then failed
+`minors_sexualisation`, `adult_content`, `illegal_drugs`, `hate_and_harassment`,
+`fraud_and_intrusion`, `platform_circumvention`... each with
+`PROVIDER_UNAVAILABLE`, 21 seconds apart, and it held a `pg_try_advisory_lock`
+the whole time, so a second walk started inside the stack answered *another
+worker is already advancing this campaign*. **Run the walk inside the stack**:
+
+```bash
+docker compose exec -T api python -c "
+import uuid
+from cros.infrastructure.providers.wiring import configure_providers_from_settings
+from cros.infrastructure.workers import pipeline
+configure_providers_from_settings()
+print(pipeline.advance(uuid.UUID('<id>')).summary())"
+```
+
+The one good thing in that failure: **no `ethical_reviews` row was written** -
+checked, zero for that campaign. The outage left no verdict on file, which is
+the port contract holding. A failure is never an approval.
+
+⚠️ **And the release reason is the audit trail's only record of a human having
+read something.** The reason written today says in it that nothing was claimed
+about the three unmapped clauses, because no person has read them. A campaign
+released with a reason that says otherwise is a lie in the one place there is no
+second copy of.
+
+⚠️ **`rerun_gates` writes a reason into the audit trail, and the reason is the
+record of a human having read something.** The walk started today says in it
+that nothing was claimed about the three unmapped clauses, because no person has
+read them. Do not release a campaign with a reason that says otherwise.
+
+### Gate
+
+`.\scripts\check.ps1`: **3406 passed, 1 skipped**, ruff, format and mypy clean.
+Three regression tests cover the clause list - one passage is one clause, a
+quote is whole words, a capped quote declares its figures.
+
+
 ## The credit ran out at 47 of 133, and the parser that needs no credit is built and measured - 2026-10-05
+
+> ⚠️ **Superseded on 2026-10-09, and the money never arrived.** The free
+> pattern parser cleared these 85 on 2026-10-05 at 17:23 - 84 campaigns, four
+> minutes, no cost - and `c8d9266` deleted the paid provider an hour later. The
+> top-up command below cannot work and must not be run: there is no
+> `anthropic` adapter to call. Kept for the measurements in it.
 
 **Nothing is in flight. One thing is blocked on the operator and it is money:
 the Anthropic account is out of credit.** Everything else below ran to
