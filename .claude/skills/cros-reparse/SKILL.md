@@ -80,8 +80,21 @@ while it runs.**
 
 ## When a pass dies
 
-Three have. **The code was involved in none of them.** Before looking at the
+Four have. **The code was involved in none of them.** Before looking at the
 code:
+
+**Check free memory first, because a memory kill leaves no trace on the stack.**
+On 2026-10-09 a gate walk died at category 12 of 17 with **1.96 GB free of
+32 GB** - ollama holding llama3.1, Docker holding the stack, and a browser
+holding the rest. Nothing exited, nothing logged a reason, and the campaign was
+left in a resumable state, so it reads exactly like a walk that chose to stop:
+
+```powershell
+$os = Get-CimInstance Win32_OperatingSystem
+"free {0:N2} GB of {1:N2}" -f ($os.FreePhysicalMemory/1MB), ($os.TotalVisibleMemorySize/1MB)
+```
+
+The three sleeps are the other way a pass dies:
 
 ```powershell
 Get-WinEvent -FilterHashtable @{LogName='System'; Id=42} -MaxEvents 5 |
