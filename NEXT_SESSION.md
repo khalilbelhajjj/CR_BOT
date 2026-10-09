@@ -16,6 +16,19 @@ docker compose exec -T postgres psql -U cros -d cros -c   "select state, count(*
 docker compose logs worker --since 30m | grep sweeper.tick | tail -3
 ```
 
+**The new rule is confirmed on live data, not only in tests.** At 21:14:45 the
+sweeper took `01a12239-fc45-7375-be45-f540f04f53ef` from `DISCOVERED` through
+`DEDUPED` and `PARSED` to **`ETHICAL_REVIEW`**, carrying 3 unmapped clauses,
+unattended. Under the old rule that campaign stopped at the parse. Watch for the
+count going *up* while this happens: new campaigns enter the gate faster than a
+ten-minute walk leaves it, so `ETHICAL_REVIEW=190` is progress, not a queue.
+
+⚠️ **Do not identify these campaigns by their prefix.** `01a12239` is the prefix
+of at least four of them - UUIDv7 keys are time-ordered and a single sweep's
+campaigns share their leading hex - and three of those four moved within two
+seconds of each other. Query on `state_changed_at`, print whole ids. The
+re-parse log learned this on 2026-10-04 and it cost two minutes again tonight.
+
 **How fast, from the knobs rather than from hope.** `CROS_SWEEPER_STALE_AFTER_MINUTES=15`,
 so nothing released at 21:08 is eligible before 21:23 - a state distribution
 that has not moved in the first quarter hour is the guard working, not a stall.
