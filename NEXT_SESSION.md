@@ -2,7 +2,50 @@
 
 ## The backlog is parsed for nothing, and the clause count that parks all of it was six times too big - 2026-10-09
 
-**Nothing is in flight. One campaign is parked mid-pipeline on purpose:**
+**189 campaigns are walking the gates right now, and the sweeper is doing it.**
+The operator decided this evening that a brief with unmapped clauses should walk
+the gates and park *after* them rather than before - so `_finish_parse` no longer
+parks, and `scripts/_release_pass_20261009.sh` released every campaign already
+parked under the old rule into `ETHICAL_REVIEW`. 187 released, 0 refused, in
+five minutes. The sweeper walks them from there, inside the stack, free, at
+~10 minutes of local model each; it survives a host shell dying and a reboot,
+which a foreground pass over 187 campaigns would not.
+
+```bash
+docker compose exec -T postgres psql -U cros -d cros -c   "select state, count(*) from campaigns group by state order by 2 desc;"
+docker compose logs worker --since 30m | grep sweeper.tick | tail -3
+```
+
+**How fast, from the knobs rather than from hope.** `CROS_SWEEPER_STALE_AFTER_MINUTES=15`,
+so nothing released at 21:08 is eligible before 21:23 - a state distribution
+that has not moved in the first quarter hour is the guard working, not a stall.
+Then `CROS_SWEEPER_BATCH_SIZE=1` and `CROS_SWEEPER_INTERVAL_MINUTES=10`: **one
+campaign per ten-minute tick**, which is roughly what the model sustains anyway
+at ~10 minutes a walk, so raising the batch would buy little - ollama holds one
+model at a time. **189 campaigns is therefore on the order of 32 hours**, in the
+background, at no cost, and it resumes by itself after a reboot.
+
+⚠️ **I released 187 where the decision covered 128, and the reason I wrote is
+wrong for the other 59.** The pass selected *everything* at `REVIEW_REQUIRED`,
+not everything parked by the parse, and its reason says "this campaign was
+parked by the parse before any gate saw it" - untrue for the 61 that already had
+an ethical review. Those transitions cannot be unwritten; `events` is
+append-only by trigger, which is the point of it. **This note is the correction.**
+
+What it cost is smaller than it first looked, and that is measured rather than
+hoped: of those 61, **56 carried a verdict about text that no longer exists** -
+their `ethical_reviews.content_hash` does not match the campaign's, because the
+October refetch rewrote their briefs - so re-asking the gate is the right thing
+for them and not waste. 5 match on hash and policy, so those hit the review
+cache and cost nothing. The residue is 59 audit reasons that overstate why.
+
+**The lesson is the one about release reasons, from the other end.** A reason is
+the audit trail's only record of why a gate was re-run; a pass that writes the
+same sentence 187 times has to be sure the sentence is true of all 187, and the
+way to be sure is to select on the thing the sentence claims. The right query
+here was "parked with no ethical review on file", not "parked".
+
+**One campaign is parked mid-pipeline on purpose:**
 `01a0dd0d-a8a5-7a5c-ab2c-150fdfa74e50` sits at `ETHICAL_REVIEW` with no
 `ethical_reviews` row, because the walk measuring the gate was **killed by the
 host for low memory** after 12 of its 17 categories. That is a state the machine
