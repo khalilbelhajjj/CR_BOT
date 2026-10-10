@@ -46,6 +46,7 @@ def create_db_engine(settings: Settings | None = None) -> Engine:
     )
 
     timeout_ms = settings.database_statement_timeout_ms
+    idle_ms = settings.database_idle_session_timeout_ms
 
     @event.listens_for(engine, "connect")
     def _set_statement_timeout(dbapi_connection: object, _record: object) -> None:
@@ -54,6 +55,12 @@ def create_db_engine(settings: Settings | None = None) -> Engine:
             cursor.execute(f"SET statement_timeout = {int(timeout_ms)}")
             # A lock wait longer than the statement timeout can never succeed.
             cursor.execute(f"SET lock_timeout = {int(timeout_ms)}")
+            # **The only thing that frees a walk lock nobody will release.** An
+            # advisory lock lives on its session, and a session whose process
+            # froze mid-walk - a laptop lid, 2026-10-09 - is alive, idle, and
+            # holding it. See ``Settings.database_idle_session_timeout_ms`` for
+            # why this is longer than the sweep task's own limits.
+            cursor.execute(f"SET idle_session_timeout = {int(idle_ms)}")
             cursor.execute("SET TIME ZONE 'UTC'")
         finally:
             cursor.close()

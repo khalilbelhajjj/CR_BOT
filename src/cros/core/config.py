@@ -76,6 +76,24 @@ class Settings(BaseSettings):
     database_pool_size: Annotated[int, Field(ge=1, le=50)] = 5
     database_max_overflow: Annotated[int, Field(ge=0, le=50)] = 5
     database_statement_timeout_ms: Annotated[int, Field(ge=1000)] = 30_000
+    #: Server-side cut-off for a session idle *outside* a transaction, which is
+    #: what releases a walk lock whose owner will never come back.
+    #:
+    #: **This exists because a closed laptop lid froze 188 campaigns for
+    #: thirteen hours.** On 2026-10-09 the host slept at 22:08 with a gate walk
+    #: four minutes into its lock. The containers froze with it, so celery's
+    #: 3600s soft limit never elapsed in container time; the walk's connection
+    #: stayed open and idle holding ``pg_try_advisory_lock``; and on waking at
+    #: 10:56 every sweeper tick answered *another worker is already advancing
+    #: this campaign* and moved nothing. One wedged task had the whole queue.
+    #:
+    #: ``walk_lock`` holds its connection idle for the length of an entire walk,
+    #: so this **must exceed** the sweep task's hard limit (3900s) or a healthy
+    #: walk would lose its lock mid-step. 80 minutes clears it with room, and
+    #: still reaps a session frozen overnight on the first tick after a wake.
+    #: Pooled connections are recycled at 280s and pre-pinged, so the server
+    #: closing an idle one is invisible to a caller.
+    database_idle_session_timeout_ms: Annotated[int, Field(ge=0)] = 4_800_000
 
     redis_url: str = "redis://localhost:6379/0"
 

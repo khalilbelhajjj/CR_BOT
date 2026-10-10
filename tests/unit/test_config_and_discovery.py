@@ -205,3 +205,24 @@ def test_the_http_client_never_logs_at_info(monkeypatch: pytest.MonkeyPatch) -> 
 
     for name in ("httpx", "httpcore"):
         assert stdlib_logging.getLogger(name).level >= stdlib_logging.WARNING, name
+
+
+def test_an_idle_session_outlives_the_longest_walk_it_could_interrupt() -> None:
+    """The lid-closed fix, with the number that makes it safe rather than loud.
+
+    A walk lock is a session advisory lock, and ``walk_lock`` leaves that
+    session idle for the whole walk - so a cut-off shorter than the sweep
+    task's hard limit would take the lock away from a campaign still being
+    walked. Set it below 3900s and the fix for a frozen laptop becomes a
+    generator of half-walked campaigns.
+
+    On 2026-10-09 the host slept at 22:08 with a gate walk four minutes into
+    its lock. The containers froze, so celery's 3600s soft limit never elapsed
+    in container time, the session stayed idle holding the lock, and every
+    sweeper tick for the next thirteen hours answered "another worker is
+    already advancing this campaign" and moved nothing.
+    """
+    from cros.infrastructure.workers.sweep_tasks import _SWEEP_HARD_LIMIT_SECONDS
+
+    idle_ms = Settings().database_idle_session_timeout_ms
+    assert idle_ms > _SWEEP_HARD_LIMIT_SECONDS * 1000, "a healthy walk would lose its lock mid-step"
