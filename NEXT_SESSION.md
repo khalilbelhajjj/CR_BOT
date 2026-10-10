@@ -38,7 +38,11 @@ lock with it, and the next tick takes a fresh one. Verified at 11:07:05.
 ### The fix, and the number that makes it safe
 
 `SET idle_session_timeout` on every connection, 80 minutes, so a session frozen
-overnight is reaped on the first tick after a wake. **The number is the point:**
+overnight is reaped on the first tick after a wake. **Committed and deployed**,
+and those are two facts here: verified from inside both services on a real
+connection from the app's own engine - `api` and `worker` each answer
+`idle_session_timeout = 80min`, alongside the `statement_timeout = 30s` that was
+already there. **The number is the point:**
 `walk_lock` holds its session idle for the length of an entire walk, so anything
 below the sweep task's 3900s hard limit would take the lock away from a campaign
 still being walked. A unit test asserts that ordering against
