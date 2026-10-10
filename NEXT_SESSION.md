@@ -1,5 +1,81 @@
 # Resume here
 
+## A closed lid froze 188 campaigns behind one advisory lock - 2026-10-10
+
+**Nothing is in flight that needs watching. The queue is moving again and the
+fix is committed.** The sweeper is walking the 188 campaigns released last night
+at ~9.6 minutes each.
+
+### What happened overnight
+
+The host slept three times, all `Button or Lid`, the last from 00:26 to 10:56.
+At 22:08 it froze a gate walk four minutes into its lock, and **that one wedged
+task held the entire queue for thirteen hours**:
+
+- the containers froze with the host, so celery's 3600s soft limit **never
+  elapsed in container time** - `inspect active` still listed the task at
+  12h54m, `acknowledged: False`;
+- its connection stayed open and idle holding `pg_try_advisory_lock`, because an
+  advisory lock lives on its session and the session was alive;
+- so every tick after the wake answered *another worker is already advancing
+  this campaign*, `moved: 0`, `failed: 1`.
+
+Five verdicts were written before the lid closed and none after 22:03:33.
+
+⚠️ **This looked exactly like a slow pass.** `ETHICAL_REVIEW=188` with
+`REVIEW_REQUIRED=5` is what "it is working through them" looks like; the tell
+was the **worker container at 0.16% CPU**, and then one query:
+
+```sql
+select l.pid, a.client_addr, a.backend_start, now()-a.state_change as idle_for
+from pg_locks l join pg_stat_activity a using (pid) where l.locktype='advisory';
+```
+
+An advisory lock whose session has been idle for hours is the whole diagnosis.
+**Immediate recovery: `docker compose restart worker`** - the session goes, the
+lock with it, and the next tick takes a fresh one. Verified at 11:07:05.
+
+### The fix, and the number that makes it safe
+
+`SET idle_session_timeout` on every connection, 80 minutes, so a session frozen
+overnight is reaped on the first tick after a wake. **The number is the point:**
+`walk_lock` holds its session idle for the length of an entire walk, so anything
+below the sweep task's 3900s hard limit would take the lock away from a campaign
+still being walked. A unit test asserts that ordering against
+`_SWEEP_HARD_LIMIT_SECONDS`.
+
+⚠️ **It fixes the lock, not the slot.** The wedged task still occupies one of
+two worker slots, and whether celery's limit kills it after a wake is **not
+known** - the task was still listed one minute after the wake, and the restart
+destroyed the evidence. Two sleeps mid-walk could in principle leave both slots
+dead with no lock to point at. If the queue stops with `locks=0`, restart the
+worker and record what `inspect active` said first.
+
+### Measured: the queue is ~30 hours of *uptime*, not of wall clock
+
+Five verdicts, gaps of 6:33, 9:49, 9:12, 12:49 - **~9.6 minutes a campaign**,
+which is the ten-minute tick rather than the walk itself (the walk is ~7). So
+188 campaigns is **~30 hours with the lid open**, and several days at the rate a
+laptop is actually awake. `scripts/_keep_awake.ps1` cannot help: it suppresses
+the idle path, and all three sleeps were `Button or Lid`.
+
+⚠️ **And the gate is running on the CPU while the GPU sits idle.** Measured
+today:
+
+```
+ollama/api/ps   llama3.1  size=5.58GB  vram=0.00GB  ctx=4096
+nvidia-smi      GTX 1660 Ti  153 MiB / 6144 MiB used, 0% utilisation
+host            1.00 GB free of 31.82
+```
+
+The model is 5.58 GB against 6 GB of VRAM, so with a KV cache it does not fit
+whole and ollama fell back to CPU **entirely** rather than offloading part of
+it. A partial offload (`options.num_gpu`, for which `ollama_num_ctx` is the
+precedent in `config.py`) is the one lever that could turn 30 hours into a
+handful. **Not measured, because measuring it reloads 5.5 GB and steals the
+model from a queue that has just been unstuck** - see `cros-llm` on deciding
+with numbers, and decide whether to pause the queue for it.
+
 ## The backlog is parsed for nothing, and the clause count that parks all of it was six times too big - 2026-10-09
 
 **189 campaigns are walking the gates right now, and the sweeper is doing it.**
@@ -8,7 +84,10 @@ the gates and park *after* them rather than before - so `_finish_parse` no longe
 parks, and `scripts/_release_pass_20261009.sh` released every campaign already
 parked under the old rule into `ETHICAL_REVIEW`. 187 released, 0 refused, in
 five minutes. The sweeper walks them from there, inside the stack, free, at
-~10 minutes of local model each; it survives a host shell dying and a reboot,
+~10 minutes of local model each; it survives a host shell dying and a reboot
+(⚠️ **but not a sleep taken mid-walk** - corrected 2026-10-10, see the section
+above: the frozen task kept its advisory lock and blocked every tick for
+thirteen hours),
 which a foreground pass over 187 campaigns would not.
 
 ```bash
@@ -54,7 +133,9 @@ Then `CROS_SWEEPER_BATCH_SIZE=1` and `CROS_SWEEPER_INTERVAL_MINUTES=10`: **one
 campaign per ten-minute tick**, which is roughly what the model sustains anyway
 at ~10 minutes a walk, so raising the batch would buy little - ollama holds one
 model at a time. **189 campaigns is therefore on the order of 32 hours**, in the
-background, at no cost, and it resumes by itself after a reboot.
+background, at no cost, and it resumes by itself after a reboot - **though not
+after a sleep taken mid-walk, which is what happened that night.** The measured
+rate is 9.6 minutes a campaign, so ~30 hours of *uptime*.
 
 ⚠️ **I released 187 where the decision covered 128, and the reason I wrote is
 wrong for the other 59.** The pass selected *everything* at `REVIEW_REQUIRED`,
