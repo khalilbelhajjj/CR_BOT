@@ -132,5 +132,5 @@ battery. The **lid** setting is hidden on this machine - the query for
 not blind-write it. That leaves closing the lid as the one open path: for a long
 walk, leave the machine open.
 
-The durable fix, named in `NEXT_SESSION.md` and not built, is to move the loop
+The durable fix, named in the session log (`docs/history/`) and not built, is to move the loop
 into the stack as a `restart: unless-stopped` service.

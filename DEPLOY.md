@@ -95,7 +95,7 @@ grant has to be redone anyway, because Google is already refusing it.
 | `CROS_IMAP_PASSWORD` | Google account → App passwords | revoke the old one after |
 | `CROS_DRIVE_REFRESH_TOKEN` | `python -m cros.cli.drive --authorize` | already dead — Google answers 400. Take the `drive.file` scope at the same time if you want CROS writing to Drive |
 | `CROS_YOUTUBE_REFRESH_TOKEN` | `python -m cros.cli.youtube --authorize` | same OAuth client as Drive; one consent covers both, and the client is not per-host — copy it |
-| `CROS_ANTHROPIC_API_KEY` | console.anthropic.com | this key was once pasted into a chat |
+| ~~`CROS_ANTHROPIC_API_KEY`~~ | console.anthropic.com | **Gone 2026-10-05** with the paid provider. Revoke the key there: it was once pasted into a chat |
 | `CROS_CREDENTIAL_ENCRYPTION_KEY` | `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"` | new key for the new host |
 | `POSTGRES_PASSWORD`, `MINIO_ROOT_PASSWORD` | generate | never reuse the laptop's |
 

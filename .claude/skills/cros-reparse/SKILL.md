@@ -129,4 +129,4 @@ running`, is the machine having taken Docker Desktop down - not a code path.
 
 Hosted inference. A pass that takes minutes instead of twelve hours does not
 need a marker, a frozen copy, or a sleep diagnosis. See the `cros-llm` skill
-and the provider section of `NEXT_SESSION.md`.
+and the provider section of `docs/history/session-log-2026-08-to-10.md`.

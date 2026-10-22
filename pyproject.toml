@@ -47,10 +47,6 @@ dependencies = [
 # step runs without it. An install that lacks it refuses at that step, naming
 # this extra, rather than failing to start.
 transcription = ["faster-whisper>=1.0,<2.0"]
-# The brief parser and the ethical gate. Optional in the same sense as
-# transcription - an install without it starts, and refuses at the two steps
-# that need a model rather than failing at import.
-llm = ["anthropic>=0.116,<1.0"]
 # Face detection and active-speaker framing. Optional in the same sense as the
 # other two: an install without it starts, wires the column-energy scanner it
 # has always used, and renders exactly the clips it rendered before.

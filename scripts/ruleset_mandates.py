@@ -7,7 +7,7 @@
 **Incapable of fetching anything, and that is structural rather than a promise.**
 This file imports no HTTP client, no `PageReader`, no `GuardedReader` and no
 fetcher of any kind - there is nothing here to make a request with, so no flag
-and no mistake can turn it into one. The pattern is the one `NEXT_SESSION.md`
+and no mistake can turn it into one. The pattern is the one the session log
 sets for the publisher spike: *the first version must be incapable of publishing
 by accident.*
 

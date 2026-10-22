@@ -95,6 +95,13 @@ status, not pytest's, and it is `0` whatever pytest did. Redirect to a file and
 check the status on its own, or use `check.ps1`, which checks `$LASTEXITCODE`
 against each command for exactly this reason.
 
-Current baseline: **3178 passed, 1 skipped, exit 0**; `mypy src scripts` clean
-on 248 files; `ruff check` and `ruff format --check` clean on
+Current baseline (2026-10-22): **3409 passed, 1 skipped, exit 0**; `mypy src
+scripts` clean on 269 files; `ruff check` and `ruff format --check` clean on
 `src tests migrations scripts`.
+
+**A fresh clone has no `.venv`.** Create it with
+`uv venv .venv --python 3.11` then
+`uv pip install --python .venv/Scripts/python.exe -e ".[dev,vision]"`.
+SQLAlchemy is pinned to 2.1 because an unpinned install resolved 2.1 on
+2026-10-21 and turned the gate red on deprecation warnings; a red gate on a
+fresh clone is a version drift before it is a regression.

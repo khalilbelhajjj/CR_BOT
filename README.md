@@ -38,6 +38,25 @@ Profit never justifies a forbidden or dangerous action.
 
 ---
 
+## Where it stands today (2026-10-22)
+
+The sections below are the project's history and still true as history; this
+block is the present tense, and it wins where they disagree.
+
+- **The operator surface is the web dashboard** at `http://127.0.0.1:8000`:
+  Board, Montage, Clips, Earnings, Accounts. Telegram was deleted on
+  2026-09-29; every "phone" and "Telegram" below means the board today.
+- **The only model is local and free**: `llama3.1` through ollama, plus
+  faster-whisper on the host. The paid Anthropic provider was deleted from the
+  code on 2026-10-05 and its extra from the package on 2026-10-22.
+- **Discovery, parsing and the gates run unattended** under the sweeper
+  (`CROS_SWEEPER_ENABLED=true`, one campaign per ten-minute tick).
+- **No campaign has ever reached `APPROVE`.** `SPEC_INCOMPLETE` fires on any
+  unmapped clause and every brief has one; whether that may ever be approvable
+  is the operator's decision, not a defect.
+- **Revenue so far: none.** 3 YouTube posts, 0 submissions, 0 payouts.
+- Day-to-day state and the open questions live in `NEXT_SESSION.md`.
+
 ## Status: the loop is closed, and it has been round once for real
 
 On 2026-08-25 a brief went in and a video came out, with no human step in
@@ -57,7 +76,7 @@ here says the machine can earn. What is proven is that the machine runs.
 | **M0** | Repo, Docker, DB + migrations, state machines, audit log, ports + fakes, kill switch, security, backup/restore, tests | ✅ **done** |
 | **M1** | Parser, RulesSpec, ethical policy, EthicalGate, LegalGate, RiskGate, eligibility, pipeline tasks | ✅ **done** |
 | **M2** | EconomicEngine, cost model, break-even, saturation, capacity, ranking, scoring CLI | ✅ **done** |
-| **M5** | Telegram control plane, action vocabulary, one-shot tokens, pipeline orchestration *(moved ahead of M3/M4 — see below)* | ✅ **done** |
+| **M5** | Control plane (Telegram until 2026-09-29, now the web board), action vocabulary, one-shot tokens, pipeline orchestration *(moved ahead of M3/M4 — see below)* | ✅ **done** |
 | **M3** | Asset ingestion, SSRF-pinned fetcher, local faster-whisper transcription, moment detection, indexing, asset CLI | ✅ **done** |
 | **M4** | Templates, content types A–D, render planner, FFmpeg, QC, clip CLI | ✅ **done** — an opening hook card was added 2026-09-01 |
 | **M6** | Publisher adapters, assisted mode, idempotent publication | ✅ **done for YouTube** — a real clip was uploaded automatically; TikTok and Instagram stay assisted, blocked on their own access |
@@ -101,7 +120,7 @@ they look like they do:
 
 | Thing | What it unblocks |
 |---|---|
-| ~~`CROS_ANTHROPIC_API_KEY`~~ | **Supplied 2026-08-25.** Briefs are parsed for real, the prices are measured rather than estimated, and the container image installs the SDK — before that it did not, so a containerised CROS started, wired publishing, and then refused every brief. |
+| ~~`CROS_ANTHROPIC_API_KEY`~~ | **Removed 2026-10-05**, with the paid provider; parsing is the local pattern parser and ollama. History: supplied 2026-08-25. Briefs are parsed for real, the prices are measured rather than estimated, and the container image installs the SDK — before that it did not, so a containerised CROS started, wired publishing, and then refused every brief. |
 | ~~One real channel, with real KPIs, declared `HEALTHY`~~ | **Done 2026-08-25**: a YouTube channel, read from the live API rather than typed in. Eligibility decides against something real. |
 | TikTok / Instagram developer access (Q2, Q4) | Their automatic adapters only. YouTube needed no audit and is done. **Staying assisted forever is a legitimate answer** — nothing else in the system depends on the automatic path existing. |
 | ~~Rotating the Telegram bot token~~ | **Moot 2026-09-29**: Telegram was removed and the token deleted from `.env`. Revoke it at BotFather if it was ever real — it authenticated as recently as 2026-08-24 and nothing here revokes it for you. |
@@ -1004,7 +1023,7 @@ cros/
 │   │                          assets, transcripts, moments
 │   ├── media/               ← HTTPS fetcher, pinned to the validated address
 │   ├── providers/           ← real AI adapters: faster-whisper transcription,
-│   │                          the Anthropic client, and `wiring.py` — the one
+│   │                          the ollama client, and `wiring.py` — the one
 │   │                          place that attaches every machine to a process
 │   ├── publishing/          ← assisted publication: CROS prepares, a human posts
 │   ├── measurement/         ← manual metric and payout collectors
@@ -1018,7 +1037,8 @@ cros/
 ├── cli/                     ← `python -m cros.cli.control`, `.score`, `.assets`,
 │                              `.clips`, `.inbox`, `.drive`, `.accounts`,
 │                              `.publish`, `.measure`
-└── api/                     ← health, readiness, status
+└── api/                     ← health, status, and the dashboard pages:
+                               board, montage, clips, earnings, accounts
 ```
 
 The control plane is three layers on purpose. `core/control` holds what an

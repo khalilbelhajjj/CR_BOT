@@ -27,13 +27,9 @@ ENV PATH="/opt/venv/bin:$PATH"
 WORKDIR /build
 COPY pyproject.toml README.md ./
 
-# ``[llm]``, and it is not optional here even though it is optional in the
-# package. Without it the worker starts, wires publishing, and then refuses
-# every brief with "the anthropic package is not installed" - so a
-# containerised CROS could never parse a brief or run the ethical gate, and
-# every campaign stopped at the first paid step. The extra is optional for a
-# developer who only wants to render clips; an image that is the whole system
-# has no such excuse.
+# No ``[llm]`` extra any more: the paid provider was deleted on 2026-10-05
+# (c8d9266) and the only model is ollama, reached over httpx, which is a core
+# dependency. The extra itself was removed from the package on 2026-10-22.
 #
 # ``[transcription]`` is deliberately still absent: faster-whisper carries the
 # CTranslate2 runtime and downloads model weights on first use, and on this
@@ -51,14 +47,14 @@ COPY pyproject.toml README.md ./
 # **The dependencies are installed before the source is copied, and that is the
 # whole point of the empty package below.** This layer's cache key is
 # ``pyproject.toml``; the source arrives after it. Copying ``src/`` first meant
-# every one-line change to a card re-resolved and re-downloaded anthropic,
+# every one-line change to a card re-resolved and re-downloaded
 # opencv and numpy before the image could be rebuilt - minutes, and a few
 # hundred megabytes of churn on a disk that is 97% full, to ship a changed
 # string. Now a code change rebuilds only the two cheap layers under it.
 RUN mkdir -p src/cros \
     && touch src/cros/__init__.py \
     && pip install --upgrade pip setuptools wheel \
-    && pip install ".[llm,vision]"
+    && pip install ".[vision]"
 
 # And now the real source, installed over the placeholder without touching the
 # dependency solve. ``--no-deps`` says exactly that: everything this package
