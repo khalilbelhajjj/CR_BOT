@@ -54,7 +54,7 @@ transcription = ["faster-whisper>=1.0,<2.0"]
 # into an image that will never open a window.
 vision = ["opencv-python-headless>=4.9,<5.0", "numpy>=1.26,<3.0"]
 dev = [
-    "pytest>=8.0,<9.0",
+    "pytest>=9.0.3,<10.0",
     "pytest-cov>=4.1,<6.0",
     "hypothesis>=6.98,<7.0",
     "ruff>=0.3,<1.0",
