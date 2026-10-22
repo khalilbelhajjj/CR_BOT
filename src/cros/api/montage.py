@@ -183,16 +183,12 @@ def _can_transcribe() -> bool:
     back over the wire; the assumption is load-bearing and is written down for
     that reason.
 
-    **And the answer is expected to be no.** ``[transcription]`` is left out of
-    the image on purpose - ``docker/Dockerfile`` says why: faster-whisper carries
-    the CTranslate2 runtime and downloads weights on first use, and on this
-    deployment transcription runs on the host, where the GPU is. So an asset
-    ingested from this page reaches ``STORED`` in the stack and is carried the
-    rest of the way from the host venv, which does have it. Measured
-    2026-10-02: absent in both containers, present in ``.venv``.
-
-    That is a deliberate split and not a defect, but it is a split this page has
-    to show. Without this check "Transcribe it" is a button that queues a task,
+    **Since 2026-10-22 the answer is yes in the image.** ``[transcription]`` was
+    left out so transcription would run on the host's GPU, which turned out never
+    to be usable (driver too old), so it was put in - see ``docker/Dockerfile``.
+    The check stays because an image built without the extra must still say so
+    rather than draw a button the worker would refuse. Without this check
+    "Transcribe it" is a button that queues a task,
     is refused by a provider that was never meant to be there, moves nothing and
     writes nothing on the card - the exact shape of the complaint this page was
     built to answer.

@@ -568,3 +568,30 @@ class TestWhatItHasSpentItsTicksOn:
         report = sweep_tasks.work_done(days=1, settings=_settings(), clock=later)
 
         assert [item for item in report.work if item.campaign_id == campaign_id] == []
+
+
+@pytest.mark.usefixtures("wired")
+class TestIntakeDoesNotWaitBehindTheGate:
+    """Against a real table: a backlog of gate walks older than a new campaign,
+    and a batch of one - the configuration that kept a campaign ``DISCOVERED``
+    for eleven days (2026-10-11 to the 22nd)."""
+
+    def test_a_new_campaign_is_picked_up_on_the_next_tick(
+        self, factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+    ) -> None:
+        campaign_tasks.reset_providers()
+        backlog = [
+            _campaign(factory, cleanup, state=CampaignState.ETHICAL_REVIEW, minutes_ago=600 + i)
+            for i in range(6)
+        ]
+        fresh = _campaign(factory, cleanup, state=CampaignState.DISCOVERED, minutes_ago=60)
+        kinds = tuple(k for k in sweep_tasks.KINDS if k.name in ("intake", "campaign"))
+
+        sweep_tasks.sweep(
+            settings=_settings(sweeper_batch_size=1), clock=FrozenClock(NOW), kinds=kinds
+        )
+
+        assert _sweep_attempts(factory, fresh) >= 1
+        assert _state(factory, fresh) != CampaignState.DISCOVERED
+        # The gate's batch of one still went to the backlog, not to the new one.
+        assert sum(_sweep_attempts(factory, cid) for cid in backlog) == 1

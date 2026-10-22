@@ -31,10 +31,13 @@ COPY pyproject.toml README.md constraints.txt ./
 # (c8d9266) and the only model is ollama, reached over httpx, which is a core
 # dependency. The extra itself was removed from the package on 2026-10-22.
 #
-# ``[transcription]`` is deliberately still absent: faster-whisper carries the
-# CTranslate2 runtime and downloads model weights on first use, and on this
-# deployment transcription runs on the host where the GPU is. An install
-# without it refuses at that step by name rather than failing to start.
+# ``[transcription]`` is in, since 2026-10-22. It was left out so that
+# transcription ran on the host, "where the GPU is" - and measured that day,
+# the host GPU was never used: its NVIDIA driver (442.23, CUDA 10.2) is too old
+# for anything current, so the split bought nothing and cost the one thing the
+# operator asked for, a montage driven end to end from the dashboard. In the
+# image it runs on the CPU with int8 weights; the weights download once, into
+# the ``whisper-models`` volume (see ``HF_HOME`` below and docker-compose.yml).
 #
 # ``constraints.txt`` holds the versions the gate last passed with. Without it
 # the image resolved whatever was newest on the day it was built, which is how
@@ -59,7 +62,7 @@ COPY pyproject.toml README.md constraints.txt ./
 RUN mkdir -p src/cros \
     && touch src/cros/__init__.py \
     && pip install --upgrade pip setuptools wheel \
-    && pip install -c constraints.txt ".[vision]"
+    && pip install -c constraints.txt ".[vision,transcription]"
 
 # And now the real source, installed over the placeholder without touching the
 # dependency solve. ``--no-deps`` says exactly that: everything this package
@@ -76,7 +79,8 @@ FROM python:3.11-slim-bookworm AS runtime
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PYTHONPATH=/app/src \
-    PATH="/opt/venv/bin:$PATH"
+    PATH="/opt/venv/bin:$PATH" \
+    HF_HOME=/var/lib/cros-models
 
 # fonts-dejavu-core is named explicitly rather than left to arrive with ffmpeg.
 # Burned text needs a .ttf by path, and a transitive dependency is a path that
@@ -108,15 +112,16 @@ COPY --chown=cros:cros scripts/ ./scripts/
 COPY --chown=cros:cros models/ ./models/
 COPY --chown=cros:cros docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 
-# `/var/lib/cros` is where beat keeps its schedule, and it is created here
+# `/var/lib/cros` is where beat keeps its schedule and `/var/lib/cros-models`
+# where the transcription weights land (HF_HOME). Both are created here
 # rather than by the entrypoint so that the *named volume* mounted over it
 # inherits this ownership. Docker copies an image directory's contents and its
 # owner into an empty volume on first mount; a directory the container only
 # makes at start-up gets a root-owned volume instead, and beat - which runs as
 # `cros` - dies with `Permission denied` on its own schedule file.
 RUN chmod +x /usr/local/bin/entrypoint.sh /app/scripts/*.sh \
-    && mkdir -p /app/tmp /app/backups /var/lib/cros \
-    && chown -R cros:cros /app /var/lib/cros
+    && mkdir -p /app/tmp /app/backups /var/lib/cros /var/lib/cros-models \
+    && chown -R cros:cros /app /var/lib/cros /var/lib/cros-models
 
 USER cros
 

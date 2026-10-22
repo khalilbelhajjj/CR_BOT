@@ -46,7 +46,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Any, Final
 
@@ -71,11 +71,13 @@ from cros.infrastructure.workers.celery_app import celery_app
 from cros.infrastructure.workers.pipeline import (
     ASSET_STEPS,
     CLIP_STEPS,
+    INTAKE_STEPS,
     STEPS,
     Walk,
     advance,
     advance_asset,
     advance_clip,
+    advance_intake,
 )
 
 logger = get_logger(__name__)
@@ -103,8 +105,11 @@ def kinds_from(settings: Settings) -> tuple[_Kind, ...]:
     somebody edits ``.env`` months later.
     """
     wanted = {part.strip().lower() for part in settings.sweeper_kinds.split(",") if part.strip()}
+    # Not a name anybody chooses: it follows ``campaign`` below, and only if
+    # campaigns survive the cost rule.
+    wanted.discard("intake")
     if not wanted:
-        wanted = {kind.name for kind in KINDS}
+        wanted = {kind.name for kind in KINDS if kind.name != "intake"}
     else:
         unknown = wanted - {kind.name for kind in KINDS}
         if unknown:
@@ -136,7 +141,18 @@ def kinds_from(settings: Settings) -> tuple[_Kind, ...]:
         )
         wanted.discard("campaign")
 
-    return tuple(kind for kind in KINDS if kind.name in wanted)
+    # **Intake rides with campaigns** rather than being a name to remember in
+    # ``.env``: it is the front of the same walk, and a deployment that sweeps
+    # campaigns and forgot to add "intake" would be back to new campaigns
+    # waiting days behind the gate. Its big batch is for the rules parser only:
+    # a parse that calls a model is as slow as a gate, and takes the batch the
+    # policy sets like everything else.
+    if "campaign" in wanted:
+        wanted.add("intake")
+    chosen = tuple(kind for kind in KINDS if kind.name in wanted)
+    if settings.parse_strategy() != "rules":
+        chosen = tuple(replace(kind, batch_size=None) for kind in chosen)
+    return chosen
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,12 +170,27 @@ class _Kind:
     #: which campaign it is for. Those rank as unscored, which is where the
     #: unknown belongs and is not last.
     campaign_column: Any
+    #: How many to walk per tick, when it is not the policy's. Only ``intake``
+    #: sets one: its steps are milliseconds, the policy's batch is sized for
+    #: ten-minute gate walks.
+    batch_size: int | None = None
 
 
 #: The three machines that have a walker. Posts are deliberately absent: every
 #: state a post can be stuck in is one where a human owes an answer - a URL, a
 #: view count, a "could not post it" - and there is no machine step to re-run.
 KINDS: tuple[_Kind, ...] = (
+    # First, so a tick reads what was just discovered before it spends ten
+    # minutes on a gate. See ``pipeline.INTAKE_STEPS``.
+    _Kind(
+        "intake",
+        EntityType.CAMPAIGN,
+        Campaign,
+        INTAKE_STEPS,
+        advance_intake,
+        Campaign.id,
+        batch_size=25,
+    ),
     _Kind("campaign", EntityType.CAMPAIGN, Campaign, STEPS, advance, Campaign.id),
     _Kind("clip", EntityType.CLIP, Clip, CLIP_STEPS, advance_clip, Clip.campaign_id),
     _Kind("asset", EntityType.ASSET, Asset, ASSET_STEPS, advance_asset, Asset.campaign_id),
@@ -311,7 +342,9 @@ def _tallies_since(session: Session, since: datetime) -> list[SweepTally]:
     same thing less clearly.
     """
     tallies: list[SweepTally] = []
-    for kind in KINDS:
+    # One pass per *entity type*: ``intake`` and ``campaign`` walk the same
+    # table, and two passes over it would count every campaign twice.
+    for kind in {kind.entity_type: kind for kind in KINDS}.values():
         rows = session.execute(
             select(Event.entity_id, Event.event_type, func.count())
             .where(
@@ -395,6 +428,8 @@ def _sweep_kind(
     kind: _Kind, *, policy: SweepPolicy, window: timedelta, clock: Clock
 ) -> SweepReport:
     now = clock.now()
+    if kind.batch_size is not None:
+        policy = replace(policy, batch_size=kind.batch_size)
     with session_scope() as session:
         candidates = _candidates(session, kind, policy=policy, window=window, now=now)
 

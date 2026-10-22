@@ -157,6 +157,20 @@ STEPS: Final[Mapping[str, Callable[[uuid.UUID], dict[str, Any]]]] = {
     CampaignState.SCORING: score_campaign_guarded,
 }
 
+#: The front of :data:`STEPS`: dedupe and parse, and nothing that follows.
+#:
+#: **Its own table because these steps are cheap and the gates are not.** With
+#: the rules parser a parse is milliseconds and free; an ethical walk is ten
+#: minutes of local model. Swept together, the oldest-first window filled with
+#: gate walks and a campaign discovered on 2026-10-11 was still ``DISCOVERED``
+#: eleven days later - unread, unscored, off the board's figures - behind 114
+#: campaigns waiting for the gate. The sweeper's ``intake`` kind walks this
+#: table alone, in bigger batches, so a new campaign is read on the next tick.
+INTAKE_STEPS: Final[Mapping[str, Callable[[uuid.UUID], dict[str, Any]]]] = {
+    CampaignState.DISCOVERED: STEPS[CampaignState.DISCOVERED],
+    CampaignState.DEDUPED: STEPS[CampaignState.DEDUPED],
+}
+
 #: Ceiling on one walk. The pipeline is eight steps at its longest, so anything
 #: past this is a cycle - a campaign bouncing between two states - and the walk
 #: should stop and say so rather than run until something else breaks.
@@ -202,6 +216,17 @@ def advance(campaign_id: uuid.UUID, *, max_steps: int = MAX_STEPS) -> Walk:
     return _walk(
         campaign_id,
         steps=STEPS,
+        read_state=current_state,
+        entity_type="campaign",
+        max_steps=max_steps,
+    )
+
+
+def advance_intake(campaign_id: uuid.UUID, *, max_steps: int = MAX_STEPS) -> Walk:
+    """Dedupe and parse, and stop at ``PARSED`` - the gates are the next walk's."""
+    return _walk(
+        campaign_id,
+        steps=INTAKE_STEPS,
         read_state=current_state,
         entity_type="campaign",
         max_steps=max_steps,

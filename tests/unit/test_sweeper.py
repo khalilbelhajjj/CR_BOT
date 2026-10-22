@@ -228,7 +228,7 @@ class TestWhatMayRunUnattended:
 
         kinds = kinds_from(Settings(llm_provider="ollama", sweeper_kinds="campaign,asset,clip"))
 
-        assert [kind.name for kind in kinds] == ["campaign", "clip", "asset"]
+        assert [kind.name for kind in kinds] == ["intake", "campaign", "clip", "asset"]
 
     def test_a_billed_model_does_not_sweep_campaigns_however_it_is_configured(self) -> None:
         """The setting is what an operator wanted once; the provider is what a
@@ -257,6 +257,49 @@ class TestWhatMayRunUnattended:
         from cros.core.config import Settings
 
         assert kinds_from(Settings(llm_provider="ollama", sweeper_kinds="campaigns")) == ()
+
+
+class TestIntake:
+    """New campaigns are read on the next tick, not after the gate's backlog.
+
+    Measured 2026-10-22: a campaign discovered on the 11th was still
+    ``DISCOVERED`` on the 22nd, because the oldest-first window was full of
+    ten-minute gate walks and parsing waited its turn behind them.
+    """
+
+    def test_intake_comes_with_campaigns_and_runs_first(self) -> None:
+        from cros.core.config import Settings
+
+        kinds = kinds_from(Settings(llm_provider="ollama", sweeper_kinds="campaign"))
+
+        assert [kind.name for kind in kinds] == ["intake", "campaign"]
+
+    def test_intake_is_not_a_name_that_switches_anything_on_alone(self) -> None:
+        from cros.core.config import Settings
+
+        assert kinds_from(Settings(llm_provider="ollama", sweeper_kinds="intake,clip")) == (
+            kinds_from(Settings(llm_provider="ollama", sweeper_kinds="clip"))
+        )
+
+    def test_intake_walks_only_to_the_gate(self) -> None:
+        from cros.infrastructure.workers.pipeline import INTAKE_STEPS
+
+        assert set(INTAKE_STEPS) == {CampaignState.DISCOVERED, CampaignState.DEDUPED}
+
+    def test_the_big_batch_is_only_for_a_parse_that_calls_no_model(self) -> None:
+        from cros.core.config import Settings
+
+        rules = kinds_from(
+            Settings(llm_provider="ollama", sweeper_kinds="campaign", llm_parse_strategy="rules")
+        )
+        model = kinds_from(
+            Settings(
+                llm_provider="ollama", sweeper_kinds="campaign", llm_parse_strategy="sectioned"
+            )
+        )
+
+        assert rules[0].name == "intake" and rules[0].batch_size == 25
+        assert model[0].name == "intake" and model[0].batch_size is None
 
 
 class TestTheSchedule:
