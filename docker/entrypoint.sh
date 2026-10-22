@@ -49,6 +49,15 @@ case "$ROLE" in
 
     worker)
         wait_for_postgres
+        # Fetch the transcription weights now, in the background and with no
+        # time limit. Left to the first transcription, the download ran inside
+        # a task with a 30-minute limit: measured 2026-10-22, 515 MB of
+        # "medium" in 30 minutes on this line, then the task was killed and the
+        # asset never transcribed. The download resumes where it stopped, and
+        # does nothing once the weights are in the whisper-models volume.
+        (python -c "import os; from faster_whisper import download_model; download_model(os.environ.get('CROS_WHISPER_MODEL') or 'medium')" >/dev/null 2>&1 \
+            && log "transcription weights ready" \
+            || log "transcription weights not fetched; the first transcription will try") &
         log "starting celery worker"
         exec celery -A cros.infrastructure.workers.celery_app:celery_app worker \
             --loglevel=INFO \
