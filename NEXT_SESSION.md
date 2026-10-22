@@ -31,6 +31,24 @@ no longer true, not by stacking a new section on top.
 | Publication | YouTube only, 3 posts; TikTok/Instagram assisted. |
 | Money | 0 submissions, 0 payouts. $5.25 total ever spent, all on the deleted paid API. |
 
+## Friends' stations - the plan agreed 2026-10-22
+
+The operator wants friends to run CROS on their own PCs, each with their own
+accounts, with the operator as boss. Agreed shape: **a hub (the operator's PC
+for now) and stations (one per friend)**, linked later over Tailscale.
+
+1. **Done 2026-10-22**: `scripts/install_station.ps1` + `docs/INSTALL_AMI.md`.
+   A station is a full, independent CROS. Checked with `-EnvOnly` into a
+   scratch folder: the generated `.env` loads in `get_settings()`, the Fernet
+   key is valid, `docker compose config` accepts it. **Not yet run end to end
+   on a real friend's PC.**
+2. Campaign feed: the hub publishes scored campaigns, stations import them and
+   turn their own scraping off (so several PCs do not read the same sites).
+3. Reporting back: stations send clips, posts and earnings; a "Team" page on
+   the hub's dashboard. Default boss role: see everything and assign.
+4. Assignment: the boss gives a campaign to one friend, so two stations never
+   post the same footage.
+
 ## Waiting on the operator - nothing below is a code task until decided
 
 1. **Disk C: has ~1.7 GB free of 466 GB.** Postgres, MinIO and the daily
@@ -53,7 +71,9 @@ no longer true, not by stacking a new section on top.
    first). Then re-run `bench.py`-style timings with `num_gpu` before touching
    `config.py`: the 4.9 GB weights fit 6 GB only partially once the KV cache is
    counted.
-4. **Backups are on the same disk as the database.** No off-machine copy.
+4. **Backups**: daily and weekly dumps go to `CROS_BACKUP_PATH`, which is
+   `C:/Users/MSI/OneDrive/cros-backups` - off the machine as long as OneDrive
+   is syncing. Worth checking once that the OneDrive copy is actually current.
 
 ## Traps that still bite
 

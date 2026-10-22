@@ -1223,10 +1223,11 @@ def _card(row: BoardRow, now: datetime) -> str:
     )
     updated = row.last_update or row.discovered_at
     # When CROS first saw it. No listing or brief on file states a launch date
-    # (measured 2026-10-22: ``starts_at`` empty on all 226 campaigns), and
-    # discovery polls every ten minutes, so for anything found since the sweep
-    # began this is the launch to within minutes. Labelled "found", not
-    # "launched", because for the first backfill it is not. The text is UTC
+    # (measured 2026-10-22: ``starts_at`` empty on all 226 campaigns). The
+    # site and listing sweeps run once a day here
+    # (``CROS_SITE_SCRAPE_INTERVAL_MINUTES=1440``), so this is the launch to
+    # within a day at best. Labelled "found", not "launched", for that reason
+    # and because for the first backfill it is not the launch at all. The text is UTC
     # until ``paintUpdated`` rewrites it in the viewer's own clock.
     found = row.discovered_at
     found_iso = found.isoformat()

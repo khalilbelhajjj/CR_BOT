@@ -56,6 +56,9 @@ block is the present tense, and it wins where they disagree.
   is the operator's decision, not a defect.
 - **Revenue so far: none.** 3 YouTube posts, 0 submissions, 0 payouts.
 - Day-to-day state and the open questions live in `NEXT_SESSION.md`.
+- **Friends can run their own station**: `docs/INSTALL_AMI.md` (French) and
+  `scripts/install_station.ps1`. Each station is a whole CROS with its own
+  accounts; the shared campaign feed and the boss view are the next steps.
 
 ## Status: the loop is closed, and it has been round once for real
 
