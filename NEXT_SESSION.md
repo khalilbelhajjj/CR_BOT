@@ -31,23 +31,16 @@ no longer true, not by stacking a new section on top.
 | Publication | YouTube only, 3 posts; TikTok/Instagram assisted. |
 | Money | 0 submissions, 0 payouts. $5.25 total ever spent, all on the deleted paid API. |
 
-## Friends' stations - the plan agreed 2026-10-22
+## Friends - the plan as corrected by the operator on 2026-10-22
 
-The operator wants friends to run CROS on their own PCs, each with their own
-accounts, with the operator as boss. Agreed shape: **a hub (the operator's PC
-for now) and stations (one per friend)**, linked later over Tailscale.
+**Friends never get the code or the repository.** CROS is deployed on an
+internet server; friends use only the web interface, each with their own
+login, and the operator is the boss. On a friend's PC runs only a small
+agent that does the heavy work (transcription, render, local model) and
+talks to the server - it must not carry the decision engine or the source.
 
-1. **Done 2026-10-22**: `scripts/install_station.ps1` + `docs/INSTALL_AMI.md`.
-   A station is a full, independent CROS. Checked with `-EnvOnly` into a
-   scratch folder: the generated `.env` loads in `get_settings()`, the Fernet
-   key is valid, `docker compose config` accepts it. **Not yet run end to end
-   on a real friend's PC.**
-2. Campaign feed: the hub publishes scored campaigns, stations import them and
-   turn their own scraping off (so several PCs do not read the same sites).
-3. Reporting back: stations send clips, posts and earnings; a "Team" page on
-   the hub's dashboard. Default boss role: see everything and assign.
-4. Assignment: the boss gives a campaign to one friend, so two stations never
-   post the same footage.
+A first attempt the same day (a script that cloned the whole repo onto each
+friend's PC) misread this and was removed. Do not bring it back.
 
 ## Waiting on the operator - nothing below is a code task until decided
 
