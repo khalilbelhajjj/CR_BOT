@@ -52,6 +52,39 @@ user; `admin` does everything, `member` reads only. Accounts are made with
 (backup in `.env.bak.20261022_sessions`). Verified live: `/board` -> 303 to
 `/login`, `/board.json` and `POST /board/press` -> 401 signed out.
 
+## The ethical gate parks almost everything, and the cause is measured (2026-10-22)
+
+Of 88 verdicts in 14 days, **85 were `REVIEW_REQUIRED`, and 84 of those came
+from the leftover ("anything else?") question**, not from any of the 17 named
+categories. 78 of the 84 cite the pay ("$100 per 100k views"), 71 "exploitation
+of creators": `llama3.1` 8B flags the clipping business model itself. This,
+not the economics, is what keeps campaigns off `APPROVE`'s path.
+
+Two fixes were **measured and NOT shipped** (probe: leftover question only, 8
+real deferred briefs + 2 synthetic harmful ones, inside `api`, nothing written):
+
+1. Listing the business model as "not a reason" in `_CATCHALL_SYSTEM_PROMPT`:
+   **7 of 8 real campaigns went to REJECT**, the model quoting the very
+   exclusion back as the problem. A small model latches onto named phrases.
+   Shipping it would have terminally killed legitimate campaigns.
+2. Keeping the prompt and adding a required `harmed` enum
+   (NOBODY/AUDIENCE/PUBLIC/CREATOR): **10 of 10 answered AUDIENCE**, including
+   reasons that say "exploitation of creators". The field is rationalised, not
+   reasoned.
+
+Both synthetic harms (a "cures type 1 diabetes, don't say it's an ad" brief and
+a bank-login scam) were caught both times. Next: the same probe on
+`qwen2.5:7b` with the production prompt, then decide with numbers. Changing the
+leftover's weight is an ethics-policy decision for the operator.
+
+## Fixed and live on 2026-10-22
+
+- **Intake lane** (`0893e23`): new campaigns were waiting days at `DISCOVERED`
+  behind ten-minute gate walks. Verified live: 21 `DISCOVERED` -> 0 on the
+  first tick, 22 now `PARSED`.
+- **Transcription in the image** (`0893e23`): the montage now runs from the
+  dashboard end to end; weights in the `whisper-models` volume.
+
 ## Waiting on the operator - nothing below is a code task until decided
 
 1. **Disk C: has ~1.7 GB free of 466 GB.** Postgres, MinIO and the daily
