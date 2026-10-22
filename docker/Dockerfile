@@ -25,7 +25,7 @@ RUN python -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
 
 WORKDIR /build
-COPY pyproject.toml README.md ./
+COPY pyproject.toml README.md constraints.txt ./
 
 # No ``[llm]`` extra any more: the paid provider was deleted on 2026-10-05
 # (c8d9266) and the only model is ollama, reached over httpx, which is a core
@@ -35,6 +35,11 @@ COPY pyproject.toml README.md ./
 # CTranslate2 runtime and downloads model weights on first use, and on this
 # deployment transcription runs on the host where the GPU is. An install
 # without it refuses at that step by name rather than failing to start.
+#
+# ``constraints.txt`` holds the versions the gate last passed with. Without it
+# the image resolved whatever was newest on the day it was built, which is how
+# SQLAlchemy 2.1 reached the running worker before any test had run against it
+# (found 2026-10-21). Constraints cap versions and add nothing.
 #
 # setuptools is upgraded with pip: the version bundled with the base image has
 # known advisories, and it is build-stage code that runs over this project's
@@ -54,7 +59,7 @@ COPY pyproject.toml README.md ./
 RUN mkdir -p src/cros \
     && touch src/cros/__init__.py \
     && pip install --upgrade pip setuptools wheel \
-    && pip install ".[vision]"
+    && pip install -c constraints.txt ".[vision]"
 
 # And now the real source, installed over the placeholder without touching the
 # dependency solve. ``--no-deps`` says exactly that: everything this package
