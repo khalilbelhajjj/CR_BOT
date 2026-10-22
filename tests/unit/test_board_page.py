@@ -1200,3 +1200,16 @@ def test_every_recommendation_has_a_word_so_a_fourth_cannot_print_an_enum() -> N
     """
     for member in Recommendation:
         assert member.value in page._ADVICE_WORDS
+
+
+def test_at_phone_width_every_page_in_the_bar_stays_reachable() -> None:
+    """Measured 2026-10-22 at 390px: Earnings, Accounts and Sign out were cut
+    off the end of a single row. The bar wraps below 52rem."""
+    assert "@media (max-width:52rem)" in page._NAV_CSS
+    assert "flex-wrap:wrap" in page._NAV_CSS
+
+
+def test_the_panel_draws_reject_apart_from_approve() -> None:
+    served = page._page(BoardPage(rows=(), total=0, counts={}), BoardPulse())
+    assert "? 'go no' : 'go'" in served
+    assert ".panel button.go.no" in served

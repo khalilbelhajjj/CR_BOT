@@ -89,3 +89,23 @@ def test_one_clip_is_not_called_clips() -> None:
 def test_the_page_carries_the_token_its_buttons_need() -> None:
     html = page._page({"total": 1, "clips": [_clip()], "offset": 0, "next_offset": None})
     assert page.board_token() in html
+
+
+def test_the_buttons_have_a_colour_their_text_can_be_read_on() -> None:
+    """On 2026-10-22 every clip button was white text on white: the colour it
+    named, ``--paper``, had left the palette. A variable that does not exist
+    is a silent failure in CSS, so the page must not name one."""
+    html = page._page({"total": 1, "clips": [_clip()], "offset": 0, "next_offset": None})
+    assert "var(--paper)" not in html
+
+
+def test_a_refusal_does_not_look_like_the_approval_beside_it() -> None:
+    clip = _clip(
+        buttons=[
+            {"action_id": "a1", "label": "Approve"},
+            {"action_id": "a2", "label": "✗ Bad cut"},
+        ]
+    )
+    html = page._page({"total": 1, "clips": [clip], "offset": 0, "next_offset": None})
+    assert '<button class="go" data-action="a1">Approve</button>' in html
+    assert '<button class="go no" data-action="a2">✗ Bad cut</button>' in html

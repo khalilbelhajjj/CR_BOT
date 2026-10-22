@@ -802,6 +802,16 @@ _NAV_CSS = """  nav.cros{
     color:var(--soft);font:inherit;font-size:.78rem;padding:.15rem .7rem;cursor:pointer;
   }
   nav.cros form.signout button:hover{color:var(--ink);border-color:rgba(255,255,255,0.35)}
+  /* At phone width one row cannot hold the wordmark and five pages: measured
+     2026-10-22 at 390px, Earnings, Accounts and Sign out were cut off and could
+     not be reached. The wordmark takes its own line, the pages wrap, and the
+     raw JSON links - a desktop tool - step aside. */
+  @media (max-width:52rem){
+    nav.cros{flex-wrap:wrap;gap:.5rem 1.1rem}
+    nav.cros .logo{flex-basis:100%;font-size:1.2rem}
+    nav.cros a.raw{display:none}
+    nav.cros form.signout{margin-left:auto}
+  }
 """
 
 
@@ -1631,6 +1641,8 @@ def _page(page: BoardPage, beat: BoardPulse) -> str:
     background:var(--accent);color:#04140e;border-color:var(--accent);font-weight:600;
   }}
   .panel button.go:hover{{filter:brightness(1.08);border-color:var(--accent)}}
+  .panel button.go.no{{background:transparent;color:var(--bad);border-color:var(--bad)}}
+  .panel button.go.no:hover{{background:var(--badbg);border-color:var(--bad)}}
   .msg{{font-size:.78rem;color:var(--soft)}}
   .card>footer .updated{{margin-left:auto}}
   .updated{{font-size:.72rem;color:var(--faint);white-space:nowrap}}
@@ -1786,7 +1798,9 @@ function render(card, panel, data) {{
   for (const b of data.buttons || []) {{
     const btn = document.createElement('button');
     btn.textContent = b.label;
-    btn.className = 'go';
+    // Colour only: a refusal must not look like the approval beside it. The
+    // control plane sends a label and nothing else, so the label decides.
+    btn.className = /^(✗|reject)/i.test(b.label.trim()) ? 'go no' : 'go';
     btn.onclick = () => press(card, panel, b.action_id);
     acts.appendChild(btn);
   }}

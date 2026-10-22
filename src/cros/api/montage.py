@@ -412,7 +412,9 @@ def _editable(session: Session, campaign_id: uuid.UUID) -> tuple[int, str | None
     try:
         sources, _ = _transcripts_of(session, campaign_id)
     except CrosError as exc:
-        return 0, str(exc)
+        # The sentence, not ``str(exc)``: that appends the context dict, which
+        # put "(entity_id='01a0...', entity_type='campaign', ...)" on the page.
+        return 0, exc.message
     return len(sources), None
 
 

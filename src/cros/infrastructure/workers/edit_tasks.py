@@ -293,7 +293,10 @@ def _transcripts_of(
             "this campaign has no transcribed footage to edit",
             entity_type="campaign",
             entity_id=str(campaign_id),
-            remediation="run cros.cli.assets --advance on its assets first",
+            remediation=(
+                "add its footage on the Montage page and let it be transcribed "
+                "(the worker does it since 2026-10-22)"
+            ),
         )
     return tuple(sources), by_number
 

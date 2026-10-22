@@ -432,7 +432,7 @@ def _page(ledger: Ledger, attention: Attention) -> str:
     -webkit-font-smoothing:antialiased;
   }}
   .sheet{{
-    max-width:74rem; margin:2.5rem auto; padding:3rem 3.5rem 5rem;
+    max-width:86rem; margin:2.5rem auto; padding:2rem 3rem 4rem;
     background: rgba(15, 15, 20, 0.65);
     backdrop-filter: blur(24px);
     -webkit-backdrop-filter: blur(24px);

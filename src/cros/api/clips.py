@@ -83,9 +83,22 @@ def _card(clip: dict[str, Any]) -> str:
 </article>"""
 
 
+def _tone(label: str) -> str:
+    """``go`` for the approval, ``go no`` for a refusal - colour only.
+
+    The rejection labels start with a cross ("✗ Bad cut"); on 2026-10-22 every
+    button here was drawn white on white because the colour it named,
+    ``--paper``, had left the palette. Approval and refusal also looked alike,
+    which on a decision nobody can undo is the wrong thing to make easy.
+    """
+    stripped = label.strip()
+    return "go no" if stripped.startswith("✗") or stripped.lower().startswith("reject") else "go"
+
+
 def _buttons(clip: dict[str, Any]) -> str:
     return "".join(
-        f'<button class="go" data-action="{_e(button["action_id"])}">{_e(button["label"])}</button>'
+        f'<button class="{_tone(button["label"])}" data-action="{_e(button["action_id"])}">'
+        f"{_e(button['label'])}</button>"
         for button in clip.get("buttons") or ()
     )
 
@@ -169,7 +182,11 @@ def _page(data: dict[str, Any]) -> str:
     border-color:var(--soft);transform:translateY(-1px);
     box-shadow:0 4px 12px rgba(0,0,0,0.15);
   }}
-  .acts button.go{{background:var(--ink);color:var(--paper);border-color:var(--ink)}}
+  .acts button.go{{background:var(--accent);color:#04121c;border-color:var(--accent);
+    font-weight:600}}
+  .acts button.go.no{{background:transparent;color:var(--bad);border-color:var(--bad);
+    font-weight:500}}
+  .acts button.go.no:hover{{background:var(--badbg)}}
   .msg{{font-size:.78rem;color:var(--soft)}}
   .empty{{color:var(--faint);padding:2rem 0}}
   .more{{display:inline-block;margin:1rem 0 0;color:var(--soft)}}
