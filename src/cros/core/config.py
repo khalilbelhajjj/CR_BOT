@@ -242,6 +242,19 @@ class Settings(BaseSettings):
     #: hold - a brief that overflows the window is truncated by the server, and
     #: a number larger than the RAM is an OOM instead.
     ollama_num_ctx: Annotated[int, Field(ge=0, le=1_000_000)] = 0
+    #: Whether a model that can think out loud (qwen3, deepseek-r1) should.
+    #: Empty sends nothing and leaves the model's default; ``false`` turns it
+    #: off. On a CPU the thinking is the slow part - every token of it is
+    #: written before the answer - and the gate's answers are a one-word field.
+    ollama_think: bool | None = None
+
+    @field_validator("ollama_think", mode="before")
+    @classmethod
+    def _empty_think_is_unset(cls, value: object) -> object:
+        """``CROS_OLLAMA_THINK=`` means "send nothing", not a parse error."""
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
     def _known_provider(cls, value: str) -> str:
         """Refuse a typo at start-up, with the valid set.

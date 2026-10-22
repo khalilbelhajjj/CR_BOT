@@ -108,6 +108,23 @@ def test_temperature_is_sent_because_here_it_can_be() -> None:
     assert sent["format"] == SCHEMA
 
 
+def test_think_is_sent_only_when_it_was_set() -> None:
+    """A model with no thinking mode must be asked exactly what it always was;
+    ``think: false`` is for the ones that write their thinking before the
+    answer, which on a CPU is most of the time an answer takes."""
+    sent: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return _answer('{"summary":"x"}')
+
+    _client(handler).complete(_request())
+    _client(handler, think=False).complete(_request())
+
+    assert "think" not in sent[0]
+    assert sent[1]["think"] is False
+
+
 def test_a_schema_the_server_cannot_compile_is_retried_without_it() -> None:
     attempts: list[dict[str, Any]] = []
 

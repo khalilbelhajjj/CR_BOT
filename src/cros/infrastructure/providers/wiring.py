@@ -172,6 +172,7 @@ def build_llm_client(settings: Settings | None = None) -> LLMClient:
         keep_alive=resolved.ollama_keep_alive,
         # ``0`` means "leave the model's own default" - see the setting.
         num_ctx=resolved.ollama_num_ctx or None,
+        think=resolved.ollama_think,
     )
 
 

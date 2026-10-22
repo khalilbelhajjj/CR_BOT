@@ -123,6 +123,7 @@ class OllamaLLMClient:
         timeout_s: float = DEFAULT_TIMEOUT_S,
         keep_alive: str = DEFAULT_KEEP_ALIVE,
         num_ctx: int | None = None,
+        think: bool | None = None,
         client: httpx.Client | None = None,
     ) -> None:
         if not model.strip():
@@ -145,6 +146,9 @@ class OllamaLLMClient:
         #: number than the machine can hold trades that for an OOM. Set it
         #: deliberately once you know both the model and the machine.
         self._num_ctx = num_ctx
+        #: ``None`` sends nothing, so a model without a thinking mode is asked
+        #: exactly what it always was. See ``Settings.ollama_think``.
+        self._think = think
         self._client = client or httpx.Client(timeout=timeout_s)
 
     @property
@@ -257,6 +261,8 @@ class OllamaLLMClient:
             "keep_alive": self._keep_alive,
             "options": options,
         }
+        if self._think is not None:
+            payload["think"] = self._think
         if request.json_schema is not None:
             # Schema-constrained rather than ``format: "json"``: the parser and
             # the gate both validate what comes back, and a local model asked
