@@ -47,10 +47,18 @@ class EthicalReviewStore:
         content_hash: str,
         policy_version: str,
         cleared: Sequence[str] = (),
+        llm_model: str | None = None,
     ) -> EthicalReview | None:
         """The most recent *reusable* verdict for this brief under this policy.
 
-        Two rows are skipped rather than served, and both were bugs.
+        Three rows are skipped rather than served, and all three were bugs.
+
+        **A verdict another model gave.** ``llm_model`` is the reviewer asking.
+        A row a different model wrote is that model's opinion, and serving it
+        made switching models a no-op on every campaign already reviewed - found
+        2026-10-22 replacing ``llama3.1``, which had deferred 85 of 88 briefs.
+        A row with no model is the deterministic layer's and holds for anyone.
+        ``None`` here (a caller that does not know its model) skips nothing.
 
         **A verdict the model never gave.** Every outcome is recorded,
         including the deferrals that exist because the provider timed out. Once
@@ -86,6 +94,8 @@ class EthicalReviewStore:
             .all()
         )
         for row in rows:
+            if llm_model is not None and row.llm_model not in (None, llm_model):
+                continue
             payload = row.categories or {}
             if payload.get("llm_status") not in EthicalVerdict.AUTHORITATIVE:
                 continue

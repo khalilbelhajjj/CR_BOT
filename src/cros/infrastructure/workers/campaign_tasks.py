@@ -520,6 +520,7 @@ def resume_ethical_review(campaign_id: uuid.UUID) -> dict[str, Any]:
             content_hash=digest,
             policy_version=policy_version,
             cleared=cleared,
+            llm_model=gate.model_id,
         )
         cached_verdict = Verdict(cached.verdict) if cached is not None else None
 

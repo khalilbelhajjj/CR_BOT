@@ -86,6 +86,16 @@ class EthicalGate:
         self._strategy = strategy
 
     @property
+    def model_id(self) -> str | None:
+        """Who answers for this gate, as ``ethical_reviews.llm_model`` records it.
+
+        ``None`` for a client that does not say, which then reuses any cached
+        verdict exactly as before.
+        """
+        model_id = getattr(self._llm, "model_id", None)
+        return model_id if isinstance(model_id, str) else None
+
+    @property
     def policy(self) -> EthicalPolicy:
         return self._policy
 
