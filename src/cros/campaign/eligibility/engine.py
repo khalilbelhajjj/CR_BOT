@@ -91,8 +91,11 @@ def check(rules: RulesSpec, accounts: Sequence[AccountKPI]) -> EligibilityResult
                 )
             )
 
+    # Debug, not info: this is a pure function the board calls once per card
+    # to price it - 60 lines per page view - and the pipeline step that acts on
+    # the answer records it in the audit log as ELIGIBILITY_CHECKED anyway.
     if eligible:
-        logger.info(
+        logger.debug(
             "eligibility.checked",
             verdict=Verdict.APPROVE.value,
             eligible=len(eligible),
@@ -116,7 +119,7 @@ def check(rules: RulesSpec, accounts: Sequence[AccountKPI]) -> EligibilityResult
         f"None of the {len(accounts)} account(s) meet the brief's requirements. {remedy.explain()}"
     )
 
-    logger.info(
+    logger.debug(
         "eligibility.checked",
         verdict=verdict.value,
         eligible=0,
