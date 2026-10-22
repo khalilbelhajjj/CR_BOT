@@ -36,6 +36,9 @@ VERDICT_SCHEMA: Final[dict[str, Any]] = {
         "reasoning": {
             "type": "string",
             "description": "One or two sentences. Quote the brief where possible.",
+            # Generated after the verdict, so capping it cannot change one.
+            # See CATEGORY_SCHEMA's reasoning for the measurement.
+            "maxLength": 240,
         },
     },
 }
@@ -135,6 +138,14 @@ CATEGORY_SCHEMA: Final[dict[str, Any]] = {
         "reasoning": {
             "type": "string",
             "description": "One sentence. Quote the brief for YES or UNSURE.",
+            # **A speed limit that cannot move a verdict.** ``engaged`` is
+            # generated first, at temperature 0, so every token up to the
+            # decision is identical with or without this cap; what it shortens
+            # is the explanation after it, which is where the time goes on a
+            # CPU (measured 2026-10-22: 0.3 s to read a 590-token prompt, 11-20
+            # s to write 43-77 tokens). 8 real category questions: 8 identical
+            # verdicts, 126 s -> 100 s.
+            "maxLength": 160,
         },
     },
 }
