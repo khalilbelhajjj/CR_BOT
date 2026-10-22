@@ -148,8 +148,8 @@ class LedgerStore:
         unattributed = Spend(actual=Money.zero(currency), estimated=Money.zero(currency))
         for campaign_id, actual, estimated in rows:
             spend = Spend(
-                actual=Money(Decimal(actual), currency),
-                estimated=Money(Decimal(estimated), currency),
+                actual=Money(Decimal(actual or 0), currency),
+                estimated=Money(Decimal(estimated or 0), currency),
             )
             if campaign_id is None:
                 unattributed = spend
@@ -187,7 +187,7 @@ class LedgerStore:
         return expected, received
 
     def _counts(
-        self, session: Session, statement: Select[tuple[uuid.UUID | None, int]]
+        self, session: Session, statement: Select[uuid.UUID | None, int]
     ) -> dict[uuid.UUID, int]:
         """A ``campaign_id -> count`` map, skipping the unattributed bucket.
 

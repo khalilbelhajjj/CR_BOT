@@ -14,7 +14,7 @@ dependencies = [
     "uvicorn[standard]>=0.27,<1.0",
     "pydantic>=2.6,<3.0",
     "pydantic-settings>=2.2,<3.0",
-    "sqlalchemy>=2.0.29,<3.0",
+    "sqlalchemy>=2.1,<2.2",
     "alembic>=1.13,<2.0",
     "psycopg[binary]>=3.1,<4.0",
     "celery>=5.3,<6.0",
@@ -123,7 +123,7 @@ warn_unreachable = true
 disallow_any_generics = true
 
 [[tool.mypy.overrides]]
-module = ["celery.*", "boto3.*", "botocore.*", "faster_whisper.*", "cv2.*", "numpy.*"]
+module = ["celery.*", "boto3.*", "botocore.*", "faster_whisper.*", "av.*", "cv2.*", "numpy.*"]
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]

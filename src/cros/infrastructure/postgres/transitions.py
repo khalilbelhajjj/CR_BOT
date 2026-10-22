@@ -106,7 +106,7 @@ class TransitionService:
         model = self._model_for(entity_type)
         machine = get_machine(entity_type)
 
-        row = session.execute(
+        row: Any = session.execute(
             select(model).where(model.id == entity_id).with_for_update()
         ).scalar_one_or_none()
         if row is None:
@@ -185,7 +185,7 @@ class TransitionService:
 
     def current_state(self, session: Session, entity_type: str, entity_id: uuid.UUID) -> str:
         model = self._model_for(entity_type)
-        row = session.execute(select(model).where(model.id == entity_id)).scalar_one_or_none()
+        row: Any = session.execute(select(model).where(model.id == entity_id)).scalar_one_or_none()
         if row is None:
             raise CrosError(
                 f"{entity_type} not found", entity_type=entity_type, entity_id=str(entity_id)

@@ -113,7 +113,7 @@ class BoardStore:
                 select(func.count()).select_from(statement.order_by(None).subquery())
             ).scalar_one()
         )
-        rows = list(
+        rows: list[Campaign] = list(
             session.execute(
                 statement.order_by(
                     Campaign.state_changed_at.desc().nullslast(),

@@ -51,6 +51,7 @@ from datetime import datetime, timedelta
 from typing import Any, Final
 
 from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import distinct_on
 from sqlalchemy.orm import Session
 
 from cros.core.clock import Clock, SystemClock
@@ -321,7 +322,7 @@ def _tallies_since(session: Session, since: datetime) -> list[SweepTally]:
                 Event.occurred_at >= since,
             )
             .group_by(Event.entity_id, Event.event_type)
-        ).tuples()
+        )
 
         counts: dict[uuid.UUID, dict[str, int]] = {}
         for entity_id, event_type, count in rows:
@@ -352,7 +353,7 @@ def _campaign_of(
 ) -> dict[uuid.UUID, uuid.UUID | None]:
     rows = session.execute(
         select(kind.model.id, kind.campaign_column).where(kind.model.id.in_(list(entity_ids)))
-    ).tuples()
+    )
     return dict(rows.all())
 
 
@@ -361,7 +362,7 @@ def _titles(session: Session, campaign_ids: Sequence[uuid.UUID]) -> dict[uuid.UU
         return {}
     rows = session.execute(
         select(Campaign.id, Campaign.title).where(Campaign.id.in_(list(campaign_ids)))
-    ).tuples()
+    )
     return {campaign_id: title or "untitled" for campaign_id, title in rows}
 
 
@@ -382,7 +383,7 @@ def _earned(session: Session, campaign_ids: Sequence[uuid.UUID]) -> dict[uuid.UU
             Payout.state == PayoutState.RECEIVED.value,
         )
         .group_by(Payout.campaign_id, Payout.currency)
-    ).tuples()
+    )
     return {
         campaign_id: Money(amount, currency)
         for campaign_id, currency, amount in rows
@@ -435,21 +436,17 @@ def _candidates(
     thing for a tick to do; making it unbounded would mean scoring the whole
     table every ten minutes to order 25 pieces of work.
     """
-    rows = (
-        session.execute(
-            select(
-                kind.model.id,
-                kind.model.state,
-                kind.model.state_changed_at,
-                kind.campaign_column,
-            )
-            .where(kind.model.state.in_(list(kind.steps)))
-            .order_by(kind.model.state_changed_at.asc().nullsfirst())
-            .limit(policy.batch_size * 4)
+    rows = session.execute(
+        select(
+            kind.model.id,
+            kind.model.state,
+            kind.model.state_changed_at,
+            kind.campaign_column,
         )
-        .tuples()
-        .all()
-    )
+        .where(kind.model.state.in_(list(kind.steps)))
+        .order_by(kind.model.state_changed_at.asc().nullsfirst())
+        .limit(policy.batch_size * 4)
+    ).all()
     if not rows:
         return []
 
@@ -490,21 +487,17 @@ def _last_stalls(
     """
     if not entity_ids:
         return {}
-    rows = (
-        session.execute(
-            select(Event.entity_id, Event.reason)
-            .where(
-                Event.event_type == EventType.SWEEP_STALLED.value,
-                Event.entity_type == entity_type.value,
-                Event.entity_id.in_(list(entity_ids)),
-                Event.occurred_at >= since,
-            )
-            .distinct(Event.entity_id)
-            .order_by(Event.entity_id, Event.occurred_at.desc())
+    rows = session.execute(
+        select(Event.entity_id, Event.reason)
+        .where(
+            Event.event_type == EventType.SWEEP_STALLED.value,
+            Event.entity_type == entity_type.value,
+            Event.entity_id.in_(list(entity_ids)),
+            Event.occurred_at >= since,
         )
-        .tuples()
-        .all()
-    )
+        .ext(distinct_on(Event.entity_id))
+        .order_by(Event.entity_id, Event.occurred_at.desc())
+    ).all()
     return {entity_id: reason for entity_id, reason in rows if entity_id is not None and reason}
 
 
@@ -545,7 +538,7 @@ def _attempts_since(
             Event.occurred_at >= since,
         )
         .group_by(Event.entity_id)
-    ).tuples()
+    )
     return {entity_id: int(count) for entity_id, count in rows if entity_id is not None}
 
 

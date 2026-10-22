@@ -22,6 +22,7 @@ from collections.abc import Sequence
 from decimal import Decimal
 
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import distinct_on
 from sqlalchemy.orm import Session
 
 from cros.core.domain.enums import (
@@ -117,7 +118,7 @@ class ScoreStore:
             session.execute(
                 select(CampaignScore)
                 .where(CampaignScore.campaign_id.in_(list(campaign_ids)))
-                .distinct(CampaignScore.campaign_id)
+                .ext(distinct_on(CampaignScore.campaign_id))
                 .order_by(CampaignScore.campaign_id, CampaignScore.scored_at.desc())
             )
             .scalars()

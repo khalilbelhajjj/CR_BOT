@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Collection
-from typing import Any
+from typing import Any, cast
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -171,7 +171,10 @@ class AttentionStore:
         rather than special-casing the model keeps this one query.
         """
         when = model.state_changed_at if moment is None else moment
-        count, oldest = session.execute(select(func.count(), func.min(when)).where(condition)).one()
+        count, oldest = cast(
+            "tuple[int, Any]",
+            session.execute(select(func.count(), func.min(when)).where(condition)).one(),
+        )
         if not count:
             return Bucket()
         # A row whose state predates the column is not "waiting since never".
