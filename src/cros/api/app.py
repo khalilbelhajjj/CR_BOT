@@ -21,6 +21,8 @@ from fastapi import FastAPI, Request, Response
 
 from cros import __version__
 from cros.api.accounts import router as accounts_router
+from cros.api.auth import gate as auth_gate
+from cros.api.auth import router as auth_router
 from cros.api.board import router as board_router
 from cros.api.clips import router as clips_router
 from cros.api.dashboard import router as dashboard_router
@@ -72,6 +74,12 @@ def create_app() -> FastAPI:
         openapi_url=None if settings.is_production else "/openapi.json",
     )
 
+    # Registered first so it sits *inside* the correlation middleware below:
+    # a refused or redirected request is still timed and logged with its id.
+    # See ``cros.api.auth`` for who may reach what, and why loopback is not
+    # trusted.
+    app.middleware("http")(auth_gate)
+
     @app.middleware("http")
     async def correlation_middleware(
         request: Request, call_next: Callable[[Request], Awaitable[Response]]
@@ -93,11 +101,9 @@ def create_app() -> FastAPI:
             return response
 
     app.include_router(health_router)
-    # Loopback only, like everything else this app serves - the compose file
-    # binds it to 127.0.0.1. This page carries advertiser names and amounts,
-    # so if the service is ever published wider it needs auth before it needs
-    # anything else. Said in dashboard.py too, because that is where somebody
-    # reading the page's code will be.
+    app.include_router(auth_router)
+    # Advertiser names and amounts: behind the sign-in gate above, like every
+    # page from here down.
     app.include_router(dashboard_router)
     # **The one part of this app that changes state**, and the exception to the
     # sentence at the top of this file. The campaign board is a third transport

@@ -708,6 +708,17 @@ class Settings(BaseSettings):
     #: script that has to survive one. It is *not* authentication - the fence
     #: is the bind address, and this service listens on loopback.
     board_token: SecretStr = SecretStr("")
+    #: **What signs a dashboard login, and the reason logins exist at all.**
+    #: The loopback bind stopped being the fence the day the dashboard was meant
+    #: for the internet and for more than one person (2026-10-22): every page
+    #: now wants a signed-in user, and this key signs the session cookie. Empty
+    #: mints one per process, so everybody is signed out by a restart - right
+    #: for a laptop, wrong for a server, so set it there
+    #: (``python -c "import secrets; print(secrets.token_urlsafe(48))"``).
+    #: Changing it signs everybody out, which is also how to do that on purpose.
+    session_secret: SecretStr = SecretStr("")
+    #: How long a login lasts before the password is asked again.
+    session_max_age_hours: Annotated[int, Field(ge=1, le=24 * 90)] = 24 * 7
 
     # --- Safety -------------------------------------------------------------
     kill_switch_default: bool = False

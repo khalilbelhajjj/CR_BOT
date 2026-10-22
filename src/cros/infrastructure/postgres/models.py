@@ -1167,6 +1167,35 @@ class SystemFlag(Base):
     updated_at: Mapped[datetime] = updated_at_column()
 
 
+class User(Base):
+    """A person who may sign in to the dashboard.
+
+    Added 2026-10-22, when the dashboard was meant for the internet and for the
+    operator's friends rather than for one person on loopback. ``admin`` is the
+    operator: everything, as before. ``member`` is a friend: they see the pages
+    and change nothing, until assignment gives members something of their own
+    to act on.
+
+    ``session_epoch`` is how every login of a person is ended at once - a
+    password reset or a disable bumps it, and every cookie signed with the old
+    value stops working. ``email`` is stored lower-cased; that is the identity.
+    """
+
+    __tablename__ = "users"
+    __table_args__ = (CheckConstraint("role IN ('admin', 'member')", name="role"),)
+
+    id: Mapped[uuid.UUID] = pk_column()
+    email: Mapped[str] = mapped_column(String(254), nullable=False, unique=True)
+    display_name: Mapped[str] = mapped_column(String(80), nullable=False)
+    role: Mapped[str] = mapped_column(String(16), nullable=False)
+    password_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    session_epoch: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    disabled_at: Mapped[datetime | None] = timestamp_column()
+    last_login_at: Mapped[datetime | None] = timestamp_column()
+    created_at: Mapped[datetime] = created_at_column()
+    updated_at: Mapped[datetime] = updated_at_column()
+
+
 class IdempotencyRecord(Base):
     """Generic operation-level dedup (SPEC 15).
 

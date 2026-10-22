@@ -796,6 +796,12 @@ _NAV_CSS = """  nav.cros{
     font-weight:400;opacity:.6;
   }
   nav.cros a:not(.raw) + a.raw{margin-left:auto}
+  nav.cros form.signout{margin:0}
+  nav.cros form.signout button{
+    background:none;border:1px solid rgba(255,255,255,0.15);border-radius:2rem;
+    color:var(--soft);font:inherit;font-size:.78rem;padding:.15rem .7rem;cursor:pointer;
+  }
+  nav.cros form.signout button:hover{color:var(--ink);border-color:rgba(255,255,255,0.35)}
 """
 
 
@@ -814,9 +820,15 @@ def _nav(current: str, *raw: tuple[str, str]) -> str:
         for path, label in NAV_PAGES
     )
     extra = "".join(f'<a class="raw" href="{_e(href)}">{_e(label)}</a>' for href, label in raw)
+    # A form, not a link: signing out is a POST so that an <img> on some other
+    # page cannot do it to you.
+    signout = (
+        '<form class="signout" method="post" action="/logout">'
+        '<button type="submit">Sign out</button></form>'
+    )
     return (
         f'<nav class="cros"><div class="logo">{_WORDMARK}</div>{links}'
-        f'<a class="raw" href="/status">status.json</a>{extra}</nav>'
+        f'<a class="raw" href="/status">status.json</a>{extra}{signout}</nav>'
     )
 
 
