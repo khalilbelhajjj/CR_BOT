@@ -12,8 +12,8 @@
 
 This is the operator's way into M3 for the same reason ``cli.score`` was the way
 into M2: the content pipeline is verifiable now rather than on M6's schedule.
-Telegram gets buttons for it when there is something to publish; until then a
-command is the interface.
+The dashboard's Montage page now drives the same steps; this command is the
+fallback, and the only way past transcription while that runs on the host.
 
 ``--preview`` is a genuine preview, not an approximation of one. The detector is
 pure, so the same transcript through the same policy produces exactly the

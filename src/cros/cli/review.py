@@ -9,8 +9,8 @@
     python -m cros.cli.review --joined <campaign-id>        # you signed up
     python -m cros.cli.review --reject <campaign-id>        # terminal
 
-The decisions belong on Telegram, where the operator usually is, and they are
-all there. This exists for the same reason ``cli.clips --approve`` does: a
+The decisions belong on the dashboard's board, where the operator usually is,
+and they are all there. This exists for the same reason ``cli.clips --approve`` does: a
 terminal is where you are when something is wrong, and no decision should
 require a phone to be reachable.
 
@@ -59,7 +59,7 @@ Four properties hold across all of them:
 A release is scoped to the brief's hash and the policy version, so editing the
 brief or tightening the policy revokes it with nobody having to remember.
 
-The same release is one tap away on Telegram, where the operator usually is.
+The same release is one press away on the board, where the operator usually is.
 This exists for the same reason ``cli.clips --approve`` does: a terminal is
 where you are when something is wrong, and the decision should not require a
 phone to be reachable.
