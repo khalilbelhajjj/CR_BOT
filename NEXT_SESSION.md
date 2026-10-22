@@ -42,11 +42,17 @@ no longer true, not by stacking a new section on top.
    Related and also undecided: a clause the operator has released in
    `gate_clearances` still prints `SPEC_INCOMPLETE`, because
    `decisions.card_for` never reads the clearance table.
-3. **GPU offload for the ethical gate.** `llama3.1` (5.58 GB) does not fit
-   whole in the GTX 1660 Ti's 6 GB, and ollama fell back to CPU entirely. A
-   partial offload (`options.num_gpu`, precedent `ollama_num_ctx` in
-   `config.py`) is the one lever on the 22 hours. Measuring it reloads the
-   model and pauses the queue for a few minutes.
+3. **The GPU is never used, and the cause is the NVIDIA driver, not the
+   model size.** Measured 2026-10-22: forcing `num_gpu` 20 and 26 still loads
+   0.00 GB into VRAM, and ollama's own `server.log` says
+   `inference compute ... library=cpu` and *no usable GPU found, --gpu-layers
+   option will be ignored*. The driver is **442.23 (2020, CUDA 10.2)**; ollama
+   0.40.6 needs a CUDA 12-era driver. Today: ~5 tok/s generation, 17 s for a
+   short gate call, all on CPU. **Fix: update the GTX 1660 Ti driver** (an
+   operator install, ~700 MB download on a disk with 1.7 GB free - free space
+   first). Then re-run `bench.py`-style timings with `num_gpu` before touching
+   `config.py`: the 4.9 GB weights fit 6 GB only partially once the KV cache is
+   counted.
 4. **Backups are on the same disk as the database.** No off-machine copy.
 
 ## Traps that still bite
