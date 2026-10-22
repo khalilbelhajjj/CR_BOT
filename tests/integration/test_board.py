@@ -801,6 +801,62 @@ def test_a_parked_campaign_is_priced_even_though_no_score_was_ever_stored(
     assert row.view.score_is_estimate is True
 
 
+def test_a_page_reads_the_shared_scoring_facts_once_and_prices_the_same(
+    db_session: Session,
+) -> None:
+    """The board prices every card on one session; the account inventory, the
+    day's budget and the view history are the same for all of them and were
+    read once per card - 421 queries for 60 cards on 2026-10-22. Read once per
+    session now, and a shared read must not change any price."""
+    from sqlalchemy import event
+
+    from cros.core.policies import load_economic_policy
+    from cros.infrastructure.workers.campaign_tasks import estimate_score
+
+    ids = []
+    for rate in ("1.75", "3"):
+        campaign_id = _campaign(db_session, state="REVIEW_REQUIRED")
+        campaign_rules_store.save(
+            db_session,
+            campaign_id=campaign_id,
+            result=ParseResult(
+                rules=RulesSpec(
+                    payout=PayoutTerms(model_type="PER_THOUSAND_VIEWS", rate=rate),
+                    publication=PublicationRules(allowed_platforms=("tiktok",)),
+                ),
+                parser_version="test-1",
+                model_id="test",
+                content_hash=uuid.uuid4().hex,
+            ),
+        )
+        ids.append(campaign_id)
+    db_session.flush()
+    now = datetime.now(UTC)
+    policy = load_economic_policy()
+
+    alone = []
+    for campaign_id in ids:
+        db_session.info.pop("cros.score_context_memo", None)
+        alone.append(estimate_score(db_session, campaign_id, now=now, policy=policy))
+
+    db_session.info.pop("cros.score_context_memo", None)
+    account_reads: list[str] = []
+
+    def count(_conn: object, _cursor: object, statement: str, *_rest: object) -> None:
+        if "FROM accounts" in statement:
+            account_reads.append(statement)
+
+    engine = db_session.get_bind()
+    event.listen(engine, "before_cursor_execute", count)
+    try:
+        together = [estimate_score(db_session, i, now=now, policy=policy) for i in ids]
+    finally:
+        event.remove(engine, "before_cursor_execute", count)
+
+    assert together == alone
+    assert len(account_reads) == 1
+
+
 def test_a_stored_score_is_preferred_to_an_estimate_and_is_not_flagged_as_one(
     db_session: Session,
 ) -> None:

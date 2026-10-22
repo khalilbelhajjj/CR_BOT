@@ -1970,8 +1970,16 @@ def estimate_score(
 
     ``None`` for the two things pricing cannot proceed from - no spec on file,
     or no production type left - exactly as the preview reports them.
+
+    **And the facts every row shares are read once per session.** The account
+    inventory, today's remaining budget and the view history are the same for
+    every campaign on a page; read per row they were 421 queries for 60 cards
+    (measured 2026-10-22). They are memoised in ``session.info``, which lives as
+    long as the read-only session the page holds and no longer. The scoring
+    task does not come through here and always reads them fresh.
     """
-    scored = _score_rules(session, campaign_id, (), now, policy)
+    memo = session.info.setdefault("cros.score_context_memo", {})
+    scored = _score_rules(session, campaign_id, (), now, policy, memo=memo)
     return None if scored is None else scored[1]
 
 
@@ -2004,6 +2012,8 @@ def _score_rules(
     content_types: tuple[ContentType, ...],
     now: datetime,
     policy: EconomicPolicy,
+    *,
+    memo: dict[Any, Any] | None = None,
 ) -> tuple[CampaignRules, CampaignScore | None] | None:
     """The whole of scoring, shared by the task and the read-only preview.
 
@@ -2025,7 +2035,7 @@ def _score_rules(
         rules,
         candidates,
         policy=policy,
-        context=_score_context(session, campaign_id, rules, now, policy),
+        context=_score_context(session, campaign_id, rules, now, policy, memo=memo),
     )
     return rules_row, result
 
@@ -2057,6 +2067,8 @@ def _score_context(
     rules: RulesSpec,
     now: datetime,
     policy: EconomicPolicy,
+    *,
+    memo: dict[Any, Any] | None = None,
 ) -> ScoreContext:
     """The execution facts the brief cannot supply.
 
@@ -2069,9 +2081,23 @@ def _score_context(
     rest of it is: a scoring path that only sees the page's numbers when a
     caller remembers to hand them over is a path that mostly does not see them.
     """
-    accounts = [account_kpi(row, now) for row in session.execute(select(Account)).scalars().all()]
-    eligible = check_accounts(rules, accounts).eligible
-    history = _view_history(session, rules, eligible, now, policy)
+    cache: dict[Any, Any] = {} if memo is None else memo
+    if "accounts" not in cache:
+        cache["accounts"] = [
+            account_kpi(row, now) for row in session.execute(select(Account)).scalars().all()
+        ]
+    eligible = check_accounts(rules, cache["accounts"]).eligible
+    # The same two inputs ``_view_history`` chooses its platforms from.
+    history_key = (
+        "history",
+        tuple(sorted({str(kpi.platform) for kpi in eligible})),
+        tuple(sorted(str(p) for p in rules.publication.allowed_platforms)),
+    )
+    if history_key not in cache:
+        cache[history_key] = _view_history(session, rules, eligible, now, policy)
+    history = cache[history_key]
+    if "budget" not in cache:
+        cache["budget"] = _remaining_budget(session, now, policy)
 
     return ScoreContext(
         now=now,
@@ -2083,7 +2109,7 @@ def _score_context(
             )
             for kpi in eligible
         ),
-        remaining_daily_budget=_remaining_budget(session, now, policy),
+        remaining_daily_budget=cache["budget"],
         observation_count=history.count,
         median_views_per_post=history.median_views,
         market=campaign_market_store.latest(session, campaign_id),
