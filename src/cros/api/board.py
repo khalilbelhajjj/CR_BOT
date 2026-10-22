@@ -41,7 +41,7 @@ import json
 import secrets
 import uuid
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from functools import lru_cache
 from typing import Annotated, Any, Final
@@ -763,6 +763,13 @@ NAV_PAGES: Final[tuple[tuple[str, str], ...]] = (
 #: pages it names, already escaped.
 _WORDMARK: Final[str] = "LILK&#39;S CLIPPING"
 
+#: How long a campaign carries the "new" badge after CROS first found it. One
+#: day, because the operator's question is "did this appear since I last
+#: looked", and they look daily. The page re-checks it every minute in the
+#: viewer's clock, so the badge drops on time on a tab nobody reloads.
+_NEW_FOR: Final[timedelta] = timedelta(hours=24)
+_NEW_FOR_MS: Final[int] = int(_NEW_FOR.total_seconds() * 1000)
+
 #: What every page's navigation looks like. Lives beside ``_BASE_CSS`` and is
 #: served by the same pages, so the bar cannot drift in style either.
 _NAV_CSS = """  nav.cros{
@@ -1215,6 +1222,23 @@ def _card(row: BoardRow, now: datetime) -> str:
         else f'<span class="src">{_e(row.site_name)}</span>'
     )
     updated = row.last_update or row.discovered_at
+    # When CROS first saw it. No listing or brief on file states a launch date
+    # (measured 2026-10-22: ``starts_at`` empty on all 226 campaigns), and
+    # discovery polls every ten minutes, so for anything found since the sweep
+    # began this is the launch to within minutes. Labelled "found", not
+    # "launched", because for the first backfill it is not. The text is UTC
+    # until ``paintUpdated`` rewrites it in the viewer's own clock.
+    found = row.discovered_at
+    found_iso = found.isoformat()
+    fresh = (
+        f'<span class="new" data-found="{_e(found_iso)}">new</span>'
+        if now - found < _NEW_FOR
+        else ""
+    )
+    found_cell = (
+        f'<span class="when">found <time class="found" datetime="{_e(found_iso)}">'
+        f"{found.astimezone(UTC):%d %b %Y, %H:%M} UTC</time>{fresh}</span>"
+    )
     platforms_attr = _e(" ".join(p.lower() for p in row.platforms))
     niches_attr = _e(" ".join(row.niches))
 
@@ -1222,7 +1246,7 @@ def _card(row: BoardRow, now: datetime) -> str:
   data-platforms="{platforms_attr}" data-niches="{niches_attr}">
   <header>
     {_dots(row)}
-    <div class="who">{link}<span class="when">{_e(window)}</span></div>
+    <div class="who">{link}<span class="when">{_e(window)}</span>{found_cell}</div>
     {_pill(row)}
   </header>
   <h2>{_e(row.title)}</h2>
@@ -1433,6 +1457,9 @@ def _page(page: BoardPage, beat: BoardPulse) -> str:
     overflow:hidden;text-overflow:ellipsis}}
   a.src:hover{{color:var(--ink)}}
   .when{{color:var(--faint);font-size:.74rem}}
+  .new{{margin-left:.4rem;padding:0 .4rem;border-radius:2rem;font-size:.66rem;
+    font-weight:600;background:var(--accent);color:#04121c}}
+  .new[hidden]{{display:none}}
   .pill{{
     margin-left:auto;padding:.2rem .6rem .2rem .5rem;border-radius:2rem;font-size:.72rem;
     white-space:nowrap;background:var(--calmbg);color:var(--calm);
@@ -1829,9 +1856,21 @@ function relTime(iso) {{
   const mo = Math.floor(d / 30); if (mo < 12) return mo + 'mo ago';
   return Math.floor(mo / 12) + 'y ago';
 }}
+// The day a campaign was found, in local time, and "new" only while it is: a
+// tab left open overnight must not keep calling yesterday's campaigns new.
+const FOUND_FORMAT = {{day: '2-digit', month: 'short', year: 'numeric',
+  hour: '2-digit', minute: '2-digit'}};
 function paintUpdated() {{
   document.querySelectorAll('time.updated[datetime]').forEach(el => {{
     el.textContent = relTime(el.getAttribute('datetime'));
+  }});
+  document.querySelectorAll('time.found[datetime]').forEach(el => {{
+    const iso = el.getAttribute('datetime');
+    el.textContent = new Date(iso).toLocaleString(undefined, FOUND_FORMAT);
+    el.title = relTime(iso);
+  }});
+  document.querySelectorAll('.new[data-found]').forEach(el => {{
+    el.hidden = Date.now() - new Date(el.dataset.found).getTime() >= {_NEW_FOR_MS};
   }});
 }}
 paintUpdated();

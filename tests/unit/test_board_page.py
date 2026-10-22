@@ -71,7 +71,7 @@ def _row(**kwargs: object) -> BoardRow:
         view=CampaignView(**view_fields),  # type: ignore[arg-type]
         site_name=str(kwargs.pop("site_name", "Content Rewards")),
         source=str(kwargs.pop("source", "listing:contentrewards.com")),
-        discovered_at=NOW - timedelta(days=1),
+        discovered_at=kwargs.pop("discovered_at", NOW - timedelta(days=1)),  # type: ignore[arg-type]
         **kwargs,  # type: ignore[arg-type]
     )
 
@@ -292,6 +292,28 @@ def test_an_unparsed_deadline_says_it_is_unknown_rather_than_showing_none() -> N
 def test_a_deadline_is_counted_in_whole_days() -> None:
     card = page._card(_row(parsed=True, ends_at=NOW + timedelta(days=3, hours=2)), NOW)
     assert "3d left" in card
+
+
+def test_the_card_says_when_the_campaign_was_found_to_the_minute() -> None:
+    found = datetime(2026, 9, 20, 7, 5, tzinfo=UTC)
+    card = page._card(_row(discovered_at=found), NOW)
+    assert f'<time class="found" datetime="{found.isoformat()}">' in card
+    # The server's text is the UTC fallback; the page repaints it locally.
+    assert "20 Sep 2026, 07:05 UTC" in card
+
+
+def test_a_campaign_found_today_is_marked_new_and_an_older_one_is_not() -> None:
+    fresh = page._card(_row(discovered_at=NOW - timedelta(hours=3)), NOW)
+    old = page._card(_row(discovered_at=NOW - timedelta(days=2)), NOW)
+    assert 'class="new"' in fresh
+    assert 'class="new"' not in old
+
+
+def test_the_new_badge_is_re_judged_in_the_viewer_clock() -> None:
+    # A tab left open overnight must stop calling yesterday's campaigns new.
+    served = page._page(BoardPage(rows=(), total=0, counts={}), BoardPulse())
+    assert f">= {page._NEW_FOR_MS}" in served
+    assert "time.found[datetime]" in served
 
 
 def test_a_campaign_nobody_has_read_says_so_on_its_face() -> None:
