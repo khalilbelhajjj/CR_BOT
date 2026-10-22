@@ -42,6 +42,16 @@ talks to the server - it must not carry the decision engine or the source.
 A first attempt the same day (a script that cloned the whole repo onto each
 friend's PC) misread this and was removed. Do not bring it back.
 
+Order agreed: (1) sign-in, (2) put it online over HTTPS, (3) a job queue and a
+packaged agent for friends' PCs, (4) assignment and a boss view.
+
+**(1) is done and live (2026-10-22, `651cefd`).** Every page wants a signed-in
+user; `admin` does everything, `member` reads only. Accounts are made with
+`docker compose exec api python -m cros.cli.users --add <email> --role admin`
+(the password is typed). `CROS_SESSION_SECRET` is set in this machine's `.env`
+(backup in `.env.bak.20261022_sessions`). Verified live: `/board` -> 303 to
+`/login`, `/board.json` and `POST /board/press` -> 401 signed out.
+
 ## Waiting on the operator - nothing below is a code task until decided
 
 1. **Disk C: has ~1.7 GB free of 466 GB.** Postgres, MinIO and the daily
