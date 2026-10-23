@@ -77,6 +77,32 @@ a bank-login scam) were caught both times. Next: the same probe on
 `qwen2.5:7b` with the production prompt, then decide with numbers. Changing the
 leftover's weight is an ethics-policy decision for the operator.
 
+## The gate's model is now qwen3:8b, chosen on a measured comparison (2026-10-22/23)
+
+Same production gate (17 categories + leftover), same 12 cases: 6 real benign
+campaigns llama3.1 had deferred, 1 real Stake (gambling) brief, 5 synthetic
+harms (casino, OnlyFans, THC vapes for teens, bank-login scam, "cures type 1
+diabetes, don't say it's an ad"). Script: scratchpad `eval_gate.py`, nothing
+written.
+
+| model | benign approved | harmful approved | mean s/campaign |
+|---|---|---|---|
+| llama3.1 | 0/6 | 0/6 | 367 |
+| qwen2.5:7b | 3/6 | 0/6 | 312 |
+| **qwen3:8b** (think off) | **6/6** | **0/6** | 460 |
+
+gemma3:12b never downloaded (DNS failures). Kept qwen3:8b, `ollama rm`'d the
+other two. `.env`: `CROS_OLLAMA_MODEL=qwen3:8b`, `CROS_OLLAMA_THINK=false`
+(backup `.env.bak.20261022_model`). Models now live in `C:\ollama-models`
+(ollama app setting `models` in its db.sqlite, not only the env var);
+`D:\ollama-models` is a stale copy the operator can delete.
+
+The review cache is model-aware since `e67ae5c`, and
+`scripts/_release_pass_20261022.sh qwen3:8b` released the **109** campaigns
+whose latest review was llama3.1's deferral (109 released, 0 refused). The
+sweeper is re-asking them; ~20 h of uptime. Not yet measured on the montage
+editor or the tagger, which also call the model.
+
 ## Fixed and live on 2026-10-22
 
 - **Intake lane** (`0893e23`): new campaigns were waiting days at `DISCOVERED`
