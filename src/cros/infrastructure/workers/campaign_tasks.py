@@ -82,7 +82,13 @@ from cros.core.ports.brief_parser import BriefParser, ParseResult
 from cros.core.ports.campaign_source import RawCampaign
 from cros.core.ports.llm import LLMClient, LLMDocument, LLMImage
 from cros.core.ports.usage import Money
-from cros.core.risk import ACKNOWLEDGEABLE_FACTORS, RISK_PREFIX, RiskAssessment, RiskContext
+from cros.core.risk import (
+    ACKNOWLEDGEABLE_FACTORS,
+    RISK_CLEARANCE_SCOPE,
+    RISK_PREFIX,
+    RiskAssessment,
+    RiskContext,
+)
 from cros.core.risk import assess as assess_risk
 from cros.core.services.idempotency import canonical_url
 from cros.core.services.idempotency import content_hash as hash_brief
@@ -113,7 +119,7 @@ _SYSTEM = Actor.system("campaign_pipeline")
 #: is code rather than a policy file, so it has no digest to key on; the empty
 #: string is an honest placeholder, and it stops an unrelated edit to the
 #: ethical YAML from silently revoking a risk acknowledgement.
-_RISK_POLICY_VERSION = "risk"
+_RISK_POLICY_VERSION = RISK_CLEARANCE_SCOPE
 
 
 # =============================================================================

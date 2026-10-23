@@ -23,6 +23,12 @@ from cros.core.domain.enums import ConfidenceLevel, RiskLevel
 #: were releasable at all.
 RISK_PREFIX: str = "risk:"
 
+#: The scope a risk acknowledgement is filed under in ``gate_clearances``. The
+#: risk engine is code, not a policy file with a digest, so it has no version
+#: of its own; a constant keeps an unrelated edit to the ethical YAML from
+#: revoking a risk acknowledgement. Read by the pipeline and by the board card.
+RISK_CLEARANCE_SCOPE: str = "risk"
+
 #: The risk factors a human may acknowledge, and it is a very short list.
 #:
 #: ``unparsed_clauses`` is on it because its premise is *literally* that nobody

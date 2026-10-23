@@ -39,6 +39,7 @@ from cros.campaign.external_rules.merge import merge
 from cros.core.domain.enums import Verdict
 from cros.core.domain.rules_spec import RulesSpec
 from cros.core.economics.models import CampaignScore
+from cros.core.risk import RISK_CLEARANCE_SCOPE, RISK_PREFIX
 from cros.core.scoring.engine import ScoreInputs, score_campaign
 from cros.core.scoring.models import (
     EffectiveRules,
@@ -49,7 +50,7 @@ from cros.core.scoring.models import (
 )
 from cros.infrastructure.postgres.accounts import account_kpi
 from cros.infrastructure.postgres.external_rulesets import external_ruleset_store
-from cros.infrastructure.postgres.models import Account, Campaign, EthicalReview
+from cros.infrastructure.postgres.models import Account, Campaign, EthicalReview, GateClearance
 
 #: Markers that say a brief is still the whole scraped page rather than its
 #: content. ``readable_text`` shipped 2026-09-27; every brief captured before it
@@ -70,6 +71,9 @@ FURNITURE: Final[tuple[str, ...]] = (
 #: minute, not a verdict about a brief* - and reading it as a verdict is the bug
 #: that made "Re-run gates" do nothing for a day.
 AUTHORITATIVE: Final[tuple[str, ...]] = ("ok", "skipped_deterministic_reject")
+
+#: The clearance a person files after reading a brief's unparsed clauses.
+_CLAUSES_RELEASE: Final[str] = f"{RISK_PREFIX}unparsed_clauses"
 
 
 def ethics_of(rows: list[EthicalReview]) -> EthicsSnapshot:
@@ -132,6 +136,11 @@ class DecisionContext:
     #: A campaign absent from this mapping has nothing on file, which is the
     #: ordinary case and means every ruleset is still as the detector found it.
     rulesets: dict[uuid.UUID, dict[str, ExternalRuleset]] = field(default_factory=dict)
+    #: ``(campaign_id, content_hash)`` for every brief whose unparsed clauses a
+    #: person has read and released (``risk:unparsed_clauses``). Keyed on the
+    #: hash because the release is about *that* text: an edited brief has
+    #: clauses nobody has read yet.
+    clauses_released: frozenset[tuple[uuid.UUID, str]] = frozenset()
 
 
 def context_for(
@@ -153,11 +162,23 @@ def context_for(
         ).scalars()
         for row in rows:
             reviews[row.campaign_id].append(row)
+    released: set[tuple[uuid.UUID, str]] = set()
+    if campaign_ids:
+        clearances = session.execute(
+            select(GateClearance).where(
+                GateClearance.campaign_id.in_(tuple(campaign_ids)),
+                GateClearance.policy_version == RISK_CLEARANCE_SCOPE,
+            )
+        ).scalars()
+        for clearance in clearances:
+            if _CLAUSES_RELEASE in ((clearance.categories or {}).get("cleared") or ()):
+                released.add((clearance.campaign_id, clearance.content_hash))
     return DecisionContext(
         now=now,
         accounts=accounts,
         ethics=dict(reviews),
         rulesets=external_ruleset_store.overlay(session, campaign_ids),
+        clauses_released=frozenset(released),
     )
 
 
@@ -192,7 +213,17 @@ def card_for(
             eligibility=eligibility_of(check_accounts(spec, context.accounts)),
             ethics=ethics_of(context.ethics.get(campaign.id, [])),
             risk=None,
-            unparsed_clauses=len(spec.unparsed_clauses),
+            # **A person's release counts here** (operator decision, 2026-10-23).
+            # The risk gate already honoured ``risk:unparsed_clauses``; the card
+            # did not, so a campaign whose clauses had been read and released
+            # still printed SPEC_INCOMPLETE and could never be approvable. The
+            # release is the record of a human having read them - which is the
+            # one thing "approve never on unread rules" asks for.
+            unparsed_clauses=(
+                0
+                if (campaign.id, campaign.content_hash) in context.clauses_released
+                else len(spec.unparsed_clauses)
+            ),
             spec_from_clean_text=sum(1 for marker in FURNITURE if marker in brief) < 2,
         )
     )
