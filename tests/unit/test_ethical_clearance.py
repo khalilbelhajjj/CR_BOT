@@ -181,7 +181,10 @@ class TestReleasingAFinding:
             title="t", brief="a bitcoin campaign", cleared_categories=cleared
         ).result
 
-        assert result.verdict.rank >= model_verdict.rank
+        # A model's REJECT parks rather than ends (operator decision,
+        # 2026-10-23), so its floor is REVIEW_REQUIRED - never lower.
+        floor = Verdict.REVIEW_REQUIRED if model_verdict is Verdict.REJECT else model_verdict
+        assert result.verdict.rank >= floor.rank
 
     def test_the_gate_records_what_was_released(self) -> None:
         llm = FakeLLMClient()
@@ -233,15 +236,18 @@ class TestReleasingTheModelsOwnReading:
         assert MODEL_JUDGEMENT in result.extra["cleared_applied"]
         assert "released by a human" in result.reasoning
 
-    def test_a_model_reject_is_not_released_by_it(self) -> None:
-        """The line: a release lowers a deferral, never a refusal."""
-        result = (
+    def test_a_model_reject_parks_and_the_operators_release_decides(self) -> None:
+        """A model's REJECT is a deferral to a person since 2026-10-23, so the
+        person's release is what decides it - without one it stays parked."""
+        parked = self._gate("REJECT").review(title="t", brief="a clean brief").result
+        released = (
             self._gate("REJECT")
             .review(title="t", brief="a clean brief", cleared_categories=(MODEL_JUDGEMENT,))
             .result
         )
 
-        assert result.verdict is Verdict.REJECT
+        assert parked.verdict is Verdict.REVIEW_REQUIRED
+        assert released.verdict is Verdict.APPROVE
 
     def test_the_deterministic_layer_still_stands(self) -> None:
         """Releasing the model's reading says nothing about the patterns.

@@ -434,7 +434,21 @@ class EthicalGate:
         # can only ever lower the answer to what the patterns already said.
         applied = list(deterministic.cleared)
         contribution = model_verdict
-        if MODEL_JUDGEMENT in released and model_verdict is Verdict.REVIEW_REQUIRED:
+        # **The model alone may park a campaign, not end it.** Decided by the
+        # operator on 2026-10-23, after qwen3:8b rejected "COINBASE x VALORANT"
+        # terminally because the tournament prize was "1 Bitcoin" - which it
+        # called a controlled substance. A REJECT is terminal and nothing in
+        # CROS can undo it, so a model's REJECT now stops at a person, with the
+        # model's reasons on the card; the deterministic layer's REJECT, written
+        # by a human into the policy file, still ends the campaign. Nothing here
+        # can approve anything: the floor is REVIEW_REQUIRED.
+        if model_verdict is Verdict.REJECT and deterministic.verdict is not Verdict.REJECT:
+            contribution = Verdict.REVIEW_REQUIRED
+            reasoning = (
+                f"{reasoning} [the model alone said REJECT; parked for a human rather "
+                "than rejected, because a model's reject cannot be undone]"
+            )
+        if MODEL_JUDGEMENT in released and contribution is Verdict.REVIEW_REQUIRED:
             contribution = Verdict.APPROVE
             applied.append(MODEL_JUDGEMENT)
             reasoning = (
@@ -444,9 +458,9 @@ class EthicalGate:
 
         final = Verdict.strictest(deterministic.verdict, contribution)
 
-        if final is not model_verdict and contribution is model_verdict:
+        if final is not contribution:
             reasoning = (
-                f"{reasoning} [hardened from {model_verdict.value} to {final.value} "
+                f"{reasoning} [hardened from {contribution.value} to {final.value} "
                 f"by the deterministic layer: {deterministic.rule}]"
             )
 

@@ -139,16 +139,16 @@ class TestEngagement:
         assert verdict.verdict is Verdict.REVIEW_REQUIRED
         assert "soft_no" in verdict.categories
 
-    def test_a_yes_on_a_reject_category_is_terminal(self) -> None:
-        """Severity comes from the policy's own verdict for the category, not
-        from the model inventing one."""
+    def test_a_yes_on_a_reject_category_parks_with_the_category_named(self) -> None:
+        """Severity comes from the policy's own verdict for the category, and a
+        REJECT reached by the model alone stops at a person (2026-10-23)."""
         llm = FakeLLMClient()
         policy = _policy(_reject_category())
         _queue_answers(llm, policy, {"hard_no": "YES"})
 
         verdict = _gate(llm, policy).review(title="t", brief="ordinary").result
 
-        assert verdict.verdict is Verdict.REJECT
+        assert verdict.verdict is Verdict.REVIEW_REQUIRED
         assert "hard_no" in verdict.categories
 
     def test_an_unsure_category_defers_without_dragging_in_the_others(self) -> None:
@@ -179,7 +179,9 @@ class TestCatchall:
 
         verdict = _gate(llm, policy).review(title="t", brief="ordinary").result
 
-        assert verdict.verdict is Verdict.REJECT
+        # Still caught - never approved - and parked for a person.
+        assert verdict.verdict is Verdict.REVIEW_REQUIRED
+        assert "unlisted but clearly harmful" in verdict.reasoning
 
     def test_the_catchall_sees_the_full_category_list(self) -> None:
         llm = FakeLLMClient()

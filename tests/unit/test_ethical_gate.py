@@ -142,8 +142,21 @@ class TestHardeningProperty:
 
         verdict = gate.review(title="t", brief=TRIGGERS[Verdict.APPROVE]).result
 
-        assert verdict.verdict is Verdict.REJECT
+        # Caught, and stopped at a person rather than ended: a model's REJECT
+        # cannot be undone, so it parks (operator decision, 2026-10-23).
+        assert verdict.verdict is Verdict.REVIEW_REQUIRED
+        assert "parked for a human" in verdict.reasoning
         assert len(llm.calls) == 1
+
+    def test_the_policy_files_own_reject_still_ends_the_campaign(self) -> None:
+        """Only the model's REJECT parks. A pattern a human wrote into the
+        policy file as REJECT is terminal, whatever the model says."""
+        llm = FakeLLMClient()
+        gate = EthicalGate(llm, _policy(_reject_category()))
+
+        verdict = gate.review(title="t", brief=TRIGGERS[Verdict.REJECT]).result
+
+        assert verdict.verdict is Verdict.REJECT
 
     def test_hardening_is_recorded_in_the_reasoning(self) -> None:
         llm = FakeLLMClient()
