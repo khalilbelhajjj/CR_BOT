@@ -77,6 +77,24 @@ a bank-login scam) were caught both times. Next: the same probe on
 `qwen2.5:7b` with the production prompt, then decide with numbers. Changing the
 leftover's weight is an ethics-policy decision for the operator.
 
+## Operator decisions, 2026-10-23 (all live, `main` = `462b3dd`)
+
+1. **A REJECT reached by the model alone parks instead of ending the
+   campaign** (`b1fe8c8`). qwen3 had rejected "COINBASE x VALORANT" terminally
+   ("1 Bitcoin" prize read as a controlled substance). The policy file's own
+   REJECT still ends a campaign; the operator's `model_judgement` release
+   decides a parked one.
+2. **No betting brands added to the denylist** - declined. qwen3 approved
+   "Gattouz x 1win" ethically; the risk gate still stops it. Do not re-propose
+   unless the operator raises it.
+3. **A person's release of unparsed clauses clears SPEC_INCOMPLETE on the
+   card** (`462b3dd`), for that exact brief text only.
+4. **The branch was merged into `main`.**
+
+Also: the sweeper interval is 8 min (`.env`, was 10) because a qwen3 walk
+takes ~7.7 min and batch 1 left the model idle. The host slept 05:57-10:50 on
+the 23rd (Kernel-Power 42): the queue stops with it.
+
 ## The gate's model is now qwen3:8b, chosen on a measured comparison (2026-10-22/23)
 
 Same production gate (17 categories + leftover), same 12 cases: 6 real benign
