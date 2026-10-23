@@ -178,3 +178,11 @@ docker compose exec -T postgres psql -U cros -d cros -c \
 docker compose exec -T api python scripts/score_dryrun.py --cards 0 2>/dev/null | grep -v '^{'
 .\scripts\check.ps1
 ```
+
+## Paused 2026-10-23 - the operator said "on termine après"
+
+Queue at the pause: ETHICAL_REVIEW 118, REVIEW_REQUIRED 70, PARSED 25,
+REJECTED_ETHICAL 8, ABANDONED 4, RECOMMENDED 3, ACTIVE 1. Nothing uncommitted
+except `scripts/_release_pass_20261022.sh` (a frozen one-off, left untracked on
+purpose). Next on the list, untouched: a montage end-to-end run on real footage
+*with an audio track*, and the montage editor/tagger on qwen3:8b.
