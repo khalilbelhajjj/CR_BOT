@@ -19,6 +19,9 @@ QC now writes `qc_report["originality"]` from the plan's cuts, and
 single-moment clip (one cut) can never be approved any more; only multi-cut
 montages can. On the real rows: all 3 PUBLISHED (YouTube) and the 3
 VIDEO_REVIEW_REQUIRED fail, the one HUMAN_APPROVED 5-cut montage passes.
+Since `6ffdcf4` the Clips card prints the verdict and the control plane does
+not mint Approve for a clip that failed it or was never checked (checked live
+on the 3 review clips: only the four rejections are offered).
 
 **Deployed as an overlay, not a rebuild**: `deb.debian.org` dropped the
 connection twice during `apt-get`, so `cros-{api,worker,beat}:latest` are the
