@@ -771,6 +771,14 @@ class FfmpegRenderer:
         points = _fitted_points(
             op.text, asked=_font_points(op.font_size_ratio, plan.height), width=plan.width
         )
+        # **From a file, never inline.** Inside a quoted filtergraph value a
+        # backslash does not escape a quote, it is a literal backslash and the
+        # quote still ends the value - so the brief's own "There's a whole show
+        # business mode..." swallowed the rest of the graph and FFmpeg refused
+        # the plan (2026-11-01). A file needs no escaping at all, which is why
+        # the hook card already went through one.
+        text_file = f"text-{hashlib.sha256(op.text.encode()).hexdigest()[:12]}.txt"
+        (work / text_file).write_text(op.text.replace("\n", " "), encoding="utf-8")
         return (
             "drawtext="
             f"fontfile={FONT_FILE}:"
@@ -784,7 +792,7 @@ class FfmpegRenderer:
             # template that wrote ``%{gmtime}`` should get those characters,
             # not the clock.
             "expansion=none:"
-            f"text='{_escape_text(op.text)}':"
+            f"textfile={text_file}:"
             f"fontsize={points}:"
             f"fontcolor={_ffmpeg_colour(op.text_colour)}:"
             # **An outline, always, and its colour is derived rather than
@@ -1749,29 +1757,6 @@ def _ass_colour(value: str) -> str:
     """``#RRGGBB`` as libass's ``&HAABBGGRR`` - opaque, and byte-reversed."""
     rgb = value.lstrip("#")
     return f"&H00{rgb[4:6]}{rgb[2:4]}{rgb[0:2]}"
-
-
-def _escape_text(text: str) -> str:
-    """Escape a string for a filtergraph option, not for a shell.
-
-    The characters that matter are the filtergraph's own: a backslash, a quote,
-    a colon separating options, and a percent introducing an expansion. A
-    transcript containing "so: it's 50% better" would otherwise end the option
-    early and produce a filter error - or, worse, a filter that means something
-    else.
-    """
-    for character, replacement in (
-        ("\\", r"\\"),
-        ("'", r"\'"),
-        (":", r"\:"),
-        # Left escaped even though ``expansion=none`` is now set on every
-        # drawtext: the escape is harmless there, and captions go through
-        # libass rather than drawtext, where it still matters.
-        ("%", r"\%"),
-        ("\n", " "),
-    ):
-        text = text.replace(character, replacement)
-    return text
 
 
 # =============================================================================

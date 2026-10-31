@@ -899,7 +899,7 @@ def test_fixed_text_with_a_font_reaches_drawtext(
     chain = runner.chain()
     assert "drawtext=" in chain
     assert "fontcolor=0xFFCC00" in chain
-    assert "text='Paid partnership'" in chain
+    assert "textfile=text-" in chain
     # Named without a path: the font is copied into the workspace FFmpeg runs
     # in, because a path in a filtergraph is unescaped more than once.
     assert "fontfile=font.ttf" in chain
@@ -1179,3 +1179,29 @@ def test_the_cards_braces_are_neutralised_like_any_other_burned_text(
 
     assert runner.hook is not None
     assert "{" not in runner.hook.split("[Events]")[1]
+
+
+def test_an_apostrophe_in_fixed_text_cannot_end_the_option(
+    storage: InMemoryStorage, policy: RenderPolicy, tmp_path: Path
+) -> None:
+    """The brief's own "There's a whole show business mode..." ended the quoted
+    value and swallowed the rest of the graph. The text goes through a file."""
+    font = tmp_path / "font.ttf"
+    font.write_bytes(b"not really a font")
+    runner = StubRunner()
+    text = "There's a whole show business mode: 100%!?"
+    plan = _plan(
+        Trim(start_s=Decimal("10.000"), end_s=Decimal("40.000")),
+        DrawText(
+            text=text,
+            position=Position.TOP,
+            font_size_ratio=Decimal("0.035"),
+            text_colour="#FFFFFF",
+        ),
+    )
+
+    _render(storage, policy, runner, plan=plan, font_path=str(font))
+
+    chain = runner.chain()
+    assert "There" not in chain
+    assert "textfile=text-" in chain
