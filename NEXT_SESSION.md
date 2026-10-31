@@ -23,11 +23,30 @@ Since `6ffdcf4` the Clips card prints the verdict and the control plane does
 not mint Approve for a clip that failed it or was never checked (checked live
 on the 3 review clips: only the four rejections are offered).
 
-**Deployed as an overlay, not a rebuild**: `deb.debian.org` dropped the
-connection twice during `apt-get`, so `cros-{api,worker,beat}:latest` are the
-previous images plus `COPY src/` (the image differed from HEAD by exactly this
-change). The previous images are tagged `:pre-originality`. Do a real
-`docker compose build` once the mirror answers.
+Images are real builds again (the mirror answered on 2026-10-31); the
+`:pre-originality` tags are a rollback that can be deleted.
+
+## First STRANGER THAN HEAVEN edit through the pipeline (2026-11-01)
+
+Clip `01a1944e-caa3-77e1-a9dc-6ed82a32c581` is at VIDEO_REVIEW_REQUIRED:
+template `sth-edit` (official logo `branding/sth/logo.png`, the brief's own
+on-screen line, official audio only), four soundtrack moments of asset
+`01a17952-...` played 36 / 9.4 / 45.2 / 27.2s, originality passed (4
+passages, longest 6s, 25%). Frames checked: text readable on two lines, logo
+unstretched. Three bugs found on the way, each fixed and tested:
+
+- footage with no speech measured 0s and never reached the sound detector
+  (`fafa509`); a short file's 12s separation left only two moments (same);
+- an INDEXED asset left empty by that bug could never be re-detected -
+  `cros.cli.assets --redetect` (`6770653`);
+- an apostrophe in an overlay ended the quoted drawtext value (`04eb3ac`,
+  text now via `textfile=`), and a long overlay shrank to 25pt (`9803493`,
+  wrapped at spaces below 60% of the asked size; codes unchanged).
+
+Clip `01a19441-43b7-...` is a chronological `--montage` of the same moments,
+created and never rendered; left at MOMENT_DETECTED. The campaign itself is
+still REVIEW_REQUIRED: the edit exists, approving the campaign is the
+operator's decision.
 
 ## State on 2026-10-22
 
