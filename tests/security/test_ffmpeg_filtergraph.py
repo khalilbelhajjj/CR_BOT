@@ -146,9 +146,12 @@ def _render(
 # =============================================================================
 
 
-def test_overlay_text_is_escaped_for_the_filtergraph(tmp_path: Path) -> None:
-    """Every metacharacter, escaped once. An unescaped quote ends the option
-    early, and what follows is then parsed as filter syntax."""
+def test_overlay_text_never_enters_the_filtergraph(tmp_path: Path) -> None:
+    """Not escaped - absent. Inside a quoted value a backslash does not escape a
+    quote, so the escaping this test used to assert was itself the hole: the
+    brief line "There's a whole show business mode..." ended the value and the
+    rest of the graph was parsed as text (2026-11-01). The text now reaches
+    drawtext through ``textfile=``, and no byte of it is in the graph."""
     font = tmp_path / "f.ttf"
     font.write_bytes(b"font")
     recorder = Recorder()
@@ -167,12 +170,11 @@ def test_overlay_text_is_escaped_for_the_filtergraph(tmp_path: Path) -> None:
     )
 
     chain = recorder.chain
-    text = chain[chain.index("text='") + len("text='") :]
-    assert "\\'" in text, "the apostrophe is escaped"
-    assert "\\:" in text, "the colon is escaped"
-    assert "\\%" in text, "the percent is escaped"
-    # And the option is still terminated by exactly one unescaped quote.
-    assert text.count("'") == text.count("\\'") + 1
+    assert "textfile=text-" in chain
+    assert "text='" not in chain
+    for word in HOSTILE.split():
+        if len(word) > 3:
+            assert word not in chain, f"{word!r} reached the filtergraph"
 
 
 def test_no_path_ever_enters_the_filtergraph() -> None:
