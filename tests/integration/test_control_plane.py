@@ -23,6 +23,7 @@ import io
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
 from sqlalchemy import Engine, delete, select
@@ -448,6 +449,7 @@ def _clip_row(
     *,
     state: str = ClipState.VIDEO_REVIEW_REQUIRED,
     campaign_id: uuid.UUID | None = None,
+    originality: dict[str, Any] | None = None,
 ) -> uuid.UUID:
     """A clip standing where a card would find it.
 
@@ -468,7 +470,7 @@ def _clip_row(
             size_bytes=2_516_582,
             # Approval refuses a clip with no originality verdict; a card's
             # buttons are what these tests are about, not that gate.
-            qc_report={"originality": {"passed": True, "failures": []}},
+            qc_report={"originality": originality or {"passed": True, "failures": []}},
         )
         session.add(clip)
         session.commit()
@@ -788,6 +790,25 @@ class TestClipCards:
         assert outcome.entity_type == CLIP_ENTITY
         assert outcome.entity_id == clip_id
         assert _clip_state(factory, clip_id) == ClipState.HUMAN_APPROVED.value
+
+    def test_an_unoriginal_clip_is_not_offered_approve(
+        self,
+        clip_control: ControlPlane,
+        notifier: FakeNotificationProvider,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """A press that would queue a refusal looks like a dead button."""
+        clip_id = _clip_row(
+            factory,
+            cleanup,
+            originality={"passed": False, "failures": ["one passage is 100% of the clip"]},
+        )
+        clip_control.present_clip(clip_id, to_user_id=OPERATOR)
+
+        labels = [button.label for button in notifier.last.buttons]
+        assert "Approve" not in labels
+        assert labels, "the rejections are still offered"
 
     def test_each_rejection_button_records_its_own_reason(
         self,

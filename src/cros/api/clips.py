@@ -76,11 +76,25 @@ def _card(clip: dict[str, Any]) -> str:
     <p class="facts">{facts}</p>
     {hook}
     {notes_block}
+    {_originality(clip)}
     <pre class="card-text">{_e(clip.get("card") or "")}</pre>
     <div class="acts">{_buttons(clip)}</div>
     <span class="msg" role="status"></span>
   </div>
 </article>"""
+
+
+def _originality(clip: dict[str, Any]) -> str:
+    """The originality verdict, above the buttons it decides.
+
+    Approve is absent from a clip that failed it, and an absent button with no
+    sentence is the shape of a dead page - so the reason is always printed.
+    """
+    says = clip.get("originality_says")
+    if not says:
+        return ""
+    tone = "orig ok" if clip.get("original") else "orig no"
+    return f'<p class="{tone}">{_e(says)}</p>'
 
 
 def _tone(label: str) -> str:
@@ -170,6 +184,9 @@ def _page(data: dict[str, Any]) -> str:
   .facts{{margin:0;color:var(--faint);font-size:.8rem}}
   .hook{{margin:0;font-family:Newsreader,Georgia,serif;font-size:1.15rem}}
   .notes{{margin:0;padding-left:1.1rem;color:var(--soft);font-size:.82rem}}
+  .orig{{margin:0;padding:.45rem .65rem;border-radius:.4rem;font-size:.82rem}}
+  .orig.ok{{background:var(--calmbg);color:var(--calm)}}
+  .orig.no{{background:var(--badbg);color:var(--bad);font-weight:500}}
   .card-text{{margin:0;white-space:pre-wrap;font:400 .8rem/1.45 Archivo,sans-serif;
     color:var(--soft);max-height:11rem;overflow:auto}}
   .acts{{display:flex;flex-wrap:wrap;gap:.35rem;margin-top:auto}}

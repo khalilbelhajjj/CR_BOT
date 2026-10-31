@@ -304,6 +304,34 @@ class ClipView:
     #: were visible nowhere else, which is the shape of defect this project has
     #: met four times: on file, never shown.
     edit_notes: tuple[str, ...] = ()
+    #: What QC's originality check concluded (``qc_report["originality"]``), or
+    #: ``None`` for a clip checked before the check existed. Approval refuses
+    #: both a failed verdict and a missing one, so neither gets an Approve
+    #: button: a press that queues a refusal looks like a dead button.
+    originality: dict[str, Any] | None = None
+
+    @property
+    def original(self) -> bool:
+        return bool(self.originality and self.originality.get("passed"))
+
+    @property
+    def originality_says(self) -> str:
+        """One sentence for the card: why this clip can or cannot be approved."""
+        if self.originality is None:
+            return (
+                "Never checked for originality (rendered before the check existed), "
+                "so it cannot be approved. Reject it and render a new edit."
+            )
+        if self.original:
+            return (
+                f"Original enough to approve: {self.originality.get('passages')} passages, "
+                f"the longest {self.originality.get('longest_s')}s."
+            )
+        failures = "; ".join(str(f) for f in self.originality.get("failures") or ())
+        return (
+            "Cannot be approved: TikTok strikes this as unoriginal content - "
+            f"{failures}. Reject it and render a new edit."
+        )
 
     @property
     def frame(self) -> str | None:

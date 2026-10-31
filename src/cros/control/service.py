@@ -960,7 +960,11 @@ class ControlPlane:
         so, which is the one thing that must never be silent.
         """
         view = self.clip(clip_id)
-        specs = actions_for("clip", view.state)
+        specs = tuple(
+            spec
+            for spec in actions_for("clip", view.state)
+            if view.original or spec.action is not ControlAction.APPROVE_CLIP
+        )
         questions = prompts_for(CLIP_ENTITY, view.state)
 
         with session_scope() as session:
@@ -2207,6 +2211,7 @@ class ControlPlane:
             has_video=self._video_url(row.id, storage_key=row.storage_key) is not None,
             hook_card=row.hook_card,
             edit_notes=edit_notes_of(row.render_plan, row.assembled_from),
+            originality=(row.qc_report or {}).get("originality"),
         )
 
     def _video_bytes(self, clip_id: uuid.UUID) -> bytes | None:

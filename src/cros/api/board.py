@@ -385,6 +385,8 @@ def _clip_json(view: ClipView) -> dict[str, Any]:
         "hook_card": view.hook_card,
         "edit_notes": list(view.edit_notes),
         "has_video": view.has_video,
+        "original": view.original,
+        "originality_says": view.originality_says,
     }
 
 

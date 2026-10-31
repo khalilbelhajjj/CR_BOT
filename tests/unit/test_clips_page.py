@@ -109,3 +109,17 @@ def test_a_refusal_does_not_look_like_the_approval_beside_it() -> None:
     html = page._page({"total": 1, "clips": [clip], "offset": 0, "next_offset": None})
     assert '<button class="go" data-action="a1">Approve</button>' in html
     assert '<button class="go no" data-action="a2">✗ Bad cut</button>' in html
+
+
+def test_an_unoriginal_clip_says_why_it_cannot_be_approved() -> None:
+    """Approve is withheld from it, so the reason must be on the card."""
+    says = "Cannot be approved: TikTok strikes this as unoriginal content - <one passage>."
+    card = page._card(_clip(buttons=[], original=False, originality_says=says))
+    assert 'class="orig no"' in card
+    assert "unoriginal content" in card
+    assert "<one passage>" not in card
+
+
+def test_an_original_clip_says_so_quietly() -> None:
+    card = page._card(_clip(original=True, originality_says="Original enough to approve"))
+    assert 'class="orig ok"' in card
