@@ -37,6 +37,7 @@ from cros.infrastructure.fakes import (
     InMemoryStorage,
 )
 from cros.infrastructure.postgres import session as session_module
+from cros.infrastructure.postgres.assets import asset_store
 from cros.infrastructure.postgres.campaign_rules import campaign_rules_store
 from cros.infrastructure.postgres.kill_switch import PostgresKillSwitch
 from cros.infrastructure.postgres.models import (
@@ -560,6 +561,40 @@ def test_an_asset_whose_speech_never_fills_the_window_is_indexed_empty(
     )
     codes = {factor["code"] for factor in detection.payload["output"]["factors"]}
     assert "media_shorter_than_window" in codes
+
+
+@pytest.mark.usefixtures("wired")
+def test_an_empty_index_is_detected_again_in_place(
+    factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+) -> None:
+    """INDEXED has no way back, so an index left empty by a detector bug is
+    re-detected in place - never one that holds moments a clip may name."""
+    asset_tasks.configure_content(
+        transcriber=FakeTranscriptionClient(
+            segments=(TranscriptSegment(0.0, 3.0, "Far too short to clip.", 0.9),)
+        )
+    )
+    asset_id = _register(cleanup)
+    assert pipeline.advance_asset(asset_id).finished_in == AssetState.INDEXED.value
+
+    result = asset_tasks.redetect_empty(asset_id)
+
+    assert result["moments"] == 0
+    session = factory()
+    try:
+        assert asset_store.get(session, asset_id).state == AssetState.INDEXED.value
+    finally:
+        session.close()
+
+
+@pytest.mark.usefixtures("wired")
+def test_redetect_refuses_an_asset_that_is_not_indexed(
+    factory: sessionmaker[Session], cleanup: list[uuid.UUID]
+) -> None:
+    asset_id = _register(cleanup)
+
+    with pytest.raises(CrosError):
+        asset_tasks.redetect_empty(asset_id)
 
 
 # =============================================================================

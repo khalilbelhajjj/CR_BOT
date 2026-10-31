@@ -774,6 +774,42 @@ def _detect(
     )
 
 
+def redetect_empty(asset_id: uuid.UUID) -> dict[str, Any]:
+    """Detect again on an INDEXED asset whose index is empty. Stays INDEXED.
+
+    INDEXED has no way back to TRANSCRIBED, so an asset indexed empty by a
+    detector bug kept its empty index for ever - the STRANGER THAN HEAVEN
+    trailer was, because footage with no speech measured 0s and skipped the
+    sound detector. Only an *empty* index is re-detected: moments are never
+    overwritten or duplicated, because a published clip names one.
+    """
+    policy = load_content_policy()
+    with session_scope() as session:
+        asset = asset_store.get(session, asset_id)
+        _require_asset_state(asset, AssetState.INDEXED)
+        already = moment_store.count_for(
+            session, asset_id=asset_id, detector_version=policy.detector_version
+        )
+        if already:
+            raise CrosError(
+                "asset already has moments from this detector",
+                entity_type="asset",
+                entity_id=str(asset_id),
+                moment_count=already,
+                remediation="bump detector_version in content_policy.yaml to detect again",
+            )
+        row = transcript_store.require(session, asset_id)
+        result = _detect(
+            asset,
+            transcript_store.transcript_of(row),
+            policy=policy,
+            constraints=_constraints_for(session, asset),
+        )
+        moment_store.record(session, asset_id=asset_id, transcript_id=row.id, result=result)
+    logger.info("asset.redetected", asset_id=str(asset_id), moments=len(result.moments))
+    return {"asset_id": str(asset_id), "moments": len(result.moments)}
+
+
 #: How many distinct cuts a short file must have room for. The 12s separation
 #: was set on four-minute gameplay; on the 55s STRANGER THAN HEAVEN trailer it
 #: left room for four positions, the score floor kept two, and an edit of two

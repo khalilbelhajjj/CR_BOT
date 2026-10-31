@@ -56,6 +56,7 @@ from cros.infrastructure.workers.asset_tasks import (
     ingest_from_drive,
     media_type_for,
     preview_moments,
+    redetect_empty,
     register_asset,
     retry_asset,
 )
@@ -80,6 +81,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _set_subtitled(args.not_subtitled, carries=False)
 
         _wire()
+        if args.redetect:
+            result = redetect_empty(args.redetect)
+            print(f"{result['asset_id']}: {result['moments']} moment(s) recorded; still INDEXED")
+            return 0
         if args.retry:
             return _retry(args.retry)
         if args.discard:
@@ -124,6 +129,12 @@ def _parser() -> argparse.ArgumentParser:
     )
     action.add_argument(
         "--preview", type=uuid.UUID, help="re-run the detector on one asset, writing nothing"
+    )
+    action.add_argument(
+        "--redetect",
+        type=uuid.UUID,
+        metavar="ASSET_ID",
+        help="detect again on an INDEXED asset whose index is empty; it stays INDEXED",
     )
     action.add_argument(
         "--reclaim",
