@@ -5,6 +5,27 @@ trap and every measurement) is `docs/history/session-log-2026-08-to-10.md` -
 search it, do not read it top to bottom. Add to this page by replacing what is
 no longer true, not by stacking a new section on top.
 
+## Originality gate, live since 2026-10-31 (`e4ee213`)
+
+TikTok struck the account for **unoriginal content**. The struck clips were
+made by one-off scripts outside the pipeline (`scripts/render_*.py`, now moved
+with the clips to `C:\Users\MSI\CR_BOT_oneoff_20261031\`): each one continuous
+passage of the official trailer over a blurred copy of itself, 89-90% of
+frames the trailer from a single offset (ORB probe, frame by frame).
+
+QC now writes `qc_report["originality"]` from the plan's cuts, and
+`approve_clip` refuses a clip that fails it or has none. Bounds in
+`render_policy.yaml` 1.4: >= 3 passages, none over 6s or 40% of the clip. A
+single-moment clip (one cut) can never be approved any more; only multi-cut
+montages can. On the real rows: all 3 PUBLISHED (YouTube) and the 3
+VIDEO_REVIEW_REQUIRED fail, the one HUMAN_APPROVED 5-cut montage passes.
+
+**Deployed as an overlay, not a rebuild**: `deb.debian.org` dropped the
+connection twice during `apt-get`, so `cros-{api,worker,beat}:latest` are the
+previous images plus `COPY src/` (the image differed from HEAD by exactly this
+change). The previous images are tagged `:pre-originality`. Do a real
+`docker compose build` once the mirror answers.
+
 ## State on 2026-10-22
 
 - **The project was off this PC from 2026-10-17 to 2026-10-21** (disk space).
