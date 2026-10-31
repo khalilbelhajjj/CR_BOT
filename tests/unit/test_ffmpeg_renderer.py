@@ -1205,3 +1205,28 @@ def test_an_apostrophe_in_fixed_text_cannot_end_the_option(
     chain = runner.chain()
     assert "There" not in chain
     assert "textfile=text-" in chain
+
+
+def test_a_sentence_too_long_for_one_readable_line_is_wrapped_at_spaces(
+    storage: InMemoryStorage, policy: RenderPolicy, tmp_path: Path
+) -> None:
+    """Shrunk to one line it was 25 points on a 1080 frame - unreadable, and the
+    brief demands readable on-screen text. Each line is centred on its own."""
+    font = tmp_path / "font.ttf"
+    font.write_bytes(b"not really a font")
+    runner = StubRunner()
+    plan = _plan(
+        Trim(start_s=Decimal("10.000"), end_s=Decimal("40.000")),
+        DrawText(
+            text="There's a whole show business mode in STRANGER THAN HEAVEN!?",
+            position=Position.TOP,
+            font_size_ratio=Decimal("0.042"),
+            text_colour="#FFFFFF",
+        ),
+    )
+
+    _render(storage, policy, runner, plan=plan, font_path=str(font))
+
+    chain = runner.chain()
+    assert chain.count("drawtext=") >= 2
+    assert "fontsize=25:" not in chain

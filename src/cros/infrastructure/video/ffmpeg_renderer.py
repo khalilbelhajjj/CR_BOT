@@ -43,6 +43,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import textwrap
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import replace
@@ -768,7 +769,7 @@ class FfmpegRenderer:
                     font_path=self._font_path,
                     error=str(exc),
                 ) from exc
-        points = _fitted_points(
+        lines, points = _wrapped(
             op.text, asked=_font_points(op.font_size_ratio, plan.height), width=plan.width
         )
         # **From a file, never inline.** Inside a quoted filtergraph value a
@@ -777,38 +778,37 @@ class FfmpegRenderer:
         # business mode..." swallowed the rest of the graph and FFmpeg refused
         # the plan (2026-11-01). A file needs no escaping at all, which is why
         # the hook card already went through one.
-        text_file = f"text-{hashlib.sha256(op.text.encode()).hexdigest()[:12]}.txt"
-        (work / text_file).write_text(op.text.replace("\n", " "), encoding="utf-8")
-        return (
-            "drawtext="
-            f"fontfile={FONT_FILE}:"
-            # **Expansion off, and it is not optional.** drawtext otherwise
-            # reads ``%`` as the start of a ``%{...}`` expansion; the escape
-            # ``\%`` satisfies the *parser* and then fails at filter time with
-            # "Invalid argument", which is how "Get 20% off" - a required
-            # overlay from a real brief - produced a graph that parsed and
-            # rendered nothing. It also settles the question in the right
-            # direction: an overlay is fixed text a template states, so a
-            # template that wrote ``%{gmtime}`` should get those characters,
-            # not the clock.
-            "expansion=none:"
-            f"textfile={text_file}:"
-            f"fontsize={points}:"
-            f"fontcolor={_ffmpeg_colour(op.text_colour)}:"
-            # **An outline, always, and its colour is derived rather than
-            # configured.** A template names one colour for its text and cannot
-            # name the colour of the footage underneath it, which changes every
-            # frame. The first real render put white on the blurred white of a
-            # screen recording: the required discount code was in the file, at
-            # the right size, in the safe band, and invisible - the same defect
-            # as burning it under the platform's own interface, arrived at from
-            # the other direction. Captions never had it because a caption
-            # draws an opaque box; ``drawtext`` had neither box nor border.
-            f"borderw={max(2, points // 12)}:"
-            f"bordercolor={_contrast_colour(op.text_colour)}:"
-            "x=(w-text_w)/2:"
-            f"y={_text_y(op.position, self._policy)}"
-        )
+        #
+        # **One drawtext per line**, each centred on its own: FFmpeg 5.1 (the
+        # image's) has no ``text_align``, and one multi-line block centres the
+        # block while leaving its lines ragged on the left.
+        step = int(points * _LINE_HEIGHT)
+        filters = []
+        for index, line in enumerate(lines):
+            text_file = f"text-{hashlib.sha256(line.encode()).hexdigest()[:12]}.txt"
+            (work / text_file).write_text(line, encoding="utf-8")
+            filters.append(
+                "drawtext="
+                f"fontfile={FONT_FILE}:"
+                # **Expansion off, and it is not optional.** drawtext otherwise
+                # reads ``%`` as the start of a ``%{...}`` expansion, which is how
+                # "Get 20% off" - a required overlay from a real brief - produced
+                # a graph that parsed and rendered nothing. An overlay is fixed
+                # text a template states, so ``%{gmtime}`` gets those characters.
+                "expansion=none:"
+                f"textfile={text_file}:"
+                f"fontsize={points}:"
+                f"fontcolor={_ffmpeg_colour(op.text_colour)}:"
+                # **An outline, always, and its colour is derived rather than
+                # configured.** A template cannot name the colour of the footage
+                # underneath it, which changes every frame; the first real render
+                # put white on the blurred white of a screen recording.
+                f"borderw={max(2, points // 12)}:"
+                f"bordercolor={_contrast_colour(op.text_colour)}:"
+                "x=(w-text_w)/2:"
+                f"y={_line_y(op.position, self._policy, index=index, count=len(lines), step=step)}"
+            )
+        return ",".join(filters)
 
     # --- Running and measuring ----------------------------------------------
 
@@ -1606,6 +1606,52 @@ _AVERAGE_ADVANCE: Final[Decimal] = Decimal("0.64")
 _USABLE_WIDTH: Final[Decimal] = Decimal("0.92")
 
 
+#: Baseline to baseline, as a multiple of the point size.
+_LINE_HEIGHT: Final[Decimal] = Decimal("1.25")
+#: Shrinking below this share of the asked size wraps instead. A code or a
+#: handle shrinks a little and stays on its line; a sentence from a brief does
+#: not shrink to 25 points on a 1080 frame, which is what "There's a whole show
+#: business mode in STRANGER THAN HEAVEN!?" did on 2026-11-01.
+_WRAP_BELOW: Final[Decimal] = Decimal("0.60")
+_MAX_LINES: Final[int] = 3
+
+
+def _wrapped(text: str, *, asked: int, width: int) -> tuple[tuple[str, ...], int]:
+    """The fewest lines, split at spaces only, that keep the text readable.
+
+    One line whenever shrinking keeps it at 60% of the asked size or
+    more - every code and handle - so a code is never broken across lines. Only
+    at spaces, and never inside a word, for the same reason.
+    """
+    best: tuple[tuple[str, ...], int] = ((text,), _fitted_points(text, asked=asked, width=width))
+    for count in range(1, _MAX_LINES + 1):
+        lines = tuple(
+            textwrap.wrap(
+                text,
+                width=max(1, -(-len(text) // count)),
+                break_long_words=False,
+                break_on_hyphens=False,
+            )
+        ) or (text,)
+        if len(lines) > _MAX_LINES:
+            continue
+        points = _fitted_points(max(lines, key=len), asked=asked, width=width)
+        if points >= asked * _WRAP_BELOW:
+            return lines, points
+        if points > best[1]:
+            best = (lines, points)
+    return best
+
+
+def _line_y(position: Position, policy: RenderPolicy, *, index: int, count: int, step: int) -> str:
+    """Where line ``index`` of ``count`` sits, keeping the block in the safe band."""
+    if position is Position.TOP:
+        return f"h*{policy.output.safe_top_ratio}+{index * step}"
+    if position is Position.CENTER:
+        return f"(h-{count * step})/2+{index * step}"
+    return f"h-h*{policy.output.safe_bottom_ratio}-{(count - index) * step}"
+
+
 def _fitted_points(text: str, *, asked: int, width: int) -> int:
     """The template's font size, or the largest one this string fits at.
 
@@ -1617,10 +1663,10 @@ def _fitted_points(text: str, *, asked: int, width: int) -> int:
     the brief requires. A code missing two digits is worse than no code, because
     it looks usable.
 
-    Shrinking rather than wrapping, and rather than refusing. A fixed overlay is
-    one line by construction - it is a code, a handle, a disclosure - so the
-    second line has nowhere to go; and refusing a render over a font size would
-    park a clip for something the renderer can simply do.
+    Shrinking rather than refusing: refusing a render over a font size would
+    park a clip for something the renderer can simply do. A code, a handle or a
+    disclosure shrinks and keeps its one line; only text that would shrink past
+    readability is wrapped, by :func:`_wrapped`, at spaces.
 
     ``_AVERAGE_ADVANCE`` is **measured, not assumed**, and that is the whole
     reason this function needed a second attempt: the half-the-point-size figure
