@@ -193,8 +193,11 @@ def build(
         "the join is audible before it is visible."
     )
     lines.append(
-        "At least two pieces, and prefer cuts between different sources over "
-        "several pieces of the same one."
+        "At least three pieces, taken from separate moments of the footage - never "
+        "the next stretch after the previous piece - and in an order of your own, "
+        "never the footage's. No piece plays the source for more than a few "
+        "seconds. A clip that is one passage of someone else's video with text "
+        "over it is struck by TikTok as unoriginal content, and is refused."
     )
     if max_hook_chars is not None:
         # Stated, because the alternative is a hook written at a comfortable

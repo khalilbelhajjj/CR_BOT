@@ -56,6 +56,13 @@ def _answer(**overrides: Any) -> dict[str, Any]:
             },
             {
                 "source": 1,
+                "first_segment": 3,
+                "last_segment": 3,
+                "role": PieceRole.SUBSTANCE.value,
+                "why": "It says how the number was reached.",
+            },
+            {
+                "source": 1,
                 "first_segment": 2,
                 "last_segment": 2,
                 "role": PieceRole.PAYOFF.value,

@@ -55,7 +55,10 @@ MAX_SEGMENTS_PER_SOURCE: Final[int] = 400
 #: The longest a single piece may be, whatever the model asks for. A piece that
 #: runs a third of the clip is not an edit, it is the old single-slice clip
 #: with decoration - which is the thing this module exists to stop producing.
-MAX_PIECE_SHARE: Final[Decimal] = Decimal("0.5")
+#: Matches ``originality.max_straight_share`` in the render policy, which TikTok's
+#: 2026-10-31 strike for unoriginal content made a gate on approval: an edit
+#: refused here is cheaper than a clip refused after it is rendered.
+MAX_PIECE_SHARE: Final[Decimal] = Decimal("0.4")
 
 
 class PieceRole(StrEnum):
@@ -429,7 +432,7 @@ def parse_decision(
         raise ProviderError(
             f"One piece is {longest}s of a {total}s clip",
             remediation=(
-                "an edit whose longest cut is more than half of it is a single "
+                "an edit whose longest cut is more than 40% of it is a single "
                 "slice with decoration; split it or choose differently"
             ),
         )

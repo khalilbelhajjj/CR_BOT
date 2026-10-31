@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Annotated, Any, Final
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, ValidationInfo, field_validator
 
 from cros.core.errors import ConfigurationError
 from cros.core.policies.scalars import exact_decimal as _decimal
@@ -392,6 +392,41 @@ class QCThresholds(BaseModel):
             )
 
 
+class OriginalityBounds(BaseModel):
+    """How far a clip may be the source played straight before it is a repost.
+
+    TikTok publishes no number for "unoriginal content", only examples of what
+    is not enough: a re-upload, a trim, borders, text laid over someone else's
+    video. These bounds are the measurable side of those examples, and the
+    operator sets them - they are thresholds, not a quality score.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    #: The longest stretch of one source that may play uninterrupted.
+    max_straight_run_s: Decimal
+    #: The largest share of the clip that one such stretch may be.
+    max_straight_share: Decimal
+    #: How many separate passages of the source an edit is made of, at least.
+    min_passages: Annotated[int, Field(ge=1)]
+    #: Two cuts closer than this in the source are one passage, not two: a
+    #: join that skips a quarter of a second is a trim, not an edit.
+    join_gap_s: Decimal
+
+    @field_validator("max_straight_run_s", "max_straight_share", "join_gap_s", mode="before")
+    @classmethod
+    def _exact(cls, value: object, info: ValidationInfo) -> Decimal:
+        return _decimal(value, field=str(info.field_name))
+
+    def model_post_init(self, _context: object) -> None:
+        if self.max_straight_run_s <= 0:
+            raise ValueError(f"max_straight_run_s must be positive, got {self.max_straight_run_s}")
+        if not 0 < self.max_straight_share <= 1:
+            raise ValueError(f"max_straight_share must be in (0, 1], got {self.max_straight_share}")
+        if self.join_gap_s < 0:
+            raise ValueError(f"join_gap_s must not be negative, got {self.join_gap_s}")
+
+
 class RenderPolicy(BaseModel):
     """A whole renderer configuration, pinned to the bytes it was read from."""
 
@@ -409,6 +444,7 @@ class RenderPolicy(BaseModel):
     captions: CaptionBounds
     hook_card: HookCardBounds
     qc: QCThresholds
+    originality: OriginalityBounds
     #: SHA-256 of the file. ``policy_version`` is maintained by a human and can
     #: therefore be forgotten; the digest cannot.
     content_digest: str

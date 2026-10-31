@@ -466,6 +466,9 @@ def _clip_row(
             width=1080,
             height=1920,
             size_bytes=2_516_582,
+            # Approval refuses a clip with no originality verdict; a card's
+            # buttons are what these tests are about, not that gate.
+            qc_report={"originality": {"passed": True, "failures": []}},
         )
         session.add(clip)
         session.commit()

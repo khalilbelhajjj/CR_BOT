@@ -19,6 +19,7 @@ import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from decimal import Decimal
+from typing import Any
 
 import pytest
 from sqlalchemy import Engine, delete, select
@@ -666,6 +667,8 @@ def _reviewable(
     cleanup: list[uuid.UUID],
     template: uuid.UUID,
     wired: tuple[InMemoryStorage, FakeVideoRenderer],
+    *,
+    original: bool = True,
 ) -> uuid.UUID:
     """One clip walked as far as a machine can take it."""
     storage, renderer = wired
@@ -673,7 +676,61 @@ def _reviewable(
     clip_id = clip_tasks.create_clip(moment_id, template_name=_template_name(factory, template))
     walk = pipeline.advance_clip(clip_id)
     assert walk.finished_in == ClipState.VIDEO_REVIEW_REQUIRED.value
+    if original:
+        _set_originality(factory, clip_id, {"passed": True, "failures": []})
     return clip_id
+
+
+def _set_originality(
+    factory: sessionmaker[Session], clip_id: uuid.UUID, verdict: dict[str, Any] | None
+) -> None:
+    """Overwrite the originality verdict QC wrote.
+
+    The walked clip is one moment, one cut - which is exactly what the gate
+    refuses - so a test about approval's mechanics states the verdict instead.
+    """
+    session = factory()
+    try:
+        clip = session.get(Clip, clip_id)
+        assert clip is not None
+        report = dict(clip.qc_report or {})
+        if verdict is None:
+            report.pop("originality", None)
+        else:
+            report["originality"] = verdict
+        clip.qc_report = report
+        session.commit()
+    finally:
+        session.close()
+
+
+def test_a_single_trim_of_the_source_cannot_be_approved(
+    factory: sessionmaker[Session],
+    cleanup: list[uuid.UUID],
+    template: uuid.UUID,
+    wired: tuple[InMemoryStorage, FakeVideoRenderer],
+) -> None:
+    """The shape TikTok struck as unoriginal content on 2026-10-31."""
+    clip_id = _reviewable(factory, cleanup, template, wired, original=False)
+
+    verdict = (_clip(factory, clip_id).qc_report or {})["originality"]
+    assert verdict["passed"] is False
+    with pytest.raises(CrosError, match="unoriginal content"):
+        clip_tasks.approve_clip(clip_id, actor=Actor.human("tester"))
+    assert _clip(factory, clip_id).state == ClipState.VIDEO_REVIEW_REQUIRED.value
+
+
+def test_a_clip_never_checked_for_originality_cannot_be_approved(
+    factory: sessionmaker[Session],
+    cleanup: list[uuid.UUID],
+    template: uuid.UUID,
+    wired: tuple[InMemoryStorage, FakeVideoRenderer],
+) -> None:
+    clip_id = _reviewable(factory, cleanup, template, wired)
+    _set_originality(factory, clip_id, None)
+
+    with pytest.raises(CrosError, match="never checked for originality"):
+        clip_tasks.approve_clip(clip_id, actor=Actor.human("tester"))
 
 
 def test_a_watched_clip_can_be_approved(

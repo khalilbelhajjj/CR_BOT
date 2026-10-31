@@ -84,6 +84,7 @@ from cros.core.render import (
 )
 from cros.core.render.dynamics import ZoomRules, plan_zoom
 from cros.core.render.framing import FramingRules, crop_window_ratio, plan_path
+from cros.core.render.originality import assess as assess_originality
 from cros.core.render.textguard import TextRun
 from cros.infrastructure.postgres.assets import asset_store
 from cros.infrastructure.postgres.campaign_rules import campaign_rules_store
@@ -705,9 +706,17 @@ def qc_clip(clip_id: uuid.UUID) -> dict[str, Any]:
     probe = renderer.probe(storage_key).result
     report = check_clip(plan=plan, probe=probe, policy=policy, now=_clock.now())
 
+    # Recorded beside QC rather than inside it: QC fails only when the renderer
+    # did not do what it was told, and an unoriginal clip is exactly what it was
+    # told. The verdict is enforced where a person would let it out - see
+    # approve_clip.
+    originality = assess_originality(plan.cuts, policy.originality)
+
     with session_scope() as session:
         clip = clip_store.get(session, clip_id)
-        clip_store.record_qc(session, clip, report.payload())
+        clip_store.record_qc(
+            session, clip, {**report.payload(), "originality": originality.payload()}
+        )
         transition_service.transition(
             session,
             entity_type="clip",
@@ -767,6 +776,7 @@ def approve_clip(clip_id: uuid.UUID, *, reason: str | None = None, actor: Actor)
     with session_scope() as session:
         clip = clip_store.get(session, clip_id)
         _require_clip_state(clip, ClipState.VIDEO_REVIEW_REQUIRED)
+        _require_original(clip)
         transition_service.transition(
             session,
             entity_type="clip",
@@ -785,6 +795,35 @@ def approve_clip(clip_id: uuid.UUID, *, reason: str | None = None, actor: Actor)
         "state": ClipState.HUMAN_APPROVED.value,
         "decision": "approved",
     }
+
+
+def _require_original(clip: Clip) -> None:
+    """Refuse to approve a clip that is the source played straight.
+
+    TikTok struck the account on 2026-10-31 for unoriginal content, and every
+    struck clip had been approved by a person who watched it - so watching is
+    not the protection. A clip with no originality verdict at all (checked
+    before the gate existed) is refused too: an unknown is not a pass.
+    """
+    verdict = (clip.qc_report or {}).get("originality")
+    if not isinstance(verdict, dict):
+        raise CrosError(
+            "this clip was never checked for originality, so it cannot be approved",
+            entity_type="clip",
+            entity_id=str(clip.id),
+            remediation="reject it and render a new edit; the new one is checked at QC",
+        )
+    if not verdict.get("passed"):
+        raise CrosError(
+            "this clip is the source played straight and TikTok strikes that as "
+            "unoriginal content: " + "; ".join(str(f) for f in verdict.get("failures", [])),
+            entity_type="clip",
+            entity_id=str(clip.id),
+            remediation=(
+                "reject it and render a new edit from several short passages, "
+                "rearranged, none of them a long stretch of the source"
+            ),
+        )
 
 
 def reject_clip(clip_id: uuid.UUID, *, reason: str, actor: Actor) -> dict[str, Any]:

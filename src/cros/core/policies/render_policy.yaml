@@ -29,7 +29,7 @@
 # a plausible name attached to that question would be the most expensive kind of
 # fabrication: one that looks like it replaces the human review it cannot.
 
-policy_version: "1.3"
+policy_version: "1.4"
 
 # Recorded on every clip and on every render plan. Change it whenever the output
 # bytes change, including when an encode setting below changes: two renders that
@@ -395,3 +395,28 @@ qc:
   # the container and is not claimed to be - QC checks that a track exists, and
   # the human checks that anything is in it.
   require_audio: true
+
+# =============================================================================
+# Originality - the bar a clip clears before a person may approve it
+# =============================================================================
+#
+# Added 2026-10-31 after TikTok struck the account for "unoriginal content".
+# The struck clips were each ONE continuous passage of the official trailer
+# (0-18s, 26-46s), letterboxed over a blurred copy of itself, with one line of
+# text and the logo: measured, 89-90% of their frames are the trailer played
+# straight. TikTok names exactly that - a trim with borders and text - as a
+# minimal edit.
+#
+# These are thresholds the operator sets, not a measured TikTok limit (TikTok
+# publishes none). A clip outside them cannot be approved, so it cannot be
+# published; making another means a new edit, not a softer bar.
+originality:
+  # The longest stretch of one source that may play uninterrupted.
+  max_straight_run_s: "6.0"
+  # No single passage may be more than this share of the clip.
+  max_straight_share: "0.40"
+  # An edit is made of at least this many separate passages.
+  min_passages: 3
+  # Two cuts this close in the source are one passage: skipping a breath is a
+  # trim, not an edit.
+  join_gap_s: "0.50"
