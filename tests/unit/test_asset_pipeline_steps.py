@@ -176,3 +176,57 @@ def test_a_failed_asset_moves_only_where_a_person_can_take_it() -> None:
     )
     assert AssetState.FAILED.value not in ASSET_STEPS
     assert asset_stops_at(AssetState.FAILED.value)
+
+
+# =============================================================================
+# Footage with no speech at all reaches the sound detector
+# =============================================================================
+
+
+def test_footage_with_no_speech_is_measured_over_its_own_runtime() -> None:
+    """A transcript's duration is where its last segment ends, so a trailer
+    under music - 55.4s, 0 segments - measured 0s and skipped the sound
+    detector written for it. The asset's runtime is what gets measured."""
+    from decimal import Decimal
+
+    from cros.core.policies.content_loader import load_content_policy
+    from cros.core.ports.transcription import Transcript
+    from cros.core.ports.usage import ProviderCall, Usage
+    from cros.core.render.dynamics import LoudnessEnvelope
+    from cros.infrastructure.postgres.models import Asset
+
+    asked: list[Decimal] = []
+
+    class Probe:
+        probe_id = "fake"
+
+        def envelope(
+            self, storage_key: str, *, start_s: Decimal, end_s: Decimal
+        ) -> ProviderCall[LoudnessEnvelope]:
+            asked.append(end_s)
+            return ProviderCall(
+                result=LoudnessEnvelope(levels=(), start_s=start_s, window_s=Decimal("0.1")),
+                usage=Usage.free("fake"),
+            )
+
+    asset_tasks.configure_content(loudness=Probe())
+    try:
+        asset_tasks._detect(
+            Asset(storage_key="assets/x/source", duration_s=55.4453125),
+            Transcript(segments=(), language="en", model="m", duration_s=0.0),
+            policy=load_content_policy(),
+            constraints=None,
+        )
+    finally:
+        asset_tasks.reset_content()
+
+    assert asked == [Decimal("55.4453125")]
+
+
+def test_a_short_file_gets_room_for_more_than_two_cuts() -> None:
+    from decimal import Decimal
+
+    from cros.infrastructure.workers.asset_tasks import separation_for
+
+    assert separation_for(Decimal("55.4453125")) == Decimal("7.9")
+    assert separation_for(Decimal("246")) == Decimal("12")

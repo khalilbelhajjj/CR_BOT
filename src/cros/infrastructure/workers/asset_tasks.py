@@ -46,7 +46,12 @@ from sqlalchemy.orm import Session
 from cros.core.clock import Clock, SystemClock
 from cros.core.content import DetectionContext, DetectionResult
 from cros.core.content import detect as detect_spans
-from cros.core.content.action import ActionContext, detect_action, suits
+from cros.core.content.action import (
+    DEFAULT_SEPARATION_S,
+    ActionContext,
+    detect_action,
+    suits,
+)
 from cros.core.domain.enums import AssetState, ClipState
 from cros.core.domain.events import Actor, EventType
 from cros.core.domain.rules_spec import ContentConstraints
@@ -730,7 +735,11 @@ def _detect(
     # long sparse stretch into one span makes a duration-based count report a
     # third of a gameplay reel as speech, and the figure looks measured.
     words = sum(len(segment.text.split()) for segment in transcript.segments)
-    media_s = Decimal(str(transcript.duration_s))
+    # The asset's own runtime, not only the transcript's. A transcript's
+    # duration is where its last segment ends, so footage with no speech at all
+    # - a game trailer under music - measured 0s and skipped the one detector
+    # written for it (STRANGER THAN HEAVEN, 2026-10-31: 55.4s, 0 segments).
+    media_s = Decimal(str(max(transcript.duration_s, asset.duration_s or 0.0)))
     # ``storage_key`` is nullable on the row and cannot be null at this point -
     # an asset reaches TRANSCRIBED only after its bytes are stored - but the
     # type says otherwise and a guess here would be a crash inside a worker.
@@ -751,13 +760,34 @@ def _detect(
                 )
                 return detect_action(
                     envelope,
-                    ActionContext(now=_clock.now(), policy=policy, constraints=constraints),
+                    ActionContext(
+                        now=_clock.now(),
+                        policy=policy,
+                        constraints=constraints,
+                        separation_s=separation_for(media_s),
+                    ),
                 )
 
     return detect_spans(
         transcript,
         DetectionContext(now=_clock.now(), policy=policy, constraints=constraints),
     )
+
+
+#: How many distinct cuts a short file must have room for. The 12s separation
+#: was set on four-minute gameplay; on the 55s STRANGER THAN HEAVEN trailer it
+#: left room for four positions, the score floor kept two, and an edit of two
+#: passages is refused as a trim by the originality gate.
+_SHORT_MEDIA_CUTS = Decimal("7")
+
+
+def separation_for(media_s: Decimal) -> Decimal:
+    """How far apart two sound-cut moments start, for media this long.
+
+    Unchanged from the detector's default on anything over ~84s; tighter only on
+    a file too short to hold seven cuts that far apart.
+    """
+    return min(DEFAULT_SEPARATION_S, (media_s / _SHORT_MEDIA_CUTS).quantize(Decimal("0.1")))
 
 
 def preview_moments(asset_id: uuid.UUID) -> DetectionResult:
