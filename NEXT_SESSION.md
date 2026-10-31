@@ -26,6 +26,15 @@ on the 3 review clips: only the four rejections are offered).
 Images are real builds again (the mirror answered on 2026-10-31); the
 `:pre-originality` tags are a rollback that can be deleted.
 
+## Paused 2026-11-01 - the operator said "on termine demain"
+
+Everything is committed. First check: `worker` and `beat` may still run the
+image from before `9803493` (a sweep was active; a background loop was left to
+recreate them once `celery inspect active` showed `- empty -`). Verify with
+`docker compose exec -T worker python -c "import inspect, cros.infrastructure.video.ffmpeg_renderer as r; print('_wrapped' in inspect.getsource(r))"`
+and, if False and the worker is idle, `docker compose up -d --no-build worker beat`.
+Then: the operator watches clip `01a1944e-...` on the Clips page.
+
 ## First STRANGER THAN HEAVEN edit through the pipeline (2026-11-01)
 
 Clip `01a1944e-caa3-77e1-a9dc-6ed82a32c581` is at VIDEO_REVIEW_REQUIRED:
