@@ -315,8 +315,18 @@ def _clip_json(clip: Clip) -> dict[str, Any]:
     }
 
 
+#: How many of an asset's strong moments the card lists. The index ranks
+#: them; the operator needs the top of it, not the whole list.
+STRONG_SHOWN = 3
+
+
 def _asset_json(
-    asset: Asset, *, moments: int, clips: list[Clip], refusal: str | None = None
+    asset: Asset,
+    *,
+    moments: int,
+    clips: list[Clip],
+    refusal: str | None = None,
+    strong: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     step = _asset_step(str(asset.state))
     # A refusal takes the button away. The state tables cannot see these:
@@ -344,9 +354,24 @@ def _asset_json(
         "carries_subtitles": asset.carries_subtitles,
         "created_at": asset.created_at.isoformat() if asset.created_at else None,
         "moments": moments,
+        # The best of what the bot knows about the source, before any cut: the
+        # top of the index, in rank order, with the index's own reason.
+        "strong_moments": strong or [],
         "clips": [_clip_json(clip) for clip in clips],
         "next": {"label": step.label, "task": step.task} if step else None,
         "waiting_for": refusal or _ASSET_WAITS.get(str(asset.state)),
+    }
+
+
+def _strong_json(row: Any) -> dict[str, Any]:
+    """One strong moment as the card shows it."""
+    return {
+        "moment_id": str(row.id),
+        "start_s": float(row.start_s),
+        "end_s": float(row.end_s),
+        "score": float(row.score) if row.score is not None else None,
+        "text": row.transcript_excerpt or "",
+        "reason": row.reason or "",
     }
 
 
@@ -360,15 +385,18 @@ def _read_all(
     """
     with session_scope() as session:
         assets = asset_store.recent(session, limit=limit)
-        rows = [
-            _asset_json(
-                asset,
-                moments=len(moment_store.for_asset(session, asset_id=asset.id)),
-                clips=clip_store.for_asset(session, asset.id),
-                refusal=_refusal(session, asset),
+        rows = []
+        for asset in assets:
+            index = moment_store.for_asset(session, asset_id=asset.id)
+            rows.append(
+                _asset_json(
+                    asset,
+                    moments=len(index),
+                    clips=clip_store.for_asset(session, asset.id),
+                    refusal=_refusal(session, asset),
+                    strong=[_strong_json(row) for row in index[:STRONG_SHOWN]],
+                )
             )
-            for asset in assets
-        ]
         return rows, _campaigns(session, assets), _templates(session)
 
 
@@ -935,6 +963,7 @@ def _card(row: dict[str, Any]) -> str:
         listing = ""
 
     template = row["clip_template"]
+    strong = _strong_block(row["strong_moments"])
     return f"""<article class="card" data-asset="{_e(row["asset_id"])}">
   <header>
     {_pill(row["state"], row["state_reason"])}
@@ -945,9 +974,29 @@ def _card(row: dict[str, Any]) -> str:
   <h2>{_e(name)}</h2>
   <div class="facts">{_facts(row)}</div>
   {said}
+  {strong}
   {listing}
   <footer>{button}<span class="msg"></span></footer>
 </article>"""
+
+
+def _strong_block(strong: list[dict[str, Any]]) -> str:
+    """The top of the index: what the bot knows is strong in this source."""
+    if not strong:
+        return ""
+    rows: list[str] = []
+    for rank, moment in enumerate(strong, 1):
+        at = f"{moment['start_s']:.1f}-{moment['end_s']:.1f}s"
+        said = "<q>" + _e(moment["text"]) + "</q>" if moment["text"] else ""
+        why = _e(moment["reason"])
+        rows.append(
+            f'<li><span class="rank">#{rank}</span> <span class="at">{_e(at)}</span>'
+            f'{said}<span class="why">{why}</span></li>'
+        )
+    return (
+        '<details class="why strong" open><summary>Strong moments in the source</summary>'
+        f'<ol class="strong">{"".join(rows)}</ol></details>'
+    )
 
 
 @router.get("/montage", response_class=HTMLResponse)
@@ -1089,6 +1138,14 @@ def _page(
   .role.good{{background:var(--accentbg);color:var(--accent)}}
   .role.wait{{background:var(--waitbg);color:var(--wait)}}
   ol.pieces q{{display:block;margin-top:.15rem;color:var(--faint);font-style:italic}}
+  /* What the bot knows is strong in the source, before any cut: the top of the
+     index. Open, because knowing it is the point of having found it. */
+  ol.strong{{margin:.4rem 0 .2rem;padding-left:0;list-style:none}}
+  ol.strong li{{display:block;padding:.3rem 0;border:0;font-size:.8rem;color:var(--soft)}}
+  ol.strong .rank{{font-weight:600;color:var(--accent)}}
+  ol.strong .at{{color:var(--faint);font-variant-numeric:tabular-nums}}
+  ol.strong q{{display:block;margin-top:.15rem;color:var(--ink)}}
+  ol.strong .why{{display:block;margin-top:.1rem;color:var(--faint);font-size:.72rem}}
   .chip.model{{
     border-color:var(--accent);color:var(--accent);background:var(--accentbg);
     font-weight:500;

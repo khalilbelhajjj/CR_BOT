@@ -42,6 +42,7 @@ from typing import Any, Final
 from sqlalchemy.orm import Session
 
 from cros.core.clock import Clock, SystemClock
+from cros.core.content.action import WORDS_PER_SECOND_FLOOR
 from cros.core.content.cutting import DEFAULT_PIECES, CutPlan, plan_cut
 from cros.core.content.models import quantize_time
 from cros.core.domain.enums import AssetState, ClipState, ContentType
@@ -291,7 +292,18 @@ def create_assembly(
                 # a pause - so the piece opens on a sentence rather than inside
                 # one. Trimming from the end instead would open mid-word.
                 end = min(end, quantize_time(start + Decimal(piece_seconds)))
-            pieces.append({"moment_id": str(moment.id), "start_s": str(start), "end_s": str(end)})
+            pieces.append(
+                {
+                    "moment_id": str(moment.id),
+                    "start_s": str(start),
+                    "end_s": str(end),
+                    # What the Montage page shows beside each cut: the index's
+                    # own reason for ranking it, and the words it plays.
+                    "role": "HOOK" if not pieces else "SUBSTANCE",
+                    "why": moment.reason or "",
+                    "text": moment.transcript_excerpt or "",
+                }
+            )
 
         assets = {moment.asset_id for moment in moments}
         clip = clip_store.create(
@@ -352,13 +364,42 @@ def cut_plan_for(session: Session, asset: Asset) -> CutPlan:
         dict.fromkeys(row.name for row in template_store.all(session, active_only=True))
     )
 
+    gate = load_render_policy().originality
+    brief = _constraints_for(session, asset)
     return plan_cut(
         ranked_moment_ids=tuple(str(moment.id) for moment in moments),
         ranked_starts=tuple(Decimal(str(moment.start_s)) for moment in moments),
+        ranked_ends=tuple(Decimal(str(moment.end_s)) for moment in moments),
         campaign_template=chosen_template,
         available_templates=available,
         already_cut=len(existing),
+        min_pieces=gate.min_passages,
+        max_share=gate.max_straight_share,
+        open_on_best=_spoken(session, asset),
+        min_total_s=_seconds(brief.min_duration_s) if brief else None,
+        max_total_s=_seconds(brief.max_duration_s) if brief else None,
     )
+
+
+def _seconds(value: int | None) -> Decimal | None:
+    return Decimal(value) if value is not None else None
+
+
+def _spoken(session: Session, asset: Asset) -> bool:
+    """Whether somebody talks through this asset, by the detector's own measure.
+
+    The same words-per-second floor that chose the transcript detector over the
+    sound one, so a source whose index is its strong spoken moments opens on
+    the best of them, and gameplay keeps playing in the order it happened.
+    """
+    row = transcript_store.current(session, asset.id)
+    if row is None:
+        return False
+    segments = transcript_store.transcript_of(row).segments
+    words = sum(len(segment.text.split()) for segment in segments)
+    ends = [segment.end_s for segment in segments]
+    runtime = Decimal(str(max([asset.duration_s or 0.0, *ends])))
+    return runtime > 0 and Decimal(words) / runtime >= WORDS_PER_SECOND_FLOOR
 
 
 def cut_asset(asset_id: uuid.UUID) -> dict[str, Any]:

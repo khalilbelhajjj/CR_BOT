@@ -36,6 +36,7 @@ import hashlib
 import io
 import uuid
 from collections.abc import Sequence
+from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, Final
@@ -44,21 +45,23 @@ from urllib.parse import urlsplit
 from sqlalchemy.orm import Session
 
 from cros.core.clock import Clock, SystemClock
-from cros.core.content import DetectionContext, DetectionResult
-from cros.core.content import detect as detect_spans
+from cros.core.content import DetectionResult
 from cros.core.content.action import (
     DEFAULT_SEPARATION_S,
     ActionContext,
     detect_action,
     suits,
 )
+from cros.core.content.beat_judge import MAX_JUDGED, judge_request, parse_ratings
+from cros.core.content.beats import detect_beats, with_judgement
 from cros.core.domain.enums import AssetState, ClipState
 from cros.core.domain.events import Actor, EventType
 from cros.core.domain.rules_spec import ContentConstraints
 from cros.core.errors import CrosError, ProviderUnavailableError
 from cros.core.logging import get_logger
-from cros.core.policies import load_content_policy
+from cros.core.policies import load_content_policy, load_render_policy
 from cros.core.policies.content_loader import ContentPolicy
+from cros.core.ports.llm import LLMClient
 from cros.core.ports.loudness import LoudnessProbe
 from cros.core.ports.media_fetch import FetchRequest, MediaFetcher
 from cros.core.ports.storage import StorageProvider
@@ -143,6 +146,7 @@ _storage: StorageProvider | None = None
 _fetcher: MediaFetcher | None = None
 _transcriber: TranscriptionClient | None = None
 _loudness: LoudnessProbe | None = None
+_llm: LLMClient | None = None
 _clock: Clock = SystemClock()
 
 
@@ -152,6 +156,7 @@ def configure_content(
     fetcher: MediaFetcher | None = None,
     transcriber: TranscriptionClient | None = None,
     loudness: LoudnessProbe | None = None,
+    llm: LLMClient | None = None,
     clock: Clock | None = None,
 ) -> None:
     """Inject the providers the content pipeline runs against.
@@ -160,8 +165,11 @@ def configure_content(
     at start-up; tests wire fakes. Each is independent: an asset can be ingested
     with no transcriber configured, and the refusal arrives at the step that
     needs one rather than at start-up.
+
+    ``llm`` is the judge that rates a spoken source's strong moments as it is
+    indexed. Unwired, they are ranked by the detector alone.
     """
-    global _storage, _fetcher, _transcriber, _loudness, _clock
+    global _storage, _fetcher, _transcriber, _loudness, _llm, _clock
     if storage is not None:
         _storage = storage
     if fetcher is not None:
@@ -170,14 +178,16 @@ def configure_content(
         _transcriber = transcriber
     if loudness is not None:
         _loudness = loudness
+    if llm is not None:
+        _llm = llm
     if clock is not None:
         _clock = clock
 
 
 def reset_content() -> None:
     """Unwire everything, so the pipeline refuses to run. Tests and shutdown."""
-    global _storage, _fetcher, _transcriber, _loudness, _clock
-    _storage = _fetcher = _transcriber = _loudness = None
+    global _storage, _fetcher, _transcriber, _loudness, _llm, _clock
+    _storage = _fetcher = _transcriber = _loudness = _llm = None
     _clock = SystemClock()
 
 
@@ -712,6 +722,7 @@ def _detect(
     *,
     policy: ContentPolicy,
     constraints: ContentConstraints | None,
+    book: bool = True,
 ) -> DetectionResult:
     """Run whichever detector suits this footage.
 
@@ -768,9 +779,51 @@ def _detect(
                     ),
                 )
 
-    return detect_spans(
+    gate = load_render_policy().originality
+    found = detect_beats(
         transcript,
-        DetectionContext(now=_clock.now(), policy=policy, constraints=constraints),
+        policy=policy,
+        now=_clock.now(),
+        constraints=constraints,
+        max_s=int(gate.max_straight_run_s),
+        gap_s=gate.join_gap_s,
+    )
+    return _judged(found, asset_id=asset.id, book=book)
+
+
+def _judged(result: DetectionResult, *, asset_id: uuid.UUID, book: bool) -> DetectionResult:
+    """The strong moments re-ranked by the model judge, or as the detector ranked them.
+
+    The best :data:`MAX_JUDGED` are read by the model and their scores blended
+    half each with its rating. A judge that is unwired, unreachable or answers
+    badly leaves the detector's ranking standing and says so in the log: a
+    failed opinion is not a verdict, and the index the detector alone would
+    write is still an index. ``book`` is false for a preview, which writes
+    nothing - not even the record that a free call happened.
+    """
+    if _llm is None or len(result.moments) < 2:
+        return result
+    offered = result.moments[:MAX_JUDGED]
+    try:
+        call = _llm.complete(judge_request(offered))
+        ratings = parse_ratings(call.result, judged=len(offered))
+    except CrosError as exc:
+        logger.warning("asset.moment_judge_failed", asset_id=str(asset_id), error=str(exc))
+        return result
+    if book:
+        # Booked even at zero: a free judgement is still a call that happened.
+        with session_scope() as session:
+            cost_store.record(
+                session,
+                call.usage,
+                fallback_identity={"asset": str(asset_id), "purpose": "moment_judge"},
+                asset_id=asset_id,
+            )
+    logger.info(
+        "asset.moments_judged", asset_id=str(asset_id), model=_llm.model_id, moments=len(offered)
+    )
+    return replace(
+        result, moments=(*with_judgement(offered, ratings), *result.moments[MAX_JUDGED:])
     )
 
 
@@ -849,6 +902,7 @@ def preview_moments(asset_id: uuid.UUID) -> DetectionResult:
             transcript_store.transcript_of(row),
             policy=policy,
             constraints=_constraints_for(session, asset),
+            book=False,
         )
 
 

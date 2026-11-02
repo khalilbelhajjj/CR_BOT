@@ -462,3 +462,31 @@ def test_the_heading_counts_the_model_cut_clips() -> None:
     html = montage._page(rows, [], ())
 
     assert "1 of them cut by the model" in html
+
+
+def test_the_card_lists_the_strong_moments_the_source_is_known_for() -> None:
+    from cros.api.montage import _strong_block
+
+    html = _strong_block(
+        [
+            {
+                "moment_id": "m",
+                "start_s": 10.36,
+                "end_s": 12.44,
+                "score": 0.8,
+                "text": "Why did <they> ban you?",
+                "reason": "asks a question. Judge 10/10 - a contradiction.",
+            }
+        ]
+    )
+
+    assert "Strong moments in the source" in html
+    assert "#1" in html and "10.4-12.4s" in html
+    assert "Why did &lt;they&gt; ban you?" in html, "the transcript is escaped, never trusted"
+    assert "Judge 10/10" in html
+
+
+def test_an_asset_with_no_index_shows_no_strong_moments() -> None:
+    from cros.api.montage import _strong_block
+
+    assert _strong_block([]) == ""

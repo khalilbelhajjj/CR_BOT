@@ -33,7 +33,7 @@
 # without inventing them, and a made-up signal with a plausible name is worse
 # than a missing one.
 
-policy_version: "1.0"
+policy_version: "1.2"
 
 # Recorded on every moment row (moments.detector_version, VARCHAR(32)). Change
 # it whenever the output changes, including when a weight below changes: two
@@ -46,7 +46,7 @@ policy_version: "1.0"
 # reading the asset's transition. The alternative, a per-detector version,
 # would have broken the idempotency check in ``detect_moments``, which asks
 # whether *this* version already ran before it detects again.
-detector_version: "1.1"
+detector_version: "1.3"
 
 # =============================================================================
 # Clip window
@@ -163,6 +163,24 @@ selection:
 #   keyword_coverage      how much of what the brief requires is actually said
 #                         in the span. Available only when the brief requires
 #                         something: hashtags, mentions or a CTA.
+#   hook_strength         how strongly the span OPENS, read off the words of
+#                         its first seconds (cros.core.content.strength): a
+#                         question, a number, a claim, a turn, the viewer
+#                         addressed - and sunk by an opening that leans on what
+#                         came before, talks about the video, or instructs a
+#                         screen. Every rule that fired is in the detail.
+#
+# 1.2 weighs hook_strength as much as the four cutting signals together. Before
+# it, the ranking was only about how cleanly a span was cut, and on the
+# FundingPips video it put "And there's a lot of ways..." above the opening
+# every editor chose: "100% win rate... they banned you. Why?". A clean cut of
+# a weak line is still a weak clip.
+#
+# 1.3 changes what a spoken source's index IS: no longer 15-60s passages but
+# its strong moments - whole-sentence beats of up to the originality gate's 6s,
+# found with these same weights on a beat-sized window, then rated by the local
+# model when one is wired (cros.core.content.beats). The bot knows the strong
+# moments of the source when it is indexed; cutting only chooses among them.
 weights:
   duration_fit: "0.25"
   boundary_cleanliness: "0.25"
@@ -170,6 +188,7 @@ weights:
   speech_density: "0.10"
   asr_confidence: "0.10"
   keyword_coverage: "0.20"
+  hook_strength: "0.80"
 
   # The two the action detector computes, for footage nobody speaks over -
   # gameplay, mostly. Only ever weighed against each other and duration_fit,

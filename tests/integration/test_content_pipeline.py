@@ -285,7 +285,7 @@ def test_every_step_leaves_an_event_that_explains_itself(
 
 
 @pytest.mark.usefixtures("wired")
-def test_the_brief_decides_the_clip_length_not_the_policy(
+def test_the_brief_s_length_binds_the_montage_not_each_strong_moment(
     factory: sessionmaker[Session], cleanup: list[uuid.UUID], campaign_with_brief: uuid.UUID
 ) -> None:
     asset_id = _register(cleanup, campaign_id=campaign_with_brief)
@@ -295,8 +295,11 @@ def test_the_brief_decides_the_clip_length_not_the_policy(
     try:
         moments = moment_store.for_asset(session, asset_id)
         assert moments
+        # Since detector 1.3 the index is the source's strong moments, and the
+        # brief's 20-25s binds the montage cut from them (cutting.plan_cut),
+        # not each moment - which stays under the originality gate's 6s.
         for row in moments:
-            assert 20.0 <= (row.end_s - row.start_s) <= 25.0
+            assert (row.end_s - row.start_s) <= 6.0
     finally:
         session.close()
 
@@ -538,7 +541,7 @@ def test_an_asset_whose_speech_never_fills_the_window_is_indexed_empty(
     """Finding nothing is an answer with reasons, not a failed asset."""
     asset_tasks.configure_content(
         transcriber=FakeTranscriptionClient(
-            segments=(TranscriptSegment(0.0, 3.0, "Far too short to clip.", 0.9),)
+            segments=(TranscriptSegment(0.0, 1.5, "Too short.", 0.9),)
         )
     )
     asset_id = _register(cleanup)
@@ -571,7 +574,7 @@ def test_an_empty_index_is_detected_again_in_place(
     re-detected in place - never one that holds moments a clip may name."""
     asset_tasks.configure_content(
         transcriber=FakeTranscriptionClient(
-            segments=(TranscriptSegment(0.0, 3.0, "Far too short to clip.", 0.9),)
+            segments=(TranscriptSegment(0.0, 1.5, "Too short.", 0.9),)
         )
     )
     asset_id = _register(cleanup)

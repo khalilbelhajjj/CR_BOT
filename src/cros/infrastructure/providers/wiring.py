@@ -766,7 +766,12 @@ def configure_providers_from_settings(
     pulls in the Celery app and the whole worker package, and this module is
     imported by the CLI entry points too.
     """
-    from cros.infrastructure.workers import campaign_tasks, edit_tasks, publish_tasks
+    from cros.infrastructure.workers import (
+        asset_tasks,
+        campaign_tasks,
+        edit_tasks,
+        publish_tasks,
+    )
 
     resolved = settings or get_settings()
     configure_publishing_from_settings(resolved)
@@ -807,6 +812,10 @@ def configure_providers_from_settings(
     # reached by ``--edit``, so an unwired one refuses at the step.
     publish_tasks.configure_tagger(TagSuggester(client))
     edit_tasks.configure_editing(llm=client)
+    # The judge that rates a spoken source's strong moments as it is indexed.
+    # Free and local, so a timer may call it; unwired, the detector's ranking
+    # stands alone.
+    asset_tasks.configure_content(llm=client)
     logger.info(
         "providers.llm_configured",
         provider=resolved.llm_provider,

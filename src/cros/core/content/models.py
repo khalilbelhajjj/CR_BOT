@@ -67,6 +67,11 @@ class SignalCode(StrEnum):
     #: How much of what the brief requires is actually said in the span.
     #: Available only when the brief requires something.
     KEYWORD_COVERAGE = "keyword_coverage"
+    #: How strongly the span opens: a question, a number, a claim, a turn -
+    #: and none of the openings that sink one. Read off the words of its first
+    #: seconds by :mod:`cros.core.content.strength`, every rule named in the
+    #: detail. Not excitement: whether those words are on the page.
+    HOOK_STRENGTH = "hook_strength"
 
     # --- Footage nobody speaks over -----------------------------------------
     #
@@ -176,6 +181,10 @@ class Moment:
     excerpt: str
     word_count: int
     detector_version: str
+    #: What the model judge said of this moment - "8/10 - a contradiction" -
+    #: when one read it. Then ``score`` is the blend of the signals and that
+    #: rating, half each; empty means ``score`` is the signals alone.
+    judge: str = ""
 
     def __post_init__(self) -> None:
         if self.start_s < 0:
@@ -233,7 +242,8 @@ class Moment:
         """
         ranked = sorted(self.signals, key=lambda s: (-s.contribution, s.code.value))
         leading = "; ".join(signal.detail for signal in ranked[:2]) or "no signals available"
-        return f"{self.timecode()} ({self.duration_s}s), score {self.score}: {leading}."
+        judged = f" Judge {self.judge}." if self.judge else ""
+        return f"{self.timecode()} ({self.duration_s}s), score {self.score}: {leading}.{judged}"
 
     def payload(self) -> dict[str, Any]:
         """Shape written to the ``MOMENT_DETECTED`` audit event.
@@ -253,6 +263,7 @@ class Moment:
             "detector_version": self.detector_version,
             "excerpt": self.excerpt,
             "signals": [signal.payload() for signal in self.signals],
+            "judge": self.judge,
         }
 
 

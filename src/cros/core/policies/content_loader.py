@@ -43,6 +43,7 @@ SIGNAL_CODES: Final[tuple[str, ...]] = (
     "speech_density",
     "asr_confidence",
     "keyword_coverage",
+    "hook_strength",
     "action_intensity",
     "action_onset",
 )

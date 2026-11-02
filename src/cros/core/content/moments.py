@@ -43,6 +43,7 @@ from cros.core.content.models import (
     quantize_score,
     quantize_time,
 )
+from cros.core.content.strength import OPENING_S, opening_strength
 from cros.core.domain.rules_spec import ContentConstraints
 from cros.core.policies.content_loader import ContentPolicy
 from cros.core.ports.transcription import Transcript
@@ -333,6 +334,7 @@ def _prepare(
         SignalCode.BOUNDARY_CLEANLINESS,
         SignalCode.SENTENCE_COMPLETENESS,
         SignalCode.SPEECH_DENSITY,
+        SignalCode.HOOK_STRENGTH,
     ]
 
     confidence_prefix: tuple[Decimal, ...] = ()
@@ -561,6 +563,8 @@ def _signal(
         return _speech_density(start, end, prepared, policy, duration)
     if code is SignalCode.ASR_CONFIDENCE:
         return _asr_confidence(start, end, prepared)
+    if code is SignalCode.HOOK_STRENGTH:
+        return _hook_strength(start, end, prepared)
     return _keyword_coverage(start, end, prepared)
 
 
@@ -661,6 +665,20 @@ def _asr_confidence(start: int, end: int, prepared: _Prepared) -> tuple[Decimal,
         return ZERO, "no transcribed audio in the span"
     value = _clamp((weighted / spanned).quantize(Decimal("0.000001")))
     return value, f"transcriber confidence {value} over {spanned}s of speech"
+
+
+def _hook_strength(start: int, end: int, prepared: _Prepared) -> tuple[Decimal, str]:
+    """The opening's words, scored by :func:`opening_strength`.
+
+    The opening is every segment that *begins* within ``OPENING_S`` of the
+    span's start, so a long first sentence is read whole rather than cut off
+    at a second it happens to cross.
+    """
+    limit = prepared.starts[start] + OPENING_S
+    last = start
+    while last < end and prepared.starts[last + 1] < limit:
+        last += 1
+    return opening_strength(prepared.texts[start : last + 1])
 
 
 def _keyword_coverage(start: int, end: int, prepared: _Prepared) -> tuple[Decimal, str]:
