@@ -26,6 +26,35 @@ on the 3 review clips: only the four rejections are offered).
 Images are real builds again (the mirror answered on 2026-10-31); the
 `:pre-originality` tags are a rollback that can be deleted.
 
+## Strong moments, 2026-11-02 (uncommitted at writing; images rebuilt)
+
+The operator's rule: **the bot knows the strong moments of the source first,
+then the cut chooses the best of them.** So, detector `1.3`:
+
+- **Indexing = knowing.** For a spoken source `detect_moments` stores its
+  strong moments as the index (`core/content/beats.py`): whole-sentence beats
+  of 2-6s, no two within 0.5s, ranked with `hook_strength` (0.80 weight;
+  question, number, claim, turn, "you"; sunk by "and/so", greetings, screen
+  instructions). Then qwen3:8b rates the top 8 (`beat_judge.py`), blended
+  half each, its verdict in `moments.reason` ("Judge 9/10 - ..."), booked in
+  `costs` as `moment_judge`. Failure keeps the detector's ranking. Gameplay
+  and silent footage still take the sound detector.
+- **Cutting = choosing** (`cutting.plan_cut`): the top 5 of the index, the
+  best one first on a spoken source then chronological; refused below the
+  gate's 3 passages or above its 40% share, and the brief's min/max length now
+  binds the montage, not each moment. 6s / 0.5s / 3 / 40% are read from
+  `render_policy.yaml` originality - a 14s beat was the first version and
+  would never have been approvable.
+- **The Montage card shows the top 3 strong moments** of each source with
+  their reason, before any cut.
+
+Preview on the real rows (writes nothing, judge on): FundingPips #1 "Why did
+Funding Pips ban you?" (10/10), AiXFunded #1 "Wish your AI could execute your
+trades for you" (9/10), Money Basics 3 moments but refused (43% > 40%). The
+host preview had no loudness probe, so gameplay went through the transcript
+there; in the stack it keeps the sound detector. Existing rows keep their 1.1
+index and clips; the change shows on the next asset indexed.
+
 ## Paused 2026-11-01 - the operator said "on termine demain"
 
 Everything is committed. First check: `worker` and `beat` may still run the
