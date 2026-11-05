@@ -48,6 +48,7 @@ from cros.control.dispatch import (
     TaskEthicalReleaser,
     TaskMediaIntake,
     TaskPostRecorder,
+    TaskProductionStarter,
     TaskScreenshotIntake,
 )
 from cros.control.service import ControlPlane
@@ -185,6 +186,7 @@ def board_control(
         media_intake=TaskMediaIntake(),
         screenshot_intake=TaskScreenshotIntake(),
         storage=storage,
+        production=TaskProductionStarter(),
     )
     return control, notifier
 

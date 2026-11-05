@@ -2912,3 +2912,142 @@ class TestTheCardOffersTwoButtonsAndOnlyTwo:
                 continue
             assert CampaignState.HUMAN_APPROVED not in spec.target_states
             assert CampaignState.MANUAL_JOIN_REQUIRED not in spec.target_states
+
+
+# =============================================================================
+# Approve starts production (operator decision, 2026-11-05)
+# =============================================================================
+
+
+class _StubProduction:
+    """Records what the control plane asked production to do, and nothing else."""
+
+    def __init__(self) -> None:
+        self.noted: list[tuple[uuid.UUID, str]] = []
+        self.started: list[uuid.UUID] = []
+
+    def note_approval(self, campaign_id: uuid.UUID, *, actor: Actor) -> None:
+        self.noted.append((campaign_id, actor.render()))
+
+    def start(self, campaign_id: uuid.UUID) -> str:
+        self.started.append(campaign_id)
+        return "queued for the worker"
+
+
+@pytest.fixture
+def production() -> _StubProduction:
+    return _StubProduction()
+
+
+def _producing_control(
+    clock: FrozenClock,
+    notifier: FakeNotificationProvider,
+    production: _StubProduction,
+    releaser: _StubReleaser | None = None,
+) -> ControlPlane:
+    return ControlPlane(
+        notifier,
+        allowed_user_ids=frozenset({OPERATOR}),
+        action_ttl=timedelta(hours=1),
+        clock=clock,
+        actions=ActionStore(clock=clock),
+        transitions=TransitionService(clock=clock),
+        kill_switch=PostgresKillSwitch(clock=clock),
+        dispatcher=NullDispatcher(),
+        ethical_releaser=releaser or _StubReleaser(findings=()),
+        production=production,
+    )
+
+
+class TestApproveStartsProduction:
+    def test_approving_a_recommended_campaign_starts_its_production(
+        self,
+        wired: None,
+        clock: FrozenClock,
+        notifier: FakeNotificationProvider,
+        production: _StubProduction,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """ "si j'approuve une campagne il prend pas l'action et fais le video":
+        the approval stopped at MANUAL_JOIN_REQUIRED and nothing made a clip."""
+        control = _producing_control(clock, notifier, production)
+        campaign_id = _campaign(factory, cleanup)
+        control.present(campaign_id, to_user_id=OPERATOR)
+
+        outcome = control.press(
+            _button_carrying(factory, notifier, ControlAction.APPROVE), by_user_id=OPERATOR
+        )
+
+        assert outcome.to_state == CampaignState.MANUAL_JOIN_REQUIRED
+        assert production.started == [campaign_id]
+
+    def test_a_rejection_starts_nothing(
+        self,
+        wired: None,
+        clock: FrozenClock,
+        notifier: FakeNotificationProvider,
+        production: _StubProduction,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        control = _producing_control(clock, notifier, production)
+        campaign_id = _campaign(factory, cleanup)
+        control.present(campaign_id, to_user_id=OPERATOR)
+
+        control.press(
+            _button_carrying(factory, notifier, ControlAction.REJECT), by_user_id=OPERATOR
+        )
+
+        assert production.started == []
+        assert production.noted == []
+
+    def test_approve_on_a_parked_card_is_noted_as_the_operators_approval(
+        self,
+        wired: None,
+        clock: FrozenClock,
+        notifier: FakeNotificationProvider,
+        production: _StubProduction,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        """The gates run again after it, so the approval has to be carried to
+        where they finish - or the card comes back asking a second time."""
+        control = _producing_control(clock, notifier, production)
+        campaign_id = _campaign(factory, cleanup, state=CampaignState.REVIEW_REQUIRED)
+        control.present(campaign_id, to_user_id=OPERATOR)
+
+        control.press(
+            _button_carrying(factory, notifier, ControlAction.RERUN_GATES), by_user_id=OPERATOR
+        )
+
+        assert production.noted == [(campaign_id, f"HUMAN:{OPERATOR}")]
+        assert production.started == []
+
+    def test_the_clearance_answer_is_noted_as_the_operators_approval(
+        self,
+        wired: None,
+        clock: FrozenClock,
+        notifier: FakeNotificationProvider,
+        production: _StubProduction,
+        releaser: _StubReleaser,
+        factory: sessionmaker[Session],
+        cleanup: list[uuid.UUID],
+    ) -> None:
+        control = _producing_control(clock, notifier, production, releaser)
+        campaign_id = _campaign(factory, cleanup, state=CampaignState.REVIEW_REQUIRED)
+        control.present(campaign_id, to_user_id=OPERATOR)
+        control.press(
+            _button_carrying(factory, notifier, ControlAction.CLEAR_ETHICAL_FLAG),
+            by_user_id=OPERATOR,
+        )
+
+        control.reply(
+            chat_id=notifier._chat_id,
+            message_id=_question_message(factory, campaign_id),
+            text="I read the brief and the rules",
+            by_user_id=OPERATOR,
+        )
+
+        assert releaser.cleared, "the clearance itself did not run"
+        assert production.noted == [(campaign_id, f"HUMAN:{OPERATOR}")]

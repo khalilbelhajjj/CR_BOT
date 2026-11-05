@@ -50,6 +50,10 @@ class EventType(StrEnum):
     CAMPAIGN_REJECTED = "CAMPAIGN_REJECTED"
     CAMPAIGN_APPROVED = "CAMPAIGN_APPROVED"
     MANUAL_JOIN_REQUESTED = "MANUAL_JOIN_REQUESTED"
+    #: The operator's Approve on a parked card, carried until the gates finish.
+    OPERATOR_APPROVAL_NOTED = "OPERATOR_APPROVAL_NOTED"
+    #: An approved campaign's footage was sent to download, cut and render.
+    PRODUCTION_STARTED = "PRODUCTION_STARTED"
     CAMPAIGN_ACTIVATED = "CAMPAIGN_ACTIVATED"
     CAMPAIGN_COMPLETED = "CAMPAIGN_COMPLETED"
     CAMPAIGN_EXPIRED = "CAMPAIGN_EXPIRED"

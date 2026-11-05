@@ -34,7 +34,7 @@ import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from typing import Any, Final
+from typing import Any, Final, TypeVar
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -47,7 +47,9 @@ from cros.control.dispatch import (
     EthicalReleaser,
     MediaIntake,
     NullDispatcher,
+    NullProductionStarter,
     PostRecorder,
+    ProductionStarter,
     RefusingBriefIntake,
     RefusingClipDecider,
     RefusingEthicalReleaser,
@@ -182,6 +184,11 @@ _SUPERSEDED_BY_CLEARANCE: Final[frozenset[ControlAction]] = frozenset(
     {ControlAction.RERUN_GATES, ControlAction.RE_EVALUATE}
 )
 
+#: The Approves on a parked card. Each one sends the campaign back through the
+#: gates, so the approval is noted for the gates to honour where they finish.
+#: The clearance is the third, and is noted when its answer arrives.
+_APPROVALS_THROUGH_THE_GATES: Final[frozenset[ControlAction]] = _SUPERSEDED_BY_CLEARANCE
+
 #: Campaign states from which no clip will ever be cut. Footage for one of
 #: these is bandwidth and object storage spent on material nobody can use, so
 #: ``open_drive`` stops before the download rather than after it.
@@ -274,6 +281,9 @@ class ReplyOutcome:
     message: str
 
 
+_O = TypeVar("_O", PressOutcome, ReplyOutcome)
+
+
 class ControlPlane:
     """The operator's commands, over campaigns and over the system itself."""
 
@@ -296,6 +306,7 @@ class ControlPlane:
         screenshot_intake: ScreenshotIntake | None = None,
         storage: StorageProvider | None = None,
         audit: AuditLog | None = None,
+        production: ProductionStarter | None = None,
     ) -> None:
         self._notifier = notifier
         self._allowed = allowed_user_ids
@@ -322,6 +333,7 @@ class ControlPlane:
         #: fault: without it a clip card carries no video and says so.
         self._storage = storage
         self._audit = audit or audit_log
+        self._production = production or NullProductionStarter()
 
     # =========================================================================
     # Authorisation
@@ -1457,6 +1469,9 @@ class ControlPlane:
             self._say(outcome.asked)
         if outcome.follow_with_post is not None:
             self._present_quietly(outcome.follow_with_post, to_user_id=by_user_id)
+        if outcome.applied and outcome.action in _APPROVALS_THROUGH_THE_GATES:
+            # Before the walk is queued, so the walk finds it.
+            outcome = self._note_approval(outcome, by_user_id=by_user_id)
         if outcome.applied:
             outcome = self._dispatch(outcome)
         return outcome
@@ -1529,6 +1544,8 @@ class ControlPlane:
         # re-enters the pipeline is followed by a walk, and an *answered*
         # question that does the same must be too - otherwise the clearance is
         # recorded, the campaign sits in the gate, and nothing runs it.
+        if outcome.applied and outcome.action is ControlAction.CLEAR_ETHICAL_FLAG:
+            outcome = self._note_approval(outcome, by_user_id=by_user_id)
         if outcome.applied and outcome.entity_type == CAMPAIGN_ENTITY:
             refusal = self._advance(outcome.entity_id)
             if refusal is not None:
@@ -2113,12 +2130,56 @@ class ControlPlane:
             # which does not exist; queueing a walk for it would be queueing
             # work for a publisher nobody has written.
             return outcome
+        if outcome.to_state == CampaignState.MANUAL_JOIN_REQUIRED:
+            # Joining stays the operator's (SPEC 3.1); making the clips does not
+            # wait for it. Operator decision, 2026-11-05.
+            return self._start_production(outcome)
         if outcome.to_state not in (CampaignState.DEDUPED, CampaignState.ETHICAL_REVIEW):
             return outcome
         refusal = self._advance(outcome.entity_id)
         if refusal is None:
             return replace(outcome, dispatched=True)
         return replace(outcome, message=f"{outcome.message}\n\n{refusal}", dispatched=False)
+
+    def _start_production(self, outcome: PressOutcome) -> PressOutcome:
+        """Queue the clips, and say so when the queue would not take them.
+
+        Survived and said, for the reason :meth:`_advance` gives: the approval is
+        committed, and an operator told nothing waits for a video never coming.
+        """
+        try:
+            note = self._production.start(outcome.entity_id)
+        except Exception as exc:
+            logger.error(
+                "control.production_failed", campaign_id=str(outcome.entity_id), error=str(exc)
+            )
+            return replace(
+                outcome,
+                message=(
+                    f"{outcome.message}\n\nApproved, but the clips could not be queued - "
+                    "the worker queue did not accept it."
+                ),
+                dispatched=False,
+            )
+        logger.info("control.production_queued", campaign_id=str(outcome.entity_id), note=note)
+        return replace(outcome, dispatched=True)
+
+    def _note_approval(self, outcome: _O, *, by_user_id: int) -> _O:
+        """Record an Approve pressed on a parked card, for the gates to honour."""
+        try:
+            self._production.note_approval(outcome.entity_id, actor=Actor.human(str(by_user_id)))
+        except Exception as exc:
+            logger.error(
+                "control.approval_not_noted", campaign_id=str(outcome.entity_id), error=str(exc)
+            )
+            return replace(
+                outcome,
+                message=(
+                    f"{outcome.message}\n\nThe gates run again, but your approval could not "
+                    "be recorded: if they pass, the card will ask you once more."
+                ),
+            )
+        return outcome
 
     def _advance(self, campaign_id: uuid.UUID) -> str | None:
         """Ask for the walk, and never let its failure undo what was decided.

@@ -154,7 +154,9 @@ STEPS: Final[Mapping[str, Callable[[uuid.UUID], dict[str, Any]]]] = {
     CampaignState.LEGAL_REVIEW: legal_review_campaign_guarded,
     CampaignState.RISK_REVIEW: lambda cid: _risk_step(cid),
     CampaignState.ELIGIBILITY_CHECK: check_eligibility_campaign_guarded,
-    CampaignState.SCORING: score_campaign_guarded,
+    # Scored, and then approved at once if a person already pressed Approve on
+    # the parked card - the press that sent it back through the gates.
+    CampaignState.SCORING: lambda cid: _score_then_honour(cid),
 }
 
 #: The front of :data:`STEPS`: dedupe and parse, and nothing that follows.
@@ -459,6 +461,14 @@ def asset_state(asset_id: uuid.UUID) -> str:
         if asset is None:
             raise CrosError("asset not found", entity_type="asset", entity_id=str(asset_id))
         return str(asset.state)
+
+
+def _score_then_honour(campaign_id: uuid.UUID) -> dict[str, Any]:
+    from cros.infrastructure.workers.production_tasks import honour_operator_approval
+
+    result = score_campaign_guarded(campaign_id)
+    honour_operator_approval(campaign_id)
+    return result
 
 
 def _risk_step(campaign_id: uuid.UUID) -> dict[str, Any]:

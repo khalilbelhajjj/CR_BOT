@@ -278,6 +278,51 @@ class RefusingEthicalReleaser:
 
 
 @runtime_checkable
+class ProductionStarter(Protocol):
+    """How an Approve reaches the code that turns a campaign into clips.
+
+    Two moments, because an Approve arrives in two shapes. On a recommended
+    card it is the decision and production starts. On a parked card the gates
+    run again first, so the approval is *noted* and honoured where they finish
+    - asking the operator a second time is the loop they reported on
+    2026-11-05 as "il prend pas l'action".
+    """
+
+    def note_approval(self, campaign_id: uuid.UUID, *, actor: Actor) -> None:
+        """Carry the operator's approval to where the gates finish."""
+        ...
+
+    def start(self, campaign_id: uuid.UUID) -> str:
+        """Queue download, cut and render of the campaign's footage."""
+        ...
+
+
+class NullProductionStarter:
+    """Notes nothing and starts nothing; an approval stops at the manual join."""
+
+    def note_approval(self, campaign_id: uuid.UUID, *, actor: Actor) -> None:
+        return None
+
+    def start(self, campaign_id: uuid.UUID) -> str:
+        return "not queued: no production is configured"
+
+
+class TaskProductionStarter:
+    """The real one: ``production_tasks``, with the work handed to the worker."""
+
+    def note_approval(self, campaign_id: uuid.UUID, *, actor: Actor) -> None:
+        from cros.infrastructure.workers.production_tasks import record_operator_approval
+
+        record_operator_approval(campaign_id, actor=actor)
+
+    def start(self, campaign_id: uuid.UUID) -> str:
+        from cros.infrastructure.workers.celery_app import celery_app
+
+        celery_app.send_task("cros.critical.produce_campaign", args=[str(campaign_id)])
+        return "queued for the worker"
+
+
+@runtime_checkable
 class ClipDecider(Protocol):
     """How a pressed clip button reaches the code that owns clip decisions."""
 
