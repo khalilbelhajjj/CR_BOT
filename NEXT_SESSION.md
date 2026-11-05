@@ -5,6 +5,29 @@ trap and every measurement) is `docs/history/session-log-2026-08-to-10.md` -
 search it, do not read it top to bottom. Add to this page by replacing what is
 no longer true, not by stacking a new section on top.
 
+## Approve now makes the clips (2026-11-05, `604636e`)
+
+Operator: "si j'approuve une campagne il prend pas l'action et fais le video".
+Measured: an Approve on a parked card released one finding, the gates re-ran,
+the risk gate parked it on its clauses (227 of 271 parked sit on that factor);
+an approval that got through stopped at MANUAL_JOIN_REQUIRED, nothing fetched
+footage. Operator decision: **his click is the reading of the rules.**
+`production_tasks.py`: the press notes the approval (gate_clearances, scope
+`operator-approval-1`) and accepts `risk:unparsed_clauses`; at the end of
+SCORING a RECOMMENDED campaign with an approval for its current content hash
+is approved in that person's name; reaching the manual join queues
+`cros.critical.produce_campaign` (attached assets walked, Drive links in the
+materials fetched, else the card says "add the video on the Montage page").
+Still refuses: ethical REJECT, platform outside the brief, originality gate.
+
+Not yet proved on a live press: the agent did not press Approve on a real
+campaign (the operator's decision). Open findings from the screenshots: **only
+one account is linked (YouTube "Joker")**, so TikTok/Instagram-only campaigns
+park on "target platform outside the brief" (57 rows) for a real reason;
+accounts can only be linked from the CLI; phone cards are cramped. The Drive
+grant was not probed (refused as credential handling) - a dead token shows on
+the card when production runs.
+
 ## Originality gate, live since 2026-10-31 (`e4ee213`)
 
 TikTok struck the account for **unoriginal content**. The struck clips were
