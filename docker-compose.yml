@@ -239,6 +239,23 @@ services:
     restart: unless-stopped
     networks: [cros-internal]
 
+  # The dashboard on the internet, over HTTPS, for friends with their own
+  # sign-in - without a server to rent or a port opened on the router. Off
+  # unless asked for: `docker compose --profile public up -d tunnel`. A quick
+  # tunnel needs no Cloudflare account; its https://...trycloudflare.com
+  # address is printed in `docker compose logs tunnel` and changes each time
+  # the tunnel starts. It reaches `api` and nothing else: the sign-in gate is
+  # the whole fence, which is why it has no exception for local requests.
+  tunnel:
+    image: cloudflare/cloudflared:2025.4.0
+    command: ["tunnel", "--no-autoupdate", "--url", "http://api:8000"]
+    profiles: [public]
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+    networks: [cros-internal]
+
 networks:
   cros-internal:
     driver: bridge

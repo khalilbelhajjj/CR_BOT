@@ -91,6 +91,15 @@ def _wants_json(request: Request) -> bool:
     )
 
 
+def _came_over_https(request: Request) -> bool:
+    """The visitor's leg was HTTPS, though the tunnel talks HTTP to the API.
+
+    Trusting the header is safe in this direction only: a forged one can make
+    the cookie stricter, never looser.
+    """
+    return request.headers.get("x-forwarded-proto", "").split(",")[0].strip() == "https"
+
+
 def _too_many(key: str, now: float) -> bool:
     attempts = _failures[key]
     while attempts and now - attempts[0] > _FAILURE_WINDOW_S:
@@ -223,7 +232,7 @@ async def login(request: Request) -> Response:
         max_age=_max_age_seconds(),
         httponly=True,
         samesite="lax",
-        secure=get_settings().is_production,
+        secure=get_settings().is_production or _came_over_https(request),
         path="/",
     )
     return response

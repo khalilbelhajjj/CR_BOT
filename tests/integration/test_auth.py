@@ -178,3 +178,23 @@ def test_the_session_cookie_is_not_readable_by_page_scripts(client: TestClient) 
     cookie = response.headers["set-cookie"].lower()
     assert "httponly" in cookie
     assert "samesite=lax" in cookie
+
+
+def test_the_session_cookie_is_secure_when_the_visitor_came_over_https(
+    client: TestClient,
+) -> None:
+    # The tunnel ends HTTPS and talks plain HTTP to the API; without this the
+    # cookie would travel on any http:// link to the public address.
+    response = client.post(
+        "/login",
+        data={"email": MEMBER, "password": PASSWORD, "next": "/board"},
+        headers={"x-forwarded-proto": "https"},
+    )
+    assert "secure" in response.headers["set-cookie"].lower()
+
+
+def test_the_session_cookie_stays_usable_on_the_local_plain_http_address(
+    client: TestClient,
+) -> None:
+    response = client.post("/login", data={"email": ADMIN, "password": PASSWORD, "next": "/board"})
+    assert "secure" not in response.headers["set-cookie"].lower()

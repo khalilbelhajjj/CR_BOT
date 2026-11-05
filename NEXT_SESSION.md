@@ -126,6 +126,26 @@ friend's PC) misread this and was removed. Do not bring it back.
 Order agreed: (1) sign-in, (2) put it online over HTTPS, (3) a job queue and a
 packaged agent for friends' PCs, (4) assignment and a boss view.
 
+**(2), the free way, is built and not yet opened (2026-11-05).** No rented
+server: a Cloudflare quick tunnel from this PC (`tunnel` service, profile
+`public`, no account, no router port). The session cookie is now `Secure`
+whenever the visitor came over HTTPS (`x-forwarded-proto`), and stays usable
+on `http://127.0.0.1:8000`. Opening it is the operator's act:
+
+```bash
+docker compose --profile public up -d --no-deps tunnel
+docker compose logs tunnel | grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com'
+docker compose exec api python -m cros.cli.users --add <friend-email> --role member
+docker compose stop tunnel          # closes it again
+```
+
+Limits, stated: the address changes every time the tunnel starts (a fixed one
+needs a domain on a free Cloudflare account, a named tunnel and its token in
+`.env`); it is up only while this PC is; a `member` can read every page and
+press nothing; the login throttle keys on e-mail, since behind the tunnel
+every visitor has the tunnel's address. Never probed from outside - the agent
+was not allowed to open the tunnel.
+
 **(1) is done and live (2026-10-22, `651cefd`).** Every page wants a signed-in
 user; `admin` does everything, `member` reads only. Accounts are made with
 `docker compose exec api python -m cros.cli.users --add <email> --role admin`
