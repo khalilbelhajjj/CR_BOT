@@ -38,10 +38,7 @@ to find nothing when it is unsure.
 
 from __future__ import annotations
 
-import os
-import shutil
 import subprocess
-import tempfile
 import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -55,6 +52,7 @@ from cros.core.ports.storage import StorageProvider
 from cros.core.ports.textscan import TextScan, TextScanRequest
 from cros.core.ports.usage import Money, ProviderCall, Usage
 from cros.core.render.textguard import TextRun
+from cros.infrastructure.video.staging import source_staging
 
 logger = get_logger(__name__)
 
@@ -204,12 +202,11 @@ class MorphologyTextScanner:
 
     @contextmanager
     def _staged(self, storage_key: str) -> Iterator[str]:
-        descriptor, path = tempfile.mkstemp(suffix=".media")
-        os.close(descriptor)
+        # One copy per process, shared with the other probes: see
+        # cros.infrastructure.video.staging for why that is safe and what it saves.
         try:
-            with open(path, "wb") as handle:
-                shutil.copyfileobj(self._storage.get(storage_key), handle, _COPY_CHUNK_BYTES)
-            yield path
+            with source_staging.staged(self._storage, storage_key) as path:
+                yield path
         except OSError as exc:
             raise ProviderError(
                 "Cannot stage media to look for text in it",
@@ -217,11 +214,6 @@ class MorphologyTextScanner:
                 storage_key=storage_key,
                 error=str(exc),
             ) from exc
-        finally:
-            try:
-                os.unlink(path)
-            except OSError:  # pragma: no cover - defensive
-                logger.warning("textscan.temp_file_not_removed", path=path)
 
     def _decode(self, request: TextScanRequest, duration: Decimal, *, source: str) -> bytes:
         """The span as a handful of grey frames, evenly spread across it.

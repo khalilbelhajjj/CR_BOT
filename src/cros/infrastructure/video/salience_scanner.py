@@ -40,10 +40,7 @@ microseconds, and needing nothing is worth more than being fast.
 
 from __future__ import annotations
 
-import os
-import shutil
 import subprocess
-import tempfile
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -61,6 +58,7 @@ from cros.core.ports.salience import (
 from cros.core.ports.storage import StorageProvider
 from cros.core.ports.usage import Money, ProviderCall, Usage
 from cros.core.render.layout import MotionProfile
+from cros.infrastructure.video.staging import source_staging
 
 logger = get_logger(__name__)
 
@@ -266,12 +264,11 @@ class FfmpegSalienceScanner:
         reaching the code that produces the clip - which is what lets the caller
         treat every failure as "no opinion" rather than as a broken render.
         """
-        descriptor, path = tempfile.mkstemp(suffix=".media")
-        os.close(descriptor)
+        # One copy per process, shared with the other probes: see
+        # cros.infrastructure.video.staging for why that is safe and what it saves.
         try:
-            with open(path, "wb") as handle:
-                shutil.copyfileobj(self._storage.get(storage_key), handle, _COPY_CHUNK_BYTES)
-            yield path
+            with source_staging.staged(self._storage, storage_key) as path:
+                yield path
         except OSError as exc:
             raise ProviderError(
                 "Cannot stage media to measure the picture",
@@ -279,11 +276,6 @@ class FfmpegSalienceScanner:
                 storage_key=storage_key,
                 error=str(exc),
             ) from exc
-        finally:
-            try:
-                os.unlink(path)
-            except OSError:  # pragma: no cover - defensive
-                logger.warning("salience.temp_file_not_removed", path=path)
 
     def _decode(self, request: SalienceRequest, duration: Decimal, *, source: str) -> bytes:
         """The span as raw greyscale frames, straight off FFmpeg's stdout.

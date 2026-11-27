@@ -30,10 +30,7 @@ crossing the pipe are a twentieth of what 48kHz stereo would be.
 from __future__ import annotations
 
 import math
-import os
-import shutil
 import subprocess
-import tempfile
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -46,6 +43,7 @@ from cros.core.logging import get_logger
 from cros.core.ports.storage import StorageProvider
 from cros.core.ports.usage import Money, ProviderCall, Usage
 from cros.core.render.dynamics import LoudnessEnvelope
+from cros.infrastructure.video.staging import source_staging
 
 logger = get_logger(__name__)
 
@@ -146,12 +144,11 @@ class FfmpegLoudnessProbe:
         or be skipped must not be able to reach the code that produces the
         clip.
         """
-        descriptor, path = tempfile.mkstemp(suffix=".media")
-        os.close(descriptor)
+        # One copy per process, shared with the other probes: see
+        # cros.infrastructure.video.staging for why that is safe and what it saves.
         try:
-            with open(path, "wb") as handle:
-                shutil.copyfileobj(self._storage.get(storage_key), handle, _COPY_CHUNK_BYTES)
-            yield path
+            with source_staging.staged(self._storage, storage_key) as path:
+                yield path
         except OSError as exc:
             raise ProviderError(
                 "Cannot stage media to measure the audio",
@@ -159,11 +156,6 @@ class FfmpegLoudnessProbe:
                 storage_key=storage_key,
                 error=str(exc),
             ) from exc
-        finally:
-            try:
-                os.unlink(path)
-            except OSError:  # pragma: no cover - defensive
-                logger.warning("loudness.temp_file_not_removed", path=path)
 
     def _decode(self, source: str, *, start_s: Decimal, duration: Decimal) -> bytes:
         """The span as raw mono samples, straight off FFmpeg's stdout.
