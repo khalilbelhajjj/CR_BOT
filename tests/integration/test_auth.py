@@ -24,6 +24,7 @@ from cros.infrastructure.postgres.models import User
 
 ADMIN = "admin@auth-test.invalid"
 MEMBER = "member@auth-test.invalid"
+MAKER = "maker@auth-test.invalid"
 PASSWORD = "a long enough password"
 
 
@@ -41,7 +42,7 @@ def people(
 
     def clear() -> None:
         with factory.begin() as session:
-            session.execute(delete(User).where(User.email.in_([ADMIN, MEMBER])))
+            session.execute(delete(User).where(User.email.in_([ADMIN, MEMBER, MAKER])))
 
     clear()
     with factory.begin() as session:
@@ -49,6 +50,7 @@ def people(
         users.add(
             session, email=MEMBER, display_name="Friend", role=users.MEMBER, password=PASSWORD
         )
+        users.add(session, email=MAKER, display_name="Sami", role=users.MAKER, password=PASSWORD)
     auth._failures.clear()
     yield
     clear()
@@ -75,6 +77,19 @@ def client(people: None) -> Iterator[TestClient]:
     @app.post("/board/press")
     def press() -> dict[str, bool]:
         return {"applied": True}
+
+    @app.post("/make/start")
+    def make_start() -> dict[str, bool]:
+        return {"queued": True}
+
+    @app.post("/account/agent/key")
+    def agent_key() -> dict[str, bool]:
+        return {"made": True}
+
+    @app.post("/agent/hello")
+    def agent_hello() -> dict[str, bool]:
+        # The agent router does its own key check; the cookie gate stays out.
+        return {"hello": True}
 
     with TestClient(app, follow_redirects=False) as test_client:
         yield test_client
@@ -198,3 +213,32 @@ def test_the_session_cookie_stays_usable_on_the_local_plain_http_address(
 ) -> None:
     response = client.post("/login", data={"email": ADMIN, "password": PASSWORD, "next": "/board"})
     assert "secure" not in response.headers["set-cookie"].lower()
+
+
+def test_a_maker_may_press_on_the_make_page_and_his_pc_page(client: TestClient) -> None:
+    assert _sign_in(client, MAKER) == 303
+    assert client.get("/board").status_code == 200
+    assert client.post("/make/start").status_code == 200
+    assert client.post("/account/agent/key").status_code == 200
+
+
+def test_a_maker_may_not_press_the_board(client: TestClient) -> None:
+    _sign_in(client, MAKER)
+    assert client.post("/board/press").status_code == 403
+
+
+def test_a_member_may_not_press_on_the_make_page(client: TestClient) -> None:
+    _sign_in(client, MEMBER)
+    assert client.post("/make/start").status_code == 403
+    assert client.post("/account/agent/key").status_code == 403
+
+
+def test_agent_paths_skip_the_cookie_gate(client: TestClient) -> None:
+    # Signed out, no cookie: the agent proves itself with its PC key instead.
+    assert client.post("/agent/hello").status_code == 200
+
+
+def test_a_lookalike_of_a_maker_path_is_not_a_maker_path(client: TestClient) -> None:
+    _sign_in(client, MAKER)
+    assert client.post("/make").status_code in (403, 404, 405)
+    assert client.post("/makeover/start").status_code == 403

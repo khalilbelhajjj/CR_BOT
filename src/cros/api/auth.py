@@ -17,8 +17,14 @@ What each role may do:
   ``CROS_CONTROL_OPERATOR_IDS`` still apply on top: signing in is who you are,
   the control plane still decides what a press may do.
 - ``member`` - every page, read-only. Any request that is not a read is
-  refused here, before it reaches a route. Members get actions of their own
-  when campaigns can be assigned to them, and not by accident before.
+  refused here, before it reaches a route.
+- ``maker`` - a friend whose PC makes videos (2026-11-27): every page to
+  read, and presses on two only - the Make-a-video page and his own PC's
+  connection. Everything else he presses is refused here, like a member.
+
+``/agent/*`` is not behind the cookie at all. Those routes are called by the
+program on a maker's PC, which proves itself with its PC key on every request
+(``agent_api``); a cookie would be the wrong credential for a program.
 """
 
 from __future__ import annotations
@@ -53,6 +59,10 @@ COOKIE: Final = "cros_session"
 _OPEN_PATHS: Final = frozenset({"/health", "/ready", "/login", "/favicon.ico"})
 #: The one write a member may make.
 _MEMBER_WRITES: Final = frozenset({"/logout"})
+#: Where a maker may press, as path prefixes: the Make-a-video page and his PC.
+_MAKER_WRITE_PREFIXES: Final = ("/make/", "/account/agent/")
+#: Called by the agent with its PC key, never with a cookie.
+_AGENT_PREFIX: Final = "/agent/"
 _READS: Final = frozenset({"GET", "HEAD", "OPTIONS"})
 
 #: Ten wrong passwords for one address from one client in fifteen minutes, and
@@ -110,7 +120,7 @@ def _too_many(key: str, now: float) -> bool:
 async def gate(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
     """Let through a signed-in user; send everybody else to sign in."""
     path = request.url.path
-    if path in _OPEN_PATHS:
+    if path in _OPEN_PATHS or path.startswith(_AGENT_PREFIX):
         return await call_next(request)
 
     user = None
@@ -131,7 +141,7 @@ async def gate(request: Request, call_next: Callable[[Request], Awaitable[Respon
         target = path + (f"?{request.url.query}" if request.url.query else "")
         return RedirectResponse(f"/login?next={quote(target)}", status_code=303)
 
-    if request.method not in _READS and not user.is_admin and path not in _MEMBER_WRITES:
+    if request.method not in _READS and not _may_write(user, path):
         return JSONResponse({"detail": "Your account can look but not change anything."}, 403)
 
     request.state.user = user
@@ -243,3 +253,9 @@ def logout() -> Response:
     response = RedirectResponse("/login", status_code=303)
     response.delete_cookie(COOKIE, path="/")
     return response
+
+
+def _may_write(user: users.SignedIn, path: str) -> bool:
+    if user.is_admin or path in _MEMBER_WRITES:
+        return True
+    return user.is_maker and path.startswith(_MAKER_WRITE_PREFIXES)
