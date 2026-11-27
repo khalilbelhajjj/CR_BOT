@@ -318,6 +318,14 @@ def test_audio_normalisation_uses_the_policy_target(
     _render(storage, policy, runner, plan=plan)
 
     assert f"loudnorm=I={policy.encode.loudness_target_lufs}" in runner.chain("-af")
+    # loudnorm hands on frames whose timestamps step by one sample: two
+    # clips shipped declaring 6.6s and 8.2s of sound over 22s and 30s of
+    # picture, and players stuttered. Resampled and re-stamped right after it.
+    assert runner.chain("-af").endswith(
+        f",aresample={policy.encode.audio_sample_rate_hz},"
+        f"aformat=sample_fmts=fltp:sample_rates={policy.encode.audio_sample_rate_hz}"
+        ":channel_layouts=stereo,asetpts=N/SR/TB"
+    )
 
 
 def test_a_watermark_becomes_a_second_input_and_an_overlay(
@@ -465,6 +473,11 @@ def test_an_assembly_normalises_its_audio_inside_the_graph(
     argv = runner.render_argv
     assert "-af" not in argv
     assert "loudnorm=I=-14.0" in runner.chain("-filter_complex")
+    assert (
+        f"LRA=11,aresample={policy.encode.audio_sample_rate_hz},aformat=sample_fmts=fltp:"
+        f"sample_rates={policy.encode.audio_sample_rate_hz}:channel_layouts=stereo,"
+        "asetpts=N/SR/TB[anorm]" in runner.chain("-filter_complex")
+    )
 
 
 # =============================================================================

@@ -349,7 +349,7 @@ class FfmpegRenderer:
         # stream. See ``_assembly_args``.
         audio = None if plan.assembled else _first_normalise(plan)
         if audio is not None:
-            argv += ["-af", f"loudnorm=I={audio.target_lufs}:TP=-1.5:LRA=11"]
+            argv += ["-af", _loudnorm(audio.target_lufs, encode.audio_sample_rate_hz)]
 
         argv += [
             "-c:v",
@@ -520,7 +520,8 @@ class FfmpegRenderer:
             # loudness target is the same one; only where it is applied moves.
             normalise = _first_normalise(plan)
             if normalise is not None:
-                segments.append(f"[acat]loudnorm=I={normalise.target_lufs}:TP=-1.5:LRA=11[anorm]")
+                rate = self._policy.encode.audio_sample_rate_hz
+                segments.append(f"[acat]{_loudnorm(normalise.target_lufs, rate)}[anorm]")
                 audio_label = "[anorm]"
         else:
             segments.append(f"{joined}concat=n={count}:v=1:a=0[vcat]")
@@ -1846,6 +1847,29 @@ def _first_overlay(plan: RenderPlan) -> Overlay | None:
 
 def _first_normalise(plan: RenderPlan) -> NormaliseAudio | None:
     return next((op for op in plan.ops if isinstance(op, NormaliseAudio)), None)
+
+
+def _loudnorm(target_lufs: object, sample_rate_hz: int) -> str:
+    """The loudness pass, and the re-stamp it needs to leave valid audio.
+
+    loudnorm hands on frames whose timestamps step by a single sample, and the
+    muxer writes them as they are: two Momma Dee clips (2026-11-14) declared
+    6.6s and 8.2s of sound over 22s and 30s of picture, 821 of 1420 packets one
+    sample apart, and players stuttered. Resampling and numbering the samples
+    again right after it gives every packet its real place; reproduced on the
+    source, 120 irregular steps in 525 packets fell to 2.
+
+    ``aformat`` pins what ``aresample`` hands on. Without it the image's FFmpeg
+    5.1 could not choose a channel layout between ``aresample`` and
+    ``asetpts`` when the watermark's input re-initialised the graph, and the
+    whole render was refused.
+    """
+    return (
+        f"loudnorm=I={target_lufs}:TP=-1.5:LRA=11,"
+        f"aresample={sample_rate_hz},"
+        f"aformat=sample_fmts=fltp:sample_rates={sample_rate_hz}:channel_layouts=stereo,"
+        "asetpts=N/SR/TB"
+    )
 
 
 def _encoder(codec: str, table: dict[str, str], kind: str) -> str:
