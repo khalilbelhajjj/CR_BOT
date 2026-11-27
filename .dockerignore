@@ -17,3 +17,7 @@ tmp/
 !.env.example
 *.md
 !README.md
+
+# Local working media and renders: never copied into the image, 13 GB of build context
+data/
+output/
