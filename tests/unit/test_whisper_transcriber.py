@@ -95,6 +95,7 @@ class StubModel:
         beam_size: int,
         vad_filter: bool,
         word_timestamps: bool,
+        condition_on_previous_text: bool = True,
     ) -> tuple[Iterable[StubSegment], StubInfo]:
         self.seen_path = audio
         self.seen_bytes = Path(audio).read_bytes()
@@ -103,6 +104,7 @@ class StubModel:
             "beam_size": beam_size,
             "vad_filter": vad_filter,
             "word_timestamps": word_timestamps,
+            "condition_on_previous_text": condition_on_previous_text,
         }
         if self.fail_with is not None:
             raise self.fail_with
@@ -161,6 +163,12 @@ def test_the_request_decides_the_decoding_options() -> None:
         # on, so they are asked for on every call rather than configured on
         # some of them. A caller cannot turn them off, which is the point.
         "word_timestamps": True,
+        # Also not a request option. Conditioned on its own previous output,
+        # whisper kept the lowercase, unpunctuated style of one passage for
+        # the rest of a 30-minute stream (6 sentence ends in 23,837 chars), so
+        # no beat could start or end on a sentence. Each window alone came out
+        # punctuated: 63 sentence ends in three minutes of the same audio.
+        "condition_on_previous_text": False,
     }
 
 

@@ -119,6 +119,7 @@ class WhisperModel(Protocol):
         beam_size: int,
         vad_filter: bool,
         word_timestamps: bool,
+        condition_on_previous_text: bool,
     ) -> tuple[Iterable[WhisperSegment], WhisperInfo]: ...
 
 
@@ -202,6 +203,14 @@ class WhisperTranscriber:
                     # produces clips with static captions and untrimmed pauses,
                     # which is a worse failure than being slower.
                     word_timestamps=True,
+                    # Off, and also a decision. Conditioned on its own previous
+                    # output, whisper carried one passage's lowercase,
+                    # unpunctuated style through the rest of a 30-minute stream
+                    # (6 sentence ends in 23,837 chars), and a beat has to
+                    # start and end on a sentence, so the source indexed no
+                    # moment at all. The same audio decoded window by window
+                    # came out punctuated: 63 sentence ends in three minutes.
+                    condition_on_previous_text=False,
                 )
                 # faster-whisper decodes lazily: the generator is where the
                 # work actually happens, so it is consumed inside the guard
