@@ -126,6 +126,11 @@ class Campaign(Base):
     extra: Mapped[dict[str, Any]] = mapped_column(
         JSONB, nullable=False, server_default=text("'{}'::jsonb")
     )
+    #: Who makes this campaign's videos, when that is a friend's PC rather than
+    #: this one (2026-11-27). Null is the operator's own machine, as before.
+    maker_id: Mapped[uuid.UUID | None] = mapped_column(
+        PgUUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
+    )
     created_at: Mapped[datetime] = created_at_column()
     updated_at: Mapped[datetime] = updated_at_column()
 
@@ -1182,7 +1187,7 @@ class User(Base):
     """
 
     __tablename__ = "users"
-    __table_args__ = (CheckConstraint("role IN ('admin', 'member')", name="role"),)
+    __table_args__ = (CheckConstraint("role IN ('admin', 'member', 'maker')", name="role"),)
 
     id: Mapped[uuid.UUID] = pk_column()
     email: Mapped[str] = mapped_column(String(254), nullable=False, unique=True)
@@ -1194,6 +1199,60 @@ class User(Base):
     last_login_at: Mapped[datetime | None] = timestamp_column()
     created_at: Mapped[datetime] = created_at_column()
     updated_at: Mapped[datetime] = updated_at_column()
+
+
+class Agent(Base):
+    """A friend's PC that makes the videos of the campaigns its owner makes.
+
+    The key is shown once when it is made and only its SHA-256 is kept. A
+    revoked agent keeps its row, so the calls it answered still say who
+    answered them.
+    """
+
+    __tablename__ = "agents"
+
+    id: Mapped[uuid.UUID] = pk_column()
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    name: Mapped[str] = mapped_column(String(80), nullable=False)
+    key_sha256: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    capabilities: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    last_seen_at: Mapped[datetime | None] = timestamp_column()
+    revoked_at: Mapped[datetime | None] = timestamp_column()
+    created_at: Mapped[datetime] = created_at_column()
+
+
+class AgentCall(Base):
+    """One port call a worker handed to an agent, and its answer.
+
+    ``queued`` until the agent takes it, ``claimed`` while it works, then
+    ``done`` with a result or ``failed`` with the sentence why. ``lease_s`` is
+    how long a claimed call may stay unanswered before the waiting worker
+    treats the PC as gone.
+    """
+
+    __tablename__ = "agent_calls"
+    __table_args__ = (
+        CheckConstraint("state IN ('queued', 'claimed', 'done', 'failed')", name="state"),
+        Index("ix_agent_calls_agent_state_created", "agent_id", "state", "created_at"),
+    )
+
+    id: Mapped[uuid.UUID] = pk_column()
+    agent_id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True), ForeignKey("agents.id", ondelete="CASCADE"), nullable=False
+    )
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    request: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    state: Mapped[str] = mapped_column(String(16), nullable=False, default="queued")
+    result: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    error: Mapped[str | None] = mapped_column(Text)
+    lease_s: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = created_at_column()
+    claimed_at: Mapped[datetime | None] = timestamp_column()
+    finished_at: Mapped[datetime | None] = timestamp_column()
 
 
 class IdempotencyRecord(Base):

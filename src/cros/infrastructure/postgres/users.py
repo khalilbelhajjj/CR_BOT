@@ -28,7 +28,9 @@ from cros.infrastructure.security.passwords import (
 
 ADMIN: Final = "admin"
 MEMBER: Final = "member"
-ROLES: Final = (ADMIN, MEMBER)
+#: A friend whose PC makes the videos of the campaigns he makes (2026-11-27).
+MAKER: Final = "maker"
+ROLES: Final = (ADMIN, MEMBER, MAKER)
 
 # Spent on an unknown e-mail so that "no such user" and "wrong password" take
 # the same time, and the login form cannot be used to list who has an account.
@@ -47,6 +49,10 @@ class SignedIn:
     @property
     def is_admin(self) -> bool:
         return self.role == ADMIN
+
+    @property
+    def is_maker(self) -> bool:
+        return self.role == MAKER
 
 
 def _view(user: User) -> SignedIn:
