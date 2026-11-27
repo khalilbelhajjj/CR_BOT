@@ -149,7 +149,14 @@ friend's PC) misread this and was removed. Do not bring it back.
 Order agreed: (1) sign-in, (2) put it online over HTTPS, (3) a job queue and a
 packaged agent for friends' PCs, (4) assignment and a boss view.
 
-**(2), the free way, is built and not yet opened (2026-11-05).** No rented
+**(2), the free way, opened on 2026-11-27 for a friend with an `admin`
+account (the operator's choice).** Stack rebuilt on `53c778e` first (gate
+3541 passed / 1 skipped; the new loudnorm, whisper and staging code checked
+inside `api` and `worker`). Probed through the tunnel: `/health` 200, `/board`
+303 to `/login?next=/board`, `/board.json` 401, `/login` renders. The Secure
+cookie over HTTPS was not probed live (needs a sign-in); the integration test
+covers it. The address is whatever `docker compose logs tunnel` prints now -
+it changed if the tunnel restarted. No rented
 server: a Cloudflare quick tunnel from this PC (`tunnel` service, profile
 `public`, no account, no router port). The session cookie is now `Secure`
 whenever the visitor came over HTTPS (`x-forwarded-proto`), and stays usable
@@ -166,8 +173,7 @@ Limits, stated: the address changes every time the tunnel starts (a fixed one
 needs a domain on a free Cloudflare account, a named tunnel and its token in
 `.env`); it is up only while this PC is; a `member` can read every page and
 press nothing; the login throttle keys on e-mail, since behind the tunnel
-every visitor has the tunnel's address. Never probed from outside - the agent
-was not allowed to open the tunnel.
+every visitor has the tunnel's address. The friend account is made by the operator (the password is typed).
 
 **(1) is done and live (2026-10-22, `651cefd`).** Every page wants a signed-in
 user; `admin` does everything, `member` reads only. Accounts are made with
