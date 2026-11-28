@@ -27,6 +27,8 @@ venv/
 htmlcov/
 dist/
 build/
+# CROS-Agent's build venv, PyInstaller work folder and FFmpeg download
+.agent-build/
 
 # Data / media / backups (never in git)
 #

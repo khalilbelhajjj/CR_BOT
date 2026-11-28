@@ -20,14 +20,16 @@ dashboard, so another site cannot make or revoke a key in a signed-in tab.
 from __future__ import annotations
 
 import html
+import os
 import secrets
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Header, HTTPException, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel, Field
 
 from cros.api.board import _BASE_CSS, _NAV_CSS, TOKEN_HEADER, _nav, board_token
@@ -39,6 +41,18 @@ from cros.infrastructure.postgres.session import session_scope
 router = APIRouter(tags=["account"])
 
 PAGE_PATH = "/account/agent"
+NOT_BUILT = (
+    "CROS-Agent has not been built yet. The operator builds it once on his PC with "
+    "scripts\\build_agent.ps1, and the download appears here."
+)
+
+
+def agent_zip() -> Path:
+    """Where the built program is: ``CROS_AGENT_ZIP``, else ``dist`` under the
+    working folder - the repository on the host, ``/app`` in the container,
+    which mounts the host's ``dist`` read-only."""
+    configured = os.environ.get("CROS_AGENT_ZIP")
+    return Path(configured) if configured else Path.cwd() / "dist" / "CROS-Agent.zip"
 
 
 class KeyRequest(BaseModel):
@@ -101,6 +115,16 @@ def agent_page(request: Request) -> HTMLResponse:
         rows = agents.listing(session, user_id=None if viewer.is_admin else viewer.user_id)
         views = [_view(agent, owner, now=now) for agent, owner in rows]
     return HTMLResponse(_page(views, viewer=viewer, now=now))
+
+
+@router.get(f"{PAGE_PATH}/download")
+def download(request: Request) -> FileResponse:
+    """The program a maker runs on his PC, as the zip the build script made."""
+    _viewer(request)
+    built = agent_zip()
+    if not built.is_file():
+        raise HTTPException(status_code=404, detail=NOT_BUILT)
+    return FileResponse(built, media_type="application/zip", filename="CROS-Agent.zip")
 
 
 @router.post(f"{PAGE_PATH}/key")
@@ -193,10 +217,21 @@ def _row(view: PcView, *, viewer: users.SignedIn, now: datetime) -> str:
 def _maker_steps() -> str:
     return """<ol class="steps">
   <li>Make a key below and copy it - it is shown once.</li>
-  <li>Download CROS-Agent, unzip it and start <code>CROS-Agent.exe</code>.</li>
+  <li>Download CROS-Agent (below), unzip it and start <code>CROS-Agent.exe</code>.</li>
   <li>Paste the dashboard link and the key when it asks. The window then says it is connected,
     and this page shows the PC <em>online</em>.</li>
 </ol>"""
+
+
+def _download() -> str:
+    built = agent_zip()
+    if not built.is_file():
+        return f'<p class="build">{_e(NOT_BUILT)}</p>'
+    size = built.stat().st_size / 1024**2
+    return (
+        '<p class="download"><a class="button" href="/account/agent/download" '
+        f"download>Download CROS-Agent</a> <span>zip, {size:.0f} MB, for Windows</span></p>"
+    )
 
 
 def _key_form() -> str:
@@ -231,6 +266,12 @@ _PAGE_CSS = """
   code{font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:.85rem;
     background:var(--field);border:1px solid var(--rule);border-radius:.3rem;padding:.1rem .4rem;
     color:var(--ink);overflow-wrap:anywhere}
+  .download{margin:0 0 1.6rem;display:flex;flex-wrap:wrap;gap:.6rem 1rem;align-items:center}
+  .download span{color:var(--soft);font-size:.85rem}
+  a.button{display:inline-block;font-weight:500;border-radius:.6rem;padding:.55rem 1rem;
+    border:1px solid var(--accent);background:var(--accentbg);color:var(--accent);
+    text-decoration:none}
+  .build{margin:0 0 1.6rem;color:var(--wait);font-size:.9rem}
   form.make{margin:0 0 1.4rem}
   form.make label{display:block;font-size:.8rem;color:var(--soft);margin-bottom:.3rem}
   .line{display:flex;gap:.6rem;flex-wrap:wrap}
@@ -374,6 +415,7 @@ def _page(views: list[PcView], *, viewer: users.SignedIn, now: datetime) -> str:
 <h1>{_e(title)}</h1>
 <p class="lede">{_e(lede)}</p>
 {_maker_steps() if viewer.is_maker else ""}
+{_download() if may_make else ""}
 {_key_form() if may_make else ""}
 <h2>{_e(heading)}</h2>
 {listing}

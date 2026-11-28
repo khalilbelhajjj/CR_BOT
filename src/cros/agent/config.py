@@ -136,13 +136,19 @@ def tools(root: Path | None = None) -> Tools:
         font_path=os.environ.get("CROS_FFMPEG_FONT_PATH")
         or _first(
             base / "fonts" / "DejaVuSans-Bold.ttf",
+            base / "fonts" / "arialbd.ttf",
             windows_fonts / "arialbd.ttf",
             Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
         ),
-        caption_font=os.environ.get("CROS_CAPTION_FONT") or "DejaVu Sans",
+        # Every Windows PC has Arial for the captions; DejaVu is what the
+        # server's container has, and what a Linux PC most likely has.
+        caption_font=os.environ.get("CROS_CAPTION_FONT")
+        or ("Arial" if os.name == "nt" else "DejaVu Sans"),
         yunet_model=os.environ.get("CROS_YUNET_MODEL_PATH")
         or _first(base / "models" / "face_detection_yunet_2023mar.onnx"),
         whisper_model=os.environ.get("CROS_WHISPER_MODEL") or "medium",
-        whisper_device=os.environ.get("CROS_WHISPER_DEVICE") or "auto",
+        # CPU unless told otherwise: "auto" picks any NVIDIA card, and on a PC
+        # without the CUDA libraries the transcription then cannot run at all.
+        whisper_device=os.environ.get("CROS_WHISPER_DEVICE") or "cpu",
         whisper_compute_type=os.environ.get("CROS_WHISPER_COMPUTE_TYPE") or "int8",
     )

@@ -126,6 +126,10 @@ services:
       # dashboard and the board are served from here - so it is reachable from
       # this machine and from the tailnet override, and from nowhere else.
       - "127.0.0.1:8000:8000"
+    volumes:
+      # The CROS-Agent zip scripts/build_agent.ps1 makes on this PC, served
+      # from the PCs page. Read-only: the page never writes it.
+      - ./dist:/app/dist:ro
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
       interval: 15s

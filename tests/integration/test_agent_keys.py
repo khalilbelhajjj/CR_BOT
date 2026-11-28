@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 from fastapi import FastAPI
@@ -206,3 +207,40 @@ def test_a_maker_revokes_his_pc_from_the_page(client: TestClient) -> None:
     )
     assert response.status_code == 200
     assert "revoked" in client.get("/account/agent").text.lower()
+
+
+# =============================================================================
+# The download (Task 10)
+# =============================================================================
+
+
+def test_the_page_offers_the_program_when_it_is_built(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    built = tmp_path / "CROS-Agent.zip"
+    built.write_bytes(b"PK\x03\x04 a stand-in zip")
+    monkeypatch.setattr(account, "agent_zip", lambda: built)
+    _sign_in(client, SAMI)
+
+    page = client.get("/account/agent").text
+    download = client.get("/account/agent/download")
+
+    assert 'href="/account/agent/download"' in page
+    assert download.status_code == 200
+    assert download.content == b"PK\x03\x04 a stand-in zip"
+    assert "CROS-Agent.zip" in download.headers["content-disposition"]
+
+
+def test_without_a_build_the_page_says_so_instead_of_a_dead_link(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(account, "agent_zip", lambda: tmp_path / "missing.zip")
+    _sign_in(client, SAMI)
+
+    page = client.get("/account/agent").text
+    download = client.get("/account/agent/download")
+
+    assert 'href="/account/agent/download"' not in page
+    assert "not been built" in page
+    assert download.status_code == 404
+    assert "not been built" in download.json()["detail"]
