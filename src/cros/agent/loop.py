@@ -17,6 +17,7 @@ away would be the one thing nobody wants it to do.
 from __future__ import annotations
 
 import threading
+import time
 import traceback
 from collections.abc import Callable
 from typing import Any, Final
@@ -29,6 +30,10 @@ from cros.core.errors import CrosError, ProviderUnavailableError
 
 HELLO_EVERY_S: Final = 30.0
 MAX_BACKOFF_S: Final = 60.0
+#: How often an answer is sent again before it is given up on. A render's
+#: answer lost to one dropped connection would otherwise wait out a
+#: thirty-minute lease and be rendered again.
+ANSWER_ATTEMPTS: Final = 6
 #: Longer than the server's 25 s hold, so an empty poll ends with a 204.
 _POLL_TIMEOUT: Final = httpx.Timeout(connect=15.0, read=40.0, write=40.0, pool=15.0)
 
@@ -59,6 +64,7 @@ class Agent:
         self._headers = {"Authorization": f"Bearer {config.key}"}
         self._unreachable = False
         self._lock = threading.Lock()
+        self._pause: Callable[[float], None] = time.sleep
 
     # -- talking to the server ----------------------------------------------
 
@@ -101,9 +107,23 @@ class Agent:
         call_id, kind = str(call["id"]), str(call["kind"])
         self._say(f"Working: {_KIND_WORDS.get(kind, kind)} ...")
         answer = self._run(kind, call.get("request") or {})
-        self._post(f"/agent/calls/{call_id}", json=answer).raise_for_status()
+        self._answer(call_id, answer)
         self._say("Done." if "result" in answer else f"Could not: {answer['error']}")
         return True
+
+    def _answer(self, call_id: str, answer: dict[str, Any]) -> None:
+        """Send the answer, again after a blip, up to :data:`ANSWER_ATTEMPTS` times."""
+        wait = 1.0
+        for attempt in range(1, ANSWER_ATTEMPTS + 1):
+            try:
+                self._post(f"/agent/calls/{call_id}", json=answer).raise_for_status()
+                return
+            except httpx.TransportError:
+                if attempt == ANSWER_ATTEMPTS:
+                    raise
+                self._lost()
+                self._pause(wait)
+                wait = min(wait * 2, MAX_BACKOFF_S)
 
     def _run(self, kind: str, request: dict[str, Any]) -> dict[str, Any]:
         try:

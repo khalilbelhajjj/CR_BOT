@@ -183,3 +183,30 @@ def test_a_new_link_on_the_command_line_replaces_the_saved_one(tmp_path: Path) -
 
     assert made.server == "https://new.trycloudflare.com"
     assert agent_config.load(path) == made
+
+
+def test_an_answer_lost_to_a_blip_is_sent_again_rather_than_thrown_away() -> None:
+    """A twenty-minute render whose answer hit a dropped connection would be
+    redone after a thirty-minute lease; the answer is retried instead."""
+
+    class Blinking(Server):
+        def __init__(self) -> None:
+            super().__init__()
+            self.answer_attempts = 0
+
+        def __call__(self, request: httpx.Request) -> httpx.Response:
+            if request.url.path.startswith("/agent/calls/"):
+                self.answer_attempts += 1
+                if self.answer_attempts < 3:
+                    raise httpx.ConnectError("connection reset", request=request)
+            return super().__call__(request)
+
+    server, said, waits = Blinking(), [], []
+    agent = _agent(server, StubExecutor({"size": 7}), said)
+    agent._pause = waits.append  # type: ignore[method-assign]
+
+    assert agent.work_once() is True
+
+    assert server.answers == {"c-1": {"result": {"size": 7}}}
+    assert server.answer_attempts == 3
+    assert waits == [1.0, 2.0]
