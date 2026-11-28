@@ -55,14 +55,18 @@ case "$ROLE" in
         # "medium" in 30 minutes on this line, then the task was killed and the
         # asset never transcribed. The download resumes where it stopped, and
         # does nothing once the weights are in the whisper-models volume.
-        (python -c "import os; from faster_whisper import download_model; download_model(os.environ.get('CROS_WHISPER_MODEL') or 'medium')" >/dev/null 2>&1 \
-            && log "transcription weights ready" \
-            || log "transcription weights not fetched; the first transcription will try") &
+        # Not for the worker that only serves makers' PCs (cros.remote): their
+        # transcription runs on the PC, and this one has no weights volume.
+        if [ "${CROS_WORKER_QUEUES:-}" != "cros.remote" ]; then
+            (python -c "import os; from faster_whisper import download_model; download_model(os.environ.get('CROS_WHISPER_MODEL') or 'medium')" >/dev/null 2>&1 \
+                && log "transcription weights ready" \
+                || log "transcription weights not fetched; the first transcription will try") &
+        fi
         log "starting celery worker"
         exec celery -A cros.infrastructure.workers.celery_app:celery_app worker \
             --loglevel=INFO \
             --concurrency="${CROS_WORKER_CONCURRENCY:-2}" \
-            --queues="cros.default,cros.critical,cros.media" \
+            --queues="${CROS_WORKER_QUEUES:-cros.default,cros.critical,cros.media}" \
             "$@"
         ;;
 

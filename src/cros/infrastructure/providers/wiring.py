@@ -670,42 +670,63 @@ def configure_content_from_settings(settings: Settings | None = None) -> None:
     # One storage client for both. The transcriber reads the media back out of
     # the bucket the ingest step wrote it into, and the renderer writes the clip
     # into the same one - three users of one adapter, not three adapters.
+    # Every media adapter is routed: the one below for an ordinary campaign,
+    # the maker's PC for a campaign somebody makes (``cros.infrastructure.
+    # remote``). Unbound - every task that is not a maker's - it is exactly
+    # the adapter it wraps.
+    from cros.infrastructure.remote.adapters import (
+        routed_loudness,
+        routed_renderer,
+        routed_scanner,
+        routed_text,
+        routed_transcriber,
+    )
+
     storage = S3Storage(resolved)
     asset_tasks.configure_content(
         storage=storage,
         fetcher=HttpMediaFetcher(),
-        transcriber=WhisperTranscriber(
-            storage=storage,
-            model_size=resolved.whisper_model,
-            device=resolved.whisper_device,
-            compute_type=resolved.whisper_compute_type,
-            language=resolved.whisper_language or None,
+        transcriber=routed_transcriber(
+            WhisperTranscriber(
+                storage=storage,
+                model_size=resolved.whisper_model,
+                device=resolved.whisper_device,
+                compute_type=resolved.whisper_compute_type,
+                language=resolved.whisper_language or None,
+            )
         ),
         # The same probe the renderer uses for punch-ins, wired here as well
         # because it is what decides *which detector* an asset gets: footage
         # nobody speaks over is cut on its soundtrack instead of its
         # transcript. Unwired, every such asset indexes empty and makes no
         # clips - silently, which is how this went unnoticed.
-        loudness=FfmpegLoudnessProbe(storage=storage, ffmpeg_path=resolved.ffmpeg_path),
+        loudness=routed_loudness(
+            FfmpegLoudnessProbe(storage=storage, ffmpeg_path=resolved.ffmpeg_path)
+        ),
     )
     scanner, scanner_name = build_salience_scanner(storage, resolved)
     text, text_name = build_text_scanner(storage, resolved)
     clip_tasks.configure_clips(
-        renderer=FfmpegRenderer(
-            storage=storage,
-            policy=load_render_policy(),
-            ffmpeg_path=resolved.ffmpeg_path,
-            ffprobe_path=resolved.ffprobe_path,
-            font_path=resolved.ffmpeg_font_path or None,
-            caption_font=resolved.caption_font,
+        renderer=routed_renderer(
+            FfmpegRenderer(
+                storage=storage,
+                policy=load_render_policy(),
+                ffmpeg_path=resolved.ffmpeg_path,
+                ffprobe_path=resolved.ffprobe_path,
+                font_path=resolved.ffmpeg_font_path or None,
+                caption_font=resolved.caption_font,
+            ),
+            storage,
         ),
         # Wired here and not left optional in practice, because an adapter
         # nobody wires is an adapter that does not exist - this codebase has
         # met that six times. Both need the same FFmpeg and the same bucket the
         # renderer beside them uses, and nothing else.
-        scanner=scanner,
-        loudness=FfmpegLoudnessProbe(storage=storage, ffmpeg_path=resolved.ffmpeg_path),
-        text=text,
+        scanner=routed_scanner(scanner),
+        loudness=routed_loudness(
+            FfmpegLoudnessProbe(storage=storage, ffmpeg_path=resolved.ffmpeg_path)
+        ),
+        text=routed_text(text),
     )
     logger.info(
         "content.configured",

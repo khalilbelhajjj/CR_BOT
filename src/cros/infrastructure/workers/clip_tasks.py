@@ -49,7 +49,7 @@ from cros.core.domain.enums import AssetState, ClipState, ContentType
 from cros.core.domain.events import Actor, EventType
 from cros.core.domain.rules_spec import ContentConstraints
 from cros.core.economics.budget import BudgetVerdict, check_render_budget
-from cros.core.errors import CrosError
+from cros.core.errors import AgentOfflineError, CrosError
 from cros.core.logging import get_logger
 from cros.core.policies import (
     EconomicPolicy,
@@ -1126,6 +1126,8 @@ def _zoom_path_for(
         envelope = loudness.envelope(
             source.storage_key, start_s=span.start_s, end_s=span.end_s
         ).result
+    except AgentOfflineError:
+        raise
     except CrosError as exc:
         # Warned rather than raised, exactly as a failed salience scan is: the
         # clip is fine and its frame will hold, and what is not fine is a
@@ -1184,6 +1186,8 @@ def _text_runs_for(
                 frames=policy.text.frames,
             )
         ).result
+    except AgentOfflineError:
+        raise
     except CrosError as exc:
         logger.warning(
             "clip.text_scan_failed",
@@ -1230,6 +1234,10 @@ def _crop_path_for(
                 window_ratio=window,
             )
         ).result
+    except AgentOfflineError:
+        # Not a measurement that failed: the maker's PC that makes it is gone.
+        # A centred crop now would be a worse video nobody chose.
+        raise
     except CrosError as exc:
         # Warned rather than raised. The clip is fine and will be centred; what
         # is not fine is a render failing over a measurement it does not need.
@@ -1263,6 +1271,8 @@ def _measure_source(renderer: VideoRenderer, source: SourceMedia) -> SourceMedia
     """
     try:
         probe = renderer.probe(source.storage_key).result
+    except AgentOfflineError:
+        raise
     except CrosError as exc:
         logger.warning("clip.source_probe_failed", storage_key=source.storage_key, error=str(exc))
         return source

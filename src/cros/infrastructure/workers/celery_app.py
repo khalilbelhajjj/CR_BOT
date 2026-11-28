@@ -22,6 +22,7 @@ Delivery settings and why each one is what it is:
 
 from __future__ import annotations
 
+from contextvars import Token
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
@@ -112,10 +113,17 @@ def create_celery_app() -> Celery:
         task_soft_time_limit=1800,
         task_time_limit=2100,
         task_default_queue="cros.default",
-        task_routes={
-            "cros.critical.*": {"queue": "cros.critical"},
-            "cros.media.*": {"queue": "cros.media"},
-        },
+        # A maker's media task first (2026-11-27): it goes to the queue a
+        # worker of its own consumes, so a render waiting on a friend's laptop
+        # never holds a slot the rest of CROS runs in. Everything else falls
+        # through to the patterns, as before.
+        task_routes=(
+            _route_maker_tasks,
+            {
+                "cros.critical.*": {"queue": "cros.critical"},
+                "cros.media.*": {"queue": "cros.media"},
+            },
+        ),
     )
     # Lazy on purpose: ``force=True`` would import ``workers.tasks`` while this
     # module is still initialising, and tasks.py imports ``celery_app`` back.
@@ -289,7 +297,57 @@ def _beat_schedule(settings: Settings) -> dict[str, dict[str, Any]]:
     return schedule
 
 
+def _route_maker_tasks(
+    name: str, args: Any, kwargs: Any, options: Any, task: Any = None, **_kw: Any
+) -> dict[str, str] | None:
+    """Celery router: a maker's media task to ``cros.remote``, anything else on."""
+    from cros.infrastructure.remote.routing import route_task
+
+    return route_task(name, args or (), kwargs or {})
+
+
 celery_app = create_celery_app()
+
+#: The binding each running task holds, by task id, until its postrun.
+_maker_bindings: dict[str, Token[Any]] = {}
+
+
+@task_prerun.connect
+def _bind_maker_pc(
+    task_id: str | None = None,
+    task: object = None,
+    args: Any = None,
+    kwargs: Any = None,
+    **_kwargs: object,
+) -> None:
+    """Bind the maker's PC a media task's work runs on, for that task only.
+
+    Decided by the campaign, not by the queue the task arrived on. A lookup
+    that fails binds *offline* rather than *here*: a maker's video made on
+    the operator's PC because a query failed is the silent fallback this
+    whole design refuses.
+    """
+    from cros.infrastructure.remote import routing
+
+    name = getattr(task, "name", None)
+    if not task_id or name not in routing.MEDIA_TASKS:
+        return
+    try:
+        binding = routing.binding_for_task(name, args or (), kwargs or {})
+    except Exception as exc:  # a signal handler must not raise
+        logger.warning("remote.bind_failed", task=name, error=str(exc))
+        binding = routing.Offline(f"Could not tell which PC makes this video: {exc}")
+    if binding is not None:
+        _maker_bindings[task_id] = routing.bound_agent.set(binding)
+
+
+@task_postrun.connect
+def _unbind_maker_pc(task_id: str | None = None, **_kwargs: object) -> None:
+    from cros.infrastructure.remote import routing
+
+    token = _maker_bindings.pop(task_id or "", None)
+    if token is not None:
+        routing.bound_agent.reset(token)
 
 
 @setup_logging.connect

@@ -57,7 +57,7 @@ from cros.core.content.beats import detect_beats, with_judgement
 from cros.core.domain.enums import AssetState, ClipState
 from cros.core.domain.events import Actor, EventType
 from cros.core.domain.rules_spec import ContentConstraints
-from cros.core.errors import CrosError, ProviderUnavailableError
+from cros.core.errors import AgentOfflineError, CrosError, ProviderUnavailableError
 from cros.core.logging import get_logger
 from cros.core.policies import load_content_policy, load_render_policy
 from cros.core.policies.content_loader import ContentPolicy
@@ -759,6 +759,10 @@ def _detect(
             envelope = _loudness.envelope(
                 asset.storage_key, start_s=Decimal("0"), end_s=media_s
             ).result
+        except AgentOfflineError:
+            # The maker's PC is gone, not the measurement: falling back to the
+            # transcript detector would index this footage worse than it is.
+            raise
         except CrosError as exc:
             logger.warning("asset.loudness_probe_failed", asset_id=str(asset.id), error=str(exc))
         else:

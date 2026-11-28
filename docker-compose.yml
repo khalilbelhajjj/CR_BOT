@@ -161,6 +161,32 @@ services:
       # Wait for the API so migrations have run before any task touches a table.
       api: {condition: service_started}
 
+  # The tasks of a campaign a friend makes (2026-11-27). Their media work runs
+  # on his PC through CROS-Agent; this worker only queues each call and waits
+  # for the answer, so it is cheap - and kept apart so a render waiting on a
+  # laptop never holds one of the two slots above. The limits cover a
+  # transcription's lease (an hour) on a slow PC; the default 30 minutes would
+  # kill a wait the PC is still honouring.
+  worker-remote:
+    <<: *app-base
+    command: ["worker", "--soft-time-limit=4500", "--time-limit=4800"]
+    environment:
+      CROS_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-cros}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-cros}
+      CROS_REDIS_URL: redis://redis:6379/0
+      CROS_S3_ENDPOINT: http://minio:9000
+      CROS_WORKER_QUEUES: cros.remote
+      CROS_WORKER_CONCURRENCY: "4"
+      CROS_FFMPEG_FONT_PATH: /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf
+      CROS_CAPTION_FONT: DejaVu Sans
+      CROS_YUNET_MODEL_PATH: /app/models/face_detection_yunet_2023mar.onnx
+      CROS_WHISPER_DEVICE: cpu
+      CROS_WHISPER_COMPUTE_TYPE: int8
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      minio: {condition: service_healthy}
+      api: {condition: service_started}
+
   # The only thing in CROS that starts work nobody asked for. What it fires is
   # `_beat_schedule` in `celery_app.py`, and every entry there is absent unless
   # its own switch is on - so this service running is not the same claim as
