@@ -21,3 +21,7 @@ tmp/
 # Local working media and renders: never copied into the image, 13 GB of build context
 data/
 output/
+# CROS-Agent's build venv and the built program: the api reads dist/ through a
+# read-only mount, and neither belongs in the image.
+.agent-build/
+dist/

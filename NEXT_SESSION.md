@@ -5,6 +5,33 @@ trap and every measurement) is `docs/history/session-log-2026-08-to-10.md` -
 search it, do not read it top to bottom. Add to this page by replacing what is
 no longer true, not by stacking a new section on top.
 
+## Paused 2026-11-28 - the operator said "on termine demain" (maker-pc)
+
+Tasks 1-12 of `docs/superpowers/plans/2026-11-27-maker-pc.md` are committed on
+branch `maker-pc` (last `60332a3`); the ledger is
+`.superpowers/sdd/2026-11-27-maker-pc/progress.md` (every ruling is there).
+`dist\CROS-Agent.zip` is built (297 MB, from `60332a3`). **Not done yet, in order:**
+
+1. **Stack not rebuilt.** `docker compose build api worker-remote` was still
+   running at the pause; the running containers are the old code. Then
+   `docker compose up -d --no-deps api worker-remote`, and recreate `worker`
+   (and `beat`) only when `celery ... inspect active --timeout 15` prints the
+   literal `- empty -` - the sweeper runs every 10 min. Until `worker` is
+   recreated, `resume_maker` is unknown to it and a maker's Drive-link assets
+   are walked on this PC.
+2. **End-to-end on real data not run.** Scripts ready in the session scratchpad
+   were not kept; redo: a smoke maker + PC key + a test campaign (source
+   `maker-pc-smoke`) with a STORED copy of asset `01a17952-...` (55 s), start
+   `dist\CROS-Agent\CROS-Agent.exe --server http://127.0.0.1:8000 --key <key>`
+   with `APPDATA`/`LOCALAPPDATA` pointed at a temp folder, queue
+   `cros.critical.advance_asset`, expect INDEXED and every `agent_calls` row
+   `done`; then delete the smoke rows.
+3. **Full `.\scripts\check.ps1` alone** (nothing else using `cros_test`) - the
+   last full run was stopped at 16% because it overlapped a gate (one F, never
+   named). Per-task gates were `-Fast` + the task's integration files.
+4. Commit Task 13 (this file, `docs/FRIEND.md`, `.dockerignore`), then the
+   branch is ready for the operator to merge.
+
 ## Approve now makes the clips (2026-11-05, `604636e`)
 
 Operator: "si j'approuve une campagne il prend pas l'action et fais le video".
@@ -147,7 +174,47 @@ A first attempt the same day (a script that cloned the whole repo onto each
 friend's PC) misread this and was removed. Do not bring it back.
 
 Order agreed: (1) sign-in, (2) put it online over HTTPS, (3) a job queue and a
-packaged agent for friends' PCs, (4) assignment and a boss view.
+packaged agent for friends' PCs, (4) assignment and a boss view. All four exist
+now; (3) and (4) are described first below.
+
+**(3) and (4) exist since 2026-11-28 (branch `maker-pc`, plan
+`docs/superpowers/plans/2026-11-27-maker-pc.md`).** A friend gets a `maker`
+account (`docker compose exec api python -m cros.cli.users --add <email> --role maker`).
+A maker reads every page and presses on two only: **Make a video** (`/make`)
+and **PCs** (`/account/agent`). The videos of a campaign he makes are made on
+his PC by **CROS-Agent** (`cros.agent`), which he downloads from the PCs page,
+starts, and gives the dashboard link and his PC key (`docs/FRIEND.md`, in
+French, is what to send him).
+
+- **How it works.** The five media ports are routed (`cros.infrastructure.remote`).
+  A campaign with `maker_id` has its media tasks sent to queue `cros.remote`
+  (service `worker-remote`), and a `task_prerun` hook binds the maker's online
+  PC; each port call becomes an `agent_calls` row the PC long-polls
+  (`/agent/next`), runs with the same adapters, and answers. Media moves over
+  `/agent/media` with the PC key; a PC reads only what a call it holds names
+  and writes only its render's output. The step code did not change.
+- **PC off.** The step stops with *"<name>'s PC is offline ..."* and keeps its
+  state - never a centred crop or a worse detector instead. When the PC says
+  hello again after >90 s away, `cros.critical.resume_maker` queues the next
+  step of his assets and clips.
+- **The boss** sees every PC on the PCs page (and can revoke any key), and on
+  Make a video chooses per campaign who makes it: a maker, or this machine.
+- **The download** is `dist\CROS-Agent.zip`, built on this PC by
+  `.\scripts\build_agent.ps1` (venv in `.agent-build`, PyInstaller, FFmpeg
+  copied from winget's Gyan build) and served read-only to the `api` container
+  through the `./dist` mount. Rebuild it after a change to `cros.agent`, the
+  media adapters or the render policy. The transcription model is not in the
+  zip; faster-whisper downloads it on the PC's first transcription.
+- **Limits, stated.** The quick tunnel's address changes when it restarts: the
+  agent prints *"Cannot reach ... run CROS-Agent.exe --server <new link>"* and
+  keeps retrying. Cloudflare refuses request bodies over 100 MB on a free
+  tunnel, so a rendered clip over 100 MB cannot be uploaded through it (clips
+  are normally 10-60 MB); not probed live. The finished video plays through the
+  dashboard without Range support: it plays, and seeks only within what loaded.
+- **Not done this round:** downloading the source on the friend's PC (the
+  operator's PC fetches it; the agent downloads it once into its cache), the
+  model judge on the PC, publishing from the friend's accounts, a fixed address.
+
 
 **(2), the free way, opened on 2026-11-27 for a friend with an `admin`
 account (the operator's choice).** Stack rebuilt on `53c778e` first (gate
