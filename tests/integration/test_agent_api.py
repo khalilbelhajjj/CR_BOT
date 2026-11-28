@@ -16,11 +16,12 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from cros.api import agent_api, auth
+from cros.core.domain.enums import ContentType
 from cros.core.errors import ProviderUnavailableError
 from cros.infrastructure.fakes import InMemoryStorage
 from cros.infrastructure.postgres import agent_calls, agents, users
 from cros.infrastructure.postgres import session as session_module
-from cros.infrastructure.postgres.models import AgentCall, User
+from cros.infrastructure.postgres.models import AgentCall, Campaign, User
 
 SAMI = "sami@agent-api-test.invalid"
 NOUR = "nour@agent-api-test.invalid"
@@ -37,6 +38,7 @@ def factory(db_engine: Engine, monkeypatch: pytest.MonkeyPatch) -> Iterator[sess
 
     def clear() -> None:
         with made.begin() as session:
+            session.execute(delete(Campaign).where(Campaign.source == "agent-api-test"))
             session.execute(delete(User).where(User.email.in_([SAMI, NOUR])))
 
     clear()
@@ -51,6 +53,8 @@ def storage(monkeypatch: pytest.MonkeyPatch) -> InMemoryStorage:
     monkeypatch.setattr(agent_api, "_storage", lambda: store)
     monkeypatch.setattr(agent_api, "HOLD_S", 0.3)
     monkeypatch.setattr(agent_api, "POLL_S", 0.05)
+    # A first hello queues a resume; nothing here has a broker to take it.
+    monkeypatch.setattr(agent_api, "_send", lambda *_args, **_kwargs: None)
     return store
 
 
@@ -292,3 +296,112 @@ def test_an_answer_can_say_the_pc_lacks_the_tool(
     assert response.status_code == 200, response.text
     with pytest.raises(ProviderUnavailableError, match="no ffprobe"):
         agent_calls.wait(call_id, poll_s=0.05, claim_timeout_s=1)
+
+
+# =============================================================================
+# Carrying on when the PC comes back (Task 12)
+# =============================================================================
+
+
+def test_a_pc_that_comes_back_resumes_its_owners_work_once(
+    client: TestClient,
+    keys: dict[str, Any],
+    factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from cros.infrastructure.postgres.models import Agent
+
+    sent: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(agent_api, "_send", lambda name, **kw: sent.append((name, kw)))
+    sami = _bearer(keys["Sami"]["key"])
+
+    client.post("/agent/hello", json={"capabilities": {}}, headers=sami)
+    client.post("/agent/hello", json={"capabilities": {}}, headers=sami)
+    assert sent == [("cros.critical.resume_maker", {"args": [str(keys["Sami"]["user_id"])]})]
+
+    with factory.begin() as session:
+        pc = session.get(Agent, keys["Sami"]["agent_id"])
+        assert pc is not None
+        pc.last_seen_at = datetime.now(UTC) - timedelta(seconds=120)
+    client.post("/agent/hello", json={"capabilities": {}}, headers=sami)
+
+    assert len(sent) == 2, "gone for two minutes, back: resumed again"
+
+
+def test_resuming_queues_the_makers_next_steps_and_nobody_elses(
+    keys: dict[str, Any], factory: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import UTC, datetime
+
+    from cros.infrastructure.postgres.models import Asset, Campaign, Clip
+    from cros.infrastructure.workers import maker_tasks
+
+    sent: list[tuple[str, list[str]]] = []
+    monkeypatch.setattr(maker_tasks, "_send", lambda name, args: sent.append((name, args)))
+
+    def campaign(session: Session, maker: uuid.UUID) -> uuid.UUID:
+        made = Campaign(
+            source="agent-api-test",
+            external_id=f"ext-{uuid.uuid4().hex[:12]}",
+            title="t",
+            raw_brief="b",
+            content_hash=uuid.uuid4().hex,
+            state="ACTIVE",
+            discovered_at=datetime.now(UTC),
+            maker_id=maker,
+        )
+        session.add(made)
+        session.flush()
+        return made.id
+
+    def asset(session: Session, campaign_id: uuid.UUID, state: str) -> uuid.UUID:
+        made = Asset(media_type="video/mp4", state=state, campaign_id=campaign_id)
+        session.add(made)
+        session.flush()
+        return made.id
+
+    def clip(
+        session: Session, campaign_id: uuid.UUID, asset_id: uuid.UUID, state: str
+    ) -> uuid.UUID:
+        made = Clip(
+            campaign_id=campaign_id,
+            asset_id=asset_id,
+            content_type=ContentType.CREATIVE_CLIP.value,
+            state=state,
+        )
+        session.add(made)
+        session.flush()
+        return made.id
+
+    with factory.begin() as session:
+        mine = campaign(session, keys["Sami"]["user_id"])
+        theirs = campaign(session, keys["Nour"]["user_id"])
+        stored = asset(session, mine, "STORED")
+        transcribed = asset(session, mine, "TRANSCRIBED")
+        uncut = asset(session, mine, "INDEXED")
+        cut = asset(session, mine, "INDEXED")
+        asset(session, mine, "FAILED")
+        detected = clip(session, mine, cut, "MOMENT_DETECTED")
+        generated = clip(session, mine, cut, "CLIP_GENERATED")
+        clip(session, mine, cut, "HUMAN_APPROVED")
+        asset(session, theirs, "STORED")
+
+    try:
+        maker_tasks.resume_maker(keys["Sami"]["user_id"])
+
+        assert sorted(sent) == sorted(
+            [
+                ("cros.critical.advance_asset", [str(stored)]),
+                ("cros.critical.advance_asset", [str(transcribed)]),
+                ("cros.critical.advance_asset", [str(uncut)]),
+                ("cros.critical.generate_clip", [str(detected)]),
+                ("cros.critical.qc_clip", [str(generated)]),
+            ]
+        )
+    finally:
+        with factory.begin() as session:
+            session.execute(delete(Clip).where(Clip.campaign_id.in_([mine, theirs])))
+            session.execute(delete(Asset).where(Asset.campaign_id.in_([mine, theirs])))
+            session.execute(delete(Campaign).where(Campaign.id.in_([mine, theirs])))

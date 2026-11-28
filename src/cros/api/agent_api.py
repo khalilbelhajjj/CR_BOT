@@ -57,6 +57,13 @@ _CHUNK: Final = 1024 * 1024
 _KEY_FIELDS: Final = frozenset({"storage_key", "source_storage_key", "output_key"})
 
 
+def _send(name: str, **kwargs: Any) -> None:
+    """Hand one task to the worker, by name. Replaced in tests."""
+    from cros.infrastructure.workers.celery_app import celery_app
+
+    celery_app.send_task(name, **kwargs)
+
+
 @lru_cache(maxsize=1)
 def _storage() -> StorageProvider:
     from cros.core.config import get_settings
@@ -111,9 +118,15 @@ def hello(body: Hello, authorization: Authorization = None) -> dict[str, Any]:
         came_back = agents.touch(session, agent, capabilities=body.capabilities)
         owner = session.get(User, agent.user_id)
         owner_name = owner.display_name if owner is not None else ""
-        agent_id, name = agent.id, agent.name
+        agent_id, name, owner_id = agent.id, agent.name, agent.user_id
     if came_back:
+        # The PC had been gone: whatever its owner's videos stopped on while it
+        # was away carries on now, by itself (``maker_tasks.resume_maker``).
         logger.info("agent.came_back", agent_id=str(agent_id), owner=owner_name)
+        try:
+            _send("cros.critical.resume_maker", args=[str(owner_id)])
+        except Exception as exc:  # broker down: the hello still counts
+            logger.warning("agent.resume_not_queued", agent_id=str(agent_id), error=str(exc))
     return {"agent": name, "owner": owner_name, "came_back": came_back}
 
 

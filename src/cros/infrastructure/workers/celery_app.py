@@ -56,6 +56,7 @@ TASK_MODULES: tuple[str, ...] = (
     "measurement_tasks",
     "pipeline",
     "sweep_tasks",
+    "maker_tasks",
 )
 
 
