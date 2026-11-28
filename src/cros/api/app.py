@@ -20,6 +20,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, Response
 
 from cros import __version__
+from cros.api.account import router as account_router
 from cros.api.accounts import router as accounts_router
 from cros.api.auth import gate as auth_gate
 from cros.api.auth import router as auth_router
@@ -125,6 +126,9 @@ def create_app() -> FastAPI:
     # Read-only: what AccountStore holds, nothing this page can change. See
     # its own module docstring for why there is no "Connect" button here.
     app.include_router(accounts_router)
+    # A maker's PC: its key, made once and shown once, and whether it is
+    # connected. Its presses carry the board's header like every other press.
+    app.include_router(account_router)
     return app
 
 

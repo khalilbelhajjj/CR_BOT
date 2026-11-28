@@ -758,6 +758,9 @@ NAV_PAGES: Final[tuple[tuple[str, str], ...]] = (
     ("/clips", "Clips"),
     ("/dashboard", "Earnings"),
     ("/accounts", "Accounts"),
+    # The PCs that make a maker's videos (2026-11-27), last: it is about the
+    # machine, not the job.
+    ("/account/agent", "PCs"),
 )
 
 #: The name the operator gave the board, drawn at the left of every bar. Here

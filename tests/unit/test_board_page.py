@@ -608,9 +608,10 @@ class TestTheNavigationIsTheSameEverywhere:
         from datetime import UTC
         from datetime import datetime as dt
 
-        from cros.api import accounts, clips, dashboard, montage
+        from cros.api import account, accounts, clips, dashboard, montage
         from cros.core.attention import Attention
         from cros.core.economics.ledger import Ledger
+        from cros.infrastructure.postgres.users import ADMIN, SignedIn
 
         return {
             "/board": page._page(BoardPage(rows=(), total=0, counts={}), BoardPulse()),
@@ -618,6 +619,11 @@ class TestTheNavigationIsTheSameEverywhere:
             "/clips": clips._page({"total": 0, "clips": [], "offset": 0, "next_offset": None}),
             "/dashboard": dashboard._page(Ledger(at=dt.now(UTC)), Attention()),
             "/accounts": accounts._page([]),
+            "/account/agent": account._page(
+                [],
+                viewer=SignedIn(uuid.uuid4(), "boss@x.invalid", "Boss", ADMIN),
+                now=dt.now(UTC),
+            ),
         }
 
     def test_every_page_draws_the_bar_in_the_document_and_not_in_its_stylesheet(self) -> None:
