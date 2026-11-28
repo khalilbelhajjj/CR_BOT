@@ -151,6 +151,19 @@ class ProviderUnavailableError(ProviderError):
     code = "PROVIDER_UNAVAILABLE"
 
 
+class AgentOfflineError(ProviderUnavailableError):
+    """The maker's PC that should make this call is not there (2026-11-27).
+
+    Nobody took the call in time, the PC took it and went quiet past its lease,
+    or its key was revoked. Unavailable, not failed: nothing is wrong with the
+    media, so the asset or clip keeps its state and carries on when the PC
+    comes back. A step that would otherwise fall back to a lesser measurement
+    must re-raise this rather than quietly make a worse video.
+    """
+
+    code = "AGENT_OFFLINE"
+
+
 class ProviderCreditError(ProviderError):
     """The provider refused because the account is out of money (SPEC 30).
 
