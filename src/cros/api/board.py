@@ -751,6 +751,9 @@ def _refresh_message(looked: list[str], skipped: list[dict[str, str]]) -> str:
 #: Adding a page is adding a line here, and it appears on all of them at once.
 NAV_PAGES: Final[tuple[tuple[str, str], ...]] = (
     ("/board", "Board"),
+    # The simple way to a video (2026-11-27): one button per campaign, for a
+    # friend on his own PC and for the boss. Montage stays for the detail.
+    ("/make", "Make a video"),
     # In pipeline order, not alphabetical: a campaign is decided on the board,
     # its footage is carried to a clip on the montage page, and the clip is
     # watched on Clips. The bar reads as the job does.
@@ -777,14 +780,18 @@ _NEW_FOR_MS: Final[int] = int(_NEW_FOR.total_seconds() * 1000)
 
 #: What every page's navigation looks like. Lives beside ``_BASE_CSS`` and is
 #: served by the same pages, so the bar cannot drift in style either.
-_NAV_CSS = """  nav.cros{
-    display:flex;align-items:center;gap:1.5rem;font-size:.9rem;
+_NAV_CSS = """  /* Wraps by whole items whenever a row is too narrow, at any width: the bar
+     has seven pages since 2026-11-28, and a label squeezed onto three lines
+     ("Make / a / video") was what a narrower sheet drew instead. */
+  nav.cros{
+    display:flex;flex-wrap:wrap;align-items:center;gap:.5rem 1.5rem;font-size:.9rem;
     padding-bottom:1rem;margin-bottom:1.4rem;border-bottom:1px solid rgba(255,255,255,0.06);
   }
   nav.cros .logo{
     font-size:1.4rem;font-family:Newsreader,Georgia,serif;font-weight:700;
     color:var(--ink);letter-spacing:0.05em;text-shadow:0 0 10px rgba(255,255,255,0.2);
   }
+  nav.cros a, nav.cros .logo, nav.cros form.signout button{white-space:nowrap}
   nav.cros a{
     color:var(--soft);text-decoration:none;border-bottom:2px solid transparent;
     padding-bottom:0.2rem;transition:all 0.15s;font-weight:500;

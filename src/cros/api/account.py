@@ -220,7 +220,7 @@ def _key_form() -> str:
 
 
 _PAGE_CSS = """
-  .sheet{max-width:52rem;margin:2.5rem auto;padding:2rem 2.5rem 3rem;
+  .sheet{max-width:86rem;margin:2.5rem auto;padding:2rem 2.5rem 3rem;
     background:var(--panel);border:1px solid var(--hair);border-radius:24px;
     backdrop-filter:blur(24px);-webkit-backdrop-filter:blur(24px)}
   nav.cros{padding-top:.4rem;margin-bottom:1.6rem}
@@ -258,6 +258,7 @@ _PAGE_CSS = """
   .owner{font-size:.8rem;color:var(--soft)}
   .said{font-size:.82rem;color:var(--faint)}
   .pill{padding:.2rem .65rem;border-radius:2rem;font-size:.75rem;white-space:nowrap;
+    justify-self:start;
     background:var(--deadbg);color:var(--dead)}
   .pill.good{background:var(--accentbg);color:var(--accent);font-weight:500}
   .pill.wait{background:var(--waitbg);color:var(--wait);font-weight:500}

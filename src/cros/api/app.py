@@ -29,6 +29,7 @@ from cros.api.board import router as board_router
 from cros.api.clips import router as clips_router
 from cros.api.dashboard import router as dashboard_router
 from cros.api.health import router as health_router
+from cros.api.make import router as make_router
 from cros.api.montage import router as montage_router
 from cros.core.config import get_settings
 from cros.core.correlation import correlation_scope, new_correlation_id
@@ -133,6 +134,9 @@ def create_app() -> FastAPI:
     # The routes the program on a maker's PC calls, with its PC key rather
     # than a cookie: outside the sign-in gate, each one checks the key itself.
     app.include_router(agent_router)
+    # Make a video: one line per campaign and one button. Its press carries
+    # the board's header and queues the pipeline by name.
+    app.include_router(make_router)
     return app
 
 
