@@ -22,6 +22,7 @@ from fastapi import FastAPI, Request, Response
 from cros import __version__
 from cros.api.account import router as account_router
 from cros.api.accounts import router as accounts_router
+from cros.api.agent_api import router as agent_router
 from cros.api.auth import gate as auth_gate
 from cros.api.auth import router as auth_router
 from cros.api.board import router as board_router
@@ -129,6 +130,9 @@ def create_app() -> FastAPI:
     # A maker's PC: its key, made once and shown once, and whether it is
     # connected. Its presses carry the board's header like every other press.
     app.include_router(account_router)
+    # The routes the program on a maker's PC calls, with its PC key rather
+    # than a cookie: outside the sign-in gate, each one checks the key itself.
+    app.include_router(agent_router)
     return app
 
 
