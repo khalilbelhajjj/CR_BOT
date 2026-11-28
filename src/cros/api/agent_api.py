@@ -17,6 +17,7 @@ what a quick tunnel or a proxy will keep an idle request open for.
 
 from __future__ import annotations
 
+import hashlib
 import tempfile
 import time
 import uuid
@@ -139,6 +140,9 @@ def next_call(authorization: Authorization = None) -> Response:
 class Answer(BaseModel):
     result: dict[str, Any] | None = None
     error: str | None = Field(default=None, max_length=4000)
+    #: The PC lacks the tool for this call (no FFmpeg, no model): the media is
+    #: not at fault and keeps its state.
+    unavailable: bool = False
 
     @model_validator(mode="after")
     def _one_of_them(self) -> Answer:
@@ -153,7 +157,12 @@ def answer(call_id: uuid.UUID, body: Answer, authorization: Authorization = None
     try:
         with session_scope() as session:
             agent_calls.finish(
-                session, call_id, agent_id=caller.agent_id, result=body.result, error=body.error
+                session,
+                call_id,
+                agent_id=caller.agent_id,
+                result=body.result,
+                error=body.error,
+                unavailable=body.unavailable,
             )
     except CrosError as error:
         raise HTTPException(status_code=409, detail=error.message) from error
@@ -261,12 +270,17 @@ async def upload(
     spooled = tempfile.SpooledTemporaryFile(max_size=64 * 1024 * 1024)  # noqa: SIM115
     try:
         received = 0
+        digest = hashlib.sha256()
         async for block in request.stream():
             received += len(block)
             if received > MAX_UPLOAD_BYTES:
                 raise HTTPException(status_code=413, detail="That file is larger than any clip.")
+            digest.update(block)
             spooled.write(block)
         spooled.seek(0)
+        # The checksum the local renderer stamps on a clip, computed here from
+        # the bytes that arrived rather than taken from the PC.
+        metadata["checksum_sha256"] = digest.hexdigest()
         stored = await run_in_threadpool(
             lambda: _storage().put(
                 key,

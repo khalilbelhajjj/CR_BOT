@@ -16,6 +16,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from cros.api import agent_api, auth
+from cros.core.errors import ProviderUnavailableError
 from cros.infrastructure.fakes import InMemoryStorage
 from cros.infrastructure.postgres import agent_calls, agents, users
 from cros.infrastructure.postgres import session as session_module
@@ -269,5 +270,25 @@ def test_an_upload_goes_only_to_the_output_of_a_render_the_pc_holds(
     assert own.status_code == 200, own.text
     assert storage.get(OUTPUT).read() == b"rendered clip"
     stored = storage.stat(OUTPUT)
-    assert stored.metadata == {"clip_id": "k1"}, "the render request's metadata, not the PC's"
+    assert stored.metadata == {
+        "clip_id": "k1",
+        "checksum_sha256": hashlib.sha256(b"rendered clip").hexdigest(),
+    }, "the render request's metadata and the server's own checksum, not the PC's"
     assert own.json()["checksum_sha256"] == hashlib.sha256(b"rendered clip").hexdigest()
+
+
+def test_an_answer_can_say_the_pc_lacks_the_tool(
+    client: TestClient, keys: dict[str, Any], factory: sessionmaker[Session]
+) -> None:
+    call_id = _queue(factory, keys["Sami"]["agent_id"], "probe", {"storage_key": SOURCE})
+    _claim(client, keys["Sami"]["key"])
+
+    response = client.post(
+        f"/agent/calls/{call_id}",
+        json={"error": "no ffprobe on this PC", "unavailable": True},
+        headers=_bearer(keys["Sami"]["key"]),
+    )
+
+    assert response.status_code == 200, response.text
+    with pytest.raises(ProviderUnavailableError, match="no ffprobe"):
+        agent_calls.wait(call_id, poll_s=0.05, claim_timeout_s=1)

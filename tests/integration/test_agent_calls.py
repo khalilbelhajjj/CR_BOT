@@ -219,3 +219,22 @@ def test_wait_is_offline_when_the_key_is_revoked(
 
     with pytest.raises(AgentOfflineError, match="revoked"):
         agent_calls.wait(call_id, poll_s=0.05, claim_timeout_s=10)
+
+
+def test_wait_keeps_the_media_when_the_pc_lacks_the_tool(
+    factory: sessionmaker[Session], pcs: tuple[uuid.UUID, uuid.UUID]
+) -> None:
+    """A PC with no FFmpeg is not footage that cannot be cut: the asset keeps
+    its state instead of failing over a missing program."""
+    pc, _ = pcs
+    call_id = _enqueue(factory, pc)
+    with factory.begin() as session:
+        agent_calls.claim_next(session, pc)
+    with factory.begin() as session:
+        agent_calls.finish(
+            session, call_id, agent_id=pc, result=None, error="no ffmpeg here", unavailable=True
+        )
+
+    with pytest.raises(ProviderUnavailableError, match="no ffmpeg here") as raised:
+        agent_calls.wait(call_id, poll_s=0.05, claim_timeout_s=10)
+    assert not isinstance(raised.value, AgentOfflineError)

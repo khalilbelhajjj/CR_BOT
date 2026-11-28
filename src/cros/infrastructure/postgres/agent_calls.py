@@ -34,7 +34,12 @@ from typing import Any, Final
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from cros.core.errors import AgentOfflineError, CrosError, ProviderError
+from cros.core.errors import (
+    AgentOfflineError,
+    CrosError,
+    ProviderError,
+    ProviderUnavailableError,
+)
 from cros.infrastructure.postgres.agents import REVOKED_ERROR
 from cros.infrastructure.postgres.models import AgentCall
 from cros.infrastructure.postgres.session import session_scope
@@ -43,6 +48,9 @@ UNCLAIMED_ERROR: Final = "The PC did not take this call in time."
 LEASE_ERROR: Final = "The PC took this call and did not answer within its lease."
 #: The failures that are about the PC, not the media - they end a wait offline.
 OFFLINE_ERRORS: Final = frozenset({REVOKED_ERROR, UNCLAIMED_ERROR, LEASE_ERROR})
+#: Marks an answer the PC gave because it lacks a tool (FFmpeg, a model), not
+#: because the media is bad: the wait ends unavailable and the media keeps its state.
+UNAVAILABLE_PREFIX: Final = "[unavailable] "
 
 
 def enqueue(
@@ -89,6 +97,7 @@ def finish(
     agent_id: uuid.UUID,
     result: dict[str, Any] | None,
     error: str | None,
+    unavailable: bool = False,
 ) -> None:
     """Record the PC's answer to a call it holds.
 
@@ -105,7 +114,7 @@ def finish(
         raise CrosError("An answer needs a result or an error.", call_id=str(call_id))
     call.state = "failed" if error is not None else "done"
     call.result = result if error is None else None
-    call.error = error
+    call.error = f"{UNAVAILABLE_PREFIX}{error}" if error is not None and unavailable else error
     call.finished_at = datetime.now(UTC)
     session.flush()
 
@@ -145,6 +154,8 @@ def wait(
         if state == "failed":
             if error in OFFLINE_ERRORS:
                 raise AgentOfflineError(str(error), call_id=str(call_id))
+            if error is not None and error.startswith(UNAVAILABLE_PREFIX):
+                raise ProviderUnavailableError(error[len(UNAVAILABLE_PREFIX) :])
             raise ProviderError(str(error or "The PC answered with an error."))
         if state == "queued" and now() - started > claim_timeout_s:
             if _fail_if(call_id, state="queued", error=UNCLAIMED_ERROR):
