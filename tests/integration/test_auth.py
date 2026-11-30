@@ -181,6 +181,17 @@ def test_sign_in_never_redirects_off_site(client: TestClient) -> None:
         assert response.headers["location"] == "/board"
 
 
+def test_the_bare_address_lands_on_the_board_after_sign_in(client: TestClient) -> None:
+    # 127.0.0.1:8000 is the address people type; signing in from it came back
+    # to "/" and answered {"detail":"Not Found"}.
+    assert client.get("/").headers["location"] == "/login?next=/"
+    signed_in = client.post("/login", data={"email": ADMIN, "password": PASSWORD, "next": "/"})
+    assert signed_in.headers["location"] == "/"
+    landing = client.get("/")
+    assert landing.status_code == 303
+    assert landing.headers["location"] == "/board"
+
+
 def test_guessing_is_throttled(client: TestClient) -> None:
     for _ in range(auth._MAX_FAILURES):
         client.post("/login", data={"email": ADMIN, "password": "wrong guess"})

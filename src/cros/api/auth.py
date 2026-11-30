@@ -191,6 +191,12 @@ def _page(*, error: str | None, next_path: str, email: str = "") -> str:
 </body></html>"""
 
 
+@router.get("/", include_in_schema=False)
+def home() -> RedirectResponse:
+    """The bare address is the board, so a sign-in started there lands on a page."""
+    return RedirectResponse("/board", status_code=303)
+
+
 @router.get("/login", response_class=HTMLResponse)
 def login_page(next: str | None = None) -> HTMLResponse:
     return HTMLResponse(_page(error=None, next_path=_safe_next(next)))
