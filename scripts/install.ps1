@@ -36,7 +36,12 @@ param(
     [switch]$SkipBuild
 )
 
-$ErrorActionPreference = 'Stop'
+# 'Continue', not 'Stop': under 5.1, a native command's stderr becomes an
+# error record as soon as the output is redirected, and docker compose
+# writes its progress there - 'Stop' killed the first run on the line
+# "Container cros-worker-1 Stopping". Every native call is checked on
+# $LASTEXITCODE instead, and the cmdlets that matter carry -ErrorAction Stop.
+$ErrorActionPreference = 'Continue'
 $repo = Split-Path $PSScriptRoot -Parent
 Set-Location $repo
 
@@ -79,10 +84,10 @@ function Set-Setting([string]$Name, [string]$Value) {
 $manifest = $null
 if ($From) {
     if (-not (Test-Path $From)) { Stop-WithError "le dossier $From n'existe pas." }
-    $From = (Resolve-Path $From).Path
+    $From = (Resolve-Path $From -ErrorAction Stop).Path
     $manifestPath = Join-Path $From 'move.json'
     if (-not (Test-Path $manifestPath)) { Stop-WithError "$From n'a pas de move.json : ce n'est pas un dossier fait par move_out.ps1." }
-    $manifest = Get-Content -Raw $manifestPath | ConvertFrom-Json
+    $manifest = Get-Content -Raw $manifestPath -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
     Write-Host "Dossier de demenagement du $($manifest.made_at) : $($manifest.campaigns) campagnes, $($manifest.objects) fichiers."
 }
 $fromForDocker = if ($From) { $From -replace '\\', '/' } else { $null }
@@ -102,7 +107,7 @@ Write-Ok "Docker tourne"
 
 if (-not (Test-Path '.env')) {
     if (-not $From) { Stop-WithError "pas de .env ici. Donne -From <dossier de demenagement>, qui en contient un." }
-    Copy-Item (Join-Path $From '.env') '.env'
+    Copy-Item (Join-Path $From '.env') '.env' -ErrorAction Stop
     Write-Ok ".env copie depuis $From"
 } else {
     Write-Ok ".env deja la (garde)"
@@ -113,7 +118,7 @@ $backups = Get-Setting 'CROS_BACKUP_PATH'
 if (-not $backups -or -not (Test-Path $backups)) {
     $base = if ($env:OneDrive -and (Test-Path $env:OneDrive)) { $env:OneDrive } else { $env:USERPROFILE }
     $backups = (Join-Path $base 'cros-backups') -replace '\\', '/'
-    New-Item -ItemType Directory -Force $backups | Out-Null
+    New-Item -ItemType Directory -Force $backups -ErrorAction Stop | Out-Null
     Set-Setting 'CROS_BACKUP_PATH' $backups
     Write-Ok "sauvegardes quotidiennes dans $backups"
 } else {
@@ -128,7 +133,7 @@ if (-not $ollamaUrl -or $ollamaUrl -match '//(localhost|127\.0\.0\.1)[:/]') {
 $model = Get-Setting 'CROS_OLLAMA_MODEL'
 if (-not $model) { Stop-WithError "CROS_OLLAMA_MODEL est vide dans .env." }
 try {
-    $tags = Invoke-RestMethod -Uri 'http://127.0.0.1:11434/api/tags' -TimeoutSec 10
+    $tags = Invoke-RestMethod -Uri 'http://127.0.0.1:11434/api/tags' -TimeoutSec 10 -ErrorAction Stop
 } catch {
     Stop-WithError "Ollama ne repond pas sur ce PC. Installe-le (https://ollama.com/download), lance-le, puis relance ce script."
 }
@@ -144,8 +149,8 @@ if ($names -notcontains $model -and $names -notcontains "${model}:latest") {
 Write-Ok "Ollama repond, modele $model present"
 
 if ($From -and (Test-Path (Join-Path $From 'CROS-Agent.zip'))) {
-    New-Item -ItemType Directory -Force 'dist' | Out-Null
-    Copy-Item (Join-Path $From 'CROS-Agent.zip') 'dist\CROS-Agent.zip' -Force
+    New-Item -ItemType Directory -Force 'dist' -ErrorAction Stop | Out-Null
+    Copy-Item (Join-Path $From 'CROS-Agent.zip') 'dist\CROS-Agent.zip' -Force -ErrorAction Stop
     Write-Ok "CROS-Agent.zip en place (page PCs)"
 }
 
@@ -229,7 +234,7 @@ Assert-Native 'docker compose up'
 $healthy = $false
 for ($i = 0; $i -lt 60; $i++) {
     try {
-        $r = Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:8000/health' -TimeoutSec 5
+        $r = Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:8000/health' -TimeoutSec 5 -ErrorAction Stop
         if ($r.StatusCode -eq 200) { $healthy = $true; break }
     } catch { }
     Start-Sleep -Seconds 3

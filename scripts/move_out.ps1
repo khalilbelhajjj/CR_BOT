@@ -33,7 +33,12 @@ param(
     [string]$Destination = (Join-Path $env:USERPROFILE 'CROS-move')
 )
 
-$ErrorActionPreference = 'Stop'
+# 'Continue', not 'Stop': under 5.1, a native command's stderr becomes an
+# error record as soon as the output is redirected, and docker compose
+# writes its progress there - 'Stop' killed the first run on the line
+# "Container cros-worker-1 Stopping". Every native call is checked on
+# $LASTEXITCODE instead, and the cmdlets that matter carry -ErrorAction Stop.
+$ErrorActionPreference = 'Continue'
 $repo = Split-Path $PSScriptRoot -Parent
 Set-Location $repo
 
@@ -57,8 +62,8 @@ if (-not (Test-Path '.env')) { Stop-WithError "pas de .env dans $repo : rien a e
 if ((Test-Path $Destination) -and (Get-ChildItem -Force $Destination | Select-Object -First 1)) {
     Stop-WithError "$Destination existe deja et n'est pas vide. Choisis un autre -Destination."
 }
-New-Item -ItemType Directory -Force $Destination | Out-Null
-$dest = (Resolve-Path $Destination).Path
+New-Item -ItemType Directory -Force $Destination -ErrorAction Stop | Out-Null
+$dest = (Resolve-Path $Destination -ErrorAction Stop).Path
 $destForDocker = $dest -replace '\\', '/'
 
 Write-Step "Arret de ce qui travaille (le site et les workers), pour une copie qui ne bouge pas"
@@ -82,16 +87,16 @@ Assert-Native 'pg_dump'
 Write-Step "Copie des videos et des clips -> media\ (plusieurs Go, quelques minutes)"
 docker compose run --rm --no-deps -v "${destForDocker}/media:/move/media" --entrypoint sh backup-media -c 'mc alias set cros $CROS_S3_ENDPOINT $MINIO_ROOT_USER $MINIO_ROOT_PASSWORD > /dev/null && mc mirror --quiet --overwrite cros/$CROS_S3_BUCKET /move/media && mc ls --recursive cros/$CROS_S3_BUCKET | wc -l > /move/objects.txt'
 Assert-Native 'mc mirror'
-$objects = [int](Get-Content (Join-Path $dest 'media\objects.txt') | Select-Object -First 1)
+$objects = [int](Get-Content (Join-Path $dest 'media\objects.txt') -ErrorAction Stop | Select-Object -First 1)
 Remove-Item (Join-Path $dest 'media\objects.txt')
 $copied = @(Get-ChildItem -Recurse -File (Join-Path $dest 'media')).Count
 if ($copied -ne $objects) { Stop-WithError "le stockage a $objects objets, la copie en a $copied." }
 
 Write-Step "Copie des reglages et du programme CROS-Agent"
-Copy-Item '.env' (Join-Path $dest '.env')
+Copy-Item '.env' (Join-Path $dest '.env') -ErrorAction Stop
 $agent = Join-Path $repo 'dist\CROS-Agent.zip'
 $hasAgent = Test-Path $agent
-if ($hasAgent) { Copy-Item $agent (Join-Path $dest 'CROS-Agent.zip') }
+if ($hasAgent) { Copy-Item $agent (Join-Path $dest 'CROS-Agent.zip') -ErrorAction Stop }
 else { Write-Host "    (pas de dist\CROS-Agent.zip ici : l'installation le construira)" -ForegroundColor Yellow }
 
 $manifest = [ordered]@{
