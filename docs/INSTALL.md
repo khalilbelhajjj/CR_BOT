@@ -20,7 +20,7 @@ Deux scripts font tout :
 | **Docker Desktop**, lancé | https://www.docker.com/products/docker-desktop/ - à l'installation, garder « WSL 2 ». Attendre qu'il dise *Engine running*. |
 | **Git** | https://git-scm.com/download/win |
 | **Ollama**, lancé | https://ollama.com/download - il tourne dans la barre des tâches. Le script télécharge le modèle s'il manque. |
-| Ton accès GitHub | le dépôt est privé : Git te demandera de te connecter la première fois. |
+| Internet | le dépôt est public depuis le 30/11/2026 : le clone ne demande aucune connexion. |
 
 ## 2. Sur l'ancien PC : préparer le dossier
 
