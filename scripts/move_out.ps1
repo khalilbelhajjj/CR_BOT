@@ -93,6 +93,17 @@ $objects = [int]($counted | Select-Object -Last 1)
 $copied = @(Get-ChildItem -Recurse -File (Join-Path $dest 'media')).Count
 if ($copied -ne $objects) { Stop-WithError "le stockage a $objects objets, la copie en a $copied." }
 
+Write-Step "Copie du modele de transcription (1,5 Go que l'autre PC n'aura pas a telecharger)"
+# Measured on the rehearsal, 2026-11-30: a fresh install fetched the Whisper
+# weights from Hugging Face at the first transcription, the download stalled
+# at 670 MB ("connection struggling"), and the first video waited with no
+# sign why. A tar, not a folder: the cache is made of symlinks, which a
+# Windows folder does not keep. Only a complete cache is packed.
+$whisper = docker compose run --rm --no-deps -v "${destForDocker}:/move" --entrypoint sh worker -c 'if [ -d /var/lib/cros-models/hub ] && ! find /var/lib/cros-models/hub -name \*.incomplete | grep -q . ; then tar -cf /move/whisper-models.tar -C /var/lib/cros-models hub && echo packed; else echo absent; fi'
+Assert-Native 'copie du modele de transcription'
+$hasWhisper = (@($whisper) -contains 'packed')
+if (-not $hasWhisper) { Write-Host "    (pas de modele complet ici : l'autre PC le telechargera a la premiere video)" -ForegroundColor Yellow }
+
 Write-Step "Copie des reglages et du programme CROS-Agent"
 Copy-Item '.env' (Join-Path $dest '.env') -ErrorAction Stop
 $agent = Join-Path $repo 'dist\CROS-Agent.zip'
@@ -111,6 +122,7 @@ $manifest = [ordered]@{
     objects    = $objects
     dump_bytes = (Get-Item (Join-Path $dest 'cros.dump')).Length
     agent      = $hasAgent
+    whisper    = $hasWhisper
 }
 $json = $manifest | ConvertTo-Json
 [IO.File]::WriteAllText((Join-Path $dest 'move.json'), $json, (New-Object Text.UTF8Encoding($false)))

@@ -224,6 +224,17 @@ if ($From -and (Test-Path (Join-Path $From 'cros.dump'))) {
     Write-Host "    (pas de cros.dump dans $From : base vide)" -ForegroundColor Yellow
 }
 
+# The transcription weights, so the first video does not wait on a download
+# from Hugging Face (it stalled at 670 MB on the rehearsal). Replaced only
+# when what is there is missing or half-downloaded.
+if ($From -and (Test-Path (Join-Path $From 'whisper-models.tar'))) {
+    docker compose stop worker worker-remote
+    Assert-Native 'arret du worker avant le modele'
+    $placed = docker compose run --rm --no-deps -v "${fromForDocker}:/move:ro" --entrypoint sh worker -c 'if [ -d /var/lib/cros-models/hub ] && ! find /var/lib/cros-models/hub -name \*.incomplete | grep -q . ; then echo kept; else rm -rf /var/lib/cros-models/hub && tar -xf /move/whisper-models.tar -C /var/lib/cros-models && echo placed; fi'
+    Assert-Native 'mise en place du modele de transcription'
+    Write-Ok ("modele de transcription en place" + $(if (@($placed) -contains 'kept') { ' (deja la)' } else { ' (copie, rien a telecharger)' }))
+}
+
 # =============================================================================
 Write-Step "5. Demarrage de CROS"
 # =============================================================================
