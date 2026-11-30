@@ -48,7 +48,7 @@ from cros.core.errors import CrosError
 from cros.core.logging import get_logger
 from cros.core.ports.storage import StorageProvider
 from cros.infrastructure.postgres import agents, users
-from cros.infrastructure.postgres.models import Asset, Campaign, Clip, User
+from cros.infrastructure.postgres.models import Asset, Campaign, Clip, GateClearance, User
 from cros.infrastructure.postgres.session import session_scope
 
 logger = get_logger(__name__)
@@ -133,6 +133,7 @@ def _row(
     *,
     names: dict[uuid.UUID, str],
     online: set[uuid.UUID],
+    pressed: frozenset[uuid.UUID] = frozenset(),
 ) -> MakeRow:
     watchable = tuple(c.id for c in clips if c.storage_key and c.state in _WATCHABLE)
     steps = [_ASSET_STEP[a.state] for a in assets if a.state in _ASSET_STEP]
@@ -160,13 +161,16 @@ def _row(
         look, says = "bad", "Stopped" + (f": {reason}" if reason else "")
     elif any(a.state == "INDEXED" for a in assets):
         look, says = "idle", "Footage ready - no video made from it yet"
+    elif (campaign.state_reason or "").startswith("Approved. No video"):
+        # Approved and nothing to download: the sentence says where the link is.
+        look, says = "wait", str(campaign.state_reason).removeprefix("Approved. ")
     else:
         look, says = "idle", "Not started"
 
     return MakeRow(
         campaign_id=campaign.id,
         title=campaign.title or "Untitled campaign",
-        approved=campaign.state in _APPROVED,
+        approved=campaign.state in _APPROVED or campaign.id in pressed,
         maker_id=maker,
         maker_name=who,
         has_footage=bool(assets),
@@ -177,10 +181,37 @@ def _row(
     )
 
 
+def _pressed(session: Session) -> frozenset[uuid.UUID]:
+    """Campaigns a person pressed Approve on, for the brief as it now reads.
+
+    Parked ones included: the press starts the video without waiting for the
+    posting gates (``production_tasks``), so the line has to be here for the
+    operator to watch it - or to paste the link a locked brief did not show.
+    """
+    from cros.infrastructure.workers.production_tasks import APPROVAL_SCOPE, NEVER_PRODUCED
+
+    found = session.execute(
+        select(GateClearance.campaign_id)
+        .join(Campaign, Campaign.id == GateClearance.campaign_id)
+        .where(
+            GateClearance.policy_version == APPROVAL_SCOPE,
+            GateClearance.content_hash == Campaign.content_hash,
+            GateClearance.cleared_by.like("HUMAN:%"),
+            Campaign.state.not_in([state.value for state in NEVER_PRODUCED]),
+        )
+    )
+    return frozenset(uuid.UUID(str(cid)) for (cid,) in found)
+
+
 def _rows(session: Session, viewer: users.SignedIn) -> list[MakeRow]:
     with_footage = select(Asset.campaign_id).where(Asset.campaign_id.is_not(None)).distinct()
+    pressed = _pressed(session)
     query = select(Campaign).where(
-        or_(Campaign.state.in_(_APPROVED), Campaign.id.in_(with_footage))
+        or_(
+            Campaign.state.in_(_APPROVED),
+            Campaign.id.in_(with_footage),
+            Campaign.id.in_(pressed),
+        )
     )
     if not viewer.is_admin:
         query = query.where(or_(Campaign.maker_id.is_(None), Campaign.maker_id == viewer.user_id))
@@ -199,7 +230,10 @@ def _rows(session: Session, viewer: users.SignedIn) -> list[MakeRow]:
         found = session.execute(select(User.id, User.display_name).where(User.id.in_(makers)))
         names = {uid: str(name) for uid, name in found}
     online = {m for m in makers if agents.online_for(session, m) is not None}
-    rows = [_row(c, assets[c.id], clips[c.id], names=names, online=online) for c in campaigns]
+    rows = [
+        _row(c, assets[c.id], clips[c.id], names=names, online=online, pressed=pressed)
+        for c in campaigns
+    ]
     # Mine first, then what is moving, then the rest: the line a maker is
     # looking for is the one he pressed.
     return sorted(
@@ -356,7 +390,21 @@ def start(
             for a in session.scalars(select(Asset).where(Asset.campaign_id == campaign.id))
             if a.state in _WALKABLE
         ]
-        if not link and not walkable and campaign.state not in _APPROVED:
+        from cros.infrastructure.workers.production_tasks import (
+            approved_on_the_card,
+            may_produce,
+        )
+
+        approved = may_produce(session, campaign)
+        if not link and not walkable and not approved:
+            if approved_on_the_card(session, campaign):
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "Approved: the gates are reading the brief again, and the video starts "
+                        "by itself when they finish. Or paste a video link to start now."
+                    ),
+                )
             raise HTTPException(
                 status_code=409,
                 detail=(
@@ -366,7 +414,6 @@ def start(
             )
         campaign.maker_id = maker_id
         campaign_id = campaign.id
-        approved = campaign.state in _APPROVED
 
     jobs: list[tuple[str, dict[str, Any]]]
     if link and _is_drive(link):

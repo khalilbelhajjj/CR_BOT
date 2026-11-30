@@ -18,10 +18,13 @@ from sqlalchemy.orm import Session, sessionmaker
 from cros.api import auth, make
 from cros.api.board import TOKEN_HEADER, board_token
 from cros.core.domain.enums import ContentType
+from cros.core.domain.events import Actor, EntityType, EventType
 from cros.infrastructure.fakes import InMemoryStorage
 from cros.infrastructure.postgres import agents, users
 from cros.infrastructure.postgres import session as session_module
-from cros.infrastructure.postgres.models import Asset, Campaign, Clip, User
+from cros.infrastructure.postgres.audit import audit_log
+from cros.infrastructure.postgres.models import Asset, Campaign, Clip, GateClearance, User
+from cros.infrastructure.workers import production_tasks
 
 PASSWORD = "a long enough password"
 BOSS = "boss@make-test.invalid"
@@ -42,6 +45,7 @@ def factory(db_engine: Engine, monkeypatch: pytest.MonkeyPatch) -> Iterator[sess
             if ids:
                 session.execute(delete(Clip).where(Clip.campaign_id.in_(ids)))
                 session.execute(delete(Asset).where(Asset.campaign_id.in_(ids)))
+                session.execute(delete(GateClearance).where(GateClearance.campaign_id.in_(ids)))
                 session.execute(delete(Campaign).where(Campaign.id.in_(ids)))
             session.execute(delete(User).where(User.email.in_([BOSS, SAMI, NOUR])))
 
@@ -329,6 +333,53 @@ def test_nothing_to_make_is_said_rather_than_queued(
     assert response.status_code == 409
     assert "Paste a video link" in response.json()["detail"]
     assert sent == []
+
+
+def test_a_campaign_approved_on_the_card_while_parked_is_listed_and_waits_for_the_gates(
+    client: TestClient,
+    factory: sessionmaker[Session],
+    people: dict[str, uuid.UUID],
+    sent: list[tuple[str, dict[str, Any]]],
+) -> None:
+    """Operator, 2026-11-30: Approve starts the video. A parked card's press
+    sends the brief back through the gates first, and the line says so."""
+    _pc(factory, people["sami"], online=True)
+    parked = _campaign(factory, "Parked, approved", state="REVIEW_REQUIRED")
+    production_tasks.record_operator_approval(parked, actor=Actor.human("111"))
+    _sign_in(client, SAMI)
+
+    assert _row(client, parked)["approved"] is True
+    response = _start(client, {"campaign_id": str(parked)})
+
+    assert response.status_code == 409
+    assert "gates are reading the brief again" in response.json()["detail"]
+    assert sent == []
+
+
+def test_once_the_gates_read_it_again_the_button_produces_it(
+    client: TestClient,
+    factory: sessionmaker[Session],
+    people: dict[str, uuid.UUID],
+    sent: list[tuple[str, dict[str, Any]]],
+) -> None:
+    _pc(factory, people["sami"], online=True)
+    parked = _campaign(factory, "Parked, approved, read", state="REVIEW_REQUIRED")
+    production_tasks.record_operator_approval(parked, actor=Actor.human("111"))
+    with factory.begin() as session:
+        audit_log.record(
+            session,
+            event_type=EventType.RISK_REVIEWED,
+            entity_type=EntityType.CAMPAIGN,
+            entity_id=parked,
+            actor=Actor.system("tests"),
+            reason="HIGH (NO_DATA confidence): Target platform is outside the brief.",
+        )
+    _sign_in(client, SAMI)
+
+    response = _start(client, {"campaign_id": str(parked)})
+
+    assert response.status_code == 200
+    assert sent == [("cros.critical.produce_campaign", {"args": [str(parked)]})]
 
 
 def test_a_maker_cannot_take_another_makers_campaign(

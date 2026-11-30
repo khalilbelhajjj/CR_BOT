@@ -483,9 +483,21 @@ def _risk_step(campaign_id: uuid.UUID) -> dict[str, Any]:
             ),
             campaign_id=str(campaign_id),
         )
-    return risk_review_campaign_guarded(
+    result = risk_review_campaign_guarded(
         campaign_id, _assessable_types(campaign_id), risk_context_for(campaign_id)
     )
+    # The ethical and legal gates are behind it now. If a person pressed
+    # Approve, the clips start here whatever this gate said about posting
+    # (operator, 2026-11-30) - see ``production_tasks``.
+    from cros.infrastructure.workers.production_tasks import produce_if_approved
+
+    try:
+        produce_if_approved(campaign_id)
+    except Exception as exc:  # the verdict is committed; never fail the walk on this
+        logger.error(
+            "pipeline.produce_after_risk_failed", campaign_id=str(campaign_id), error=str(exc)
+        )
+    return result
 
 
 def risk_context_for(campaign_id: uuid.UUID) -> RiskContext:
