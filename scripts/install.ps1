@@ -212,7 +212,7 @@ if ($From -and (Test-Path (Join-Path $From 'cros.dump'))) {
 
     $media = Join-Path $From 'media'
     if (Test-Path $media) {
-        $counted = docker compose run --rm --no-deps -v "${fromForDocker}/media:/move/media:ro" --entrypoint sh backup-media -c 'mc alias set cros $CROS_S3_ENDPOINT $MINIO_ROOT_USER $MINIO_ROOT_PASSWORD > /dev/null && mc mirror --quiet --overwrite /move/media cros/$CROS_S3_BUCKET > /dev/null && mc ls --recursive cros/$CROS_S3_BUCKET | wc -l'
+        $counted = docker compose run --rm --no-deps -v "${fromForDocker}/media:/move/media:ro" --entrypoint sh backup-media -c 'mc alias set cros $CROS_S3_ENDPOINT $MINIO_ROOT_USER $MINIO_ROOT_PASSWORD > /dev/null && mc mirror --quiet /move/media cros/$CROS_S3_BUCKET > /dev/null && mc ls --recursive cros/$CROS_S3_BUCKET | wc -l'
         Assert-Native 'copie des videos dans le stockage'
         $objects = [int]($counted | Select-Object -Last 1)
         if ($objects -lt [int]$manifest.objects) {
@@ -270,8 +270,16 @@ tags = json.load(urllib.request.urlopen(s.ollama_base_url.rstrip("/") + "/api/ta
 names = [m["name"] for m in tags["models"]]
 print(s.ollama_model in names or s.ollama_model + ":latest" in names)
 '@
-$seen = ($probe | docker compose exec -T worker python -) | Out-String
-if ($LASTEXITCODE -ne 0 -or $seen.Trim() -ne 'True') {
+# Retried like the worker's ping: the rehearsal on 2026-11-30 timed out on the
+# very first call after the containers started, then answered in 0.1-2 s every
+# time after. Only a failure that lasts is a failure.
+$reached = $false
+for ($i = 0; $i -lt 10; $i++) {
+    $seen = ($probe | docker compose exec -T worker python -) | Out-String
+    if ($LASTEXITCODE -eq 0 -and $seen.Trim() -eq 'True') { $reached = $true; break }
+    Start-Sleep -Seconds 5
+}
+if (-not $reached) {
     Stop-WithError "le worker n'atteint pas Ollama ($ollamaUrl) ou n'y voit pas $model. Ollama doit tourner sur ce PC."
 }
 Write-Ok "le worker atteint Ollama et voit $model"
