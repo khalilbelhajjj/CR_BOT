@@ -85,10 +85,11 @@ docker compose run --rm --no-deps -v "${destForDocker}:/move" --entrypoint sh ba
 Assert-Native 'pg_dump'
 
 Write-Step "Copie des videos et des clips -> media\ (plusieurs Go, quelques minutes)"
-docker compose run --rm --no-deps -v "${destForDocker}/media:/move/media" --entrypoint sh backup-media -c 'mc alias set cros $CROS_S3_ENDPOINT $MINIO_ROOT_USER $MINIO_ROOT_PASSWORD > /dev/null && mc mirror --quiet --overwrite cros/$CROS_S3_BUCKET /move/media && mc ls --recursive cros/$CROS_S3_BUCKET | wc -l > /move/objects.txt'
+# The count comes back on stdout, the last line: only /move/media is the
+# shared folder, so a file written anywhere else in the container is lost.
+$counted = docker compose run --rm --no-deps -v "${destForDocker}/media:/move/media" --entrypoint sh backup-media -c 'mc alias set cros $CROS_S3_ENDPOINT $MINIO_ROOT_USER $MINIO_ROOT_PASSWORD > /dev/null && mc mirror --quiet --overwrite cros/$CROS_S3_BUCKET /move/media > /dev/null && mc ls --recursive cros/$CROS_S3_BUCKET | wc -l'
 Assert-Native 'mc mirror'
-$objects = [int](Get-Content (Join-Path $dest 'media\objects.txt') -ErrorAction Stop | Select-Object -First 1)
-Remove-Item (Join-Path $dest 'media\objects.txt')
+$objects = [int]($counted | Select-Object -Last 1)
 $copied = @(Get-ChildItem -Recurse -File (Join-Path $dest 'media')).Count
 if ($copied -ne $objects) { Stop-WithError "le stockage a $objects objets, la copie en a $copied." }
 
