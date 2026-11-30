@@ -5,32 +5,61 @@ trap and every measurement) is `docs/history/session-log-2026-08-to-10.md` -
 search it, do not read it top to bottom. Add to this page by replacing what is
 no longer true, not by stacking a new section on top.
 
-## Paused 2026-11-28 - the operator said "on termine demain" (maker-pc)
+## Paused 2026-11-30 - "push on termine apres": CROS is moving to another PC
 
-Tasks 1-12 of `docs/superpowers/plans/2026-11-27-maker-pc.md` are committed on
-branch `maker-pc` (last `60332a3`); the ledger is
-`.superpowers/sdd/2026-11-27-maker-pc/progress.md` (every ruling is there).
-`dist\CROS-Agent.zip` is built (297 MB, from `60332a3`). **Not done yet, in order:**
+**Operator decision (2026-11-30):** all of CROS - site, database, montage - runs
+on another PC, installed from GitHub; **this PC keeps nothing**. Delete here only
+after the operator has seen the other PC working, and only on his word. Keep
+`C:\Users\MSI\CR_BOT_local_20261017.zip` (the only other copy of `.env`) until then.
 
-1. **Stack not rebuilt.** `docker compose build api worker-remote` was still
-   running at the pause; the running containers are the old code. Then
-   `docker compose up -d --no-deps api worker-remote`, and recreate `worker`
-   (and `beat`) only when `celery ... inspect active --timeout 15` prints the
-   literal `- empty -` - the sweeper runs every 10 min. Until `worker` is
-   recreated, `resume_maker` is unknown to it and a maker's Drive-link assets
-   are walked on this PC.
-2. **End-to-end on real data not run.** Scripts ready in the session scratchpad
-   were not kept; redo: a smoke maker + PC key + a test campaign (source
-   `maker-pc-smoke`) with a STORED copy of asset `01a17952-...` (55 s), start
-   `dist\CROS-Agent\CROS-Agent.exe --server http://127.0.0.1:8000 --key <key>`
-   with `APPDATA`/`LOCALAPPDATA` pointed at a temp folder, queue
-   `cros.critical.advance_asset`, expect INDEXED and every `agent_calls` row
-   `done`; then delete the smoke rows.
-3. **Full `.\scripts\check.ps1` alone** (nothing else using `cros_test`) - the
-   last full run was stopped at 16% because it overlapped a gate (one F, never
-   named). Per-task gates were `-Fast` + the task's integration files.
-4. Commit Task 13 (this file, `docs/FRIEND.md`, `.dockerignore`), then the
-   branch is ready for the operator to merge.
+**Done, on branch `maker-pc` (pushed):**
+
+- **Approve starts the video** (`948fcc0`): after a parked card's press the gates
+  re-run, and once the risk gate has answered (so ethical and legal passed)
+  `production_tasks.produce_if_approved` queues `produce_campaign` whatever the
+  posting gates said. Proved on "German Captions" (the operator's own press): no
+  footage, because its files open only once joined, and the card says so.
+  Suite 3661 passed, 1 skipped; mypy and ruff clean.
+- **`scripts/move_out.ps1`** (old PC: dump, bucket mirror, `.env`,
+  CROS-Agent.zip, Whisper cache as a tar, `move.json`; then stops CROS here),
+  **`scripts/install.ps1`** (new PC: checks Docker and Ollama, builds, restores
+  before anything can write, seeds the Whisper cache, starts, 6 checks),
+  **`docs/INSTALL.md`** (the operator's guide, in French). The clone command
+  needs `-b maker-pc`.
+- **The move folder is `C:\Users\MSI\CROS-move`** (10.1 GB, made by the final
+  script at `1086578`: 407 campaigns, 1 account, 79 files, `"whisper": true`).
+- **Rehearsal from a fresh GitHub clone** (project `crosrehearsal`, clone in the
+  session scratchpad `...\4d2728e9-...\scratchpad\CR_BOT_fresh`): the install
+  passed all 6 checks twice (first run and re-run); signed in with a throwaway
+  admin, 8 pages 200, a restored clip decoded in full (1080x1920, 24 s), the agent
+  zip downloads. It found 4 defects, all fixed: 5.1 making docker's stderr fatal
+  under `Stop`; the media count written outside the mount; the first Ollama call
+  from a just-started worker timing out; the Whisper download stalling on a
+  fresh install (hence the tar).
+
+**Not done, in order:**
+
+1. **Finish the montage rehearsal.** The `crosrehearsal` stack is stopped,
+   volumes kept. Asset `01a22da2-1aac-7822-8768-bfd3bdd9e381` (first 2 min of
+   AiXFunded's source, campaign `01a03e1c-...`) is STORED; its walk was stuck on
+   the Whisper download. In the clone, with `$env:COMPOSE_PROJECT_NAME =
+   'crosrehearsal'` and `$env:OneDrive` pointed at `scratchpad\onedrive` (never
+   the real one), `git pull`, re-run `install.ps1 -From C:\Users\MSI\CROS-move`
+   (it seeds the model), queue `cros.critical.advance_asset` for that asset, and
+   expect a clip at VIDEO_REVIEW_REQUIRED; check ffprobe 1080x1920, `ffmpeg
+   freezedetect` and `qc_report.originality`. If the scratchpad was cleared,
+   re-clone. In Git Bash, `MSYS_NO_PATHCONV=1` before any `docker exec ... /tmp/...`.
+2. **Remove the rehearsal:** in the clone, `COMPOSE_PROJECT_NAME=crosrehearsal
+   docker compose down -v --rmi local`, then delete the clone.
+3. The operator installs on the other PC (`docs/INSTALL.md`); then, on his word,
+   delete here: `C:\CR_BOT`, the `cros_*` volumes and images, the move folder.
+4. Still never run: the maker-PC end to end with a real CROS-Agent (smoke maker
+   + PC key + a STORED copy of asset `01a17952-...`, agent with `APPDATA` in a
+   temp folder, expect INDEXED and every `agent_calls` row `done`).
+
+This PC: every `cros-*` container stopped, nothing deleted. `cros-*:latest` are an
+overlay (`:pre-approve-produce` + 4 files); no full rebuild is owed, since the
+stack is leaving and the rehearsal built the images from scratch and passed.
 
 ## Approve now makes the clips (2026-11-05, `604636e`)
 
